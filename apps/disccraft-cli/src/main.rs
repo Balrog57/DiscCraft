@@ -59,7 +59,20 @@ enum Sub {
         json: bool,
     },
     /// Run the MCP server (JSON-RPC over stdin / stdout) for AI agents
-    Mcp,
+    Mcp {
+        /// Drive the running DiscCraft window instead of a project of its own: the address of its control channel
+        /// (`disccraft --control <PORT>`), as 127.0.0.1:<PORT>, with the same DISCCRAFT_CONTROL_TOKEN in the environment
+        #[arg(long, value_name = "127.0.0.1:PORT")]
+        bridge: Option<String>,
+        /// A folder the tools may read files from (required; give it again for more folders). A command that
+        /// names a file elsewhere, or opens a project that refers to one, is refused
+        #[arg(long = "automation-read-root", value_name = "FOLDER", required = true)]
+        read_roots: Vec<PathBuf>,
+        /// A folder the tools may write files to (required; give it again for more folders): saving, building,
+        /// exporting
+        #[arg(long = "automation-write-root", value_name = "FOLDER", required = true)]
+        write_roots: Vec<PathBuf>,
+    },
     Build {
         project: PathBuf,
         /// Output folder (VIDEO_TS is written inside it)
@@ -170,6 +183,18 @@ fn main() -> ExitCode {
     if std::env::var_os("DISCCRAFT_HARDWARE_ENCODER").is_some_and(|value| value == "1") {
         disccraft_platform::use_for_transcodes(true);
     }
+    // M12.53: DISCCRAFT_HARDWARE_SPEED=quality|balanced|speed weighs the hardware encoder's speed against its quality
+    // (balanced when not given).
+    if let Some(speed) = std::env::var("DISCCRAFT_HARDWARE_SPEED")
+        .ok()
+        .and_then(|id| disccraft_platform::HardwareSpeed::from_id(&id))
+    {
+        disccraft_platform::set_hardware_speed(speed);
+    }
+    // M12.52: DISCCRAFT_GPU_CONVERSION=1 scales and converts the pictures that go through RGB on the graphics card.
+    if std::env::var_os("DISCCRAFT_GPU_CONVERSION").is_some_and(|value| value == "1") {
+        disccraft_platform::use_gpu_conversion(true);
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -191,9 +216,28 @@ fn run(cli: Cli) -> Result<(), String> {
         } => exec_command(&project, &command, params.as_deref()),
         Sub::Run { project, script } => run_script(&project, &script),
         Sub::Inspect { project, json } => inspect_project(&project, json),
-        Sub::Mcp => disccraft_automation::McpServer::new()
-            .serve(std::io::stdin().lock(), std::io::stdout().lock())
-            .map_err(|e| format!("mcp: {e}")),
+        Sub::Mcp {
+            bridge,
+            read_roots,
+            write_roots,
+        } => {
+            // M9.79: the folders the tools may use, checked before anything is served.
+            let guard = disccraft_automation::PathGuard::new(&read_roots, &write_roots)
+                .map_err(|e| format!("mcp: {e}"))?;
+            match bridge {
+                None => disccraft_automation::McpServer::new(guard)
+                    .serve(std::io::stdin().lock(), std::io::stdout().lock())
+                    .map_err(|e| format!("mcp: {e}")),
+                Some(address) => {
+                    let token = std::env::var(disccraft_automation::TOKEN_VAR).ok();
+                    let bridge = disccraft_automation::Bridge::new(&address, token.as_deref())
+                        .map_err(|e| format!("mcp --bridge: {e}"))?;
+                    disccraft_automation::McpBridgeServer::new(bridge, guard)
+                        .serve(std::io::stdin().lock(), std::io::stdout().lock())
+                        .map_err(|e| format!("mcp: {e}"))
+                }
+            }
+        }
         Sub::Build {
             project,
             out,

@@ -21,6 +21,11 @@ pub struct Session {
     pub path: Option<PathBuf>,
     /// Whether the project has unsaved changes.
     pub dirty: bool,
+    /// Moves on with every change ([`Session::changed`]), so the autosave (M9.71) knows a state it has not written.
+    pub revision: u64,
+    /// Which document the session holds: a new number for each new, opened or reset project (M9.71), so the
+    /// autosave copy of one is not taken for another's.
+    document: u64,
     /// VM preview of a built disc (not part of the document, not undoable).
     pub(crate) preview: Preview,
     /// GOP starts of the video files chapters were placed on (not part of the document).
@@ -44,7 +49,21 @@ pub struct Session {
 impl Session {
     /// Creates a new empty session.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            document: next_document(),
+            ..Self::default()
+        }
+    }
+
+    /// The document the session holds (see the field).
+    pub fn document(&self) -> u64 {
+        self.document
+    }
+
+    /// The project has changed: it has unsaved changes, and a new revision.
+    pub fn changed(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Opens a project file.
@@ -54,6 +73,8 @@ impl Session {
             project,
             path: Some(path.to_path_buf()),
             dirty: false,
+            revision: 0,
+            document: next_document(),
             preview: Preview::default(),
             gops: crate::gop::GopCache::default(),
             undo: Vec::new(),
@@ -169,7 +190,7 @@ impl Session {
                         self.redo.clear();
                         self.redo_labels.clear();
                         self.redo_details.clear();
-                        self.dirty = true;
+                        self.changed();
                     }
 
                     Ok(value)
@@ -267,7 +288,7 @@ impl Session {
         }
         self.project = previous;
         self.project.words = self.words;
-        self.dirty = true;
+        self.changed();
         Ok(())
     }
 
@@ -286,7 +307,7 @@ impl Session {
         }
         self.project = next;
         self.project.words = self.words;
-        self.dirty = true;
+        self.changed();
         Ok(())
     }
 
@@ -300,7 +321,14 @@ impl Session {
         self.redo_labels.clear();
         self.undo_details.clear();
         self.redo_details.clear();
+        self.document = next_document();
     }
+}
+
+/// A new document number (see [`Session::document`]); never 0, which a default session holds.
+fn next_document() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

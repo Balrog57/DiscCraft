@@ -13,19 +13,31 @@ const SPDX_KEY: &str = "SPDX-License-Identifier:";
 
 const REQUIRED_KEYS: &[&str] = &["author", "source", "license"];
 
+/// ArtCraft's allowlist (storytold/craft-contrib `standards/licences.md`, AGENTS.md rule 4), with MPL-2.0 for what is
+/// used unmodified and the public-domain reference DiscCraft's records spelt before (`LicenseRef-PublicDomain`).
 const ALLOWED_LICENSES: &[&str] = &[
+    "ISC",
     "MIT",
-    "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "ISC",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "Unicode-3.0",
     "Zlib",
-    "OFL-1.1",
+    "BSL-1.0",
+    "0BSD",
+    "Unlicense",
+    "IJG",
+    "NCSA",
+    "CDLA-Permissive-2.0",
     "CC0-1.0",
     "CC-BY-4.0",
     "CC-BY-SA-4.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Bitstream-Vera",
+    "LicenseRef-Public-Domain",
     "MPL-2.0",
-    "Unlicense",
     "LicenseRef-PublicDomain",
 ];
 
@@ -361,6 +373,23 @@ mod tests {
     fn allowed_or_license() {
         let problems = license_problems("assets/play.svg.attribution", "MIT OR Apache-2.0");
         assert!(problems.is_empty());
+    }
+
+    /// ArtCraft's allowlist (AGENTS.md rule 4): 0BSD, an exception after WITH, and the data licences.
+    #[test]
+    fn artcrafts_licences_are_allowed() {
+        for expression in [
+            "0BSD",
+            "Apache-2.0 WITH LLVM-exception",
+            "Unicode-3.0 AND MIT",
+            "CDLA-Permissive-2.0",
+            "Ubuntu-font-1.0",
+            "LicenseRef-Public-Domain",
+        ] {
+            let problems = license_problems("assets/x.attribution", expression);
+            assert!(problems.is_empty(), "{expression}: {problems:?}");
+        }
+        assert!(!license_problems("assets/x.attribution", "GPL-2.0-only").is_empty());
     }
 
     #[test]

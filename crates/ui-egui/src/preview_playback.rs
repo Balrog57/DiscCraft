@@ -11,7 +11,7 @@
 //! subtitle stream on a slide's Create Subtitle shows (M6.287).
 
 use crate::DiscCraftApp;
-use crate::i18n::tlf;
+use crate::i18n::{tl, tlf};
 use crate::monitor::RemoteKey;
 use disccraft_project::TransitionKind;
 
@@ -56,6 +56,36 @@ pub(crate) struct PreviewPlayback {
     /// M13.19: the chapter (from 1) of the timeline whose parental alternative plays in its place, its own video
     /// and sound from its start; then the title goes on at the next chapter.
     alternative: Option<(u16, TimelineId)>,
+    /// M6.572: whether the picture is the disc's (the build's encode of the clip, or a file that goes on as it is) or
+    /// the footage a build will still encode.
+    pub(crate) disc_picture: DiscPicture,
+    /// M6.574: whether the picture is shown a field at a time, and which field of a frame comes first (`true` the
+    /// top one); `None` when whole frames are shown.
+    pub(crate) fields: Option<bool>,
+}
+
+/// What a timeline title's picture in the Project Preview is (M6.572).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DiscPicture {
+    /// Nothing to say (a slideshow, a parental alternative, nothing playing).
+    #[default]
+    Unknown,
+    /// The disc's own picture: the build's encode of the clip (in the Build panel's cache), or a file that goes on
+    /// the disc as it is.
+    Disc,
+    /// The footage the build will encode, not encoded yet: the disc's picture will be the encode of it.
+    Source,
+}
+
+impl DiscPicture {
+    /// The line that says so (for the preview's information and the status bar), when there is one.
+    pub(crate) fn note(self) -> Option<&'static str> {
+        match self {
+            DiscPicture::Unknown => None,
+            DiscPicture::Disc => Some(tl!("The disc's picture")),
+            DiscPicture::Source => Some(tl!("Source footage (the build transcodes it)")),
+        }
+    }
 }
 
 /// A slideshow being shown in the preview.
@@ -504,6 +534,37 @@ pub(crate) fn disc_hd(settings: &disccraft_project::DiscSettings) -> Option<(u32
         .flatten()
 }
 
+/// M6.574: whether the disc keeps the fields of `asset`'s video apart, and which comes first (`true` the top one): a
+/// disc whose titles are interlaced (a DVD, an SD Blu-ray, a 1080i / 1440i one) made from interlaced video at its
+/// own frame rate. The Project Preview then shows the fields one after the other.
+fn disc_fields(project: &Project, asset: disccraft_project::AssetId) -> Option<bool> {
+    let settings = &project.settings;
+    let interlaced = match settings.kind {
+        disccraft_project::DiscKind::Dvd => true,
+        disccraft_project::DiscKind::BluRay => {
+            settings.bd_video.is_sd() || settings.bd_video.interlaced()
+        }
+    };
+    if !interlaced {
+        return None;
+    }
+    let rate = disc_hd(settings).map_or_else(
+        || crate::timeline_view::frame_rate(settings.standard),
+        |(_, _, num, den)| (num, den),
+    );
+    disccraft_engine::kept_fields(project, asset, rate)
+}
+
+/// Where the player starts in the file it plays, and what to add to a time in that file to get the timeline's: from
+/// `file_from` in the clip's file (`offset` from its times to the timeline's), or, when the file is the clip's encode
+/// that starts at the clip's in point `in_point` (an HD Blu-ray's, M6.573), that far back.
+fn picture_times(file_from: f64, offset: f64, in_point: Option<f64>) -> (f64, f64) {
+    match in_point {
+        Some(in_point) => ((file_from - in_point).max(0.0), offset + in_point),
+        None => (file_from, offset),
+    }
+}
+
 pub(crate) fn title_timeline(project: &Project, title: u8) -> Option<TimelineId> {
     let index = usize::from(title).checked_sub(1)?;
     project.timelines.keys().nth(index).copied()
@@ -713,6 +774,7 @@ impl DiscCraftApp {
         {
             let image = egui::ColorImage::from_rgb([width, height], &frame.rgb);
             let texture = ctx.load_texture("preview_frame", image, egui::TextureOptions::LINEAR);
+            crate::app::count_shown_frame();
             // The time on the timeline: the clip's file plays from the clip's in point.
             playback.frame = Some((texture, frame.seconds + playback.clip.0));
         }
@@ -846,6 +908,8 @@ impl DiscCraftApp {
             blend: None,
             clip: (0.0, None),
             alternative: None,
+            disc_picture: DiscPicture::Unknown,
+            fields: None,
         };
         let (id, segments) = match title_kind(&self.session.project, title) {
             Some(TitleKind::Timeline(id)) => {
@@ -956,6 +1020,45 @@ impl DiscCraftApp {
         else {
             return playback;
         };
+        // M6.572: the clip as the disc will carry it, when a build has made it (in the Build panel's transcode
+        // cache): the preview then shows the disc's picture, not the footage it is encoded from. An SD encode is the
+        // whole file at the clip's file times (the same frame at the same time: frame rate and 3:2 pulldown are the
+        // disc's, flagged in the stream); an HD Blu-ray's is an H.264 stream of the clip's stretch alone, from its in
+        // point (M6.573: read with its index from the cache).
+        let clip_index = clip
+            .and_then(|(span, _)| {
+                clips
+                    .iter()
+                    .position(|other| other.start == span.start && other.asset == span.asset)
+            })
+            .unwrap_or(0);
+        let clip_asset = clip.map_or(timeline.video, |(span, _)| span.asset);
+        let disc = self.cache_options().and_then(|options| {
+            disccraft_build::disc_video(
+                project,
+                &disccraft_build::cache_dir(&options),
+                id,
+                clip_index,
+            )
+        });
+        let (video, in_point) = match disc {
+            Some((path, disccraft_build::DiscVideoStart::File)) => {
+                playback.disc_picture = DiscPicture::Disc;
+                (path, None)
+            }
+            Some((path, disccraft_build::DiscVideoStart::InPoint)) => {
+                playback.disc_picture = DiscPicture::Disc;
+                (path, Some(clip.map_or(0.0, |(span, _)| span.source)))
+            }
+            None => {
+                playback.disc_picture = if disccraft_build::video_fits_as_is(project, clip_asset) {
+                    DiscPicture::Disc
+                } else {
+                    DiscPicture::Source
+                };
+                (video, None)
+            }
+        };
         // Where the player starts in the file, and how a time in the file becomes a time on the timeline.
         let (file_from, offset, clip_end) = match clip {
             Some((clip, local)) => (
@@ -965,7 +1068,8 @@ impl DiscCraftApp {
             ),
             None => (from, 0.0, None),
         };
-        playback.clip = (offset, clip_end);
+        let (picture_from, picture_offset) = picture_times(file_from, offset, in_point);
+        playback.clip = (picture_offset, clip_end);
         // Past the clip's start when the time asked for was in a gap in front of it.
         let from = file_from + offset;
         let has_track = !timeline.audio.is_empty();
@@ -1018,8 +1122,12 @@ impl DiscCraftApp {
                 path,
                 rate: device.rate(),
                 // An audio track runs along the whole timeline; the video file's own sound is at the picture's
-                // place in the clip's file.
-                from: has_track.then_some(from - audio_start + trim_start),
+                // place in the clip's file (not in its encode's, which starts at the clip's in point: M6.573).
+                from: if has_track {
+                    Some(from - audio_start + trim_start)
+                } else {
+                    in_point.map(|_| file_from)
+                },
                 until: trim_end,
             }),
             _ => None,
@@ -1032,7 +1140,15 @@ impl DiscCraftApp {
         );
         // Preferences ▸ Preview ▸ Preview playback quality (M6.341).
         let size = self.preview_prefs.quality().size(size);
-        let player = Player::start_sized(video, player_audio, file_from, fps, Some(size));
+        // M6.574: an interlaced disc's fields one after the other, as a TV shows them, when the build keeps the
+        // clip's fields apart (its footage is interlaced at the disc's rate); otherwise its frames.
+        let fields = disc_fields(project, clip_asset);
+        playback.fields = fields;
+        let player =
+            Player::start_fields((video, player_audio), picture_from, fps, Some(size), fields);
+        if let Some(note) = playback.disc_picture.note() {
+            self.status = note.to_owned();
+        }
         playback._audio = match (device, player.audio()) {
             (Some(device), Some(feed)) => match device.play(feed) {
                 Ok(out) => Some(out),
@@ -2038,5 +2154,23 @@ mod order_tests {
             .map(|seed| play_order(PlaybackOrder::Shuffle, &numbers, 1, seed))
             .collect();
         assert!(orders.len() > 1, "{orders:?}");
+    }
+}
+
+#[cfg(test)]
+mod picture_time_tests {
+    use super::picture_times;
+
+    #[test]
+    fn an_encode_from_the_in_point_plays_the_same_moment() {
+        // A clip at 10 s on the timeline from 4 s into its file, played from 6 s into the file (12 s on the timeline).
+        let (file_from, offset) = (6.0, 10.0 - 4.0);
+        assert_eq!(picture_times(file_from, offset, None), (6.0, 6.0));
+        // Its encode starts at the in point: 2 s into the encode, which is still 12 s on the timeline.
+        let (from, shift) = picture_times(file_from, offset, Some(4.0));
+        assert_eq!((from, shift), (2.0, 10.0));
+        assert!((from + shift - (file_from + offset)).abs() < 1e-9);
+        // Never before the encode's start.
+        assert_eq!(picture_times(3.0, offset, Some(4.0)).0, 0.0);
     }
 }

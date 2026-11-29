@@ -1,4 +1,4 @@
-use disccraft_automation::McpServer;
+use disccraft_automation::{McpServer, PathGuard};
 use serde_json::{Map, Value};
 use std::error::Error;
 use std::io::Cursor;
@@ -76,6 +76,13 @@ fn error_code(value: &Value) -> Result<i64, Box<dyn Error>> {
     }
 }
 
+/// A server whose roots are the temporary folder (M9.79: the roots are required).
+fn server() -> Result<McpServer, Box<dyn Error>> {
+    let temp = std::env::temp_dir();
+    let guard = PathGuard::new(std::slice::from_ref(&temp), std::slice::from_ref(&temp))?;
+    Ok(McpServer::new(guard))
+}
+
 /// Sends a request and parses the response.
 fn send(server: &mut McpServer, line: &str) -> Result<Value, Box<dyn Error>> {
     let Some(response) = server.handle_line(line) else {
@@ -87,7 +94,7 @@ fn send(server: &mut McpServer, line: &str) -> Result<Value, Box<dyn Error>> {
 
 #[test]
 fn initialize_echoes_protocol_version() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = request(
         Value::from(1_u64),
         "initialize",
@@ -111,7 +118,7 @@ fn initialize_echoes_protocol_version() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn tools_list_has_three_tools() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = request(Value::from(2_u64), "tools/list", object(&[])).to_string();
     let value = send(&mut server, &line)?;
 
@@ -144,7 +151,7 @@ fn tools_list_has_three_tools() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn commands_tool_contains_timeline_add_chapter() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let params = object(&[
         ("name", Value::String("disccraft_commands".to_string())),
         ("arguments", object(&[])),
@@ -161,7 +168,7 @@ fn commands_tool_contains_timeline_add_chapter() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn execute_menu_create_tool_contains_menu() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let params = object(&[
         ("name", Value::String("disccraft_execute".to_string())),
         (
@@ -187,7 +194,7 @@ fn execute_menu_create_tool_contains_menu() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unknown_engine_command_is_tool_error() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let params = object(&[
         ("name", Value::String("disccraft_execute".to_string())),
         (
@@ -210,7 +217,7 @@ fn unknown_engine_command_is_tool_error() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn unknown_method_returns_method_not_found() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = request(
         Value::String("abc".to_string()),
         "bogus/method",
@@ -227,7 +234,7 @@ fn unknown_method_returns_method_not_found() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn garbage_returns_parse_error() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let value = send(&mut server, "not json")?;
 
     assert_eq!(value.get("id"), Some(&Value::Null));
@@ -238,7 +245,7 @@ fn garbage_returns_parse_error() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn notification_has_no_response() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = notification("notifications/initialized", object(&[])).to_string();
 
     assert!(server.handle_line(&line).is_none());
@@ -248,7 +255,7 @@ fn notification_has_no_response() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn serve_writes_two_lines() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let first = request(Value::from(1_u64), "ping", object(&[])).to_string();
     let second = request(Value::from(2_u64), "ping", object(&[])).to_string();
     let input = format!("{first}\n{second}\n");
@@ -265,7 +272,7 @@ fn serve_writes_two_lines() -> Result<(), Box<dyn Error>> {
 /// M9.61: a protocol version the server does not know is answered with the newest it speaks.
 #[test]
 fn initialize_offers_its_newest_version_for_an_unknown_one() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = request(
         Value::from(1_u64),
         "initialize",
@@ -297,7 +304,7 @@ fn initialize_offers_its_newest_version_for_an_unknown_one() -> Result<(), Box<d
 /// M9.61: the tools say what they may do: listing and inspecting only read, executing may write files.
 #[test]
 fn tools_carry_their_effects() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let line = request(Value::from(2_u64), "tools/list", object(&[])).to_string();
     let value = send(&mut server, &line)?;
     let tools = value
@@ -322,7 +329,7 @@ fn tools_carry_their_effects() -> Result<(), Box<dyn Error>> {
 /// M9.61: a call whose arguments do not fit the tool's schema is refused with -32602 and runs nothing.
 #[test]
 fn arguments_are_checked_against_the_schema() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     for (id, arguments) in [
         (10_u64, object(&[("params", object(&[]))])),
         (11, object(&[("command", Value::from(5))])),
@@ -384,7 +391,7 @@ fn menus(server: &mut McpServer, id: u64) -> Result<usize, Box<dyn Error>> {
 /// M9.61: a message without `"jsonrpc": "2.0"` is refused; a batch gets one reply per request in it.
 #[test]
 fn envelopes_and_batches() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let bare = object(&[
         ("id", Value::from(1_u64)),
         ("method", Value::String("ping".to_string())),
@@ -411,7 +418,7 @@ fn envelopes_and_batches() -> Result<(), Box<dyn Error>> {
 /// M9.61: a line longer than the server reads (16 MiB) is refused without being held, and serving goes on.
 #[test]
 fn an_overlong_line_is_refused_and_serving_goes_on() -> Result<(), Box<dyn Error>> {
-    let mut server = McpServer::new();
+    let mut server = server()?;
     let long = format!("{{\"padding\":\"{}\"}}", "x".repeat(17 << 20));
     let ping = request(Value::from(7_u64), "ping", object(&[])).to_string();
     let input = format!("{long}\n{ping}\n");
@@ -425,5 +432,45 @@ fn an_overlong_line_is_refused_and_serving_goes_on() -> Result<(), Box<dyn Error
     assert_eq!(lines.len(), 2);
     assert_eq!(error_code(&lines[0])?, -32600);
     assert_eq!(lines[1].get("id").and_then(Value::as_u64), Some(7));
+    Ok(())
+}
+
+/// M9.79: a command that names a file outside the roots is a tool error, and the instructions name the roots.
+#[test]
+fn files_outside_the_roots_are_refused() -> Result<(), Box<dyn Error>> {
+    let top = std::env::temp_dir().join(format!("disccraft-mcp-roots-{}", std::process::id()));
+    let inside = top.join("inside");
+    let outside = top.join("outside");
+    std::fs::create_dir_all(&inside)?;
+    std::fs::create_dir_all(&outside)?;
+    let guard = PathGuard::new(std::slice::from_ref(&inside), std::slice::from_ref(&inside))?;
+    let mut server = McpServer::new(guard);
+    let init = send(
+        &mut server,
+        &request(
+            Value::from(1),
+            "initialize",
+            serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }),
+        )
+        .to_string(),
+    )?;
+    let instructions = init["result"]["instructions"].as_str().unwrap_or_default();
+    assert!(instructions.contains("read roots"), "{instructions}");
+    let call = |id: u64, path: &std::path::Path| {
+        request(
+            Value::from(id),
+            "tools/call",
+            serde_json::json!({ "name": "disccraft_execute", "arguments": { "command": "file.saveAs", "params": { "path": path } } }),
+        )
+        .to_string()
+    };
+    let refused = send(&mut server, &call(2, &outside.join("p.dcproj")))?;
+    assert!(is_error(&refused)?, "{refused}");
+    assert!(content_text(&refused)?.contains("outside"), "{refused}");
+    assert!(!outside.join("p.dcproj").exists());
+    let saved = send(&mut server, &call(3, &inside.join("p.dcproj")))?;
+    assert!(!is_error(&saved)?, "{saved}");
+    assert!(inside.join("p.dcproj").exists());
+    let _ = std::fs::remove_dir_all(&top);
     Ok(())
 }

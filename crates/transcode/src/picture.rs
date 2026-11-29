@@ -28,10 +28,10 @@ const FIXED_POINT_ONE: u64 = 1 << FIXED_POINT_SHIFT;
 /// Rectangle where source content is placed in the DVD frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Geometry {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 /// Compute the number of output frames for `duration` (film's 23.976 a second with `film`).
@@ -189,35 +189,68 @@ fn encode_pass(
         .map_err(|_| TranscodeError::Unsupported("output height too large".to_string()))?;
     let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
 
+    let (decoded_sender, decoded) = std::sync::mpsc::sync_channel::<Stage>(PIPELINE_DEPTH);
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
         Result<disccraft_mpeg2venc::Frame420, TranscodeError>,
     >(PIPELINE_DEPTH);
+    let size = (out_width, out_height);
+    let rendering = options.rendering;
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
+        // M6.576: decoding on a thread of its own, and the conversion on another, so that the next frame decodes while
+        // this one is converted (each took half of a 1080p source's 3.5 milliseconds a picture, one after the other).
         let _ = scope.spawn(move || {
             for index in 0..frames {
-                let picture = (|| {
+                let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
-                    let rendering = options.rendering;
-                    let rgb =
-                        crate::blend::picture_at(source, time, rendering.frame_blend, &|frame| {
-                            if fields.is_some() {
-                                render_fields(frame, output_height, target)
-                            } else {
-                                render_frame_with(
-                                    frame,
-                                    output_height,
-                                    target,
-                                    rendering.max_quality,
-                                )
-                            }
-                        })?;
-                    if fields.is_some() {
-                        rgb_to_frame420_fields(out_width, out_height, &rgb)
-                    } else {
-                        rgb_to_frame420(out_width, out_height, &rgb)
+                    if rendering.frame_blend && source.between(time).is_some() {
+                        // Two frames mixed (Encore's frame blending): made here, where the source is.
+                        let make = || {
+                            mixed_picture(
+                                source,
+                                time,
+                                (size, target),
+                                (rendering.max_quality, fields.is_some()),
+                            )
+                        };
+                        return Ok(Stage::Ready(
+                            picture_pool().map_or_else(make, |pool| pool.install(make)),
+                        ));
                     }
-                    .map_err(|error| TranscodeError::Encode(error.to_string()))
-                })();
+                    // On the pictures' threads, as the conversion: what the decoder shares out, it shares out
+                    // there, away from the encoder's slices.
+                    let decode = || source.video_frame(time);
+                    Ok(Stage::Frame(
+                        picture_pool().map_or_else(decode, |pool| pool.install(decode))?,
+                    ))
+                })()
+                .unwrap_or_else(|error| Stage::Ready(Err(error)));
+                let failed = matches!(stage, Stage::Ready(Err(_)));
+                // A closed channel: the conversion stopped; nothing more to do.
+                if decoded_sender.send(stage).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let _ = scope.spawn(move || {
+            // Owned here, so that the decoding thread sees the channel closed when this one stops.
+            let decoded = decoded;
+            while let Ok(stage) = decoded.recv() {
+                let picture = match stage {
+                    Stage::Ready(picture) => picture,
+                    Stage::Frame(frame) => {
+                        let make = || {
+                            convert_frame(
+                                &frame,
+                                (size, target),
+                                (rendering.max_quality, fields.is_some()),
+                            )
+                        };
+                        // M6.575: on threads of its own, not the shared pool the encoder's slices run on: sharing it,
+                        // the two waited on each other's work and a 1080p source's DVD went now 100, now 275 frames a
+                        // second.
+                        picture_pool().map_or_else(make, |pool| pool.install(make))
+                    }
+                };
                 let failed = picture.is_err();
                 // A closed channel: the encoder stopped (an error); nothing more to do.
                 if sender.send(picture).is_err() || failed {
@@ -255,6 +288,102 @@ fn encode_pass(
             sink(picture)?;
         }
         Ok(())
+    })
+}
+
+/// What the decoding thread hands the conversion (M6.576): a decoded frame, or a picture made already (frames mixed,
+/// or a failure).
+enum Stage {
+    Frame(std::sync::Arc<VideoFrame>),
+    Ready(Result<disccraft_mpeg2venc::Frame420, TranscodeError>),
+}
+
+/// `frame` as the DVD's picture of `size` at the display aspect `target`: on the graphics card when the conversion is
+/// on (whole frames, M12.52), from the decoded planes (M6.575), or rendered through RGB; fields kept apart with
+/// `fields`.
+fn convert_frame(
+    frame: &VideoFrame,
+    (size, target): ((u16, u16), Target),
+    (max_quality, fields): (bool, bool),
+) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
+    if !fields && let Some(frame420) = gpu_frame420(frame, size, target) {
+        return Ok(frame420);
+    }
+    if let Some(frame420) =
+        crate::dvd_planes::plane_frame420(frame, size, target, max_quality, fields)
+    {
+        return Ok(frame420);
+    }
+    let output_height = u32::from(size.1);
+    let rgb = if fields {
+        render_fields(frame, output_height, target)?
+    } else {
+        render_frame_with(frame, output_height, target, max_quality)?
+    };
+    rgb_to_420(size, &rgb, fields)
+}
+
+/// The DVD's picture at `time` of `source` mixed from the two frames around it (Encore's frame blending), through RGB.
+fn mixed_picture(
+    source: &Source,
+    time: Tick,
+    (size, target): ((u16, u16), Target),
+    (max_quality, fields): (bool, bool),
+) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
+    let output_height = u32::from(size.1);
+    let rgb = crate::blend::picture_at(source, time, true, &|frame| {
+        if fields {
+            render_fields(frame, output_height, target)
+        } else {
+            render_frame_with(frame, output_height, target, max_quality)
+        }
+    })?;
+    rgb_to_420(size, &rgb, fields)
+}
+
+/// RGB24 of `size` as 4:2:0, each field's chroma on its own with `fields`.
+fn rgb_to_420(
+    (width, height): (u16, u16),
+    rgb: &[u8],
+    fields: bool,
+) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
+    if fields {
+        rgb_to_frame420_fields(width, height, rgb)
+    } else {
+        rgb_to_frame420(width, height, rgb)
+    }
+    .map_err(|error| TranscodeError::Encode(error.to_string()))
+}
+
+/// The DVD picture at `time` of `source` scaled and converted on the graphics card (M12.52: BT.601 at limited range,
+/// black around it), when [`crate::gpu_yuv::convert_placed`] takes it; `None`: made on the CPU.
+fn gpu_frame420(
+    frame: &VideoFrame,
+    (width, height): (u16, u16),
+    target: Target,
+) -> Option<disccraft_mpeg2venc::Frame420> {
+    if !crate::gpu_yuv::gpu_conversion() {
+        return None;
+    }
+    let geometry = target_geometry(
+        frame.width,
+        frame.height,
+        frame.par,
+        u32::from(height),
+        target,
+    )?;
+    crate::gpu_yuv::convert_placed(
+        frame,
+        (geometry.x, geometry.y, geometry.width, geometry.height),
+        (u32::from(width), u32::from(height)),
+        false,
+    )
+    .map(|[y, cb, cr]| disccraft_mpeg2venc::Frame420 {
+        width,
+        height,
+        y,
+        cb,
+        cr,
     })
 }
 
@@ -877,5 +1006,206 @@ mod scaler_tests {
             );
             assert!(fast == slow, "{sw}x{sh} into 720x{height} at {geometry:?}");
         }
+    }
+}
+
+/// The threads the DVD's pictures are made on (M6.575): a quarter of the processor's, two to eight; `None` when they
+/// cannot be started (the shared pool is used then).
+fn picture_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("disccraft-dvd-picture-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+/// M6.575: the planes' route against the RGB route it stands in for.
+#[cfg(test)]
+mod plane_route_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
+
+    use super::{FOUR_THREE, SIXTEEN_NINE, Target, render_frame_with};
+    use crate::dvd_planes::plane_frame420;
+    use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
+    use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+    use std::sync::Arc;
+
+    fn colour(matrix: Matrix) -> ColorInfo {
+        ColorInfo {
+            matrix,
+            transfer: Transfer::Bt709,
+            primaries: if matrix == Matrix::Bt601 {
+                Primaries::Bt601_525
+            } else {
+                Primaries::Bt709
+            },
+            range: Range::Limited,
+        }
+    }
+
+    /// A `width` x `height` picture of `chroma` sampling whose samples `sample(plane, x, y)` gives (plane 0 the luma).
+    fn picture(
+        (width, height): (u32, u32),
+        chroma: Chroma,
+        matrix: Matrix,
+        sample: impl Fn(usize, usize, usize) -> u8,
+    ) -> VideoFrame {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = match chroma {
+            Chroma::C420 => (w / 2, h / 2),
+            Chroma::C422 => (w / 2, h),
+            Chroma::C444 => (w, h),
+        };
+        let plane = |index: usize, pw: usize, ph: usize| -> Arc<Vec<u8>> {
+            Arc::new(
+                (0..ph)
+                    .flat_map(|y| (0..pw).map(move |x| (x, y)))
+                    .map(|(x, y)| sample(index, x, y))
+                    .collect(),
+            )
+        };
+        VideoFrame {
+            width,
+            height,
+            data: PixelData::Yuv8 {
+                planes: [plane(0, w, h), plane(1, cw, ch), plane(2, cw, ch)],
+                chroma,
+                alpha: None,
+            },
+            color: colour(matrix),
+            // An SD picture's pixels make it 4:3 (8:9, as a DVD's or DV's); an HD one's are square.
+            par: if width == 720 { (8, 9) } else { (1, 1) },
+            pts: filmcraft_time::Tick(0),
+        }
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (f64::from(*x) - f64::from(*y)).powi(2))
+            .sum::<f64>()
+            / a.len() as f64;
+        10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10()
+    }
+
+    /// Smooth, in-gamut colours (the RGB route clips what lies outside R'G'B', the planes keep it): the planes'
+    /// picture is the RGB route's, scaled down from HD (BT.709 to the DVD's BT.601), in the frame as it is (SD), or
+    /// letterboxed.
+    #[test]
+    fn the_planes_make_the_rgb_routes_picture() {
+        let smooth = |plane: usize, x: usize, y: usize| -> u8 {
+            let wave = |v: usize, period: f64| (v as f64 / period).sin() * 0.5 + 0.5;
+            match plane {
+                0 => (40.0 + 150.0 * wave(x + 2 * y, 37.0)) as u8,
+                1 => (110.0 + 30.0 * wave(x, 23.0)) as u8,
+                _ => (115.0 + 25.0 * wave(y, 19.0)) as u8,
+            }
+        };
+        let cases: [((u32, u32), Matrix, Target); 4] = [
+            ((1920, 1080), Matrix::Bt709, FOUR_THREE),
+            ((1280, 720), Matrix::Bt709, SIXTEEN_NINE),
+            ((720, 480), Matrix::Bt601, FOUR_THREE),
+            ((3840, 2160), Matrix::Bt709, SIXTEEN_NINE),
+        ];
+        for (size, matrix, target) in cases {
+            let frame = picture(size, Chroma::C420, matrix, smooth);
+            let planes = plane_frame420(&frame, (720, 480), target, false, false)
+                .expect("the planes take it");
+            let rgb = render_frame_with(&frame, 480, target, false).unwrap();
+            let old = disccraft_mpeg2venc::rgb_to_frame420(720, 480, &rgb).unwrap();
+            let (y, u, v) = (
+                psnr(&planes.y, &old.y),
+                psnr(&planes.cb, &old.cb),
+                psnr(&planes.cr, &old.cr),
+            );
+            eprintln!("{size:?}: Y {y:.1} U {u:.1} V {v:.1} dB from the RGB route");
+            assert!(
+                y >= 45.0 && u >= 40.0 && v >= 40.0,
+                "{size:?}: Y {y:.1} U {u:.1} V {v:.1} dB"
+            );
+        }
+    }
+
+    /// An interlaced picture whose two fields are two moments of different colours: kept apart (M12.26), each field
+    /// of the DVD's picture has only its own field's luma and chroma, from 4:2:0 (H.264, MPEG-2) and from 4:2:2 (DV,
+    /// whose chroma lines are paired within a field).
+    #[test]
+    fn an_interlaced_pictures_fields_stay_apart() {
+        // The top field reddish, the bottom field bluish (BT.601: no matrix change, only placing and scaling).
+        // Line `y` of each plane belongs to field `y % 2`: the luma's, a 4:2:2 chroma's (as many lines), and an
+        // interlaced 4:2:0 chroma's.
+        let fields = |plane: usize, _x: usize, y: usize| -> u8 {
+            match (plane, y.is_multiple_of(2)) {
+                (0, true) => 70,
+                (0, false) => 170,
+                (1, true) => 100,
+                (1, false) => 170,
+                (_, true) => 190,
+                (_, false) => 110,
+            }
+        };
+        for (size, chroma) in [((1920, 1080), Chroma::C420), ((720, 480), Chroma::C422)] {
+            let frame = picture(size, chroma, Matrix::Bt601, fields);
+            let target = if size.0 == 720 {
+                FOUR_THREE
+            } else {
+                SIXTEEN_NINE
+            };
+            let out = plane_frame420(&frame, (720, 480), target, false, true)
+                .expect("the planes take it");
+            for (row, line) in out.y.as_chunks::<720>().0.iter().enumerate() {
+                let expected = if row % 2 == 0 { 70 } else { 170 };
+                assert!(
+                    line.iter().all(|sample| sample.abs_diff(expected) <= 1),
+                    "{size:?} {chroma:?}: luma line {row} mixes the fields: {:?}",
+                    &line[..8]
+                );
+            }
+            for (plane, (top, bottom)) in [(&out.cb, (100, 170)), (&out.cr, (190, 110))] {
+                for (row, line) in plane.as_chunks::<360>().0.iter().enumerate() {
+                    let expected = if row % 2 == 0 { top } else { bottom };
+                    assert!(
+                        line.iter().all(|sample| sample.abs_diff(expected) <= 1),
+                        "{size:?} {chroma:?}: chroma line {row} mixes the fields: {:?}",
+                        &line[..8]
+                    );
+                }
+            }
+        }
+    }
+
+    /// What the planes do not take is rendered through RGB: RGB pictures, 4:4:4, BT.2020, an odd width.
+    #[test]
+    fn what_the_planes_do_not_take_goes_through_rgb() {
+        let flat = |_: usize, _: usize, _: usize| 128;
+        let rgba = VideoFrame {
+            data: PixelData::Rgba8(Arc::new(vec![0; 64 * 48 * 4])),
+            ..picture((64, 48), Chroma::C420, Matrix::Bt709, flat)
+        };
+        assert!(plane_frame420(&rgba, (720, 480), FOUR_THREE, false, false).is_none());
+        let full = picture((64, 48), Chroma::C444, Matrix::Bt709, flat);
+        assert!(plane_frame420(&full, (720, 480), FOUR_THREE, false, false).is_none());
+        let wide_gamut = VideoFrame {
+            color: ColorInfo {
+                matrix: Matrix::Bt2020Ncl,
+                primaries: Primaries::Bt2020,
+                ..colour(Matrix::Bt709)
+            },
+            ..picture((64, 48), Chroma::C420, Matrix::Bt709, flat)
+        };
+        assert!(plane_frame420(&wide_gamut, (720, 480), FOUR_THREE, false, false).is_none());
+        let odd = picture((65, 48), Chroma::C420, Matrix::Bt709, flat);
+        assert!(plane_frame420(&odd, (720, 480), FOUR_THREE, false, false).is_none());
     }
 }

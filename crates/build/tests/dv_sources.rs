@@ -1,7 +1,7 @@
 //! M6.410 check: DV, the video of camcorders and of the AVI files a computer captured from them, makes a DVD. An NTSC
-//! DV AVI (a DV stream and the sound as a PCM stream: type 2) and a PAL 16:9 raw DV file are built into DVDs whose
-//! video keeps the fields in their order (the lower first, as DV's) and the picture's shape, with the sound as AC-3.
-//! Made and decoded by ffmpeg (the outside oracle) when it is installed.
+//! DV AVI (a DV stream and the sound as a PCM stream: type 2), an NTSC DV MXF (M6.570) and a PAL 16:9 raw DV file are
+//! built into DVDs whose video keeps the fields in their order (the lower first, as DV's) and the picture's shape, with
+//! the sound as AC-3. Made and decoded by ffmpeg (the outside oracle) when it is installed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -132,6 +132,33 @@ fn an_ntsc_dv_avi_makes_a_dvd_with_its_fields_and_sound() {
         streams.contains("bottom first"),
         "the fields keep DV's order: {streams}"
     );
+    assert!(streams.contains("Audio: ac3"), "{streams}");
+    let _ = std::fs::remove_dir_all(video_ts.parent().unwrap().parent().unwrap());
+}
+
+/// M6.570: DV in an MXF file (a P2 card's kind) makes a DVD, its fields in their order and its MXF sound track as
+/// AC-3.
+#[test]
+fn an_ntsc_dv_mxf_makes_a_dvd_with_its_fields_and_sound() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let video = dv_fixture(
+        &ffmpeg,
+        "dv_ntsc_build.mxf",
+        "720x480",
+        "30000/1001",
+        "yuv411p",
+        "4:3",
+        "mxf",
+    );
+    let project = project_of(&video, VideoStandard::Ntsc, false);
+    let video_ts = build_folder(&project, "dv-mxf");
+    let streams = streams_after_decoding(&ffmpeg, &video_ts);
+    assert!(streams.contains("mpeg2video"), "{streams}");
+    assert!(streams.contains("720x480"), "{streams}");
+    assert!(streams.contains("bottom first"), "{streams}");
     assert!(streams.contains("Audio: ac3"), "{streams}");
     let _ = std::fs::remove_dir_all(video_ts.parent().unwrap().parent().unwrap());
 }

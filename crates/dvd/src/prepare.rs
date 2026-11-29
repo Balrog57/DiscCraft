@@ -5664,23 +5664,41 @@ fn video_status(
     }
     let cached = cache_dir
         .zip(budget)
-        .and_then(|(dir, budget)| {
-            let gop_starts = asset_gop_starts(project, path);
-            let key = cache_key(
-                project,
-                path,
-                budget,
-                (asset_wide(project, path), &gop_starts),
-            )
-            .ok()?;
-            Some(cached(dir, &key, "m2v"))
-        })
-        .unwrap_or(false);
+        .and_then(|(dir, budget)| cached_m2v(project, path, dir, budget))
+        .is_some();
     if cached {
         TranscodeStatus::Transcoded
     } else {
         TranscodeStatus::Untranscoded
     }
+}
+
+/// The cached `<key>.m2v` of video file `path` in `dir`, when its transcode for the project as it is now (`budget`)
+/// is there with its `.ok` marker.
+fn cached_m2v(project: &Project, path: &Path, dir: &Path, budget: &Budget) -> Option<PathBuf> {
+    let gop_starts = asset_gop_starts(project, path);
+    let key = cache_key(
+        project,
+        path,
+        budget,
+        (asset_wide(project, path), &gop_starts),
+    )
+    .ok()?;
+    cached(dir, &key, "m2v").then(|| dir.join(format!("{key}.m2v")))
+}
+
+/// M6.572: the disc's SD video of video asset `asset` (the whole file, from its start, as the disc encodes it) in the
+/// build's transcode cache `cache_dir`, for the Project Preview to show the disc's picture: `None` when it is not
+/// transcoded yet, or goes on the disc as it is (then its own file is the disc's picture).
+#[must_use]
+pub fn transcoded_video(project: &Project, cache_dir: &Path, asset: AssetId) -> Option<PathBuf> {
+    let media = project.assets.get(&asset)?.media_file();
+    let path: &Path = &media;
+    if passes_through(project, path) {
+        return None;
+    }
+    let budget = budget(project).ok()?;
+    cached_m2v(project, path, cache_dir, &budget)
 }
 
 /// The video assets the build would convert whose pictures are known not to decode (a codec form the decoder does

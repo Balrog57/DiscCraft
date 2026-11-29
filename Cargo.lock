@@ -1783,6 +1783,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-control-protocol"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc#6bfe8e7678dd470432b949154e78ec1f92fc64fc"
+dependencies = [
+ "serde_json",
+ "subtle",
+]
+
+[[package]]
 name = "craft-crs"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=3eb5b528b08211844bc5c95c5a4fd169894d52ff#3eb5b528b08211844bc5c95c5a4fd169894d52ff"
@@ -2151,6 +2160,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-gpu"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f83e228e8179ffff6118c798e232d550a2e129e3#f83e228e8179ffff6118c798e232d550a2e129e3"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-gpu-yuv"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f83e228e8179ffff6118c798e232d550a2e129e3#f83e228e8179ffff6118c798e232d550a2e129e3"
+dependencies = [
+ "craft-gpu",
+ "pollster 0.4.0",
+ "wgpu",
+]
+
+[[package]]
 name = "craft-hdr"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
@@ -2296,6 +2324,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ipc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc#6bfe8e7678dd470432b949154e78ec1f92fc64fc"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "interprocess",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "widestring",
+]
+
+[[package]]
 name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/mOqOm/craft-libs?rev=02468c886acc84fc04fd9285f57e11e544a98657#02468c886acc84fc04fd9285f57e11e544a98657"
@@ -2325,6 +2368,14 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a4db799563c9ccd7217e1731ec34c58f6ba57248#a4db799563c9ccd7217e1731ec34c58f6ba57248"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-jsonrpc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc#6bfe8e7678dd470432b949154e78ec1f92fc64fc"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -2374,6 +2425,15 @@ dependencies = [
  "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-mcp"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc#6bfe8e7678dd470432b949154e78ec1f92fc64fc"
+dependencies = [
+ "craft-jsonrpc",
+ "serde_json",
 ]
 
 [[package]]
@@ -3630,8 +3690,11 @@ dependencies = [
 name = "disccraft-automation"
 version = "0.1.0"
 dependencies = [
+ "craft-control-protocol",
+ "craft-mcp",
  "craft-mcp-server",
  "disccraft-engine",
+ "disccraft-project",
  "serde_json",
 ]
 
@@ -3860,7 +3923,11 @@ dependencies = [
 name = "disccraft-platform"
 version = "0.1.0"
 dependencies = [
+ "craft-gpu-yuv",
+ "disccraft-test-support",
  "disccraft-transcode",
+ "pollster 0.4.0",
+ "wgpu",
  "windows",
  "windows-core",
 ]
@@ -3945,12 +4012,16 @@ dependencies = [
  "chrono",
  "cpal",
  "craft-behavior 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
+ "craft-control-protocol",
  "craft-dialogs",
  "craft-fonts-build 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
  "craft-host 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
  "craft-i18n 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
+ "craft-ipc",
  "craft-keymap 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
+ "craft-mcp-server",
  "craft-menu",
+ "craft-platform 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
  "craft-settings 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
  "craft-theme 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6bfe8e7678dd470432b949154e78ec1f92fc64fc)",
  "craft-ui",
@@ -3965,6 +4036,7 @@ dependencies = [
  "disccraft-vm",
  "eframe",
  "egui",
+ "log",
  "png",
  "serde",
  "serde_json",
@@ -4020,6 +4092,12 @@ checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
  "libloading 0.8.9",
 ]
+
+[[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
 
 [[package]]
 name = "document-features"
@@ -5524,7 +5602,7 @@ checksum = "94e7099f6313ecacbe1256e8ff9d617b75d1bcb16a6fddef94866d225a01a14a"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6554,6 +6632,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "interprocess"
+version = "2.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb02ffbf25e8ef0f4a95bff054eef75f6d1bf16919474cf2caa63b21997478a"
+dependencies = [
+ "doctest-file",
+ "libc",
+ "recvmsg",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "intrusive-collections"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6575,7 +6666,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20fd6de4ccfcc187e38bc21cfa543cb5a302cb86a8b114eb7f0bf0dc9f8ac00f"
 dependencies = [
  "io-lifetimes 3.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9180,6 +9271,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
 
 [[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9391,7 +9488,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12274,7 +12371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f3fd376f71958b862e7afb20cfe5a22830e1963462f3a17f49d82a6c1d1f42d"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

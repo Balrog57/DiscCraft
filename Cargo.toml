@@ -12,6 +12,8 @@ repository = "https://github.com/mOqOm/DiscCraft"
 publish = false
 
 [workspace.dependencies]
+# The `log` facade craft-platform's log file takes the records from (M9.73).
+log = "0.4"
 # A shared pool of worker threads for the work on each picture (M6.499): several transcodes side by side share the
 # CPU's threads instead of each starting new ones for every picture. Already in the tree through EffectCraft.
 rayon = "1.12"
@@ -135,6 +137,13 @@ craft-captions = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8
 # craft-libs' MCP server machinery (MIT OR Apache-2.0), the same revision: JSON-RPC 2.0 over stdio, the MCP lifecycle
 # and the tool argument checks the Craft apps share, behind `disccraft-cli mcp` (M9.61).
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
+# craft-libs' MCP roots (MIT OR Apache-2.0), the same revision: the folders `disccraft-cli mcp` may read and write
+# (`--automation-read-root` / `--automation-write-root`, M9.79), checked as the Craft apps check them.
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
+# craft-libs' control protocol (MIT OR Apache-2.0), the same revision: the token-checked, bounded JSON lines of the
+# running application's control channel (`disccraft --control`) and of `disccraft-cli mcp --bridge` (M9.74), as
+# FilmCraft's control channel speaks them.
+craft-control-protocol = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
 # craft-libs' file signatures (MIT OR Apache-2.0), the same revision: an imported file's kind from its first bytes
 # where they name a format DiscCraft reads (M6.568), its name otherwise.
 craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
@@ -144,9 +153,23 @@ craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8
 # craft-libs' file dialogs (MIT OR Apache-2.0), the same revision: native file dialogs that never hold up a frame,
 # asked for with what comes after them and answered on a later frame, as the other Craft apps show theirs (M9.64).
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
+# craft-libs' RGBA to 4:2:0 conversion with scaling on the GPU (MIT OR Apache-2.0), at a newer revision than the other
+# craft-libs crates (it is not in 6bfe8e7): the transcodes' pictures converted on the graphics card when there is one
+# (M12.52). It takes wgpu 30, the version eframe already brings.
+craft-gpu-yuv = { git = "https://github.com/storytold/craft-libs", rev = "f83e228e8179ffff6118c798e232d550a2e129e3" }
+# The graphics device the transcodes' GPU conversion opens (M12.52), the version eframe uses.
+wgpu = "30"
+# Waits for wgpu's adapter and device requests (M12.52).
+pollster = "0.4"
 # craft-libs' updater (MIT OR Apache-2.0), the same revision: Help ▸ Check for Updates… asks GitHub for the newest
 # release and installs it (MSI, portable ZIP, AppImage…), with the update dialogs the other Craft apps show (M9.65).
+# craft-libs' platform services (MIT OR Apache-2.0), the same revision: the autosave timer and the recovery folder
+# (M9.71), the log file and the crash log (M9.73) the Craft apps share.
+craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc", features = ["ui"] }
+# craft-libs' local IPC between Craft apps (MIT OR Apache-2.0), the same revision: instance discovery, the token
+# handshake and `app.activate`, so that a second launch hands its project to the running DiscCraft (M9.72).
+craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }
 # craft-libs' oracle-test support (MIT OR Apache-2.0), the same revision: where ffmpeg and ffprobe are for the tests
 # that compare with them, through disccraft-test-support (M9.67). Tests only.
 craft-media-testkit = { git = "https://github.com/storytold/craft-libs", rev = "6bfe8e7678dd470432b949154e78ec1f92fc64fc" }

@@ -76,6 +76,76 @@ pub fn hardware_h264_encoders() -> Vec<String> {
     hardware_encoders(HwCodec::H264)
 }
 
+/// M12.53: how the system's hardware encoder weighs speed against quality (Media Foundation's
+/// `CODECAPI_AVEncCommonQualityVsSpeed`, 0 the fastest, 100 the best). Measured on NVIDIA's encoder at a Blu-ray's
+/// 1080p 15 Mbit/s: 100 205 frames a second, 50 292, 0 318, the pictures the same within 0.02 dB (a 4K source made
+/// 1080p, 41.2 dB from ffmpeg's). Other makers' encoders weigh it their own way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HardwareSpeed {
+    /// The best the encoder can do (100), as before M12.53.
+    Quality,
+    /// Halfway (50): on NVIDIA's encoder as good, 1.4 times as fast.
+    #[default]
+    Balanced,
+    /// The fastest (0).
+    Speed,
+}
+
+impl HardwareSpeed {
+    /// Every choice, best quality first.
+    pub const ALL: [HardwareSpeed; 3] = [Self::Quality, Self::Balanced, Self::Speed];
+
+    /// The encoder's quality-versus-speed value.
+    #[must_use]
+    pub fn quality_vs_speed(self) -> u32 {
+        match self {
+            Self::Quality => 100,
+            Self::Balanced => 50,
+            Self::Speed => 0,
+        }
+    }
+
+    /// The name in settings and on the command line.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Speed => "speed",
+        }
+    }
+
+    /// The choice named `id` ([`HardwareSpeed::id`]).
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|speed| speed.id() == id)
+    }
+}
+
+/// The hardware encoders' weighing of speed against quality for the encoders opened from now on.
+static SPEED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+/// Sets how the hardware encoders opened from now on weigh speed against quality (M12.53).
+pub fn set_hardware_speed(speed: HardwareSpeed) {
+    let index = HardwareSpeed::ALL
+        .iter()
+        .position(|known| *known == speed)
+        .and_then(|index| u8::try_from(index).ok())
+        .unwrap_or(1);
+    SPEED.store(index, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How the hardware encoders weigh speed against quality now.
+#[must_use]
+pub fn hardware_speed() -> HardwareSpeed {
+    HardwareSpeed::ALL
+        .get(usize::from(
+            SPEED.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Uses the system's hardware encoders for the HD transcodes' H.264 (M12.40) and HEVC (M12.44) when `on`:
 /// registers [`transcode_factory`] with the transcodes, or takes it away.
 pub fn use_for_transcodes(on: bool) {
@@ -461,7 +531,11 @@ mod imp {
                     &CODECAPI_AVEncMPVDefaultBPictureCount,
                     config.b_frames,
                 );
-                set_codec(codec, &CODECAPI_AVEncCommonQualityVsSpeed, 100);
+                set_codec(
+                    codec,
+                    &CODECAPI_AVEncCommonQualityVsSpeed,
+                    super::hardware_speed().quality_vs_speed(),
+                );
             };
             let set_after = |codec: Option<&ICodecAPI>| {
                 set_codec(codec, &CODECAPI_AVEncCommonBufferSize, config.buffer_bits);
@@ -832,5 +906,29 @@ mod imp {
         pub(super) fn finish(&mut self) -> Result<Vec<HwPacket>, String> {
             Ok(Vec::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::{HardwareSpeed, hardware_speed, set_hardware_speed};
+
+    /// M12.53: each choice is found by its name, gives the encoder its value, and is what the encoders opened next
+    /// take; balanced unless chosen.
+    #[test]
+    fn the_hardware_speed_is_named_and_kept() {
+        assert_eq!(HardwareSpeed::default(), HardwareSpeed::Balanced);
+        for speed in HardwareSpeed::ALL {
+            assert_eq!(HardwareSpeed::from_id(speed.id()), Some(speed));
+        }
+        assert_eq!(HardwareSpeed::from_id("fast"), None);
+        assert_eq!(
+            HardwareSpeed::ALL.map(HardwareSpeed::quality_vs_speed),
+            [100, 50, 0]
+        );
+        assert_eq!(hardware_speed(), HardwareSpeed::Balanced);
+        set_hardware_speed(HardwareSpeed::Speed);
+        assert_eq!(hardware_speed(), HardwareSpeed::Speed);
+        set_hardware_speed(HardwareSpeed::Balanced);
     }
 }

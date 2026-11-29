@@ -18,6 +18,9 @@
 //! - `{"prefs": "Media"}`: the page of Preferences.
 //! - `{"preview": {"menu": 1, "button": 1}}`: open the Project Preview there (`preview.open`'s start: a menu's PGCN
 //!   and button, or a title and chapter; `{}` from First Play).
+//! - `{"viewports": "native"}`: the other windows (the Project Preview, its full screen) as windows of their own from
+//!   then on, not drawn inside this one: to check how they play, not for pictures.
+//! - `{"previewScreen": 3}`: the Project Preview's picture full screen on display 3 (0: back in its window, M6.571).
 //! - `{"remote": "Enter"}`: a key of the Project Preview's remote (Up, Down, Left, Right, Enter, Title, Menu; Next and
 //!   Previous are its chapter buttons, M6.558).
 //! - `{"key": "Escape"}`: a key press, by egui's name for the key, with modifiers before it (`Alt+F` opens the
@@ -49,7 +52,9 @@
 //!   selected (`{"menu": 14}` as `select` names it, `"none"`: the disc), and `"viewer/menu"` (`timeline`,
 //!   `slideshow`, `chapterPlaylist`) the id the viewer shows, `null` when it is empty (M6.540); `"preview/title"` the
 //!   Project Preview's title and chapter (`[3, 1]`, `null` when no title plays; M6.558), and `"preview/variant"` the
-//!   parental version it plays (M6.560: `0` the first, `null` for a title without parental chapters). A check that
+//!   parental version it plays (M6.560: `0` the first, `null` for a title without parental chapters), and
+//!   `"preview/discPicture"` what its picture is (M6.572: `"disc"`, `"source"`, `null`), and `"preview/fields"` whether it
+//!   is shown a field at a time (M6.574: `"topFirst"`, `"bottomFirst"`, `null`). A check that
 //!   does not hold is a failure in the log, so a check script (`scripts/manual/checks/`) says by itself whether what
 //!   it does works.
 //! - `{"quit": true}`: leave without asking to save.
@@ -231,6 +236,20 @@ fn crop_pixels(rect: egui::Rect, pad: f32, scale: f32, size: [usize; 2]) -> Opti
 
 /// Saves the part `crop` (pixels: left, top, width, height; `None`: all) of `image` as an RGB PNG at `path`.
 fn save_png(image: &egui::ColorImage, crop: Option<[usize; 4]>, path: &Path) -> Result<(), String> {
+    let png = png_of(image, crop).map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+    }
+    std::fs::write(path, png).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The part `crop` (pixels: left, top, width, height; `None`: all) of `image` as an RGB PNG (M9.74: also the
+/// control channel's screenshot).
+pub(crate) fn png_of(
+    image: &egui::ColorImage,
+    crop: Option<[usize; 4]>,
+) -> Result<Vec<u8>, String> {
     let [width, height] = image.size;
     let [left, top, w, h] = crop.unwrap_or([0, 0, width, height]);
     let mut rgb = Vec::with_capacity(w.saturating_mul(h).saturating_mul(3));
@@ -246,20 +265,16 @@ fn save_png(image: &egui::ColorImage, crop: Option<[usize; 4]>, path: &Path) -> 
     }
     let w = u32::try_from(w.min(width.saturating_sub(left))).map_err(|error| error.to_string())?;
     let h = u32::try_from(h.min(height.saturating_sub(top))).map_err(|error| error.to_string())?;
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder)
-            .map_err(|error| format!("{}: {error}", folder.display()))?;
-    }
-    let file =
-        std::fs::File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, w, h);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::High);
     encoder
         .write_header()
         .and_then(|mut writer| writer.write_image_data(&rgb))
-        .map_err(|error| format!("{}: {error}", path.display()))
+        .map_err(|error| error.to_string())?;
+    Ok(png)
 }
 
 /// The marks of a picture: a blue disc with a white edge and its number, over everything else.
@@ -375,6 +390,23 @@ impl DiscCraftApp {
         }
     }
 
+    /// The steps about the other windows (M9.78): `viewports` (`"native"`: windows of their own again, a check of how
+    /// they play rather than a picture) and `previewScreen` (the Project Preview's picture full screen on that display,
+    /// 0 back in its window, M6.571). Whether `step` was one of them.
+    fn capture_window_step(&mut self, ui: &Ui, step: &Value) -> bool {
+        if step.get("viewports").and_then(Value::as_str) == Some("native") {
+            ui.ctx().set_embed_viewports(false);
+            return true;
+        }
+        if let Some(display) = step.get("previewScreen").and_then(Value::as_u64) {
+            if let Some(open) = self.project_preview.as_mut() {
+                open.set_fullscreen(u32::try_from(display).ok().filter(|display| *display > 0));
+            }
+            return true;
+        }
+        false
+    }
+
     /// Does `step`; `Ok(false)` to end the script.
     fn capture_do(
         &mut self,
@@ -453,6 +485,8 @@ impl DiscCraftApp {
                 .ok_or_else(|| format!("no Preferences page {page}"))?;
             self.prefs.open = true;
             self.prefs.category = category;
+        } else if self.capture_window_step(ui, step) {
+            // Done (the other windows' steps).
         } else if let Some(start) = step.get("preview") {
             self.open_project_preview(start.clone());
             capture.wait_frames = 20;
@@ -600,6 +634,30 @@ impl DiscCraftApp {
             self.preview
                 .variant
                 .map_or(Value::Null, |variant| serde_json::json!(variant))
+        } else if place == "preview/discPicture" {
+            // M6.572: what the playing title's picture is: "disc" (the disc's), "source" (footage a build still
+            // encodes), null when nothing says.
+            use crate::preview_playback::DiscPicture;
+            match self
+                .preview_playback
+                .as_ref()
+                .map_or(DiscPicture::Unknown, |playback| playback.disc_picture)
+            {
+                DiscPicture::Unknown => Value::Null,
+                DiscPicture::Disc => Value::from("disc"),
+                DiscPicture::Source => Value::from("source"),
+            }
+        } else if place == "preview/fields" {
+            // M6.574: whether the playing title is shown a field at a time: "topFirst", "bottomFirst" or null.
+            match self
+                .preview_playback
+                .as_ref()
+                .and_then(|playback| playback.fields)
+            {
+                Some(true) => Value::from("topFirst"),
+                Some(false) => Value::from("bottomFirst"),
+                None => Value::Null,
+            }
         } else if place == "preview/title" {
             // M6.558: the title and chapter the Project Preview plays.
             self.preview.title.map_or(Value::Null, |(title, chapter)| {

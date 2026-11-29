@@ -14,13 +14,18 @@
 )]
 
 mod field_type;
+mod gpu_yuv;
 pub use field_type::{FieldType, field_type};
+pub use gpu_yuv::{GpuConverter, set_gpu_converter};
 mod audio;
 mod avi;
 mod avi_mpeg;
 mod blend;
 mod dv_decoder;
 mod dv_source;
+mod dvd_planes;
+mod es_source;
+mod fields;
 mod file_chapters;
 pub use file_chapters::file_chapters;
 mod stream_languages;
@@ -718,6 +723,13 @@ pub const MAX_FRAME_HEIGHT: u32 = 2160;
 /// next frame is cheap.
 pub struct FrameReader {
     source: source::Source,
+    /// The last frame [`FrameReader::field_sized`] decoded, for its other field.
+    last_frame: std::sync::Mutex<
+        Option<(
+            filmcraft_time::Tick,
+            std::sync::Arc<filmcraft_frame::VideoFrame>,
+        )>,
+    >,
 }
 
 impl FrameReader {
@@ -725,6 +737,7 @@ impl FrameReader {
     pub fn open(input: &Path) -> Result<Self, TranscodeError> {
         Ok(Self {
             source: source::Source::open(input)?,
+            last_frame: std::sync::Mutex::new(None),
         })
     }
 
@@ -733,6 +746,7 @@ impl FrameReader {
     pub fn open_own(input: &Path) -> Result<Self, TranscodeError> {
         Ok(Self {
             source: source::Source::open_own(input)?,
+            last_frame: std::sync::Mutex::new(None),
         })
     }
 
@@ -819,6 +833,52 @@ impl FrameReader {
         let rgb = hd::render_fit(&frame, width, height)?;
         Ok((width, height, rgb))
     }
+
+    /// [`FrameReader::frame_sized`] of one field of the frame at `seconds`: its top field (`top`) or its bottom one,
+    /// as a whole picture (M6.574: the Project Preview shows an interlaced disc's fields one after the other). The
+    /// frame is decoded once for its two fields.
+    pub fn field_sized(
+        &self,
+        seconds: f64,
+        width: u32,
+        height: u32,
+        top: bool,
+    ) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
+        let width = width.clamp(16, MAX_FRAME_WIDTH);
+        let height = height.clamp(16, MAX_FRAME_HEIGHT);
+        let time = self.tick_at(seconds);
+        let mut last = self
+            .last_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let frame = match last.as_ref() {
+            Some((at, frame)) if *at == time => frame.clone(),
+            _ => {
+                let frame = self.source.video_frame(time)?;
+                *last = Some((time, frame.clone()));
+                frame
+            }
+        };
+        drop(last);
+        let rgb = hd::render_fit(&fields::field_picture(&frame, top), width, height)?;
+        Ok((width, height, rgb))
+    }
+}
+
+/// M6.574: whether a disc whose frames are interlaced at `rate` (numerator, denominator) frames a second, made from
+/// the video at `input`, keeps its fields apart, and which comes first (`true` the top one): interlaced video (by its
+/// headers, [`field_type`]) at that rate, as the DVD and HD encodes keep them (each field scaled on its own). `None`
+/// for progressive video, another rate, or a file that does not say.
+#[must_use]
+pub fn kept_fields(input: &Path, rate: (u32, u32)) -> Option<bool> {
+    let top_first = match field_type(input)? {
+        FieldType::UpperFirst => true,
+        FieldType::LowerFirst => false,
+        FieldType::Progressive => return None,
+    };
+    let fps = probe_video(input).ok()?.fps;
+    let wanted = f64::from(rate.0) / f64::from(rate.1.max(1));
+    ((fps - wanted).abs() < 0.01).then_some(top_first)
 }
 
 /// How many sound streams the file at `input` has (M6.418): an MKV's languages, a camcorder's two stereo pairs, …;

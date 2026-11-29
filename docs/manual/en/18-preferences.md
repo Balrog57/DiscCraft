@@ -21,6 +21,10 @@ settings are saved with the project.
 - **Playback Quality** (High / Draft / Automatic): The image size when playing titles in the Monitor. High uses the
   disc's frame size, Draft uses half that size, and Automatic (default) halves only HD larger than 1280 × 720 (so
   1080-line titles play smoothly).
+- **Autosave** (Off / every 5, 10, 15, 30 or 60 minutes; every 10 minutes at first): Keeps a copy of a project with
+  unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
+  **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
+  dialog asks again at the next start.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
   DiscCraft asks only when you choose **Help ▸ Check for Updates…** ([23. Troubleshooting](23-troubleshooting.md#23-troubleshooting)).
 
@@ -100,6 +104,16 @@ which computer builds it).
   default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. 1080i H.264 is encoded by
   hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50
   series).
+- **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
+  hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
+  encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,
+  with no measurable difference in the pictures (within 0.02 dB). Other makers' encoders weigh it their own way. It
+  does not apply to 1080i (NVIDIA's field encoding).
+- **Use the graphics card to scale and convert pictures** (Off by default): Pictures that cannot be passed to the
+  encoder as they are (RGB sources, stills, a DVD's pictures) are scaled and converted to 4:2:0 on the graphics card,
+  filtered much as Use Maximum Render Quality does (a little different from the default bilinear scaling used when it
+  is off). Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card that opens, the
+  processor does it.
 
 > **Details**
 >

@@ -30,14 +30,24 @@ craft-theme.workspace = true
 craft-settings.workspace = true
 # M9.64: native file dialogs that never hold up a frame.
 craft-dialogs.workspace = true
+# M9.74: the control channel of `disccraft --control` (its protocol, and base64 for the window's picture).
+craft-control-protocol.workspace = true
+craft-mcp-server.workspace = true
 # M9.65: checking for, downloading and installing a newer release.
 craft-update.workspace = true
+# M9.71: autosave and recovering unsaved work; M9.73: the log file and the crash log.
+craft-platform.workspace = true
+log.workspace = true
 sys-locale.workspace = true
 cpal.workspace = true
 chrono.workspace = true
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# M9.72: a second launch hands its project to the running DiscCraft (local sockets and named pipes: native only).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-ipc.workspace = true
 
 [build-dependencies]
 # M9.66: the craft-fonts faces of a build with CRAFT_FONTS_DIR; the CJK interface faces cut to the catalogs' characters.

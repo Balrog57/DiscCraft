@@ -29,6 +29,16 @@ pub(crate) struct ProjectPreview {
     chapter_text: String,
     /// 映像の拡大率。
     zoom: MonitorZoom,
+    /// M6.571: the display (from 1, as the system lists them) the picture fills, in a window of its own without a
+    /// frame; the preview's window then holds the bar alone. `None`: the picture is in the preview's window.
+    fullscreen: Option<u32>,
+}
+
+impl ProjectPreview {
+    /// Where the picture is shown: full screen on `display` (from 1), or in the window (`None`).
+    pub(crate) fn set_fullscreen(&mut self, display: Option<u32>) {
+        self.fullscreen = display;
+    }
 }
 
 /// プレビューの終わり方。
@@ -83,6 +93,50 @@ pub(crate) fn matte(black: &[u8], white: &[u8]) -> Vec<u8> {
 /// 窓の大きさ（Encore のプロジェクトプレビューと同じくらい）。
 const WINDOW_SIZE: [f32; 2] = [1040.0, 680.0];
 
+/// Where `display` is, said so that displays of one size are told apart: the main one, or left / right / above /
+/// below it (by its centre against the main display's).
+fn display_place(
+    display: disccraft_platform::Display,
+    primary: Option<disccraft_platform::Display>,
+) -> &'static str {
+    let Some(primary) = primary.filter(|_| !display.primary) else {
+        return tl!("main");
+    };
+    let centre = |d: disccraft_platform::Display| {
+        (
+            i64::from(d.x) + i64::from(d.width) / 2,
+            i64::from(d.y) + i64::from(d.height) / 2,
+        )
+    };
+    let ((x, y), (px, py)) = (centre(display), centre(primary));
+    let (dx, dy) = (x - px, y - py);
+    if dx.abs() >= dy.abs() {
+        if dx < 0 { tl!("left") } else { tl!("right") }
+    } else if dy < 0 {
+        tl!("above")
+    } else {
+        tl!("below")
+    }
+}
+
+/// M6.571: the preview window's height while the picture fills a display: the bar and a line saying where it is.
+const BAR_WINDOW_HEIGHT: f32 = 150.0;
+
+/// Where display `number` (from 1) is, in points: its top left and size; `None` when it is not there (unplugged).
+fn display_cover(ctx: &Context) -> impl Fn(u32) -> Option<(egui::Pos2, egui::Vec2)> + '_ {
+    move |number| {
+        let display = usize::try_from(number)
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .and_then(|index| disccraft_platform::displays().get(index).copied())?;
+        let scale = ctx.pixels_per_point().max(0.1);
+        Some((
+            egui::pos2(display.x as f32 / scale, display.y as f32 / scale),
+            egui::vec2(display.width as f32 / scale, display.height as f32 / scale),
+        ))
+    }
+}
+
 impl DiscCraftApp {
     /// ファイル ▸ プレビュー: ビルドせずに、プロジェクトのディスクをファーストプレイから（`start` があれば
     /// そのメニュー / タイトルから）別の窓でプレビューする。
@@ -105,11 +159,16 @@ impl DiscCraftApp {
             .project_preview
             .as_ref()
             .map_or(self.selection, |open| open.return_to);
+        let fullscreen = self
+            .project_preview
+            .as_ref()
+            .and_then(|open| open.fullscreen);
         self.project_preview = Some(ProjectPreview {
             return_to,
             chapter_text: String::new(),
             // M6.514: at its own size, as Encore's preview starts (100 %), not stretched to the window.
             zoom: MonitorZoom::Percent(100),
+            fullscreen,
         });
         self.status = tl!("Project Preview").to_owned();
     }
@@ -124,10 +183,24 @@ impl DiscCraftApp {
         } else {
             tl!("Project Preview")
         };
-        let builder = ViewportBuilder::default()
+        let fullscreen = self
+            .project_preview
+            .as_ref()
+            .and_then(|open| open.fullscreen)
+            .and_then(display_cover(ctx));
+        let mut builder = ViewportBuilder::default()
             .with_title(title)
             .with_inner_size(WINDOW_SIZE)
-            .with_min_inner_size([640.0, 420.0]);
+            .with_min_inner_size(if fullscreen.is_some() {
+                [640.0, BAR_WINDOW_HEIGHT]
+            } else {
+                [640.0, 420.0]
+            });
+        // M6.571: while the picture fills a display, the bar's window stays above it (on the same display the picture
+        // would hide it).
+        if fullscreen.is_some() {
+            builder = builder.with_window_level(egui::WindowLevel::AlwaysOnTop);
+        }
         // (The bar under the picture scrolls sideways when the window is made narrower than its buttons.)
         let exit = ctx.show_viewport_immediate(
             ViewportId::from_hash_of("disccraft_project_preview"),
@@ -151,24 +224,118 @@ impl DiscCraftApp {
                             exit = Some(chosen);
                         }
                     });
+                // M6.571: the window holds the bar alone while the picture fills a display, and its own size again
+                // after.
+                let bar_only = fullscreen.is_some();
+                let was_bar_only_id = egui::Id::unique("disccraft_project_preview_bar_only");
+                let was_bar_only = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(was_bar_only_id))
+                    .unwrap_or(false);
+                if bar_only != was_bar_only {
+                    let height = if bar_only {
+                        BAR_WINDOW_HEIGHT
+                    } else {
+                        WINDOW_SIZE[1]
+                    };
+                    let width = ui
+                        .ctx()
+                        .input(|input| input.viewport().inner_rect)
+                        .map_or(WINDOW_SIZE[0], |rect| rect.width());
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                            width, height,
+                        )));
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(was_bar_only_id, bar_only));
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(egui::Color32::BLACK))
-                    .show(ui, |ui| self.preview_screen(ui));
+                    .show(ui, |ui| {
+                        if bar_only {
+                            ui.centered_and_justified(|ui| {
+                                ui.colored_label(
+                                    egui::Color32::GRAY,
+                                    tl!("Shown full screen. Esc there brings it back into this window."),
+                                );
+                            });
+                        } else {
+                            self.preview_screen(ui, false);
+                        }
+                    });
                 self.preview_keyboard(ui);
                 exit
             },
         );
+        if let Some((position, size)) = fullscreen {
+            self.project_preview_fullscreen(ctx, position, size);
+        }
         if let Some(exit) = exit {
             self.exit_project_preview(ctx, exit);
         }
     }
 
+    /// M6.571: the preview's picture filling a display (Encore's preview can be shown on another monitor): a window
+    /// without a frame that covers the display at `position` of `size` (in points), above the other windows and the
+    /// taskbar, with the bar in the preview's own window. The arrow keys and Enter there are the remote's as in the
+    /// preview's window; Esc (or the window closing) brings the picture back into the preview's window.
+    fn project_preview_fullscreen(
+        &mut self,
+        ctx: &Context,
+        position: egui::Pos2,
+        size: egui::Vec2,
+    ) {
+        let title = tl!("Project Preview (Full Screen)");
+        let builder = ViewportBuilder::default()
+            .with_title(title)
+            .with_position(position)
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        let back = ctx.show_viewport_immediate(
+            ViewportId::from_hash_of("disccraft_project_preview_fullscreen"),
+            builder,
+            |ui, class| {
+                if class != egui::ViewportClass::EmbeddedWindow {
+                    crate::framework::host_window(ui);
+                    crate::framework::give_back_escape(ui.ctx());
+                }
+                // A display that moved or changed size: placed again.
+                let rect = ui.ctx().input(|input| input.viewport().inner_rect);
+                let placed = rect.is_some_and(|rect| {
+                    (rect.min - position).length() < 2.0 && (rect.size() - size).length() < 2.0
+                });
+                if !placed {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
+                let back = ui.ctx().input(|input| {
+                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .show(ui, |ui| self.preview_screen(ui, true));
+                self.preview_keyboard(ui);
+                back
+            },
+        );
+        if back && let Some(open) = self.project_preview.as_mut() {
+            open.fullscreen = None;
+        }
+    }
+
     /// 映像: メニュー（ハイライトつき）、再生中のタイトル、それ以外は今の場所の説明。
-    fn preview_screen(&mut self, ui: &mut Ui) {
-        let zoom = self
-            .project_preview
-            .as_ref()
-            .map_or(MonitorZoom::Fit, |open| open.zoom);
+    fn preview_screen(&mut self, ui: &mut Ui, full_screen: bool) {
+        // M6.571: full screen, the disc's picture fills the display in its shape; in the window, the magnification.
+        let zoom = if full_screen {
+            MonitorZoom::Fit
+        } else {
+            self.project_preview
+                .as_ref()
+                .map_or(MonitorZoom::Fit, |open| open.zoom)
+        };
         let state = self.preview.clone();
         if self.preview_stopped() {
             ui.centered_and_justified(|ui| {
@@ -447,14 +614,39 @@ impl DiscCraftApp {
             if let Some(open) = self.project_preview.as_mut() {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(80.0, 18.0), egui::Sense::hover());
-                    icons::paint(
-                        ui.painter(),
-                        egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
-                        Icon::Monitor,
-                        ui.visuals().text_color(),
-                    );
+                    // M6.571: the screen above the magnification is Encore's output button: where the picture is
+                    // shown (this window, or a display full screen).
+                    ui.horizontal(|ui| {
+                        ui.add_space(27.0);
+                        let response =
+                            crate::icons::icon_button(ui, Icon::Monitor, open.fullscreen.is_some())
+                                .on_hover_text(tl!("Where the picture is shown"));
+                        let _ = egui::Popup::menu(&response).show(|ui| {
+                            if ui
+                                .selectable_label(open.fullscreen.is_none(), tl!("In This Window"))
+                                .clicked()
+                            {
+                                open.fullscreen = None;
+                            }
+                            let displays = disccraft_platform::displays();
+                            let primary = displays.iter().find(|display| display.primary).copied();
+                            for (number, display) in (1_u32..).zip(displays.iter().copied()) {
+                                let label = tlf!(
+                                    "Full Screen on Display {n} ({width} × {height}, {place})",
+                                    n = number,
+                                    width = display.width,
+                                    height = display.height,
+                                    place = display_place(display, primary)
+                                );
+                                if ui
+                                    .selectable_label(open.fullscreen == Some(number), label)
+                                    .clicked()
+                                {
+                                    open.fullscreen = Some(number);
+                                }
+                            }
+                        });
+                    });
                     crate::monitor::zoom_combo(ui, "project_preview_zoom", &mut open.zoom);
                 });
             }
@@ -608,7 +800,14 @@ impl DiscCraftApp {
     /// 同じく 3 行それぞれに小さなアイコン（Craft のアイコン）を付け、角の丸い明るめの箱に。
     fn preview_info(&mut self, ui: &mut Ui) {
         let rows = self.preview_info_lines();
-        egui::Frame::new()
+        // M6.572: whether the title shows the disc's picture or the footage a build still encodes (also on the
+        // status bar when it starts); on the box's hover, so that the box keeps Encore's three rows.
+        let disc_picture = self
+            .preview_playback
+            .as_ref()
+            .filter(|_| self.preview.title.is_some() && !self.preview_stopped())
+            .and_then(|playback| playback.disc_picture.note());
+        let response = egui::Frame::new()
             .fill(INFO_BOX.get())
             .stroke(egui::Stroke::new(1.0, INFO_EDGE.get()))
             .corner_radius(6)
@@ -632,7 +831,11 @@ impl DiscCraftApp {
                         });
                     }
                 });
-            });
+            })
+            .response;
+        if let Some(note) = disc_picture {
+            response.on_hover_text(note);
+        }
     }
 
     /// The item box's three rows: the menu or title (its icon and name), the button or chapter, and still /

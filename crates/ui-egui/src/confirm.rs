@@ -130,6 +130,8 @@ impl DiscCraftApp {
     pub fn close_decision(&mut self) -> craft_ui::shell::embed::CloseDecision {
         use craft_ui::shell::embed::CloseDecision;
         if self.allow_close {
+            // M9.71: DiscCraft quits; the autosaved copy goes (a crash leaves it for the next start).
+            self.recovery_exiting();
             return CloseDecision::Close;
         }
         if self.disc.is_writing() {
@@ -143,6 +145,7 @@ impl DiscCraftApp {
             self.pending_action = Some(PendingAction::Exit);
             return CloseDecision::Hold;
         }
+        self.recovery_exiting();
         CloseDecision::Close
     }
 }

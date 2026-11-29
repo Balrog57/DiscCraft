@@ -148,8 +148,8 @@ fn pair_lines<T: Copy + Send + Sync>(
     out
 }
 
-/// How a picture's 8-bit Y'CbCr becomes BT.709's at 16–235: 16.16 fixed-point coefficients of its samples less their
-/// black (the luma) and middle (the chroma).
+/// How a picture's 8-bit Y'CbCr becomes BT.709's (or, M6.575, a DVD's BT.601) at 16–235: 16.16 fixed-point
+/// coefficients of its samples less their black (the luma) and middle (the chroma).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColourMap {
     /// The picture's black: 16 at limited range, 0 at full (what its bars are filled with).
@@ -166,6 +166,12 @@ pub(crate) struct ColourMap {
 /// The map from `color` to BT.709 at 16–235. `None`: colours the planes do not take (BT.2020, wide primaries, an HDR
 /// or linear transfer), which are rendered through RGB. `Some(None)`: already BT.709 at 16–235.
 pub(crate) fn colour_map(color: ColorInfo) -> Option<Option<ColourMap>> {
+    colour_map_to(color, Matrix::Bt709)
+}
+
+/// [`colour_map`] to `target`'s matrix at 16–235 (M6.575: BT.601 for a DVD's pictures, as the RGB route's
+/// conversion makes them). `Some(None)`: already in it at 16–235.
+pub(crate) fn colour_map_to(color: ColorInfo, target: Matrix) -> Option<Option<ColourMap>> {
     if color.transfer != Transfer::Bt709
         || !matches!(
             color.primaries,
@@ -174,25 +180,31 @@ pub(crate) fn colour_map(color: ColorInfo) -> Option<Option<ColourMap>> {
     {
         return None;
     }
-    let (kr, kb) = match color.matrix {
-        Matrix::Bt601 => (0.299, 0.114),
-        Matrix::Bt709 => (0.2126, 0.0722),
-        Matrix::Bt2020Ncl => return None,
+    let coefficients = |matrix: Matrix| match matrix {
+        Matrix::Bt601 => Some((0.299, 0.114)),
+        Matrix::Bt709 => Some((0.2126, 0.0722)),
+        Matrix::Bt2020Ncl => None,
     };
-    if color.matrix == Matrix::Bt709 && color.range == Range::Limited {
+    let (kr, kb) = coefficients(color.matrix)?;
+    let (target_kr, target_kb) = coefficients(target)?;
+    if color.matrix == target && color.range == Range::Limited {
         return Some(None);
     }
     let (black, luma_span, chroma_span) = match color.range {
         Range::Limited => (16_u8, 219.0, 224.0),
         Range::Full => (0_u8, 255.0, 255.0),
     };
-    // The picture's normalised Y' (0 to 1) and Pb, Pr (-0.5 to 0.5) as BT.709's, through R'G'B'.
+    // The picture's normalised Y' (0 to 1) and Pb, Pr (-0.5 to 0.5) as the target's, through R'G'B'.
     let to_bt709 = |y: f64, pb: f64, pr: f64| -> [f64; 3] {
         let r = y + 2.0 * (1.0 - kr) * pr;
         let b = y + 2.0 * (1.0 - kb) * pb;
         let g = (y - kr * r - kb * b) / (1.0 - kr - kb);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        [luma, (b - luma) / 1.8556, (r - luma) / 1.5748]
+        let luma = target_kr * r + (1.0 - target_kr - target_kb) * g + target_kb * b;
+        [
+            luma,
+            (b - luma) / (2.0 * (1.0 - target_kb)),
+            (r - luma) / (2.0 * (1.0 - target_kr)),
+        ]
     };
     let from_pb = to_bt709(0.0, 1.0, 0.0);
     let from_pr = to_bt709(0.0, 0.0, 1.0);
@@ -221,6 +233,12 @@ fn sample(value: i32) -> u8 {
 }
 
 impl ColourMap {
+    /// Whether the luma takes a part of the chroma (the matrix changes, BT.601 to BT.709 or back), not only a new
+    /// range: the chroma's resolution then shows in the luma.
+    pub(crate) fn mixes(&self) -> bool {
+        self.luma_chroma != [0, 0]
+    }
+
     /// Moves 4:2:0 planes of `width` x `height` (even) from the picture's colours to BT.709 at 16–235, in place.
     /// `None` when the planes do not fit the size.
     pub(crate) fn apply(
@@ -302,6 +320,53 @@ impl ColourMap {
                     }
                     *value = sample(out);
                 }
+            });
+        Some(())
+    }
+
+    /// M6.575: the part of the chroma that each luma sample takes when the matrix changes ([`ColourMap::mixes`]),
+    /// for each chroma sample of `u` and `v`, in luma steps around 128 (128: none). Scaled to the luma's samples as the
+    /// luma is, it stands in for the chroma at the luma's resolution, which the RGB route has (each pixel's own
+    /// colour) and the picture made smaller does not.
+    pub(crate) fn luma_part(&self, u: &[u8], v: &[u8]) -> Vec<u8> {
+        u.par_iter()
+            .zip(v.par_iter())
+            .map(|(cb, cr)| {
+                let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
+                let part = (self.luma_chroma[0] * b + self.luma_chroma[1] * r + HALF) >> 16;
+                u8::try_from((part + 128).clamp(0, 255)).unwrap_or(128)
+            })
+            .collect()
+    }
+
+    /// [`ColourMap::apply`] with the luma's part of the chroma given for each luma sample (`part`, from
+    /// [`ColourMap::luma_part`] scaled to the luma's samples), not worked out from the 4:2:0 chroma beside it.
+    pub(crate) fn apply_with_part(
+        &self,
+        (y, u, v): (&mut [u8], &mut [u8], &mut [u8]),
+        part: &[u8],
+        (width, height): (usize, usize),
+    ) -> Option<()> {
+        let quarter = (width / 2).checked_mul(height / 2)?;
+        let pixels = width.checked_mul(height)?;
+        if y.len() < pixels || part.len() < pixels || u.len() < quarter || v.len() < quarter {
+            return None;
+        }
+        let (u, v) = (u.get_mut(..quarter)?, v.get_mut(..quarter)?);
+        u.par_iter_mut().zip(v.par_iter_mut()).for_each(|(cb, cr)| {
+            let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
+            *cb = sample(self.cb[0] * b + self.cb[1] * r + (128 << 16));
+            *cr = sample(self.cr[0] * b + self.cr[1] * r + (128 << 16));
+        });
+        let black = i32::from(self.black);
+        y.get_mut(..pixels)?
+            .par_iter_mut()
+            .zip(part.get(..pixels)?.par_iter())
+            .for_each(|(value, part)| {
+                let out = (i32::from(*value) - black) * self.luma
+                    + (16 << 16)
+                    + ((i32::from(*part) - 128) << 16);
+                *value = sample(out);
             });
         Some(())
     }

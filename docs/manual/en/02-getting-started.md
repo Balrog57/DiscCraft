@@ -24,6 +24,9 @@ When you launch the application, the welcome screen opens.
 After closing the welcome screen, you can do the same things with **File ▸ New ▸ Project** (Ctrl+N) and **File ▸ Open
 Project…** (Ctrl+O).
 
+Opening a `.dcproj` from Explorer or another file manager while DiscCraft runs starts no second DiscCraft: the running
+one comes to the front and opens the project (asking first about unsaved changes).
+
 ## 2.2 New Project
 
 The **New Project** dialog has two tabs: **Basic** and **Advanced**.
@@ -67,3 +70,5 @@ Workspace layout, display language, recent projects, and table column widths are
 |---|---|
 | Windows: `%APPDATA%\disccraft\config.toml`<br>Other: `~/.config/disccraft/config.toml` | Workspace, panel layout, display language, recent projects, default TV standard, preferences. An older version's `workspace.json` is moved here the first time DiscCraft starts, and left where it is. Saving cannot leave the file half-written, and the previous contents are kept as a backup; a damaged file is set aside and the defaults are used |
 | `library.json` in the same folder | Your own menus, buttons, backgrounds, text items, layer sets, and replacement layers added to the Library |
+| `Recovery` in the same folder | Autosaved copies of a project with unsaved changes ([18.1](18-preferences.md#181-general)). They go when the project is saved or closed, or when DiscCraft quits; one stays only when DiscCraft ends unexpectedly, and the next start offers to recover it |
+| `logs` in the same folder | The logs: `disccraft.log` of this run, `disccraft.1.log` / `disccraft.2.log` of the two runs before, and `crash-<day>.log` when DiscCraft ended unexpectedly |

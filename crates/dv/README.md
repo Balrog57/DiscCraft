@@ -7,7 +7,8 @@ DV（ビデオカメラの 25 Mb/s と DVCPRO50 の 50 Mb/s の映像）のデ�
 DVCPRO50（SMPTE 314M の 50 Mb/s。4:2:2。M6.415）。
 4:3 と 16:9（VAUX の表示モード）。フィールドの走査（VAUX のソースコントロールパックの IL と FS。M6.569）: インターレースで
 フィールド 1（フレームの下のフィールド）が先、フィールド 2（上）が先、プログレッシブ。パックがなければ下が先。
-AVI と `.dv` のファイル（M6.410）と `.mkv`（M6.416。craft-media の Matroska の読み取りのフレームの索引から）からフレームを
+AVI と `.dv` のファイル（M6.410）と `.mkv`（M6.416。craft-media の Matroska の読み取りのフレームの索引から）と `.mxf`（M6.570。
+craft-media の MXF の読み取りのフレームの表から）からフレームを
 取り出すのは disccraft-transcode（`dv_source`）。MOV の DV は、FilmCraft の
 メディアリーダーが disccraft-transcode の登録した `dv_decoder` でデコードする（M6.413）。
 

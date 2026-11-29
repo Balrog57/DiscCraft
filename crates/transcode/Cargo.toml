@@ -19,7 +19,7 @@ disccraft-dv.workspace = true
 # The AC-3 decoder: a raw .ac3 file is decoded for the monitor's sound and its waveform (never for the disc).
 craft-audio = { workspace = true, features = ["ac3-decode"] }
 # `ogg`: the Theora stream of an Ogg file (M6.567).
-craft-media = { workspace = true, features = ["ogg"] }
+craft-media = { workspace = true, features = ["ogg", "mxf"] }
 # Inflates the zlib-compressed subtitle tracks of a Matroska file (M6.422).
 miniz_oxide.workspace = true
 # PNG frames in a MOV, an AVI or a Matroska file (M6.561): each frame a whole PNG image.
@@ -32,8 +32,9 @@ filmcraft-codecs.workspace = true
 filmcraft-frame.workspace = true
 filmcraft-color.workspace = true
 filmcraft-time.workspace = true
-# Hap, uncompressed 10-bit RGB and Theora (M6.567): the media reader lists them but has no decoder for them.
-craft-video = { workspace = true, features = ["h264-encode", "hap", "rawvideo", "theora-decode"] }
+# Hap, uncompressed 10-bit RGB and Theora (M6.567): the media reader lists them but has no decoder for them. H.264
+# decoding for an HD Blu-ray clip's encode in the build's cache, which the Project Preview plays (M6.573).
+craft-video = { workspace = true, features = ["h264-encode", "h264-decode", "hap", "rawvideo", "theora-decode"] }
 thiserror.workspace = true
 rayon.workspace = true
 
@@ -41,7 +42,7 @@ rayon.workspace = true
 # HEVC (H.265) for Ultra HD video (M12.43, M12.44): craft-video's HEVC encoder, and the hardware encoder's HEVC. Off
 # by default (M12.45): left out of the published programs until the patent check of AGENTS.md rule 6; without it an
 # HEVC transcode is refused. `cargo test -p disccraft-transcode --features hevc` runs its tests.
-hevc = ["craft-video/hevc-encode"]
+hevc = ["craft-video/hevc-encode", "craft-video/hevc-decode"]
 
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).

@@ -5,6 +5,10 @@
 //! AVI file format extensions for the `AVIX` parts of files over 1 GB). The sound of a type 2 AVI comes from the media
 //! reader; the sound of the others from the DV frames (16-bit at 48, 44.1 or 32 kHz, or a camcorder's 12-bit 32 kHz:
 //! its sound 1).
+//!
+//! DV in MXF (M6.570, SMPTE 383M's DV-DIF mapping in the generic container): craft-media's MXF demuxer lists where each
+//! frame is, and the sound comes from the file's own sound tracks through the media reader (which opens such a file
+//! for its sound though it has no decoder for the pictures), else from the DV frames.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,7 +60,7 @@ pub(crate) struct DvSource {
 /// Whether `head` (the start of a file) is DV: a raw DV file, an AVI with a DV video stream among the stream
 /// headers it holds, or a Matroska file whose track header there names DV (M6.416).
 pub(crate) fn is_dv(head: &[u8]) -> bool {
-    if disccraft_dv::sniff(head) || is_matroska_dv(head) {
+    if disccraft_dv::sniff(head) || is_matroska_dv(head) || is_mxf_dv(head) {
         return true;
     }
     crate::avi::head_has_stream(head, is_dv_stream)
@@ -103,6 +107,73 @@ fn first_raw_frame(reader: &SharedReader) -> Option<Vec<u8>> {
     let start = read(reader, 0, disccraft_dv::SEQUENCE)?;
     let header = disccraft_dv::header(&start).ok()?;
     read(reader, 0, header.frame_bytes())
+}
+
+/// The key of an MXF partition pack, before its kind (SMPTE ST 377-1 7.1: 06 0E 2B 34 02 05 01 01 0D 01 02 01 01).
+const MXF_PARTITION: [u8; 13] = [
+    0x06, 0x0E, 0x2B, 0x34, 0x02, 0x05, 0x01, 0x01, 0x0D, 0x01, 0x02, 0x01, 0x01,
+];
+
+/// The essence container label of DV in MXF's generic container, after its version byte (SMPTE ST 383: 06 0E 2B 34
+/// 04 01 01 vv 0D 01 03 01 02 02 xx xx).
+const MXF_DV_CONTAINER: ([u8; 7], [u8; 6]) = (
+    [0x06, 0x0E, 0x2B, 0x34, 0x04, 0x01, 0x01],
+    [0x0D, 0x01, 0x03, 0x01, 0x02, 0x02],
+);
+
+/// Whether `head` starts an MXF file (its header partition pack, after a run-in of up to 64 KiB) whose essence
+/// containers (listed in that partition pack) include DV (M6.570).
+fn is_mxf_dv(head: &[u8]) -> bool {
+    let window = head.get(..head.len().min(65_536 + 16)).unwrap_or(head);
+    let partition = window
+        .windows(MXF_PARTITION.len())
+        .position(|key| key == MXF_PARTITION);
+    let Some(start) = partition else {
+        return false;
+    };
+    let (registry, item) = MXF_DV_CONTAINER;
+    head.get(start..).is_some_and(|rest| {
+        rest.windows(16).any(|label| {
+            label.get(..7) == Some(&registry[..]) && label.get(8..14) == Some(&item[..])
+        })
+    })
+}
+
+/// The frames of the DV picture track of the MXF file `path` (M6.570): where each edit unit's DV frame is and how long
+/// it is, in craft-media's MXF demuxer's table. `None` without such a track or with no frames listed.
+fn mxf_frames(path: &Path) -> Option<Vec<(u64, u32)>> {
+    use craft_media::mxf::{Codec, TrackKind};
+    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let file = craft_media::mxf::open(&source).ok()?;
+    let track = file
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Picture && track.codec == Codec::Dv)?;
+    let frames: Vec<(u64, u32)> = track
+        .samples
+        .iter()
+        .take(crate::avi::MOST_CHUNKS)
+        .map(|sample| (sample.offset, sample.size))
+        .collect();
+    (!frames.is_empty()).then_some(frames)
+}
+
+/// The first DV frame of the MXF file `path` (its first bytes `head`), where its frame table says (M6.570); `None` when
+/// it is no MXF of DV or the frame cannot be read.
+pub(crate) fn first_mxf_frame(path: &Path, head: &[u8]) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !is_mxf_dv(head) {
+        return None;
+    }
+    let &(at, size) = mxf_frames(path)?.first()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let _ = file.seek(SeekFrom::Start(at)).ok()?;
+    let mut frame = Vec::new();
+    let _ = file
+        .take(u64::from(size).min(2 * 144_000))
+        .read_to_end(&mut frame)
+        .ok()?;
+    Some(frame)
 }
 
 /// Whether `head` starts a Matroska file (its EBML header) whose track header names DV by its VFW codec.
@@ -168,6 +239,18 @@ pub(crate) fn open(
             _ => Sound::Frames,
         };
         (Frames::Chunks(frames), sound, "Matroska")
+    } else if is_mxf_dv(head) {
+        let Some(frames) = mxf_frames(path) else {
+            return Ok(None);
+        };
+        // The sound: the file's own sound tracks, as the media reader reads them.
+        let sound = match filmcraft_codecs::MxfSource::open_reader(name, reader.clone()) {
+            Ok(source) if !source.info().audio_streams.is_empty() => {
+                Sound::Stream(Arc::new(source))
+            }
+            _ => Sound::Frames,
+        };
+        (Frames::Chunks(frames), sound, "MXF")
     } else {
         let Some(avi) = avi_frames(reader) else {
             return Ok(None);

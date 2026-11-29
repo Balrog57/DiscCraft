@@ -13,9 +13,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (Some(input), Some(video), Some(audio)) = (args.get(1), args.get(2), args.get(3)) else {
         return Err("usage: dvd_time <input> <out.m2v> <out.wav>".into());
     };
+    // `DISCCRAFT_MAX_QUALITY=1` is "Use Maximum Render Quality" (M12.52's measurements; the graphics card's conversion
+    // is the platform crate's: `disccraft-cli` with `DISCCRAFT_GPU_CONVERSION=1`).
+    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     let options = TranscodeOptions {
         video_bitrate: 6_000_000,
         max_bitrate: 9_000_000,
+        rendering: disccraft_transcode::Rendering {
+            max_quality: on("DISCCRAFT_MAX_QUALITY"),
+            ..disccraft_transcode::Rendering::default()
+        },
         ..TranscodeOptions::default()
     };
     let started = std::time::Instant::now();

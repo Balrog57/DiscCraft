@@ -25,7 +25,7 @@ struct AppWrapper {
 }
 
 impl AppWrapper {
-    fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, launch: Launch) -> Self {
         // The UI runtime the panels' docking and the menu bar are built on (M9.54), before the fonts, which it notes.
         framework::install(&cc.egui_ctx);
         install_fonts(&cc.egui_ctx);
@@ -33,11 +33,20 @@ impl AppWrapper {
 
         enable_media_cache();
         let mut app = DiscCraftApp::new(&cc.egui_ctx);
+        // M9.72: a project double-clicked while this DiscCraft runs comes here instead of to a second window.
+        app.serve_later_launches(&cc.egui_ctx);
         // On macOS the menus go to the system's menu bar (nothing happens elsewhere).
         app.install_native_menu(&cc.egui_ctx);
 
-        if let Some(path) = path {
+        if let Some(path) = launch.path {
             let _ = app.open_path(&path);
+        }
+        // M9.74: the control channel, only when it was asked for (`--control <PORT>`, with DISCCRAFT_CONTROL_TOKEN).
+        if let Some(port) = launch.control
+            && let Err(error) = app.start_control(&cc.egui_ctx, port)
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "DiscCraft: no control channel: {error}");
         }
 
         Self { app }
@@ -77,6 +86,34 @@ impl Drop for AppWrapper {
     }
 }
 
+/// What the command line asks for: a project (or media file) to open, and the control channel's port (M9.74).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Launch {
+    path: Option<PathBuf>,
+    control: Option<u16>,
+}
+
+impl Launch {
+    /// `[PROJECT] [--control <PORT>]`, in any order.
+    fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self, String> {
+        let mut launch = Self::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            if arg == "--control" {
+                let port = args
+                    .next()
+                    .and_then(|port| port.to_str().and_then(|port| port.parse::<u16>().ok()))
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| "--control needs a port number (1 to 65535)".to_owned())?;
+                launch.control = Some(port);
+            } else if launch.path.is_none() {
+                launch.path = Some(PathBuf::from(arg));
+            }
+        }
+        Ok(launch)
+    }
+}
+
 fn main() -> ExitCode {
     // M9.65: on Windows the update helper is a copy of this program started with `--finish-update`: it waits for
     // DiscCraft to exit, installs the update and starts the new DiscCraft.
@@ -95,7 +132,23 @@ fn main() -> ExitCode {
     }
     // A crash leaves the session log behind (Help ▸ Reveal Log Files… shows the folder).
     install_crash_log();
-    let path = std::env::args().nth(1).map(PathBuf::from);
+    let launch = match Launch::parse(std::env::args_os().skip(1)) {
+        Ok(launch) => launch,
+        Err(error) => {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "DiscCraft: {error}
+usage: disccraft [PROJECT] [--control <PORT>]"
+            );
+            return ExitCode::from(2);
+        }
+    };
+    // M9.72: a DiscCraft already running takes the project (or, without one, just comes to the front); this launch ends.
+    // A launch with a control channel (M9.74) keeps its own window: an agent asked for this one.
+    if launch.control.is_none() && disccraft_ui_egui::instance::hand_off(launch.path.as_deref()) {
+        return ExitCode::SUCCESS;
+    }
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -120,7 +173,7 @@ fn main() -> ExitCode {
     match eframe::run_native(
         "DiscCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(AppWrapper::new(cc, path)))),
+        Box::new(move |cc| Ok(Box::new(AppWrapper::new(cc, launch)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -128,6 +181,35 @@ fn main() -> ExitCode {
             // A closed error stream is not a reason to panic.
             let _ = writeln!(std::io::stderr(), "DiscCraft could not start: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::Launch;
+    use std::path::PathBuf;
+
+    fn parse(args: &[&str]) -> Result<Launch, String> {
+        Launch::parse(args.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn the_command_line_names_a_project_and_a_control_port() {
+        assert_eq!(parse(&[]).unwrap(), Launch::default());
+        let launch = parse(&["disc.dcproj", "--control", "9886"]).unwrap();
+        assert_eq!(launch.path, Some(PathBuf::from("disc.dcproj")));
+        assert_eq!(launch.control, Some(9886));
+        assert_eq!(parse(&["--control", "9886"]).unwrap().path, None);
+        for bad in [
+            &["--control"][..],
+            &["--control", "0"],
+            &["--control", "port"],
+            &["--control", "70000"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 }

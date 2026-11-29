@@ -218,13 +218,16 @@ fn an_assets_bit_rate_is_what_it_is_encoded_at() {
 }
 
 /// Four seconds of DVD-compliant MPEG-2 (720x480, 29.97, about 8 Mbit/s): a DVD takes it as it is. `vob`: in a
-/// program stream (as a DVD's VOB, with AC-3 sound), else an elementary stream.
+/// program stream (as a DVD's VOB, with AC-3 sound), else an elementary stream. M6.575: noise of strength 20, not 40:
+/// at 40 no MPEG-2 encoder brings it to 2 Mbit/s even at its coarsest quantiser (ffmpeg's made 7.1 Mbit/s), and the
+/// DVD's own encoder only did while the pictures went through RGB, which softened their chroma; at 20 it is as busy
+/// as it is (about 8 Mbit/s) and goes to 2 Mbit/s (ffmpeg's: 2.3).
 fn compliant_video(ffmpeg: &Path, vob: bool) -> Option<PathBuf> {
     let fixtures = fixtures();
     let video = fixtures.join(if vob {
-        "busy_compliant.vob"
+        "busy_compliant_20.vob"
     } else {
-        "busy_compliant.m2v"
+        "busy_compliant_20.m2v"
     });
     if video.is_file() {
         return Some(video);
@@ -233,7 +236,7 @@ fn compliant_video(ffmpeg: &Path, vob: bool) -> Option<PathBuf> {
     let mut command = Command::new(ffmpeg);
     let _ = command
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=720x480:rate=30000/1001,noise=alls=40:allf=t");
+        .arg("testsrc2=size=720x480:rate=30000/1001,noise=alls=20:allf=t");
     if vob {
         let _ = command.args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]);
     }

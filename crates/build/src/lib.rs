@@ -77,6 +77,44 @@ pub fn transcode_status(
     all
 }
 
+/// Where a clip's disc video ([`disc_video`]) starts in the clip's own file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscVideoStart {
+    /// At the file's start: the whole file was encoded (an SD disc's video, a located transcode).
+    File,
+    /// At the clip's in point: the clip's trimmed stretch alone was encoded (an HD Blu-ray's).
+    InPoint,
+}
+
+/// M6.572: the video of clip `clip` of timeline `timeline` as the disc will carry it, when a build has made it: a
+/// transcoded file located for the disc's kind (Encore's Locate Transcoded File), the HD Blu-ray's encode of the clip,
+/// or the SD encode of the clip's file, each in the build's transcode cache `cache_dir` and for the project as it is
+/// now. The Project Preview plays it so that what it shows is the disc's picture. `None` when the clip is not encoded
+/// yet, or its file goes on the disc as it is (then the file itself is the disc's picture).
+#[must_use]
+pub fn disc_video(
+    project: &Project,
+    cache_dir: &Path,
+    timeline: disccraft_project::TimelineId,
+    clip: usize,
+) -> Option<(PathBuf, DiscVideoStart)> {
+    let asset = *project.timeline(timeline)?.videos().get(clip)?;
+    if let Some(located) = project.assets.get(&asset)?.located(project.settings.kind)
+        && Path::new(&located.video).is_file()
+    {
+        return Some((PathBuf::from(&located.video), DiscVideoStart::File));
+    }
+    disccraft_dvd::sync_media_choices(project);
+    if project.settings.kind == disccraft_project::DiscKind::BluRay
+        && project.settings.bd_encodes_titles()
+    {
+        return disccraft_bd::hd_clip_video(project, cache_dir, timeline, clip)
+            .map(|es| (es, DiscVideoStart::InPoint));
+    }
+    disccraft_dvd::transcoded_video(project, cache_dir, asset)
+        .map(|path| (path, DiscVideoStart::File))
+}
+
 /// The project as a build sees it: button transitions become hidden titles (Encore's button Transition),
 /// transcoded files located for the disc's kind take their assets' place (Encore's Locate Transcoded File), and a
 /// title of several clips without audio tracks gets its clips' own sound.

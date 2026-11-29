@@ -875,6 +875,18 @@ pub(crate) fn load_hardware_encoder() -> bool {
     load_settings().hardware_encoder
 }
 
+/// Reads the autosave's minutes (Preferences ▸ General; `None`: the default, 0: off).
+pub(crate) fn load_autosave_minutes() -> Option<u32> {
+    load_settings().autosave_minutes
+}
+
+/// Saves the autosave's minutes (the other settings stay).
+pub(crate) fn save_autosave_minutes(minutes: u32) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.autosave_minutes = Some(minutes);
+    save(&settings)
+}
+
 /// Reads whether DiscCraft asks GitHub for a newer release at every start (Preferences ▸ General).
 pub(crate) fn load_check_updates_at_start() -> bool {
     load_settings().check_updates_at_start
@@ -887,10 +899,39 @@ pub(crate) fn save_check_updates_at_start(on: bool) -> Result<(), String> {
     save(&settings)
 }
 
+/// Reads whether the transcodes scale and convert on the graphics card (Preferences ▸ Memory, M12.52).
+pub(crate) fn load_gpu_conversion() -> bool {
+    load_settings().gpu_conversion
+}
+
+/// Saves whether the transcodes scale and convert on the graphics card (the other settings stay).
+pub(crate) fn save_gpu_conversion(on: bool) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.gpu_conversion = on;
+    save(&settings)
+}
+
 /// Saves whether HD H.264 is encoded on the hardware encoder (the other settings stay).
 pub(crate) fn save_hardware_encoder(on: bool) -> Result<(), String> {
     let mut settings = load_settings();
     settings.hardware_encoder = on;
+    save(&settings)
+}
+
+/// Reads how the hardware encoder weighs speed against quality (Preferences ▸ Memory, M12.53).
+pub(crate) fn load_hardware_speed() -> disccraft_platform::HardwareSpeed {
+    load_settings()
+        .hardware_speed
+        .as_deref()
+        .and_then(disccraft_platform::HardwareSpeed::from_id)
+        .unwrap_or_default()
+}
+
+/// Saves how the hardware encoder weighs speed against quality (balanced is left out of the file).
+pub(crate) fn save_hardware_speed(speed: disccraft_platform::HardwareSpeed) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.hardware_speed =
+        (speed != disccraft_platform::HardwareSpeed::Balanced).then(|| speed.id().to_owned());
     save(&settings)
 }
 
@@ -1242,6 +1283,13 @@ pub(crate) struct Saved {
     /// Preferences ▸ Memory: HD H.264 on the system's hardware encoder (M12.40).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) hardware_encoder: bool,
+    /// Preferences ▸ Memory: how the hardware encoder weighs speed against quality (M12.53: "quality", "balanced",
+    /// "speed"). `None`: balanced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hardware_speed: Option<String>,
+    /// Preferences ▸ Memory: the pictures that go through RGB scaled and converted on the graphics card (M12.52).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) gpu_conversion: bool,
     /// Preferences ▸ General ▸ Playback quality (M6.341). `None`: automatic, as Encore starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) playback_quality: Option<PlaybackQuality>,
@@ -1252,6 +1300,10 @@ pub(crate) struct Saved {
     /// Help ▸ Check for Updates… is chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) check_updates_at_start: bool,
+    /// Preferences ▸ General ▸ Autosave (M9.71): minutes between the copies of a project with unsaved changes, 0 off.
+    /// `None`: the default (10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) autosave_minutes: Option<u32>,
 }
 
 #[cfg(test)]
@@ -1653,9 +1705,12 @@ mod tests {
             media_cache_dir: Some(PathBuf::from(r"D:\cache")),
             hide_tools: true,
             hardware_encoder: true,
+            hardware_speed: Some("speed".to_owned()),
+            gpu_conversion: true,
             playback_quality: Some(PlaybackQuality::High),
             appearance: Some(crate::theme::Appearance::Light),
             check_updates_at_start: true,
+            autosave_minutes: Some(5),
         }
     }
 

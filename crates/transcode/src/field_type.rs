@@ -44,7 +44,11 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
     // DV before the others: its compressed bytes can hold anything, start codes too. In a MOV the sample
     // description may be at the end (M6.413).
     if crate::dv_source::is_dv(&head) || crate::dv_source::names_dv(&head) {
-        return Some(dv_scan(&head).unwrap_or(FieldType::LowerFirst));
+        // In MXF the first frame is where its table says (M6.570): the header metadata before it is no DV.
+        let scan = crate::dv_source::first_mxf_frame(path, &head)
+            .and_then(|frame| dv_scan(&frame))
+            .or_else(|| dv_scan(&head));
+        return Some(scan.unwrap_or(FieldType::LowerFirst));
     }
     // MPEG first: its slice start codes (00 00 01 07, …) would pass for H.264 parameter sets.
     if let Some(found) = mpeg2(&head)
@@ -66,14 +70,27 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
 }
 
 /// The scan of the first DV frame in `bytes` (a DV file, or a container's samples): where its header, subcode and VAUX
-/// DIF blocks start a DIF sequence (M6.569). `None` when no whole DIF sequence of one is there.
+/// DIF blocks start a DIF sequence (M6.569), followed by the rest of its VAUX blocks, its first audio block and its first
+/// video block (M6.570: other data can pass for the first four blocks). `None` when no whole DIF sequence of one is
+/// there.
 fn dv_scan(bytes: &[u8]) -> Option<FieldType> {
+    // The section type of each DIF block (BT.1618-1 Fig. 4): header 0, subcode 1, VAUX 2, audio 3, video 4.
+    let section = |at: usize, block: usize| {
+        bytes
+            .get(at + block * disccraft_dv::DIF_BLOCK)
+            .map(|&id| id >> 5)
+    };
     let at = bytes
         .array_windows::<3>()
         .enumerate()
         .filter(|(_, id)| id[0] >> 5 == 0 && id[1] >> 4 == 0 && id[2] == 0)
         .map(|(at, _)| at)
-        .find(|&at| bytes.get(at..).is_some_and(disccraft_dv::sniff))?;
+        .find(|&at| {
+            bytes.get(at..).is_some_and(disccraft_dv::sniff)
+                && [(4, 2), (5, 2), (6, 3), (7, 4)]
+                    .iter()
+                    .all(|&(block, kind)| section(at, block) == Some(kind))
+        })?;
     let header = disccraft_dv::header(bytes.get(at..)?).ok()?;
     Some(match header.scan {
         disccraft_dv::Scan::LowerFieldFirst => FieldType::LowerFirst,

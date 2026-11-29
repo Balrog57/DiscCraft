@@ -569,18 +569,9 @@ fn build_effectcraft_project(
     }
 }
 
-/// Opens a file in the system's default app for it.
+/// Opens a file in the system's default app for it (M6.578: through the platform crate, without a command shell).
 pub(crate) fn open_with_default_app(path: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let child = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let child = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let child = std::process::Command::new("xdg-open").arg(path).spawn();
-    child.map(|_| ())
+    disccraft_platform::open_with_default_app(path)
 }
 
 #[cfg(test)]

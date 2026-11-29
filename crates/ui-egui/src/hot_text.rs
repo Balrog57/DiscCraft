@@ -3,7 +3,44 @@
 //! leaves it). Used by the Timeline viewer's timeline and source times and the Monitor's current time.
 
 use crate::theme::Shade;
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Ui};
+use egui::{Align2, Color32, FontId, Galley, Id, Pos2, Rect, Sense, Ui};
+use std::sync::Arc;
+
+/// `text` laid out with tabular figures (after FilmCraft's `widgets::tabular_text`, NOTICE): each digit centred in a
+/// cell as wide as the font's widest digit, the runs between digits laid out whole. The interface's face (Inter since
+/// M9.68) has digits of different widths, so a timecode that runs during playback would otherwise change width every
+/// frame and move what is beside it. The pieces with their x offsets, and the width.
+pub(crate) fn tabular_text(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+) -> (Vec<(f32, Arc<Galley>)>, f32) {
+    let layout = |s: String| painter.layout_no_wrap(s, font.clone(), color);
+    let cell = ('0'..='9')
+        .map(|c| layout(c.to_string()).size().x)
+        .fold(0.0, f32::max);
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for c in text.chars() {
+        match runs.last_mut() {
+            Some((false, run)) if !c.is_ascii_digit() => run.push(c),
+            _ => runs.push((c.is_ascii_digit(), c.to_string())),
+        }
+    }
+    let (mut pieces, mut x) = (Vec::with_capacity(runs.len()), 0.0);
+    for (digit, run) in runs {
+        let galley = layout(run);
+        let width = galley.size().x;
+        pieces.push((if digit { x + (cell - width) / 2.0 } else { x }, galley));
+        x += if digit { cell } else { width };
+    }
+    (pieces, x)
+}
+
+/// The width of `text` laid out by [`tabular_text`]: the same for every time of the same form.
+pub(crate) fn tabular_width(painter: &egui::Painter, text: &str, font: &FontId) -> f32 {
+    tabular_text(painter, text, font, Color32::WHITE).1
+}
 
 /// The time's colour (Encore: (198,145,0); darker on the light look's ground).
 pub(crate) const HOT_TIME: Shade = Shade::new(
@@ -31,10 +68,13 @@ pub(crate) fn hot_timecode(
     font: FontId,
 ) -> HotChange {
     let color = HOT_TIME.get();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), color);
-    let rect = align.anchor_size(at, galley.size());
+    // M9.77: tabular figures, so the time keeps its width while it runs (and so does what is beside it).
+    let (pieces, width) = tabular_text(ui.painter(), text, &font, color);
+    let height = pieces
+        .iter()
+        .map(|(_, galley)| galley.size().y)
+        .fold(0.0, f32::max);
+    let rect = align.anchor_size(at, egui::vec2(width, height));
     let editing_key = id.with("editing");
     // The typed text, and whether the field has just opened (its text is chosen then, as Encore's is, so typing
     // replaces it).
@@ -79,7 +119,9 @@ pub(crate) fn hot_timecode(
         .interact(rect.expand(2.0), id, Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let painter = ui.painter();
-    painter.galley(rect.min, galley, color);
+    for (dx, galley) in pieces {
+        painter.galley(egui::pos2(rect.min.x + dx, rect.min.y), galley, color);
+    }
     dotted_underline(painter, rect, color);
     if response.clicked() {
         ui.data_mut(|data| data.insert_temp(editing_key, (text.to_owned(), true)));
@@ -125,4 +167,38 @@ fn dotted_underline(painter: &egui::Painter, rect: Rect, color: Color32) {
         count += 1;
     }
     let _ = painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M9.77: a running time keeps its width whatever its digits are (the interface face's digits differ in width),
+    /// so the Monitor's controls beside it do not move during playback.
+    #[test]
+    fn a_running_time_keeps_its_width() {
+        let ctx = egui::Context::default();
+        crate::fonts::install_fonts(&ctx);
+        let mut widths = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(12.5);
+            for text in ["00;00;00;00", "00;00;11;11", "01;47;58;29", "00;00;07;24"] {
+                widths.push(tabular_width(ui.painter(), text, &font));
+            }
+            // The plain layout does change: the reason for the cells.
+            let plain = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            assert!(plain("00;00;00;00") != plain("11;11;11;11") || widths.is_empty());
+        });
+        output.textures_delta.clear();
+        let first = widths.first().copied().unwrap_or(0.0);
+        assert!(first > 0.0);
+        for width in &widths {
+            assert!((width - first).abs() < 0.01, "{widths:?}");
+        }
+    }
 }

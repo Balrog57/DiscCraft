@@ -166,7 +166,7 @@ WAV は 16 ビット・48 kHz ならそのまま（LPCM）入り、それ以外�
 ### ビデオカメラの DV
 
 DV は DiscCraft の自前のデコーダーで読む。パソコンに取り込んだ AVI（タイプ 1 / 2）、そのままの `.dv` / `.dif`、
-QuickTime（`.mov`。iMovie や Final Cut が書き出したもの）、Matroska（`.mkv`）のどれでもよい。
+QuickTime（`.mov`。iMovie や Final Cut が書き出したもの）、Matroska（`.mkv`）、MXF（`.mxf`。P2 カードなど）のどれでもよい。
 
 > **詳しく**
 >

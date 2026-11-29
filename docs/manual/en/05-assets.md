@@ -180,7 +180,7 @@ disc's language).
 ### Camcorder DV
 
 DV is read using DiscCraft's own decoder. Supported formats include AVI captured to a PC (Type 1 / 2), raw `.dv` /
-`.dif`, QuickTime (`.mov`; exported from iMovie or Final Cut), and Matroska (`.mkv`).
+`.dif`, QuickTime (`.mov`; exported from iMovie or Final Cut), Matroska (`.mkv`), and MXF (`.mxf`; P2 cards and the like).
 
 > **Details**
 >
