@@ -20,7 +20,8 @@ cargo run -p disccraft-cli -- bd-chapters <D: | ディスクのフォルダー |
 cargo run -p disccraft-cli -- disc-info [--recorder E:]
 ```
 
-- `commands` はエンジンのコマンドの一覧（ID、表示名、メニューの場所、ショートカット、パラメータ）。`--json` で JSON
+- `commands` はエンジンのコマンドの一覧（ID、表示名、メニューの場所、ショートカット、パラメータ）。`--json` で JSON。
+  同じ一覧は [25. コマンドの一覧](25-commands.md#25-コマンドの一覧) にもある
 - `exec` はコマンド 1 つを実行して結果を JSON で出す。プロジェクトが未保存なら保存する
 - `run` は JSON Lines のスクリプトを実行する。1 行が 1 コマンドで `{"command": "...", "params": {...}}`。
   `#` と `//` で始まる行は無視。スクリプトは 16 MB まで

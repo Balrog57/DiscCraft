@@ -11,7 +11,8 @@
 
 The **First Play** is what runs first when you insert the disc, and the **Title Button** is where it goes when you press
 the title button. These are set automatically when you create the first timeline or menu. To change them, right-click an
-item in the Project panel or the Flowchart panel and choose **Set as First Play** (for the Title Button, specify it in
+item in the Project panel or the Flowchart panel and choose **Set as First Play** (**Clear First Play** on the First
+Play item's right-click takes it off) (for the Title Button, specify it in
 Properties). In the Flowchart panel, you can also drag the disc onto the item's box.
 
 ## 10.2 Flowchart
@@ -58,7 +59,8 @@ from the disc.
 - Dragging from a button row or the right edge of a box's name onto a menu, timeline, slideshow, or playlist (a faint
   copy is also acceptable) creates a link (the box being linked turns gold when dropped). The pick whip in the
   Properties panel can also be dropped onto boxes.
-- Right-click options include Open / Specify Link / Rename / Set as First Play, etc.
+- Right-click options include Open / Specify Link / Rename / Set as First Play, etc. Turning off **Show Buttons** on a
+  menu's box folds up its button rows
 - Hovering the pointer over a box shows the full name and the destination of any End Action hidden by lines (Stop, Last
   Menu).
 - **View ▸ Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images

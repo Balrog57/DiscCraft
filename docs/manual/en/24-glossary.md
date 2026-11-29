@@ -1,6 +1,6 @@
 # 24. Glossary
 
-[Contents](README.md) · Previous: [23. Troubleshooting](23-troubleshooting.md#23-troubleshooting)
+[Contents](README.md) · Previous: [23. Troubleshooting](23-troubleshooting.md#23-troubleshooting) · Next: [25. Command Reference](25-commands.md#25-command-reference)
 
 The words used on the screen and in this manual, in alphabetical order (numbers first). Look a word up in
 [24.1 Index](#241-index) first, then follow its link (in the PDF, its page number) to the explanation. The italic word

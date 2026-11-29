@@ -81,10 +81,11 @@ When you select a subtitle clip, the **Subtitle Clip** sheet appears in Properti
 | Text / Duration / In Point / Out Point | Characters and times |
 | Highlight | Groups 1–3 (color sets). Selecting **Track Settings** follows the track's group |
 | Stroke | None / Thin / Medium / Thick / Extra Thick |
-| Align | Vertical position (100 % is bottom) |
+| Vertical Alignment | Vertical position (100 % is bottom) |
 | Justify | Left / Center / Right (default is Center. Left and Right align to the title safe edges) |
 
 Colors are determined by the **Color Set** in the Properties of the timeline (or slideshow for slide subtitles).
+**Timeline ▸ Edit Timeline Color Set…** opens that of the timeline open in the viewer.
 
 - Each of Groups 1–3 has fill, stroke, and anti-alias colors, each with its opacity (the default colors at first).
 - Enabling **Create anti-alias color from fill and stroke** makes the anti-aliasing (the blending color at character

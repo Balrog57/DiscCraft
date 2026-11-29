@@ -47,8 +47,8 @@ settings are saved with the project.
 
 ## 18.3 Timeline
 
-- **Still Image Duration**: The length of slides in new Slideshows (default 6 s).
-- **Subtitle Duration**: The length of subtitles added in the Monitor (default 2 s).
+- **Still duration**: The length of slides in new Slideshows (default 6 s).
+- **Subtitle duration**: The length of subtitles added in the Monitor (default 2 s).
 - **Audio Language** / **Subtitle Language**: The language for new tracks (if empty, uses the disc's audio language).
 - **Snap subtitle clips** (Off by default): Dragged Subtitle Clips snap to the edges of nearby Subtitle Clips, Chapter
   points, and the Playhead.
@@ -75,7 +75,7 @@ language, No level), any disc plays as is.
 
 Locations for **Library Content** (items in your Library) and the **Media Cache Database** (remembered lengths,
 dimensions, and thumbnails for media files, plus indexes for large files). Each has **Browse…** (place in another
-folder), **Default** (reset to next to settings), and **Show in Explorer**. **Clear** empties the media cache.
+folder), **Default** (reset to next to settings), and **Show in Explorer**. **Clean** empties the media cache.
 
 > **Details**
 >
@@ -90,14 +90,24 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 
 ## 18.6 Menus
 
-Defaults for Button Routing (up/down/left/right movement, wrap-around and its method, excluding "Next" and "Previous"
-buttons) and Button name synchronization. These are **saved with the project** (routing remains the same regardless of
+Defaults for the button routes and the button name synchronization of new menus.
+
+- **Route Buttons Up / Down**: how the up and down arrow keys move. **Wrap Up / Down** wraps at the end of a column
+  (**Wrap within Same Column** or **Wrap to Next Column**)
+- **Route Buttons Left / Right**: how the left and right arrow keys move. **Wrap Left / Right** wraps at the end of a
+  row (**Wrap within Same Row** or **Wrap to Next Row**)
+- **Exclude Next and Previous Buttons**: automatic routes leave the Next and Previous buttons out of the rows and
+  columns, reached from the buttons at the ends
+- **Button Sync Defaults**: whether new buttons start with **Sync Button Text and Name** (changing the button's text
+  renames it) and **Set Name from Link** (linking a button names it after the target) on
+
+These These are **saved with the project** (routing remains the same regardless of
 which computer builds it).
 
 ## 18.7 Memory
 
 - **Installed RAM**
-- **Simultaneous Transcodes**: Automatic (number of processor cores) or a specific number. Builds and "Transcode Now"
+- **Transcodes at a time**: Automatic (number of processor cores) or a specific number. Builds and "Transcode Now"
   convert multiple titles simultaneously, using memory for each conversion; reduce the number if you want to leave
   memory for other applications.
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by

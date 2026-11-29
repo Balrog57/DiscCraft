@@ -31,6 +31,7 @@ timeline in the order they will play (allowing you to watch extras in any order)
 - You can change the link target of an item or include chapters from a different timeline.
 - You can preview in the Chapter Playlist viewer.
 
+<!-- new-page -->
 ## 8.3 Chapter Index
 
 **Menu ▸ Create Chapter Index** creates a menu with buttons arranged for each chapter.

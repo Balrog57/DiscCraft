@@ -212,6 +212,7 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 - Assets that do not match standards are automatically converted during the build. Audio becomes Dolby Digital (AC-3) at
   192 kbps; video bitrate is determined by capacity (default up to 9.8 Mbps).
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
+- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
 > **Details**
 >
@@ -332,7 +333,7 @@ horizontally.
 
 > **Details**
 >
-> - **Use Asset Pixel Aspect Ratio** (default) follows the file's report. **Set Pixel Aspect Ratio** offers: Square
+> - **Use the asset's pixel aspect ratio** (default) follows the file's report. **Specify pixel aspect ratio** offers: Square
 >   Pixels (1.0), D1/DV NTSC (0.9091), D1/DV NTSC Widescreen 16:9 (1.2121), D1/DV PAL (1.0940), D1/DV PAL Widescreen
 >   16:9 (1.4587), Anamorphic 2:1 (2.0), HD Anamorphic 1080 (1.333), DVCPRO HD (1.5).
 > - Thumbnails, monitor, and conversions all follow the selected shape; completed conversions are recreated. New
