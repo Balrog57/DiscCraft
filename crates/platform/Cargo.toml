@@ -9,6 +9,10 @@ publish.workspace = true
 
 [dependencies]
 disccraft-transcode.workspace = true
+# M12.52: the transcodes' pictures scaled and converted on the graphics card (craft-libs' craft-gpu-yuv on a wgpu device).
+craft-gpu-yuv.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
 
 # M12.39: the hardware H.264 encoders through Media Foundation (Microsoft's own bindings, MIT OR Apache-2.0; the
 # workspace already has the crate through other dependencies). M9.35: disc writing through IMAPI2.
@@ -30,6 +34,10 @@ windows = { version = "0.62", features = [
 ] }
 # M9.35: `windows::core::implement` (the image as an IStream for IMAPI2) names this crate directly.
 windows-core = "0.62"
+
+[dev-dependencies]
+# M12.52: ffmpeg for the GPU conversion's transcode test.
+disccraft-test-support.workspace = true
 
 # The workspace's lints, but `unsafe_code` denied instead of forbidden: this crate alone calls foreign functions
 # (AGENTS.md rule 1), in modules that allow it, each `unsafe` with its `// SAFETY:`.

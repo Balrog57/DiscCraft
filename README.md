@@ -51,7 +51,9 @@ In development (0.1.0). What works now:
 - Navigation: first play, title button, slideshows (a slide's name and description can become a subtitle), playlists, chapter
   playlists. File ▸ Preview lets you try the disc in the project preview window
   without building it (our own VM: remote d-pad, title / menu, audio / subtitle, chapter, pause. Titles play with video and audio
-  and continue into their end action on completion. Built discs can be previewed in the monitor too).
+  and continue into their end action on completion. With transcoded video it shows the disc's quality, and interlaced video
+  field by field. It can also be shown full screen on another display. Built discs can be previewed in the monitor too).
+- Saving work: autosave, and recovering the work after an unexpected end. A double-clicked project goes to the running DiscCraft.
 - Every action is an engine command, so the GUI, the CLI and MCP can do the same thing. One user action undoes in one step.
 
 ## Features
@@ -155,9 +157,12 @@ The [user manual](docs/manual/en/README.md) explains how to use it. What is not 
 ## Driving it from an AI agent (MCP)
 
 `disccraft-cli mcp` runs as an MCP server (JSON-RPC over stdio). There are three tools: `disccraft_commands` (the command list),
-`disccraft_execute` (run an engine command) and `disccraft_inspect` (the project and the check results).
+`disccraft_execute` (run an engine command) and `disccraft_inspect` (the project and the check results). It does not start
+without the folders its commands may read (`--automation-read-root`) and write (`--automation-write-root`), and refuses
+files outside them.
 
-In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with `mcp` as its argument (connected over stdio).
+In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with
+`mcp --automation-read-root <FOLDER> --automation-write-root <FOLDER>` as its arguments (connected over stdio).
 
 ## Layout
 
@@ -217,10 +222,10 @@ Reused crates are listed in NOTICE.
 FilmCraft's crates build on the craft-libs crates (https://github.com/storytold/craft-libs, MIT OR Apache-2.0) for things such as
 video and audio decoding. DiscCraft uses craft-libs' craft-audio (the AC-3 encoder that turns converted audio into Dolby Digital),
 craft-video (the H.264 encoder for Blu-ray video, which used to be FilmCraft's filmcraft-h264enc; in tests also its MPEG-2 decoder,
-verifying the MPEG-2 encoder's output), craft-media (reading MPEG-2 program and transport streams, Matroska and MP4, to take out video and audio that fit the format
+verifying the MPEG-2 encoder's output), craft-media (reading MPEG-2 program and transport streams, Matroska, MP4 and MXF (its DV frames), to take out video and audio that fit the format
 without converting them), craft-ui (panel and workspace docking), craft-captions (subtitle files in ASS / SSA, SCC, MCC, EBU STL,
-TTML / DFXP and SAMI), craft-mcp-server (the MCP server of `disccraft-cli mcp`), craft-sniff (an imported file's kind from its first bytes),
-craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release) and craft-fonts-build
+TTML / DFXP and SAMI), craft-mcp-server (the MCP server of `disccraft-cli mcp`), craft-mcp (the folders its tools may read and write), craft-sniff (an imported file's kind from its first bytes),
+craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release), craft-control-protocol (the control channel of `disccraft --control` that `disccraft-cli mcp --bridge` drives the window through), craft-ipc (a second launch hands its project to the running DiscCraft), craft-platform (autosave and recovering unsaved work, the log file and the crash log), craft-gpu-yuv (pictures scaled and converted on the graphics card) and craft-fonts-build
 (the build embeds craft-fonts' faces, which craft-ui's font stack puts under Encore's), and in tests also craft-psd (writing PSD files
 for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
 interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their licence.

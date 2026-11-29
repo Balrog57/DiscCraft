@@ -358,6 +358,45 @@ impl DiscCraftApp {
                 "How large the Monitor plays a title's pictures: High at full size, Draft at half, Automatic at half only for HD larger than 1280 × 720."
             ),
         );
+        // M9.71: the autosave of a project with unsaved changes.
+        let minutes = crate::workspace::load_autosave_minutes().unwrap_or(10);
+        let mut chosen = None;
+        field(ui, tl!("Autosave:"), |ui| {
+            let label = |minutes: u32| {
+                if minutes == 0 {
+                    tl!("Off").to_owned()
+                } else {
+                    tlf!("Every {n} minutes", n = minutes)
+                }
+            };
+            egui::ComboBox::from_id_salt("prefs_autosave")
+                .width(CHOICE_WIDTH)
+                .selected_text(label(minutes))
+                .show_ui(ui, |ui| {
+                    for choice in crate::recovery::interval_choices() {
+                        if ui
+                            .selectable_label(minutes == choice, label(choice))
+                            .clicked()
+                        {
+                            chosen = Some(choice);
+                        }
+                    }
+                });
+        });
+        note(
+            ui,
+            tl!(
+                "Keeps a copy of a project with unsaved changes. If DiscCraft ends unexpectedly, the next start offers to recover it."
+            ),
+        );
+        if let Some(choice) = chosen {
+            match crate::workspace::save_autosave_minutes(choice) {
+                Ok(()) => self
+                    .recovery
+                    .set_interval(crate::recovery::interval(Some(choice))),
+                Err(error) => self.status = error,
+            }
+        }
         // M9.65: off until the user turns it on; Help ▸ Check for Updates… asks at any time.
         let mut at_start = crate::workspace::load_check_updates_at_start();
         let toggled = field(ui, "", |ui| {
@@ -752,6 +791,64 @@ impl DiscCraftApp {
         if toggled {
             match crate::workspace::save_hardware_encoder(hardware) {
                 Ok(()) => disccraft_platform::use_for_transcodes(hardware),
+                Err(error) => self.status = error,
+            }
+        }
+        // M12.53: how the hardware encoder weighs speed against quality.
+        let speed = crate::workspace::load_hardware_speed();
+        let speed_label = |speed: disccraft_platform::HardwareSpeed| match speed {
+            disccraft_platform::HardwareSpeed::Quality => tl!("Best Quality"),
+            disccraft_platform::HardwareSpeed::Balanced => tl!("Balanced"),
+            disccraft_platform::HardwareSpeed::Speed => tl!("Fastest"),
+        };
+        let mut chosen_speed = None;
+        field(ui, tl!("Hardware encoding:"), |ui| {
+            ui.add_enabled_ui(hardware && !encoders.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("prefs_hardware_speed")
+                    .width(CHOICE_WIDTH)
+                    .selected_text(speed_label(speed))
+                    .show_ui(ui, |ui| {
+                        for choice in disccraft_platform::HardwareSpeed::ALL {
+                            if ui
+                                .selectable_label(speed == choice, speed_label(choice))
+                                .clicked()
+                            {
+                                chosen_speed = Some(choice);
+                            }
+                        }
+                    });
+            });
+        });
+        note(
+            ui,
+            tl!(
+                "How the hardware encoder weighs speed against picture quality. On NVIDIA's encoder Balanced is about 1.4 times as fast as Best Quality with the same pictures; other makers' encoders weigh it their own way."
+            ),
+        );
+        if let Some(choice) = chosen_speed {
+            match crate::workspace::save_hardware_speed(choice) {
+                Ok(()) => disccraft_platform::set_hardware_speed(choice),
+                Err(error) => self.status = error,
+            }
+        }
+        // M12.52: the pictures that go through RGB scaled and converted on the graphics card.
+        let mut gpu = crate::workspace::load_gpu_conversion();
+        let toggled = field(ui, "", |ui| {
+            ui.checkbox(
+                &mut gpu,
+                tl!("Use the graphics card to scale and convert pictures"),
+            )
+            .changed()
+        });
+        note(
+            ui,
+            tl!(
+                "Pictures that cannot be passed on as they are (RGB sources, stills, a DVD's pictures) are scaled and converted on the graphics card, filtered much as Use Maximum Render Quality does. Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card the processor does it."
+            ),
+        );
+        if toggled {
+            match crate::workspace::save_gpu_conversion(gpu) {
+                Ok(()) => disccraft_platform::use_gpu_conversion(gpu),
                 Err(error) => self.status = error,
             }
         }

@@ -4,7 +4,8 @@ English | [日本語](SECURITY.ja.md)
 
 DiscCraft reads files it did not make: video, sound, subtitles, pictures, Photoshop and Craft documents, DiscCraft
 projects, and DVD and Blu-ray discs, folders and images. It writes disc images and drives disc burners, and it can
-be driven from the command line (`disccraft-cli`) and through an MCP server (`disccraft-cli mcp`). It also checks
+be driven from the command line (`disccraft-cli`), through an MCP server (`disccraft-cli mcp`), and, when started
+with `--control`, through a control channel on 127.0.0.1 that drives the open window. It also checks
 GitHub for a newer release and can download and install it (**Help ▸ Check for Updates…**). Reports about any of
 these are welcome.
 
@@ -38,6 +39,10 @@ Please allow time for a fix before disclosing the details.
   memory or disk out of all proportion is a bug worth reporting, privately when it could be used against someone.
 - Reading or writing outside the folders the user chose, running something DiscCraft did not mean to run, or an
   update that installs something other than DiscCraft's own release.
+- The control channel of `disccraft --control` (and `disccraft-cli mcp --bridge`): a request it answers without the
+  session token, anything that reaches it from another computer, or a request that makes DiscCraft crash or hang.
+- `disccraft-cli mcp` (and `mcp --bridge`): a tool call that reads or writes a file outside the folders given with
+  `--automation-read-root` / `--automation-write-root`.
 - A problem in a library DiscCraft uses (craft-libs, FilmCraft, PhotoCraft, EffectCraft, SoundCraft and others) is
   welcome here too; it is passed on to that project.
 

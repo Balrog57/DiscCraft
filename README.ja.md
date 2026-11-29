@@ -48,7 +48,9 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
 - ナビゲーション: ファーストプレイ、タイトルボタン、スライドショー（スライドの名前と説明を字幕にできる）、再生リスト、
   チャプター再生リスト。ファイル ▸ プレビューで、ビルドせずにディスクを
   プロジェクトプレビューの窓で試せる（自前の VM。リモコンの十字キー、タイトル / メニュー、オーディオ / 字幕、チャプター、一時停止。
-  タイトルは映像と音つきで再生し、終わるとエンドアクションへ。ビルドしたディスクもモニターでプレビューできる）。
+  タイトルは映像と音つきで再生し、終わるとエンドアクションへ。変換済みの映像があれば書き込むディスクの画質で、インターレースは
+フィールドごとに映す。別のディスプレイに全画面でも映せる。ビルドしたディスクもモニターでプレビューできる）。
+- 作業の保存: 自動保存と、異常終了したときの作業の復元。動いている DiscCraft にプロジェクトのダブルクリックを渡す。
 - すべての操作はエンジンのコマンドで、GUI、CLI、MCP から同じことができる。1 回の操作は 1 回で取り消せる。
 
 ## 機能
@@ -145,9 +147,12 @@ disccraft-cli build project.dcproj --iso disc.iso
 ## AI エージェントから使う（MCP）
 
 `disccraft-cli mcp` は MCP サーバー（標準入出力の JSON-RPC）として動く。ツールは `disccraft_commands`（コマンド一覧）、
-`disccraft_execute`（エンジンのコマンドを実行）、`disccraft_inspect`（プロジェクトとチェック結果）の 3 つ。
+`disccraft_execute`（エンジンのコマンドを実行）、`disccraft_inspect`（プロジェクトとチェック結果）の 3 つ。コマンドが読んでよい
+フォルダー（`--automation-read-root`）と書いてよいフォルダー（`--automation-write-root`）を指定しないと起動せず、その外の
+ファイルは断る。
 
-MCP クライアントには、コマンドに `<リポジトリのパス>/target/release/disccraft-cli`、引数に `mcp` を登録する（標準入出力でつなぐ）。
+MCP クライアントには、コマンドに `<リポジトリのパス>/target/release/disccraft-cli`、引数に
+`mcp --automation-read-root <フォルダー> --automation-write-root <フォルダー>` を登録する（標準入出力でつなぐ）。
 
 ## 構成
 
@@ -203,7 +208,7 @@ FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) の crate 
 | filmcraft-audio-dsp | ラウドネス測定と正規化 |
 | filmcraft-project、filmcraft-format | FilmCraft のプロジェクト（`.fcproj`）の読み込み: シーケンスのマーカーをチャプターポイントにする |
 
-FilmCraft の crate は craft-libs（https://github.com/storytold/craft-libs、MIT OR Apache-2.0）の crate（映像・音声のデコードなど）を使う。DiscCraft は craft-libs の craft-audio（AC-3 エンコーダ。変換した音声を Dolby Digital にする）、craft-video（Blu-ray の映像の H.264 エンコーダ。以前は FilmCraft の filmcraft-h264enc。テストでは MPEG-2 デコーダで MPEG-2 エンコーダの出力も検証する）、craft-media（MPEG-2 のプログラム / トランスポートストリーム、Matroska、MP4 の読み取り。規格に合った映像と音声を変換せずに取り出す）、craft-ui（パネルとワークスペースのドッキング）、craft-captions（ASS / SSA、SCC、MCC、EBU STL、TTML / DFXP、SAMI の字幕ファイル）、craft-mcp-server（`disccraft-cli mcp` の MCP サーバー）、craft-sniff（読み込んだファイルの種類を先頭のバイトから見分ける）、craft-settings（設定ファイルの `config.toml`）、craft-dialogs（フレームを止めないネイティブのファイルダイアログ）、craft-update（ヘルプ ▸ 更新を確認… での新しいリリースの確認・ダウンロード・インストール）、craft-fonts-build（ビルドで craft-fonts の書体を埋め込む。craft-ui の書体の組が Encore の書体の下に置く）を使い、テストで craft-psd（テスト用の PSD の書き出し）と craft-media-testkit（ffmpeg と比べるテストで ffmpeg と ffprobe を探す）も使う。リリースのビルドは、画面の書体に無い文字（アラビア文字、タイ文字、ヘブライ文字、記号など）のために craft-fonts（https://github.com/storytold/craft-fonts、OFL-1.1）の書体を埋め込む。書体とそのライセンスは NOTICE に載せる。
+FilmCraft の crate は craft-libs（https://github.com/storytold/craft-libs、MIT OR Apache-2.0）の crate（映像・音声のデコードなど）を使う。DiscCraft は craft-libs の craft-audio（AC-3 エンコーダ。変換した音声を Dolby Digital にする）、craft-video（Blu-ray の映像の H.264 エンコーダ。以前は FilmCraft の filmcraft-h264enc。テストでは MPEG-2 デコーダで MPEG-2 エンコーダの出力も検証する）、craft-media（MPEG-2 のプログラム / トランスポートストリーム、Matroska、MP4、MXF（その DV のフレーム）の読み取り。規格に合った映像と音声を変換せずに取り出す）、craft-ui（パネルとワークスペースのドッキング）、craft-captions（ASS / SSA、SCC、MCC、EBU STL、TTML / DFXP、SAMI の字幕ファイル）、craft-mcp-server（`disccraft-cli mcp` の MCP サーバー）、craft-mcp（そのツールが読み書きしてよいフォルダー）、craft-sniff（読み込んだファイルの種類を先頭のバイトから見分ける）、craft-settings（設定ファイルの `config.toml`）、craft-dialogs（フレームを止めないネイティブのファイルダイアログ）、craft-update（ヘルプ ▸ 更新を確認… での新しいリリースの確認・ダウンロード・インストール）、craft-control-protocol（`disccraft-cli mcp --bridge` が窓を操作する `disccraft --control` の操作の口）、craft-ipc（2 つ目の起動が、動いている DiscCraft にプロジェクトを渡す）、craft-platform（自動保存と保存していない作業の復元、ログのファイルと異常終了の記録）、craft-gpu-yuv（グラフィックスカードでの絵の拡大縮小と色の変換）、craft-fonts-build（ビルドで craft-fonts の書体を埋め込む。craft-ui の書体の組が Encore の書体の下に置く）を使い、テストで craft-psd（テスト用の PSD の書き出し）と craft-media-testkit（ffmpeg と比べるテストで ffmpeg と ffprobe を探す）も使う。リリースのビルドは、画面の書体に無い文字（アラビア文字、タイ文字、ヘブライ文字、記号など）のために craft-fonts（https://github.com/storytold/craft-fonts、OFL-1.1）の書体を埋め込む。書体とそのライセンスは NOTICE に載せる。
 
 ## 商標
 

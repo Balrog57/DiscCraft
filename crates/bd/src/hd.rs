@@ -955,27 +955,6 @@ pub(crate) fn hd_transcoded(
     let Ok(Some(budget)) = disccraft_dvd::hd_budget(project) else {
         return false;
     };
-    // In its own format (M6.325) and codec (M10.39), at that codec's rates.
-    let format = project.asset_bd_video(asset);
-    let codec = codec(project.asset_bd_codec(asset), format);
-    let rates = budget.rates_for(codec == HdCodec::Mpeg2);
-    // At the asset's own bit rate, when it has one.
-    let rates = project
-        .assets
-        .get(&asset)
-        .map_or(rates, |found| clip_rates(found, rates));
-    let coding = project.assets.get(&asset).map_or(
-        (
-            disccraft_transcode::BEST_QUALITY,
-            Default::default(),
-            Default::default(),
-        ),
-        clip_coding,
-    );
-    let Some(media) = project.assets.get(&asset).map(|asset| asset.media_file()) else {
-        return false;
-    };
-    let source: &Path = &media;
     let mut clips = 0usize;
     for timeline in project.timelines.values() {
         for (clip, video) in timeline.videos().into_iter().enumerate() {
@@ -983,23 +962,64 @@ pub(crate) fn hd_transcoded(
                 continue;
             }
             clips += 1;
-            let cached = cached_paths(
-                cache_dir,
-                source,
-                (
-                    title_key(project, timeline, format, codec).as_str(),
-                    rates,
-                    coding,
-                ),
-                timeline.video_trim(clip),
-            )
-            .is_ok_and(|(es, index)| es.is_file() && index.is_file());
+            let cached = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
+                .is_some_and(|(es, index)| es.is_file() && index.is_file());
             if !cached {
                 return false;
             }
         }
     }
     clips > 0
+}
+
+/// Where the HD video of clip `clip` (playing `asset`) of `timeline` is kept in `cache_dir`: the ES and its index,
+/// for the project as it is now (the asset's format and codec, at its rates and coding, of the clip's trim).
+fn clip_paths(
+    project: &Project,
+    cache_dir: &Path,
+    budget: &disccraft_dvd::HdBudget,
+    (timeline, clip, asset): (
+        &disccraft_project::Timeline,
+        usize,
+        disccraft_project::AssetId,
+    ),
+) -> Option<(PathBuf, PathBuf)> {
+    // In its own format (M6.325) and codec (M10.39), at that codec's rates.
+    let format = project.asset_bd_video(asset);
+    let codec = codec(project.asset_bd_codec(asset), format);
+    let rates = budget.rates_for(codec == HdCodec::Mpeg2);
+    let found = project.assets.get(&asset)?;
+    // At the asset's own bit rate, when it has one.
+    let rates = clip_rates(found, rates);
+    let coding = clip_coding(found);
+    let media = found.media_file();
+    cached_paths(
+        cache_dir,
+        &media,
+        (
+            title_key(project, timeline, format, codec).as_str(),
+            rates,
+            coding,
+        ),
+        timeline.video_trim(clip),
+    )
+    .ok()
+}
+
+/// M6.572: the HD video (an elementary stream) of clip `clip` of timeline `timeline` in `cache_dir`, as the disc
+/// carries it, when it is there: the clip's trimmed stretch of its file, from the clip's in point. `None` for a
+/// project that is not an HD Blu-ray, a clip that is not there, or one not encoded yet.
+pub(crate) fn hd_clip_video(
+    project: &Project,
+    cache_dir: &Path,
+    timeline: disccraft_project::TimelineId,
+    clip: usize,
+) -> Option<PathBuf> {
+    let budget = disccraft_dvd::hd_budget(project).ok()??;
+    let timeline = project.timeline(timeline)?;
+    let asset = *timeline.videos().get(clip)?;
+    let (es, index) = clip_paths(project, cache_dir, &budget, (timeline, clip, asset))?;
+    (es.is_file() && index.is_file()).then_some(es)
 }
 
 /// Removes from `cache_dir` the HD video of every timeline clip that plays `asset` (see [`hd_transcoded`]);
@@ -1012,42 +1032,15 @@ pub(crate) fn revert_hd(
     let Ok(Some(budget)) = disccraft_dvd::hd_budget(project) else {
         return 0;
     };
-    let format = project.asset_bd_video(asset);
-    let codec = codec(project.asset_bd_codec(asset), format);
-    let rates = budget.rates_for(codec == HdCodec::Mpeg2);
-    // At the asset's own bit rate, when it has one.
-    let rates = project
-        .assets
-        .get(&asset)
-        .map_or(rates, |found| clip_rates(found, rates));
-    let coding = project.assets.get(&asset).map_or(
-        (
-            disccraft_transcode::BEST_QUALITY,
-            Default::default(),
-            Default::default(),
-        ),
-        clip_coding,
-    );
-    let Some(media) = project.assets.get(&asset).map(|asset| asset.media_file()) else {
-        return 0;
-    };
-    let source: &Path = &media;
     let mut removed = 0usize;
     for timeline in project.timelines.values() {
         for (clip, video) in timeline.videos().into_iter().enumerate() {
             if video != asset {
                 continue;
             }
-            let Ok((es, index)) = cached_paths(
-                cache_dir,
-                source,
-                (
-                    title_key(project, timeline, format, codec).as_str(),
-                    rates,
-                    coding,
-                ),
-                timeline.video_trim(clip),
-            ) else {
+            let Some((es, index)) =
+                clip_paths(project, cache_dir, &budget, (timeline, clip, asset))
+            else {
                 continue;
             };
             for file in [es, index] {

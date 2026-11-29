@@ -5,7 +5,7 @@
 DiscCraft は、自分で作っていないファイルを読みます。映像、音声、字幕、画像、Photoshop と Craft のドキュメント、
 DiscCraft のプロジェクト、DVD と Blu-ray のディスク・フォルダー・イメージです。ディスクのイメージを書き出し、
 ディスクの書き込みドライブを動かし、コマンドライン（`disccraft-cli`）と MCP のサーバー（`disccraft-cli mcp`）から
-操作できます。新しいリリースを GitHub に問い合わせ、ダウンロードしてインストールすることもできます
+操作できます。`--control` を付けて起動したときは、127.0.0.1 の上の操作の口から、開いている窓も操作できます。新しいリリースを GitHub に問い合わせ、ダウンロードしてインストールすることもできます
 （**ヘルプ ▸ 更新を確認…**）。これらのどれについての報告も歓迎します。
 
 ## 対象の版
@@ -39,6 +39,10 @@ DiscCraft は 1 人で作っています。報告にはできるだけ早く答�
   使えそうなときは非公開で報告してください
 - 利用者が選んだフォルダーの外を読み書きする、DiscCraft が意図しないものを動かす、DiscCraft 自身のリリース以外の
   ものを更新でインストールする
+- `disccraft --control` の操作の口（と `disccraft-cli mcp --bridge`）: セッションのトークンなしで答える要求、ほかの
+  コンピューターから届くもの、DiscCraft を落としたり固めたりする要求
+- `disccraft-cli mcp`（と `mcp --bridge`）: `--automation-read-root` / `--automation-write-root` で指定したフォルダーの外の
+  ファイルを読み書きするツールの呼び出し
 - DiscCraft が使うライブラリ（craft-libs、FilmCraft、PhotoCraft、EffectCraft、SoundCraft など）の問題も、ここに
   報告して構いません。そのプロジェクトに伝えます
 

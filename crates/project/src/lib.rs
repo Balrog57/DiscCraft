@@ -41,6 +41,7 @@ mod model;
 mod pages;
 mod parental_bd;
 mod quantize;
+mod references;
 mod remove;
 mod replace;
 mod rom;

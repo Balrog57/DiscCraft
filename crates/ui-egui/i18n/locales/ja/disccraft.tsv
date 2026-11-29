@@ -1907,3 +1907,40 @@ xmp:tiff	Copyright	著作権
 	Parental Control	視聴制限
 	A Blu-ray player whose parental age is below the level's does not play the disc (levels 1 to 8: all ages, 6, 10, 13, 15, 17, 18 and 21)	プレーヤーの視聴制限の年齢がこのレベルの年齢に届かないと、ディスクは再生されない（レベル 1〜8: 全年齢・6・10・13・15・17・18・21 歳）
 	A Blu-ray player whose parental age is below the level's does not play the title (levels 1 to 8: all ages, 6, 10, 13, 15, 17, 18 and 21)	プレーヤーの視聴制限の年齢がこのレベルの年齢に届かないと、タイトルは再生されない（レベル 1〜8: 全年齢・6・10・13・15・17・18・21 歳）
+	Autosave:	自動保存:
+	Keeps a copy of a project with unsaved changes. If DiscCraft ends unexpectedly, the next start offers to recover it.	保存していない変更のあるプロジェクトのコピーを取っておきます。DiscCraft が思わぬところで終わったときは、次の起動で復元を勧めます。
+	Every {n} minutes	{n} 分ごと
+	Untitled project	名前のないプロジェクト
+	Autosave failed: {error}	自動保存できませんでした: {error}
+	Recovered: {name}	復元しました: {name}
+	The autosaved copy could not be opened: {error}	自動保存のコピーを開けませんでした: {error}
+	Recover Unsaved Work	保存していない作業の復元
+	“{name}” has unsaved changes from an earlier run, autosaved {age}.	「{name}」には、前回の起動で保存していない変更があります（自動保存: {age}）。
+	Apply to All	すべてに適用
+	Just now	たった今
+	Yesterday	昨日
+@plural	{n} minute ago|{n} minutes ago	{n} 分前
+@plural	{n} hour ago|{n} hours ago	{n} 時間前
+@plural	{n} day ago|{n} days ago	{n} 日前
+@plural	{n} month ago|{n} months ago	{n} か月前
+@plural	{n} year ago|{n} years ago	{n} 年前
+	No control channel: {error}	操作の口を開けませんでした: {error}
+	Where the picture is shown	映像を表示する場所
+	In This Window	この窓
+	Shown full screen. Esc there brings it back into this window.	全画面で表示しています。全画面の側で Esc を押すと、この窓に戻ります。
+	Project Preview (Full Screen)	プロジェクトプレビュー（全画面）
+	Full Screen on Display {n} ({width} × {height}, {place})	ディスプレイ {n} に全画面（{width} × {height}、{place}）
+	main	メイン
+	left	左
+	right	右
+	above	上
+	below	下
+	Use the graphics card to scale and convert pictures	絵の拡大縮小と色の変換にグラフィックスカードを使う
+	Pictures that cannot be passed on as they are (RGB sources, stills, a DVD's pictures) are scaled and converted on the graphics card, filtered much as Use Maximum Render Quality does. Faster mainly when small pictures are enlarged for a Blu-ray. Without a graphics card the processor does it.	そのままでは渡せない絵（RGB の素材、静止画、DVD の絵）を、グラフィックスカードで拡大縮小して色を変換します。かけ方は「最高レンダリング画質を使用する」に近くなります。速くなるのは主に、Blu-ray のために小さな絵を拡大するときです。グラフィックスカードがなければプロセッサーで行います。
+	The disc's picture	ディスクの画質
+	Source footage (the build transcodes it)	変換前の素材（ビルドで変換されます）
+	Hardware encoding:	ハードウェアでの符号化:
+	Best Quality	画質を優先
+	Balanced	バランス
+	Fastest	速さを優先
+	How the hardware encoder weighs speed against picture quality. On NVIDIA's encoder Balanced is about 1.4 times as fast as Best Quality with the same pictures; other makers' encoders weigh it their own way.	ハードウェアエンコーダーの、速さと画質の釣り合い。NVIDIA のエンコーダーでは、バランスは画質を優先の約 1.4 倍の速さで、絵は同じです。ほかのメーカーのエンコーダーは、それぞれの釣り合いで符号化します。

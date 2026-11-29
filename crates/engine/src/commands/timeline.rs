@@ -610,7 +610,13 @@ pub(crate) const MAX_SUBTITLE_TRACKS: usize = 32;
 /// Where subtitles taken out of video files are kept (M6.422): `<project>.subtitles` beside the project, or a
 /// temporary folder before the project is saved.
 pub(crate) fn subtitle_folder(session: &Session) -> std::path::PathBuf {
-    match session.path.as_deref() {
+    subtitle_folder_of(session.path.as_deref())
+}
+
+/// [`subtitle_folder`] of a session whose project file is `project` (M9.79: `disccraft-cli mcp` checks it against
+/// its write roots before a command that may write there).
+pub fn subtitle_folder_of(project: Option<&std::path::Path>) -> std::path::PathBuf {
+    match project {
         Some(project) => {
             let stem = project
                 .file_stem()

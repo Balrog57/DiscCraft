@@ -235,6 +235,9 @@ impl Source {
             } else if let Some(mpeg) = crate::avi_mpeg::open(name, &reader, &head)? {
                 // MPEG video in an AVI (M6.417).
                 (mpeg, None)
+            } else if let Some(es) = crate::es_source::open(name, path, &reader, &head)? {
+                // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573).
+                (es, None)
             } else if filmcraft_codecs::mpeg::sniff(&head) {
                 let mpeg = MpegSource::open_reader(name, reader)
                     .map_err(|error| TranscodeError::Decode(error.to_string()))?;

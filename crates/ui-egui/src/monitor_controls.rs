@@ -150,10 +150,8 @@ impl DiscCraftApp {
         crate::monitor::safe_area_button(ui, safe, &mut self.show_monitor_safe_areas);
         let now_text = timecode(now, num, den);
         let time_font = FontId::proportional(12.5);
-        let time_width = painter
-            .layout_no_wrap(now_text.clone(), time_font.clone(), egui::Color32::WHITE)
-            .size()
-            .x;
+        // M9.77: measured with tabular figures, so the controls left of the time stay put while it runs.
+        let time_width = crate::hot_text::tabular_width(&painter, &now_text, &time_font);
         let mut moved_to: Option<f64> = None;
         match crate::hot_text::hot_timecode(
             ui,

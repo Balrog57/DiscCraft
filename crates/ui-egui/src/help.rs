@@ -12,8 +12,7 @@ use crate::i18n::{Language, tl, tlf};
 
 use egui::{Context, Id, Modal};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
 
 /// The ArtCraft community Discord (the same as FilmCraft's Help menu).
 pub(crate) const DISCORD: &str = "https://discord.gg/artcraft";
@@ -54,92 +53,20 @@ pub(crate) fn version_text() -> String {
 // Session log (Help ▸ Reveal Log Files…)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The most lines a session keeps (the oldest tenth goes when it is full).
-const MAX_LOG_LINES: usize = 5000;
-/// How many session logs are kept in the log folder.
-const KEEP_LOG_FILES: usize = 20;
+/// The log file this run writes (craft-platform's `disccraft.log`, or `disccraft-<pid>.log` beside a running
+/// DiscCraft), once it is open.
+static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
-/// What happened in this session: the commands run, their errors and the status messages.
-struct SessionLog {
-    started: Instant,
-    started_at: SystemTime,
-    lines: Vec<String>,
-}
-
-static LOG: Mutex<Option<SessionLog>> = Mutex::new(None);
-
-/// Adds a line to the session log (one line however many lines `text` has).
+/// Adds a line to the log (one line however many lines `text` has): the commands run, their errors and the status
+/// messages (M9.73: through the `log` crate into craft-platform's log file).
 pub(crate) fn log(text: &str) {
-    let mut guard = LOG.lock().unwrap_or_else(PoisonError::into_inner);
-    let log = guard.get_or_insert_with(|| SessionLog {
-        started: Instant::now(),
-        started_at: SystemTime::now(),
-        lines: Vec::new(),
-    });
-    if log.lines.len() >= MAX_LOG_LINES {
-        let _ = log.lines.drain(..MAX_LOG_LINES / 10);
-    }
-    let seconds = log.started.elapsed().as_secs_f64();
-    let text = text.replace(['\r', '\n'], " ");
-    log.lines.push(format!("[{seconds:10.3}] {text}"));
+    log::info!("{}", text.replace(['\r', '\n'], " "));
 }
 
-/// The folder session logs are written to.
+/// The folder of the logs: `disccraft.log` of this run, `disccraft.1.log` and `.2.log` of the two before, and
+/// `crash-<day>.log` with what went wrong when DiscCraft ended unexpectedly.
 pub(crate) fn logs_dir() -> Option<PathBuf> {
     crate::workspace::config_dir().map(|dir| dir.join("disccraft").join("logs"))
-}
-
-/// The session log as a file's text, and the time stamp of its file name.
-fn session_text() -> (String, String) {
-    let guard = LOG.lock().unwrap_or_else(PoisonError::into_inner);
-    let started_at = guard
-        .as_ref()
-        .map_or_else(SystemTime::now, |log| log.started_at);
-    let (date, stamp) = utc_stamps(started_at);
-    let mut text = format!(
-        "DiscCraft {}\nStarted: {date} UTC\nSystem: {} ({})\n\n",
-        version_text(),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    for line in guard.iter().flat_map(|log| log.lines.iter()) {
-        text.push_str(line);
-        text.push('\n');
-    }
-    (text, stamp)
-}
-
-/// Writes this session's log to the log folder (`disccraft-<started, UTC>.log`, the older ones beyond
-/// [`KEEP_LOG_FILES`] removed) and returns its path.
-pub(crate) fn write_session_log() -> Result<PathBuf, String> {
-    let dir = logs_dir().ok_or_else(|| tl!("Cannot find where to save settings").to_owned())?;
-    std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let (text, stamp) = session_text();
-    let path = dir.join(format!("disccraft-{stamp}.log"));
-    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
-    prune_logs(&dir);
-    Ok(path)
-}
-
-/// Removes the oldest session logs beyond [`KEEP_LOG_FILES`] (their names sort by when they started).
-fn prune_logs(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut logs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("disccraft-") && name.ends_with(".log"))
-        })
-        .collect();
-    logs.sort();
-    let extra = logs.len().saturating_sub(KEEP_LOG_FILES);
-    for old in logs.into_iter().take(extra) {
-        let _ = std::fs::remove_file(old);
-    }
 }
 
 /// Keeps what media files were found to be (length, picture size, thumbnails) between runs, in a folder beside
@@ -151,53 +78,31 @@ pub fn enable_media_cache() {
     }
 }
 
-/// Writes the session log when the program panics, so a crash leaves a log behind (the panic itself is reported
-/// as before). Called once by the application at start.
+/// The log and the crash log (M9.73, craft-libs' craft-platform as the other Craft apps keep theirs): DiscCraft's
+/// records and the libraries' warnings go to `disccraft.log` in [`logs_dir`] from the start of the run (the two runs
+/// before stay as `.1` and `.2`), and a panic is written with its backtrace to a crash log there. Called once by the
+/// application at start (not by tests).
 pub fn install_crash_log() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            log(&format!("panic: {info}"));
-            let _ = write_session_log();
-            previous(info);
-        }));
-    });
-}
-
-/// `time` in UTC as `YYYY-MM-DD hh:mm:ss` and as `YYYYMMDD-hhmmss` (for a file name).
-fn utc_stamps(time: SystemTime) -> (String, String) {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let seconds = i64::try_from(seconds).unwrap_or(0);
-    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
-    let rest = seconds.rem_euclid(86_400);
-    let (hour, minute, second) = (rest / 3600, rest % 3600 / 60, rest % 60);
-    (
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"),
-        format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}"),
-    )
-}
-
-/// The calendar date of a day counted from 1970-01-01 (the proleptic Gregorian calendar; the usual conversion
-/// through 400-year eras of 146 097 days).
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
+    const NAMES: craft_platform::logs::LogNames = craft_platform::logs::LogNames::new("disccraft");
+    let logger = craft_platform::logs::install(NAMES);
+    let version = env!("CARGO_PKG_VERSION");
+    craft_platform::logs::crash::install("DiscCraft", version, None);
+    let (Some(logger), Some(dir)) = (logger, logs_dir()) else {
+        return;
     };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+    match logger.attach_dir(&dir) {
+        Ok(path) => {
+            log::info!(
+                "DiscCraft {} on {} ({})",
+                version_text(),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            let _ = LOG_FILE.set(path);
+        }
+        Err(error) => log::warn!("no log file: {error}"),
+    }
+    craft_platform::logs::crash::install("DiscCraft", version, Some(dir));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -321,14 +226,16 @@ impl DiscCraftApp {
         self.status = tlf!("Opened {url}", url = url);
     }
 
-    /// ヘルプ ▸ ログファイルを表示…: このセッションのログを書き出し、ファイルマネージャーで見せる。
+    /// ヘルプ ▸ ログファイルを表示…: このセッションのログ（M9.73: 起動から書き続けている `disccraft.log`）を
+    /// ファイルマネージャーで見せる。
     pub(crate) fn reveal_log_files(&mut self) {
-        match write_session_log() {
-            Ok(path) => {
+        log::logger().flush();
+        match LOG_FILE.get().cloned().or_else(logs_dir) {
+            Some(path) => {
                 self.reveal_in_file_manager(&path);
                 self.status = tlf!("Saved the log: {path}", path = path.display());
             }
-            Err(error) => self.status = error,
+            None => self.status = tl!("Cannot find where to save settings").to_owned(),
         }
     }
 
@@ -376,13 +283,9 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        DISCORD, HELP_ITEMS, ISSUES, civil_from_days, manual_url, readable_files, report_text,
-        utc_stamps,
-    };
+    use super::{DISCORD, HELP_ITEMS, ISSUES, manual_url, readable_files, report_text};
     use crate::actions::Action;
     use crate::i18n::Language;
-    use std::time::{Duration, UNIX_EPOCH};
 
     /// The menu has the other Crafting Apps' items in their order (without the getartcraft.com page DiscCraft does not
     /// have), About last, and the links point at the ArtCraft community and DiscCraft's repository.
@@ -397,24 +300,6 @@ mod tests {
         for action in HELP_ITEMS.into_iter().flatten() {
             assert!(!action.label().is_empty());
         }
-    }
-
-    /// Dates come out right across leap years and the turn of a century.
-    #[test]
-    fn days_become_calendar_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(59), (1970, 3, 1));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-        assert_eq!(civil_from_days(20_773), (2026, 11, 16));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
-        let time = UNIX_EPOCH + Duration::from_secs(20_773 * 86_400 + 13 * 3600 + 5 * 60 + 9);
-        assert_eq!(
-            utc_stamps(time),
-            (
-                "2026-11-16 13:05:09".to_owned(),
-                "20261116-130509".to_owned()
-            )
-        );
     }
 
     /// The report lists the file types by kind, and its text has one line a row.

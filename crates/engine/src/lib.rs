@@ -48,7 +48,7 @@ pub fn clear_media_cache() -> usize {
 
 pub use player::{
     AudioFeed, FrameLoader, FrameRequest, FrameSource, MAX_HEARD_SPEED, Player, PlayerAudio,
-    PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts,
+    PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts, kept_fields,
     remember_timeline_picture, remembered_timeline_picture,
 };
 pub use session::{Session, UNDO_LIMIT};
@@ -77,4 +77,4 @@ pub struct CommandSpec {
     pub journal: bool,
 }
 
-pub use commands::{commands, find_command, take_bluray_subtitle};
+pub use commands::{commands, find_command, subtitle_folder_of, take_bluray_subtitle};

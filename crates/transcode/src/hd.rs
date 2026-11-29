@@ -295,33 +295,31 @@ impl HardwareState {
 fn nv12_of(planes: &YuvPlanes, (width, height): (usize, usize)) -> Result<Vec<u8>, TranscodeError> {
     let wrong =
         || TranscodeError::Encode("a picture the wrong size for the hardware encoder".to_string());
-    let mut nv12 = Vec::with_capacity(
-        width
-            .checked_mul(height)
-            .ok_or_else(wrong)?
-            .saturating_mul(3)
-            / 2,
-    );
-    for row in 0..height {
+    let luma = width.checked_mul(height).ok_or_else(wrong)?;
+    let half = width / 2;
+    // M6.575: the buffer made at its size and filled row by row (pushing a byte at a time took a millisecond a
+    // 1080 picture, on the thread that feeds the hardware encoder).
+    let mut nv12 = vec![0u8; luma.saturating_add(width.saturating_mul(height / 2))];
+    let (y_out, uv_out) = nv12.split_at_mut(luma);
+    for (row, out) in y_out.chunks_exact_mut(width.max(1)).enumerate() {
         let start = row.checked_mul(planes.y_stride).ok_or_else(wrong)?;
-        nv12.extend_from_slice(
+        out.copy_from_slice(
             planes
                 .y
                 .get(start..start.checked_add(width).ok_or_else(wrong)?)
                 .ok_or_else(wrong)?,
         );
     }
-    let half = width / 2;
-    for row in 0..height / 2 {
+    for (row, out) in uv_out.chunks_exact_mut(width.max(1)).enumerate() {
         let start = row.checked_mul(planes.uv_stride).ok_or_else(wrong)?;
         let end = start.checked_add(half).ok_or_else(wrong)?;
         let (u, v) = (
             planes.u.get(start..end).ok_or_else(wrong)?,
             planes.v.get(start..end).ok_or_else(wrong)?,
         );
-        for (cb, cr) in u.iter().zip(v) {
-            nv12.push(*cb);
-            nv12.push(*cr);
+        for (([first, second], cb), cr) in out.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
+            *first = *cb;
+            *second = *cr;
         }
     }
     Ok(nv12)
@@ -589,6 +587,29 @@ impl HdEncoder {
         index: i64,
         options: &HdOptions,
     ) -> Result<Vec<Coded>, TranscodeError> {
+        self.encode_packed(planes, None, index, options)
+    }
+
+    /// The hardware encoder's picture layout for pictures of `options` (M6.575: [`encode_range`] makes it on the
+    /// decoding thread, which has time to spare, instead of the thread that feeds the encoder): NV12 at the size.
+    fn packing(&self, options: &HdOptions) -> Option<(usize, usize)> {
+        matches!(self, Self::Hardware(_)).then(|| {
+            (
+                usize::try_from(options.width).unwrap_or(0),
+                usize::try_from(options.height).unwrap_or(0),
+            )
+        })
+    }
+
+    /// [`HdEncoder::encode`], with the picture already in the hardware encoder's layout when `packed` (NV12 from
+    /// [`HdEncoder::packing`]).
+    fn encode_packed(
+        &mut self,
+        planes: &YuvPlanes,
+        packed: Option<&[u8]>,
+        index: i64,
+        options: &HdOptions,
+    ) -> Result<Vec<Coded>, TranscodeError> {
         match self {
             Self::H264(encoder) => Ok(encoder
                 .encode(&planes.frame(), index)
@@ -621,9 +642,15 @@ impl HdEncoder {
                     usize::try_from(options.width).unwrap_or(0),
                     usize::try_from(options.height).unwrap_or(0),
                 );
-                let picture = match state.codec {
-                    HardwareCodec::H264 => nv12_of(planes, size)?,
-                    HardwareCodec::HevcMain10 => p010_of(&nv12_of(planes, size)?),
+                let picture = match (state.codec, packed) {
+                    (HardwareCodec::H264, Some(nv12)) => std::borrow::Cow::Borrowed(nv12),
+                    (HardwareCodec::H264, None) => std::borrow::Cow::Owned(nv12_of(planes, size)?),
+                    (HardwareCodec::HevcMain10, Some(nv12)) => {
+                        std::borrow::Cow::Owned(p010_of(nv12))
+                    }
+                    (HardwareCodec::HevcMain10, None) => {
+                        std::borrow::Cow::Owned(p010_of(&nv12_of(planes, size)?))
+                    }
                 };
                 let pts = index.saturating_mul(state.frame);
                 let packets = state
@@ -1210,15 +1237,20 @@ fn encode_range<W: Write>(
 ) -> Result<(), TranscodeError> {
     // The pictures are decoded, scaled and converted on a thread of their own, a few ahead of the encoder, so the
     // two overlap.
-    let (sender, receiver) =
-        std::sync::mpsc::sync_channel::<Result<YuvPlanes, TranscodeError>>(PIPELINE_DEPTH);
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<
+        Result<(YuvPlanes, Option<Vec<u8>>), TranscodeError>,
+    >(PIPELINE_DEPTH);
+    // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
+    let packing = encoder.packing(options);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         let _ = scope.spawn(move || {
             for frame_index in 0..frames {
                 let planes = (|| {
                     let time = frame_tick(frame_index, options)?;
                     let time = Tick(time.0.saturating_add(range_start.0));
-                    picture_planes(source, time, options, fields)
+                    let planes = picture_planes(source, time, options, fields)?;
+                    let packed = packing.map(|size| nv12_of(&planes, size)).transpose()?;
+                    Ok((planes, packed))
                 })();
                 let failed = planes.is_err();
                 // A closed channel: the encoder stopped (an error); nothing more to do.
@@ -1232,10 +1264,16 @@ fn encode_range<W: Write>(
         // hang seen in the HD tests, M6.348).
         let receiver = receiver;
         for frame_index in 0..frames {
-            let planes = receiver
+            let (planes, packed) = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            encode_planes(encoder, &planes, frame_index, options, packets)?;
+            encode_planes(
+                encoder,
+                (&planes, packed.as_deref()),
+                frame_index,
+                options,
+                packets,
+            )?;
             report_progress(progress, frame_index, frames);
             crate::check_stop()?;
         }
@@ -1258,6 +1296,9 @@ fn picture_planes(
     if !fields && !mixed {
         let frame = source.video_frame(time)?;
         if let Some(planes) = plane_planes(&frame, options) {
+            return Ok(planes);
+        }
+        if let Some(planes) = gpu_planes(&frame, options) {
             return Ok(planes);
         }
         let rgb = render_rgb_frame(&frame, options)?;
@@ -1305,7 +1346,13 @@ pub fn encode_h264_black(
     let mut encoder = HdEncoder::new(options)?;
     let mut packets = PacketWriter::new(&mut writer, es_out);
     for frame_index in 0..frames {
-        encode_planes(&mut encoder, &planes, frame_index, options, &mut packets)?;
+        encode_planes(
+            &mut encoder,
+            (&planes, None),
+            frame_index,
+            options,
+            &mut packets,
+        )?;
     }
     finish_encoder(&mut encoder, options, &mut packets)?;
     packets.flush()?;
@@ -1665,14 +1712,14 @@ const PIPELINE_DEPTH: usize = 8;
 /// Encodes one converted picture.
 fn encode_planes<W: Write>(
     encoder: &mut HdEncoder,
-    planes: &YuvPlanes,
+    (planes, packed): (&YuvPlanes, Option<&[u8]>),
     frame_index: u64,
     options: &HdOptions,
     packets: &mut PacketWriter<'_, W>,
 ) -> Result<(), TranscodeError> {
     let pts = i64::try_from(frame_index)
         .map_err(|_| TranscodeError::Unsupported("frame index too large".to_string()))?;
-    let encoded = encoder.encode(planes, pts, options)?;
+    let encoded = encoder.encode_packed(planes, packed, pts, options)?;
     for packet in &encoded {
         packets.write_packet(packet, options)?;
     }
@@ -1873,12 +1920,26 @@ fn scaled_planes(
 
 /// [`render_rgb`]'s bilinear sampling on one plane of 8-bit samples (M12.49): `source` (`sw` x `sh`) into the rectangle
 /// `(x, y, width, height)` of `out`, `stride` samples a row, the rest left as it is.
-fn scale_plane_bilinear(
+pub(crate) fn scale_plane_bilinear(
+    source: &[u8],
+    (sw, sh): (usize, usize),
+    out: &mut [u8],
+    stride: usize,
+    place: (usize, usize, usize, usize),
+) -> Option<()> {
+    scale_plane_bilinear_as(source, (sw, sh), out, stride, place, false)
+}
+
+/// [`scale_plane_bilinear`], with `fields` (M6.575) each output line made of the source lines of its own field, at
+/// the place the line has in the frame, as [`render_rgb_fields_at`] makes them ([`field_rows`]): an interlaced
+/// picture's two moments are not mixed.
+pub(crate) fn scale_plane_bilinear_as(
     source: &[u8],
     (sw, sh): (usize, usize),
     out: &mut [u8],
     stride: usize,
     (x, y, width, height): (usize, usize, usize, usize),
+    fields: bool,
 ) -> Option<()> {
     if width == 0 || height == 0 {
         return Some(());
@@ -1911,9 +1972,22 @@ fn scale_plane_bilinear(
     let columns: Vec<(usize, usize, u32)> = (0..width)
         .map(|c| axis(c, width, sw))
         .collect::<Option<_>>()?;
-    let rows: Vec<(usize, usize, u32)> = (0..height)
-        .map(|r| axis(r, height, sh))
-        .collect::<Option<_>>()?;
+    let rows: Vec<(usize, usize, u32)> = if fields {
+        (0..height)
+            .map(|r| {
+                Some(field_rows(
+                    u32::try_from(y.checked_add(r)?).ok()?,
+                    (u32::try_from(y).ok()?, u32::try_from(height).ok()?),
+                    u32::try_from(sh).ok()?,
+                    sh,
+                ))
+            })
+            .collect::<Option<_>>()?
+    } else {
+        (0..height)
+            .map(|r| axis(r, height, sh))
+            .collect::<Option<_>>()?
+    };
     let content = out.get_mut(y * stride..(y + height) * stride)?;
     crate::resample::in_rows(content, stride, |index, row| {
         let (Some(&(r0, r1, fy)), Some(row)) = (rows.get(index), row.get_mut(x..x + width)) else {
@@ -1938,6 +2012,35 @@ fn scale_plane_bilinear(
         }
     });
     Some(())
+}
+
+/// `frame` scaled into the stream's frame and converted to BT.709 at 16–235 on the graphics card (M12.52), when
+/// [`crate::gpu_yuv::convert_placed`] takes it; `None`: rendered on the CPU.
+fn gpu_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
+    if !crate::gpu_yuv::gpu_conversion() {
+        return None;
+    }
+    let geometry = target_geometry(
+        frame.width,
+        frame.height,
+        frame.par,
+        options.width,
+        (options.height, options.wide),
+    )?;
+    let [y, u, v] = crate::gpu_yuv::convert_placed(
+        frame,
+        (geometry.x, geometry.y, geometry.width, geometry.height),
+        (options.width, options.height),
+        true,
+    )?;
+    let width = usize::try_from(options.width).ok()?;
+    Some(YuvPlanes {
+        y,
+        u,
+        v,
+        y_stride: width,
+        uv_stride: width / 2,
+    })
 }
 
 /// Render a source frame into an RGB24 HD frame.

@@ -4,6 +4,67 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.19 (2026-11-29)
+
+### Project Preview
+
+- It can be shown full screen on another display. The screen icon at the left end of the control bar chooses **In This Window** or **Full Screen on Display n**. The control bar stays in the preview window; the arrow keys and Enter also work on the full-screen side, and Esc comes back
+- It shows the disc's quality. A video already transcoded by a build or **Transcode Now** (a DVD's MPEG-2, an HD Blu-ray's H.264) is played; one not transcoded yet is made from the source as before, and the screen says which it shows
+- On an interlaced disc (DVD, SD Blu-ray, 1080i) each field is shown on its own, 59.94 / 50 a second. The movement is the disc's, and no comb-like stripes appear
+- The autosave read its folder on every frame, which could make playback uneven: fixed
+- During playback, the parts beside the Monitor's time code shook: fixed (the digits now have the same width)
+
+### Saving work and starting
+
+- Autosave, and recovering the work after DiscCraft ended unexpectedly (Preferences ▸ General ▸ **Autosave**; every 10 minutes at first). The next start asks whether to bring back the unsaved work
+- A log file and a record of unexpected ends (**Help ▸ Reveal Log Files…**)
+- Double-clicking a project while DiscCraft is running opens it in that DiscCraft instead of a second one
+
+### Conversion
+
+- DVD conversion is faster: pictures are made without going through RGB, alongside the decoding, and the MPEG-2 motion search is lighter. A DVD from HD sources is 1.2–2.6 times as fast (a 4K source 67 → 177 frames a second, 1080p 208 → 442, 1080i 155 → 294). The quality is unchanged
+- The hardware encoder (HD H.264) can weigh speed against quality (Preferences ▸ Memory ▸ **Hardware encoding**: Best Quality / Balanced / Fastest). Balanced, the default, is about 1.4 times as fast as Best Quality with nearly the same picture
+- Pictures can also be scaled and converted on the graphics card (Preferences ▸ Memory; off by default). It is faster when a small source is enlarged to HD (12–26 %)
+
+### What can be imported
+
+- DV inside MXF
+- DV's field order is read from the marks in its frames
+
+### AI agents and the command line
+
+- The running DiscCraft window can be driven from outside: start it with `disccraft --control <PORT>`, and `disccraft-cli mcp --bridge 127.0.0.1:<PORT>` runs commands, inspects the project and takes pictures of the window. Only this computer can connect, and only with the matching token
+- **Changed:** `disccraft-cli mcp` does not start without the folders its tools may read (`--automation-read-root`) and write (`--automation-write-root`). Commands that name a file outside them, and projects that refer to one, are refused. Add these two arguments to an existing MCP registration
+- The command line's environment variables `DISCCRAFT_HARDWARE_SPEED` (`quality` / `balanced` / `speed`) and `DISCCRAFT_GPU_CONVERSION=1`
+
+### Security
+
+- When PhotoCraft or DesignCraft was not found and a source or label was opened in its default app, a file with `&` in its name could run a command: fixed. Programs and scripts are not opened
+- NVIDIA's encoder DLLs are loaded from the system folder only
+- The tools that make the Linux AppImage are checked against fixed hashes before they are used
+- A place to report vulnerabilities (SECURITY.md)
+
+### Libraries
+
+- The list of licences that may be used is now ArtCraft's
+
+### Documents
+
+- The manual: full-screen and disc-quality preview (chapter 13), autosave and the hardware encoder's speed (chapter 18), driving the running DiscCraft and the folder limits (chapter 21)
+- The development tools (`cargo xtask`) are published too
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. DTS and Dolby TrueHD sound are not imported; the disc's subtitles come into a Blu-ray project only, not yet into a DVD project
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus that have not been measured, automatic routing can still go elsewhere than Encore's
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+- A PSD button moved, resized or rotated in DiscCraft is still as it was in the PSD when the menu is opened in PhotoCraft
+
 ## 0.1.0-alpha.18 (2026-11-28)
 
 ### Interface

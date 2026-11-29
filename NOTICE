@@ -34,6 +34,8 @@ adapted to a DiscCraft timeline's chapter points and playhead)
 crates/ui-egui/src/framework.rs (after FilmCraft crates/ui-egui/src/framework.rs at
 48fce6769713ae38a6a889ec87d38da8db3d793c: hosting craft-libs' UI runtime from the eframe App, F6 unbound from the
 runtime's pane moves, and an Escape noted in the raw input before the runtime routes it)
+crates/ui-egui/src/hot_text.rs (its tabular_text, after FilmCraft crates/ui-egui/src/widgets.rs's tabular_text at
+a9429d82d2e5b87539eb38926d5fc0f2ddcd7724: digits in cells as wide as the widest digit)
 crates/ui-egui/src/updates.rs (after FilmCraft crates/ui-egui/src/updates_ui.rs at
 a9429d82d2e5b87539eb38926d5fc0f2ddcd7724: driving craft-update's updater and its check dialog from the app, and when
 the check's result window shows)
@@ -57,18 +59,23 @@ AC-3 decoder, with which a raw AC-3 file is heard in the monitor;
 revision 6bfe8e7678dd470432b949154e78ec1f92fc64fc), craft-video (its H.264 encoder, formerly FilmCraft's
 filmcraft-h264enc, which makes the HD Blu-ray video, and, only in a build with the transcode crate's `hevc` feature,
 its HEVC encoder for Ultra HD video; the same revision; in tests also its MPEG-2 decoder), craft-media
-(its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are; the same
-revision), craft-ui (its docking, which arranges the panels and workspaces, on the UI runtime the Crafting Apps share,
+(its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are, and its
+MXF reader, which finds the DV frames in an MXF file; the same revision), craft-ui (its docking, which arranges the panels and workspaces, on the UI runtime the Crafting Apps share,
 with craft-behavior's dock model, craft-host, craft-window and craft-theme; the same revision) craft-i18n (the
 translation lookup the Crafting Apps share; the same revision), craft-menu with craft-keymap (the menu bar the
 Crafting Apps share; the same revision), craft-captions (the caption files DiscCraft does not read itself: ASS / SSA,
 SCC, MCC, EBU STL, TTML / DFXP, SAMI; the same revision), craft-mcp-server (the MCP server machinery the Crafting
-Apps share, behind `disccraft-cli mcp`; the same revision), craft-sniff (an imported file's kind from its first
+Apps share, behind `disccraft-cli mcp`; the same revision), craft-mcp (the read and write roots of `disccraft-cli
+mcp`, with craft-jsonrpc; the same revision), craft-control-protocol (the token-checked, bounded JSON
+lines of `disccraft --control` and `disccraft-cli mcp --bridge`; the same revision), craft-sniff (an imported file's kind from its first
 bytes; the same revision), craft-settings (the settings file, config.toml, as the Crafting Apps keep theirs; the
 same revision), craft-dialogs (native file dialogs that never hold up a frame; the same
 revision), craft-update (Help > Check for Updates...: finding, downloading and installing a newer release; the
-same revision) and craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the same revision),
-and in tests
+same revision), craft-platform (the autosave timer and recovery folder, the log file and the crash log; the same
+revision), craft-ipc (a second launch hands its project to the running DiscCraft; the same revision),
+craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the same revision) and
+craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; revision
+f83e228e8179ffff6118c798e232d550a2e129e3, newer than the other crates'), and in tests
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision). craft-video and craft-media are taken from the fork https://github.com/mOqOm/craft-libs (branch
 disccraft, under the same licences), which adds to that revision craft-libs pull requests #1992 and #2017 (H.264

@@ -11,6 +11,11 @@ publish.workspace = true
 disccraft-engine.workspace = true
 # M9.61: the MCP machinery the Craft apps share.
 craft-mcp-server.workspace = true
+# M9.79: the read and write roots of `disccraft-cli mcp`.
+craft-mcp.workspace = true
+disccraft-project.workspace = true
+# M9.74: `disccraft-cli mcp --bridge` speaks the running application's control protocol.
+craft-control-protocol.workspace = true
 serde_json.workspace = true
 
 [lints]

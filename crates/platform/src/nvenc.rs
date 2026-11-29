@@ -183,7 +183,9 @@ mod imp {
     use std::ffi::{CStr, c_char, c_void};
 
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows::core::{PCSTR, PCWSTR, s, w};
 
     use super::layout::{
@@ -323,8 +325,11 @@ mod imp {
 
     impl Library {
         fn load(name: PCWSTR, shown: &str) -> Result<Self, String> {
-            // SAFETY: `name` is a NUL-terminated wide string literal; loading a system library runs its own start-up.
-            unsafe { LoadLibraryW(name) }
+            // M6.578: from the system folder only (the driver installs both there), never from the program's folder,
+            // the current folder or PATH, where another file of the same name could be planted.
+            // SAFETY: `name` is a NUL-terminated wide string literal and there is no file handle (it must be null);
+            // loading a system library runs its own start-up.
+            unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                 .map(Self)
                 .map_err(|error| format!("NVENC: {shown} is not there ({error})"))
         }

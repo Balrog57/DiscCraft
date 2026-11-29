@@ -407,6 +407,16 @@ pub struct DiscCraftApp {
     pub(crate) system_report_open: bool,
     /// Help ▸ Check for Updates… and the check at start (M9.65, [`crate::updates`]).
     pub(crate) updates: crate::updates::Updates,
+    /// The control channel of `disccraft --control` (M9.74, [`crate::control`]): `None` unless it was asked for.
+    pub(crate) control: Option<crate::control::ControlServer>,
+    /// The screenshots asked for on the control channel, waiting for the window's picture.
+    pub(crate) control_shots: Vec<crate::control::PendingShot>,
+    /// The autosave and the copies an earlier run left (M9.71, [`crate::recovery`]).
+    pub(crate) recovery: crate::recovery::Recovery,
+    /// M9.72: the requests of later launches (a project double-clicked while DiscCraft runs); `None` until the desktop
+    /// app starts answering them ([`Self::serve_later_launches`]), and in tests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) instance: Option<crate::instance::Instance>,
     /// ログに書いた最後のステータス（同じ文を何度も書かない）。
     pub(crate) logged_status: String,
     /// タイムラインビューアで選んだチャプターポイント。プロパティパネルはこのときチャプターのシートを出す。
@@ -475,6 +485,8 @@ impl DiscCraftApp {
             usize::try_from(crate::workspace::load_parallel_transcodes()).unwrap_or(0),
         );
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
+        disccraft_platform::set_hardware_speed(crate::workspace::load_hardware_speed());
+        disccraft_platform::use_gpu_conversion(crate::workspace::load_gpu_conversion());
         ctx.request_repaint();
 
         crate::help::log(&format!(
@@ -676,10 +688,19 @@ impl DiscCraftApp {
             track_dialog: None,
             about_open: false,
             system_report_open: false,
+            control: None,
+            control_shots: Vec::new(),
             // Not while the manual's screenshots are taken: their pictures must not depend on GitHub.
+            #[cfg(not(target_arch = "wasm32"))]
+            instance: None,
             updates: crate::updates::Updates::new(
                 crate::workspace::load_check_updates_at_start()
                     && std::env::var_os("DISCCRAFT_CAPTURE").is_none(),
+            ),
+            // Not asked while the manual's screenshots are taken: their pictures must not depend on an earlier run.
+            recovery: crate::recovery::Recovery::new(
+                crate::recovery::interval(crate::workspace::load_autosave_minutes()),
+                std::env::var_os("DISCCRAFT_CAPTURE").is_none(),
             ),
             logged_status: String::new(),
             chapter_focus: None,
@@ -736,6 +757,7 @@ impl DiscCraftApp {
 
     /// Draws the whole UI.
     pub fn ui(&mut self, ui: &mut Ui) {
+        frame_rate_log();
         // Strings are looked up per thread; set the language before anything is drawn. The words the project makes up
         // (default names, a menu's PSD and PhotoCraft layers) follow it too (M6.433), whatever project is open.
         crate::i18n::set_current(self.language);
@@ -749,6 +771,11 @@ impl DiscCraftApp {
         crate::framework::give_back_escape(ui.ctx());
         // M9.64: the file dialogs' answers go on to what they were asked for.
         self.pump_dialogs(ui.ctx());
+        // M9.72: a project a later launch handed over opens here, the window in front.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.answer_later_launches(ui.ctx());
+        // M9.74: the control channel's requests run on this pass, against the project the window shows.
+        self.serve_control(ui.ctx());
         // M15.1: the user manual's screenshot script, when one runs.
         self.play_capture(ui);
 
@@ -831,6 +858,7 @@ impl DiscCraftApp {
         self.about_window(ui.ctx());
         self.system_report_window(ui.ctx());
         self.updates_ui(ui);
+        self.recovery_ui(ui);
         self.show_welcome(ui);
         self.show_confirm(ui.ctx());
         self.show_build_prompt(ui.ctx());
@@ -1222,7 +1250,7 @@ impl DiscCraftApp {
     /// 開いたプロジェクトのタイムラインを、選ばずにタイムラインビューアへ読み込んでおく（スライドショーも
     /// スライドショービューアへ）。ビューアに出たタイムラインは、その映像のフレームとモニターの映像を作り始め、
     /// 次のフレームでほかのタイムラインのオーディオの波形も裏で作り始める（切り替えたときにすぐ出る）。
-    fn preload_viewers(&mut self) {
+    pub(crate) fn preload_viewers(&mut self) {
         let project = &self.session.project;
         self.last_timeline = preload_timeline(project);
         self.last_slideshow = project.slideshows.keys().next().copied();
@@ -1261,7 +1289,7 @@ impl DiscCraftApp {
         }
     }
 
-    fn reset_state(&mut self) {
+    pub(crate) fn reset_state(&mut self) {
         self.bluray_subtitles = None;
         self.selection = Selection::None;
         self.project_clipboard = Selection::None;
@@ -1449,6 +1477,11 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn run_command(&mut self, id: &str, params: Value) -> Option<Value> {
+        self.run_command_for(id, params).ok()
+    }
+
+    /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on).
+    pub(crate) fn run_command_for(&mut self, id: &str, params: Value) -> Result<Value, String> {
         match self.session.execute(id, &params) {
             Ok(value) => {
                 crate::help::log(id);
@@ -1458,12 +1491,12 @@ impl DiscCraftApp {
                 }
                 self.status = summarize_result(&value);
                 self.mark_dirty();
-                Some(value)
+                Ok(value)
             }
             Err(error) => {
                 crate::help::log(&format!("{id} failed: {error}"));
-                self.status = error;
-                None
+                self.status = error.clone();
+                Err(error)
             }
         }
     }
@@ -1586,7 +1619,7 @@ impl DiscCraftApp {
                         report.layer_break.clone(),
                     )
                 {
-                    self.session.dirty = true;
+                    self.session.changed();
                 }
                 self.last_build = Some(report);
                 self.last_output_kind = self.build_job.output_kind;
@@ -2441,4 +2474,35 @@ mod refresh_tests {
         app.handle_build_result(Err("the transcode was stopped".to_owned()));
         assert_eq!(app.build_failure, None);
     }
+}
+
+/// With `DISCCRAFT_FPS_LOG` set, the passes of each second go to the log ("passes 30/s"): to see how playback keeps up
+/// (several windows each wait for the display's refresh). Nothing without it.
+fn frame_rate_log() {
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static COUNT: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("DISCCRAFT_FPS_LOG").is_some()) {
+        return;
+    }
+    let Ok(mut count) = COUNT.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    let (start, passes) = count.get_or_insert((now, 0));
+    *passes += 1;
+    if now.duration_since(*start).as_secs_f32() >= 1.0 {
+        let frames = SHOWN_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed);
+        crate::help::log(&format!("passes {passes}/s, preview frames {frames}/s"));
+        *count = Some((now, 0));
+    }
+}
+
+/// The Project Preview's pictures taken from its player since the last line of [`frame_rate_log`].
+static SHOWN_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// One more picture shown by the Project Preview (counted for [`frame_rate_log`]).
+pub(crate) fn count_shown_frame() {
+    let _ = SHOWN_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

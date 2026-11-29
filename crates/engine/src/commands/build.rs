@@ -191,7 +191,7 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
             report.layer_break.clone(),
         )
     {
-        session.dirty = true;
+        session.changed();
     }
     let titles =
         u64::try_from(report.titles).map_err(|_| "title count is too large".to_string())?;

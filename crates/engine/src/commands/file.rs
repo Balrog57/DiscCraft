@@ -77,7 +77,7 @@ fn run_new(session: &mut Session, params: &Value) -> CommandResult {
 
     session.reset(project);
     session.path = None;
-    session.dirty = true;
+    session.changed();
     Ok(empty_object())
 }
 

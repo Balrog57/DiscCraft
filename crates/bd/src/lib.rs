@@ -117,6 +117,23 @@ pub fn hd_transcoded(
     project.settings.kind == DiscKind::BluRay && hd::hd_transcoded(project, cache_dir, asset)
 }
 
+/// M6.572: the HD video of clip `clip` of `timeline` as the disc carries it, in the build's transcode cache
+/// `cache_dir`: an elementary stream of the clip's trimmed stretch, from its in point. `None` when the project's
+/// titles are not encoded for the Blu-ray (an SD MPEG-2 disc: see `disccraft_dvd::transcoded_video`), or the clip is
+/// not encoded yet.
+#[must_use]
+pub fn hd_clip_video(
+    project: &Project,
+    cache_dir: &Path,
+    timeline: disccraft_project::TimelineId,
+    clip: usize,
+) -> Option<std::path::PathBuf> {
+    if project.settings.kind != DiscKind::BluRay || !project.settings.bd_encodes_titles() {
+        return None;
+    }
+    hd::hd_clip_video(project, cache_dir, timeline, clip)
+}
+
 /// Encore's Revert to Original for a Blu-ray: removes `asset`'s transcodes from `cache_dir` (the HD video of the
 /// clips that play it, its converted sound, and its SD video on an SD disc); returns how many files went.
 ///

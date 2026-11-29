@@ -78,6 +78,18 @@ pub struct PlayerAudioPart {
     pub stream: usize,
 }
 
+/// M6.574: whether the video of asset `asset` keeps its fields apart on a disc interlaced at `rate` (numerator,
+/// denominator) frames a second, and which comes first (`true` the top one): interlaced at that rate.
+#[must_use]
+pub fn kept_fields(
+    project: &disccraft_project::Project,
+    asset: disccraft_project::AssetId,
+    rate: (u32, u32),
+) -> Option<bool> {
+    let asset = project.assets.get(&asset)?;
+    disccraft_transcode::kept_fields(&asset.media_file(), rate)
+}
+
 /// How many sound streams the file of asset `asset` has (M6.418): what an audio track of it can play.
 #[must_use]
 pub fn audio_stream_count(
@@ -671,7 +683,33 @@ impl Player {
         size: Option<(u32, u32)>,
         speed: f64,
     ) -> Self {
+        Self::start_with((path, audio), from_seconds, (fps, None), size, speed)
+    }
+
+    /// [`Player::start_sized`] of an interlaced video whose fields are shown one after the other (M6.574: twice
+    /// `fps` pictures a second, each field a whole picture, as a TV shows an interlaced disc): `top_first` when the
+    /// top field of each frame comes first. Without a `size`, frames are shown.
+    pub fn start_fields(
+        (path, audio): (PathBuf, Option<PlayerAudio>),
+        from_seconds: f64,
+        fps: f64,
+        size: Option<(u32, u32)>,
+        top_first: Option<bool>,
+    ) -> Self {
+        Self::start_with((path, audio), from_seconds, (fps, top_first), size, 1.0)
+    }
+
+    /// Starts the worker and the sound: frames at `fps` a second, or their fields (`fields`: the top one first or
+    /// not).
+    fn start_with(
+        (path, audio): (PathBuf, Option<PlayerAudio>),
+        from_seconds: f64,
+        (fps, fields): (f64, Option<bool>),
+        size: Option<(u32, u32)>,
+        speed: f64,
+    ) -> Self {
         let speed = usable_speed(speed);
+        let fields = fields.filter(|_| size.is_some());
         let shared = Arc::new(Mutex::new(Shared {
             frame: None,
             status: PlayerStatus::Playing,
@@ -701,7 +739,7 @@ impl Player {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     play(
                         &path,
-                        (from, fps, size, sound, speed),
+                        (from, (fps, fields), size, sound, speed),
                         &worker_shared,
                         &worker_stop,
                         &worker_clock,
@@ -1032,7 +1070,13 @@ fn frame_number(seconds: f64, fps: f64) -> f64 {
 /// The worker: decode the frame for the clock until the end or a stop. The clock starts with the first frame.
 fn play(
     path: &std::path::Path,
-    (from, fps, size, sound, speed): (f64, f64, Option<(u32, u32)>, bool, f64),
+    (from, (fps, fields), size, sound, speed): (
+        f64,
+        (f64, Option<bool>),
+        Option<(u32, u32)>,
+        bool,
+        f64,
+    ),
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
     clock: &OnceLock<Instant>,
@@ -1051,10 +1095,18 @@ fn play(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let frame_at = |seconds: f64| {
-        match size {
-            Some((width, height)) => reader.frame_sized(seconds, width, height),
-            None => reader.frame(seconds),
+    // Pictures a second: the frames, or (M6.574) their fields, two a frame.
+    let rate = if fields.is_some() { fps * 2.0 } else { fps };
+    let picture_at = |index: i64| {
+        match (size, fields) {
+            (Some((width, height)), Some(top_first)) => {
+                // Picture `index` is the first or the second field of frame `index / 2`.
+                let second = index.rem_euclid(2) == 1;
+                let frame = index.div_euclid(2) as f64 / fps;
+                reader.field_sized(frame, width, height, top_first != second)
+            }
+            (Some((width, height)), None) => reader.frame_sized(index as f64 / fps, width, height),
+            (None, _) => reader.frame(index as f64 / fps),
         }
         .map_err(|error| error.to_string())
     };
@@ -1063,8 +1115,9 @@ fn play(
         return Ok(PlayerStatus::Ended);
     }
     // The first frame is decoded before the clock starts, so the sound waits for the picture.
-    let first = frame_number(from, fps);
-    let picture = match frame_at(first / fps) {
+    // `as` saturates; the index only orders the pictures.
+    let first = frame_number(from, rate) as i64;
+    let picture = match picture_at(first) {
         Ok(picture) => picture,
         Err(message) if sound => {
             return play_sound_only(
@@ -1083,13 +1136,12 @@ fn play(
     if let Ok(mut shared) = shared.lock() {
         let (width, height, rgb) = picture;
         shared.frame = Some(PlayerFrame {
-            seconds: first / fps,
+            seconds: first as f64 / rate,
             width,
             height,
             rgb,
         });
-        // `as` saturates; the index only orders the frames.
-        shown = Some(first as i64);
+        shown = Some(first);
     }
 
     while !stop.load(Ordering::Relaxed) {
@@ -1099,16 +1151,16 @@ fn play(
             return Ok(PlayerStatus::Ended);
         }
         // `as` saturates; the index only orders the frames.
-        let index = frame_number(now, fps) as i64;
+        let index = frame_number(now, rate) as i64;
         if shown == Some(index) {
-            let next = (index.saturating_add(1)) as f64 / fps;
+            let next = (index.saturating_add(1)) as f64 / rate;
             let wait =
                 Duration::from_secs_f64(((next - now) / speed).clamp(0.0, MAX_SLEEP.as_secs_f64()));
             thread::sleep(wait);
             continue;
         }
-        let seconds = index as f64 / fps;
-        let (width, height, rgb) = frame_at(seconds)?;
+        let seconds = index as f64 / rate;
+        let (width, height, rgb) = picture_at(index)?;
         if let Ok(mut shared) = shared.lock() {
             shared.frame = Some(PlayerFrame {
                 seconds,

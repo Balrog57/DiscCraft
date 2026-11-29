@@ -11,7 +11,10 @@
 )]
 
 pub mod burn;
+pub mod default_app;
 pub mod displays;
+pub mod foreground;
+pub mod gpu_convert;
 pub mod hw_video;
 pub mod memory;
 pub mod mmc;
@@ -19,9 +22,12 @@ mod nvenc;
 pub mod taskbar;
 
 pub use burn::{BurnError, BurnRequest, BurnStep, LayerBoundary, Media, MediaKind, Recorder};
+pub use default_app::open_with_default_app;
 pub use displays::{Display, displays, keep_on_top};
+pub use foreground::allow_foreground;
+pub use gpu_convert::{gpu_adapter, use_gpu_conversion};
 pub use hw_video::{
-    HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, hardware_encoders, hardware_h264_encoders,
-    use_for_transcodes,
+    HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, hardware_encoders,
+    hardware_h264_encoders, hardware_speed, set_hardware_speed, use_for_transcodes,
 };
 pub use memory::installed_memory_bytes;

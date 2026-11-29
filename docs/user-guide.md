@@ -395,7 +395,7 @@ A file whose streams are all English, or name none, is taken to be at its defaul
 take the disc's own).
 
 DV from a camcorder, as the AVI a computer captured (type 1 or type 2), as a raw `.dv` / `.dif` file, in a QuickTime
-movie (`.mov`, as iMovie and Final Cut wrote it) or in a Matroska file (`.mkv`), is read by DiscCraft's own decoder: NTSC (4:1:1), PAL (4:2:0) and DVCPRO's PAL (4:1:1), 4:3 and 16:9. It is converted for the disc
+movie (`.mov`, as iMovie and Final Cut wrote it), in a Matroska file (`.mkv`) or in an MXF file (`.mxf`, such as a P2 card's), is read by DiscCraft's own decoder: NTSC (4:1:1), PAL (4:2:0) and DVCPRO's PAL (4:1:1), 4:3 and 16:9. It is converted for the disc
 with its fields kept in their order (the lower field first). A type 2 AVI's sound is its PCM stream. The sound inside the
 DV frames (a type 1 AVI, a raw DV file) is read whichever way the camera recorded it: 16-bit (48, 44.1 or 32 kHz) or
 12-bit 32 kHz. A camcorder's 12-bit sound 2 (the pair kept for audio dubbing), when it was recorded, is the file's second
@@ -1189,6 +1189,12 @@ the project as it is with DiscCraft's own VM.
   video and the motion buttons, looping from its loop point. Before that, or after a change to the project, it
   shows the menu as it stands (the background's first frame), as Encore does. An HD Blu-ray's motion menus play
   here too, once rendered (or once the disc has been built with the same cache)
+- A video already transcoded by a build or Transcode Now (a DVD's MPEG-2, an HD Blu-ray's H.264) is played, so the
+  preview shows the disc's quality. One not transcoded yet is made from the source, and the screen says which it shows
+- On an interlaced disc (DVD, SD Blu-ray, 1080i) each field is shown on its own, 59.94 / 50 a second
+- The screen icon at the left end of the control bar chooses **In This Window** or **Full Screen on Display n**. Full
+  screen, the disc's picture fills the chosen display (keeping its shape), and this window shrinks to the control bar
+  and stays in front of it. The arrow keys and Enter also work on the full-screen side, and Esc comes back
 
 ### 12.2 Monitor (playing the build result)
 
@@ -1640,7 +1646,7 @@ So that you are not looking for it:
 | Preview | The player the Project Preview and the Monitor stand for. **TV mode**: 16:9 Widescreen, 4:3 Letterbox (a 16:9 title is shown with bars above and below, on a 4:3 screen), or 4:3 Pan & Scan (the middle of a 16:9 title fills the 4:3 screen, its sides cut). **Player region code**: All regions, or one of 1 to 8 — a DVD limited to other regions does not open in the preview (the status bar says why). **Audio language**: when the disc chooses no audio track itself, a title's first track in this language is heard. **Subtitle language**: when no subtitles are shown, a title's first subtitle track in this language is shown. A built Blu-ray opened in the preview picks its first audio and subtitle streams in these languages too, as a player does, while the disc has chosen none. **Player parental level**: None, or 1 to 8 — a disc whose parental level (Build panel) is higher does not play, as on a locked player (the preview has no password to give). The defaults (widescreen, all regions, no language, no level) play every disc as it is. **Preview playback quality**: the same choice for the Project Preview's titles (High by default). Kept in `config.toml` |
 | Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes are in the build's destination and are not touched). Nothing is ever written into or beside your media files |
 | Menus | Button routing (movement up, down, left and right, how and by which rule to wrap, leaving out "Next" and "Previous" buttons), the default for syncing button names. **Kept in the project** (the routing is the same whichever computer builds it) |
-| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colours goes to the encoder as it was decoded, with nothing converted. 1080i and standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. Kept in `config.toml` |
+| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colours goes to the encoder as it was decoded, with nothing converted. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
 | Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Brightness**: **Dark** (Encore's, the default) or **Light** (light grey panels with dark text). It changes at once and is kept for the next start |
 
 ## 16. Keyboard shortcuts
@@ -1764,8 +1770,14 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 | `disccraft_execute` | Runs one command with its parameters |
 | `disccraft_inspect` | Inspects the current project and gives the check results |
 
-In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with `mcp` as its
-argument (connected over stdio).
+It does not start without the folders its commands may read (`--automation-read-root`) and write
+(`--automation-write-root`), each given once or more, and a command that names a file outside them is refused (the
+manual's chapter 21 has the details). In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with
+`mcp --automation-read-root <FOLDER> --automation-write-root <FOLDER>` as its arguments (connected over stdio).
+
+With `--bridge 127.0.0.1:<PORT>` it drives the DiscCraft window started with `disccraft --control <PORT>` instead of a
+project of its own (give both the same `DISCCRAFT_CONTROL_TOKEN`, 64 hexadecimal characters; a tool that takes a
+picture of the window is added; the manual's 21.2 has the details).
 
 ## 19. Limits and rules
 
@@ -1821,6 +1833,6 @@ Other rules:
 | Garbled text | Switch the display language in **Edit ▸ Preferences…**, **Interface**, **Language**. Subtitles are read as UTF-8 / UTF-16 / Shift_JIS |
 | The layout is a mess | **Window ▸ Workspace ▸ Reset “name”** |
 | The written disc does not play | Open the written folder or image in a software player (VLC and the like) and see whether ffprobe reads its streams, to tell where it stops |
-| You want to report a problem | **Copy** in **Help ▸ System Compatibility Report…** gives your setup, and **Help ▸ Reveal Log Files…** gives the record of what was done since DiscCraft started (the log); add them to **Help ▸ Report an Issue…**. When DiscCraft stops unexpectedly, the log of that moment is left in the log folder too |
+| You want to report a problem | **Copy** in **Help ▸ System Compatibility Report…** gives your setup, and **Help ▸ Reveal Log Files…** gives the log since DiscCraft started (`disccraft.log`); add them to **Help ▸ Report an Issue…**. The logs of the two starts before are `disccraft.1.log` / `.2.log`, and what happened when DiscCraft stopped unexpectedly is in `crash-<day>.log` in the same folder |
 | You want to know whether there is a newer version | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart**. DiscCraft contacts GitHub only then, and at each start once that is turned on in Preferences ▸ General |
 | A panel cannot be found | The **Window** menu has the name of every panel (one closed with × opens again from here) |

@@ -40,6 +40,12 @@ env:
   NFPM_VERSION: "2.49.0"
   APPIMAGETOOL_VERSION: "1.9.1"
   APPIMAGE_RUNTIME_VERSION: "20251108"
+  # M6.578: the SHA-256 of those two releases' files (from their release pages, checked against a download); a
+  # version change needs new ones, or the job stops.
+  APPIMAGETOOL_SHA256_x86_64: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+  APPIMAGETOOL_SHA256_aarch64: "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+  APPIMAGE_RUNTIME_SHA256_x86_64: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+  APPIMAGE_RUNTIME_SHA256_aarch64: "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
   WIX_VERSION: "5.0.2"
   # The craft-fonts faces ui-egui's build script embeds (M9.66; NOTICE lists them), from the checkout each build job
   # makes below at the revision craft-libs' own builds use. A missing checkout fails the build. DiscCraft's own
@@ -235,13 +241,16 @@ jobs:
           curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/checksums.txt"
           grep " $nfpm\$" checksums.txt | sha256sum -c -
           tar -xzf "$nfpm" nfpm
-          # appimagetool and the AppImage runtime it puts in front of the image.
+          # appimagetool and the AppImage runtime it puts in front of the image, checked against the pinned SHA-256.
           curl -fsSL -o appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.arch }}.AppImage"
           curl -fsSL -o runtime \
             "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VERSION}/runtime-${{ matrix.arch }}"
+          tool_sum="APPIMAGETOOL_SHA256_${{ matrix.arch }}"
+          runtime_sum="APPIMAGE_RUNTIME_SHA256_${{ matrix.arch }}"
+          test -n "${!tool_sum}" && test -n "${!runtime_sum}"
+          printf '%s  appimagetool\n%s  runtime\n' "${!tool_sum}" "${!runtime_sum}" | sha256sum -c -
           chmod +x nfpm appimagetool
-          sha256sum appimagetool runtime
           echo "$tools" >> "$GITHUB_PATH"
           echo "APPIMAGETOOL=$tools/appimagetool" >> "$GITHUB_ENV"
           echo "APPIMAGE_RUNTIME=$tools/runtime" >> "$GITHUB_ENV"

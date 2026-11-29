@@ -536,14 +536,98 @@ pub(crate) fn refine_half_rows(
             {
                 continue;
             }
-            let prediction = predict_luma_rows(reference, (mbx, mby, rows), vx, vy);
-            let sad = sad_prediction_rows(cur, (mbx, mby, rows), &prediction);
+            let sad = sad_half_rows(cur, reference, (mbx, mby, rows), (vx, vy), found.2);
             if sad < found.2 {
                 found = (vx, vy, sad);
             }
         }
     }
     found
+}
+
+/// The SAD of `rows` rows of the macroblock of `cur` at (`mbx`, `mby`) against `reference` predicted at the vector
+/// (`vx`, `vy`) in half pixels (M6.577): [`predict_luma_rows`] and [`sad_prediction_rows`] in one pass with the same
+/// arithmetic (the prediction is not stored), stopping at the end of a row once the sum reaches `limit` (a vector no
+/// better than the best so far: the sum returned is then `limit` or more). The half-pixel refinement took two thirds
+/// of the motion search, most of it writing and reading back the eight predictions.
+fn sad_half_rows(
+    cur: &Frame420,
+    reference: &Frame420,
+    (mbx, mby, rows): (usize, usize, usize),
+    (vx, vy): (i32, i32),
+    limit: u32,
+) -> u32 {
+    let rows = rows.min(16);
+    let width = usize::from(reference.width);
+    let height = usize::from(reference.height);
+    let (half_x, half_y) = (vx & 1 != 0, vy & 1 != 0);
+    let place = |base: usize, half: i32| {
+        i32::try_from(base)
+            .ok()
+            .and_then(|base| base.checked_add(half >> 1))
+            .and_then(|at| usize::try_from(at).ok())
+    };
+    let inside = place(mbx, vx).zip(place(mby, vy)).filter(|(x, y)| {
+        x + 16 + usize::from(half_x) <= width
+            && y + rows + usize::from(half_y) <= height
+            && usize::from(cur.width) == width
+    });
+    let Some((x, y)) = inside else {
+        // At the picture's edge: the prediction with its samples clamped, as before.
+        let prediction = predict_luma_rows(reference, (mbx, mby, rows), vx, vy);
+        return sad_prediction_rows(cur, (mbx, mby, rows), &prediction);
+    };
+    let step = usize::from(half_x);
+    let mut sum = 0u32;
+    for row in 0..rows {
+        let top = (y + row) * width + x;
+        let bottom = top + if half_y { width } else { 0 };
+        let start = (mby + row) * width + mbx;
+        let (Some(a), Some(b), Some(line)) = (
+            reference.y.get(top..top + 16 + step),
+            reference.y.get(bottom..bottom + 16 + step),
+            cur.y.get(start..start + 16),
+        ) else {
+            return u32::MAX;
+        };
+        let (a0, a1, b0, b1) = (a.iter(), a.iter().skip(step), b.iter(), b.iter().skip(step));
+        sum += match (half_x, half_y) {
+            (false, false) => line
+                .iter()
+                .zip(a0)
+                .map(|(c, p)| u32::from(c.abs_diff(*p)))
+                .sum::<u32>(),
+            (true, false) => line
+                .iter()
+                .zip(a0.zip(a1))
+                .map(|(c, (p, q))| {
+                    let predicted = (u16::from(*p) + u16::from(*q) + 1) >> 1;
+                    u32::from(u16::from(*c).abs_diff(predicted))
+                })
+                .sum::<u32>(),
+            (false, true) => line
+                .iter()
+                .zip(a0.zip(b0))
+                .map(|(c, (p, q))| {
+                    let predicted = (u16::from(*p) + u16::from(*q) + 1) >> 1;
+                    u32::from(u16::from(*c).abs_diff(predicted))
+                })
+                .sum::<u32>(),
+            (true, true) => line
+                .iter()
+                .zip(a0.zip(a1).zip(b0.zip(b1)))
+                .map(|(c, ((p, q), (r, t)))| {
+                    let predicted =
+                        (u16::from(*p) + u16::from(*q) + u16::from(*r) + u16::from(*t) + 2) >> 2;
+                    u32::from(u16::from(*c).abs_diff(predicted))
+                })
+                .sum::<u32>(),
+        };
+        if sum >= limit {
+            return sum;
+        }
+    }
+    sum
 }
 
 /// Predict a macroblock from `reference` using a motion vector in luma half-pel units.
@@ -839,6 +923,57 @@ mod tests {
         // At the picture's edge the samples outside repeat the edge (never read by a vector the search gives).
         let edge = super::predict_luma(&reference, 48, 48, 1, 1);
         assert_eq!(u16::from(edge[255]), at(63, 63));
+    }
+
+    /// M6.577: the fused half-pixel SAD is the SAD of the stored prediction, for every half-pixel phase, block height
+    /// and place (inside and at the picture's edges), and stops no lower than its limit.
+    #[test]
+    fn the_fused_half_pixel_sad_is_the_predictions() {
+        let textured = |width: u16, height: u16, seed: u32| {
+            let mut frame = blank_frame(width, height);
+            let mut state = seed;
+            for sample in &mut frame.y {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                *sample = u8::try_from((state >> 16) % 220 + 16).unwrap_or(16);
+            }
+            frame
+        };
+        let (cur, reference) = (textured(64, 48, 7), textured(64, 48, 99));
+        for rows in [16, 8] {
+            for (mbx, mby) in [(16, 16), (0, 0), (48, 32), (32, 0)] {
+                for vy in -5..=5 {
+                    for vx in -5..=5 {
+                        let prediction =
+                            super::predict_luma_rows(&reference, (mbx, mby, rows), vx, vy);
+                        let stored =
+                            super::sad_prediction_rows(&cur, (mbx, mby, rows), &prediction);
+                        let fused = super::sad_half_rows(
+                            &cur,
+                            &reference,
+                            (mbx, mby, rows),
+                            (vx, vy),
+                            u32::MAX,
+                        );
+                        assert_eq!(
+                            fused, stored,
+                            "rows {rows} at ({mbx}, {mby}) vector ({vx}, {vy})"
+                        );
+                        let limit = stored / 2;
+                        let stopped = super::sad_half_rows(
+                            &cur,
+                            &reference,
+                            (mbx, mby, rows),
+                            (vx, vy),
+                            limit,
+                        );
+                        assert!(
+                            stopped >= limit,
+                            "stopped below its limit: {stopped} < {limit}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The refinement finds a picture moved by half a pixel, and stays inside the picture and the range.

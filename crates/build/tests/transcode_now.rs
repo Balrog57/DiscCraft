@@ -135,6 +135,11 @@ fn transcode_now_fills_the_builds_cache() {
             .count()
     };
     assert_eq!(streams(&cache_dir(&hd)), 1);
+    // M6.572: the Project Preview's lookup finds the clip's encode, which starts at the clip's in point.
+    let (es, start) =
+        disccraft_build::disc_video(&project, &cache_dir(&hd), t, 0).expect("the HD encode");
+    assert_eq!(start, disccraft_build::DiscVideoStart::InPoint);
+    assert!(es.starts_with(cache_dir(&hd)) && es.extension().is_some_and(|ext| ext == "h264"));
     transcode_now(&project, &hd, None, &mut |_, _| {}).unwrap();
     assert_eq!(streams(&cache_dir(&hd)), 2);
     assert_eq!(

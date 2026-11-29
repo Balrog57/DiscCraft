@@ -20,6 +20,7 @@ The control bar at the bottom contains the following items, from left to right.
 
 | Part | Content |
 |---|---|
+| Where it is shown | Click the screen icon to choose **In This Window** or **Full Screen on Display n**. Full screen, the disc's picture fills the chosen display (keeping its shape), and this window shrinks to the control bar and stays above it. On the full-screen side the arrow keys and Enter are the directional pad and Enter too, and Esc brings the picture back into this window |
 | Magnification | Below the screen icons. It starts at **100%** (actual size, centered). Use **Fit** to match the window size |
 | Audio / Subtitles | Next to the speaker and subtitle icons, select the track to play (only while playing a title) |
 | Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion. For a title: Title Name / Chapter / Playback Time |
@@ -52,6 +53,17 @@ The control bar at the bottom contains the following items, from left to right.
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
   (the first frame of the background). HD Blu-ray Motion Menus also play here after rendering (or after building a disc
   using the same cache).
+- A title's picture is shown at the disc's size (SD for a DVD, HD for an HD Blu-ray). A clip converted by a build or
+  a transcode (**Transcode Now**) plays from the converted video in the cache of the Build panel's destination (or from
+  its located transcoded file), so it looks as it will on the disc (the MPEG-2 of a DVD or an SD Blu-ray, and the
+  H.264 of an HD Blu-ray; the sound is the source's). A clip not converted yet shows its source footage, and the status
+  bar (and the box with the title's name and chapter, when the pointer is over it) says "Source footage (the build
+  transcodes it)" (a converted clip, or one that goes on the disc as it is, says "The disc's picture").
+- On an interlaced disc (a DVD, an SD Blu-ray, a 1080i Blu-ray), interlaced footage at the disc's frame rate (a
+  camcorder's DV or 1080i, for example: what a build encodes with its fields kept apart) is shown as a TV shows it, one
+  field at a time, 59.94 fields a second (50 for PAL). Motion is as smooth as when the disc plays, with no comb-like
+  stripes of two fields on top of each other. Progressive footage, and footage whose frame rate is converted, is shown
+  frame by frame.
 
 ## 13.2 Monitor (Playing Build Output)
 
