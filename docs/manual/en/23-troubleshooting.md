@@ -35,7 +35,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 | Problem | What to do first |
 |---|---|
 | Build stops with "Problems found" | Open **File ▸ Check Project…** and review the **Name** and **Problem** columns ([Chapter 12](12-check.md#12-checking-the-project)). If you cannot fix it, choose **Ignore and Continue** in the dialog |
-| Content does not fit on disc | Check content size using the usage bar in the Build panel (**Refresh Usage**). Solutions are: reduce content, lower bitrate, or use a larger disc ([17.9](17-advanced.md#179-monitoring-disc-size-while-working)) |
+| Content does not fit on disc | Check content size using the usage bar in the Build panel (**Refresh Usage**). Solutions are: reduce content, lower bitrate, or use a larger disc ([17.10](17-advanced.md#1710-monitoring-disc-size-while-working)) |
 | Build takes too long | Converting incompatible assets takes time. You can finish this before building with **Transcode Now** ([5.3](05-assets.md#53-about-assets)). The number of simultaneous conversions and Windows hardware encoders are set in Preferences under [18.7](18-preferences.md#187-memory) |
 | Cannot write to disc | If no recorder appears, check if a writable drive is connected and search again with **Refresh**. Write dual-layer DVDs to blank DVD+R DL discs. Writing is not yet supported on macOS and Linux; create an ISO image and write it with other software ([14.7](14-build.md#147-writing-to-a-disc)) |
 | Written disc does not play in player | First check if it works in Project Preview. Check the player manual to see if it supports that disc type (DVD-R, DVD+R, BD-R, etc.). Opening the ISO image with a PC player helps determine if the issue is with the disc or the image |

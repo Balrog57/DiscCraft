@@ -191,4 +191,4 @@ until the build finishes (including key operations and file drops).
   single-layer, it will not write to a dual-layer disc (because the drive would switch layers anywhere)
 - Labels printed on printable disc faces are created in [Chapter 15](15-labels.md#15-making-a-disc-label)
 - For how to read remaining capacity and handle overflow, see
-  [Monitoring Disc Size While Working](17-advanced.md#179-monitoring-disc-size-while-working)
+  [Monitoring Disc Size While Working](17-advanced.md#1710-monitoring-disc-size-while-working)
