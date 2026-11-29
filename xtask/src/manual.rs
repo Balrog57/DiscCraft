@@ -272,6 +272,9 @@ fn check(root: &Path, lang: &str) -> Result<Vec<String>> {
             }
         }
     }
+    // M15.28: everything the window offers is named somewhere.
+    let texts: Vec<&str> = files.iter().map(|chapter| chapter.text.as_str()).collect();
+    problems.extend(crate::manual_coverage::missing(root, lang, &texts)?);
     Ok(problems)
 }
 
@@ -487,6 +490,7 @@ fn write_book(root: &Path, lang: &str, out: &Path) -> Result<PathBuf> {
         }
         book.push('\n');
         let mut fenced = false;
+        let mut new_page = false;
         for line in chapter.text.lines() {
             if line.trim_start().starts_with("```") {
                 fenced = !fenced;
@@ -497,14 +501,14 @@ fn write_book(root: &Path, lang: &str, out: &Path) -> Result<PathBuf> {
             {
                 continue;
             }
-            let level = line.chars().take_while(|c| *c == '#').count();
-            if !fenced && (1..=6).contains(&level) && line[level..].starts_with(' ') {
-                let text = line[level..].trim();
-                book.push_str(&format!(
-                    "{} {text} {{#{}}}\n",
-                    "#".repeat(level),
-                    anchor(text)
-                ));
+            // M15.27: the next heading starts a page in the PDF.
+            if !fenced && line.trim() == NEW_PAGE_MARK {
+                new_page = true;
+                continue;
+            }
+            if let Some(heading) = (!fenced).then(|| book_heading(line, new_page)).flatten() {
+                book.push_str(&heading);
+                new_page = false;
                 continue;
             }
             book.push_str(&relink(line, &first, lang));
@@ -525,6 +529,26 @@ fn write_book(root: &Path, lang: &str, out: &Path) -> Result<PathBuf> {
     let path = out.join("disccraft-manual.md");
     std::fs::write(&path, book).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(path)
+}
+
+/// The mark a chapter puts on the line before a heading whose section is to start a page in the PDF (M15.27): an HTML
+/// comment, so that GitHub does not show it.
+const NEW_PAGE_MARK: &str = "<!-- new-page -->";
+
+/// `line` as the book's heading, when it is one: with its anchor as GitHub makes it, and, when `new_page`, the class
+/// that starts a page.
+fn book_heading(line: &str, new_page: bool) -> Option<String> {
+    let level = line.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&level) || !line[level..].starts_with(' ') {
+        return None;
+    }
+    let text = line[level..].trim();
+    let class = if new_page { " .new-page" } else { "" };
+    Some(format!(
+        "{} {text} {{#{}{class}}}\n",
+        "#".repeat(level),
+        anchor(text)
+    ))
 }
 
 /// `line` with its links made the book's: a chapter's (`NN-name.md#x`) a link inside it, another document's plain
@@ -792,6 +816,8 @@ section.tighter table { font-size: 9pt; }
 section.tighter pre { font-size: 8pt; line-height: 1.3; }
 section.tighter li { margin-bottom: 2pt; }
 .end, .mark { height: 0; }
+/* M15.27: the chapter's last block without its bottom margin, which could push the end marker onto a page of its own. */
+section.chapter > :nth-last-child(2) { margin-bottom: 0; }
 h2.new-page { break-before: page; margin-top: 0; }
 .ends { display: none; }
 h2 { font-size: 14.5pt; line-height: 1.4; margin: 26pt 0 8pt; padding-left: 7pt; border-left: 4pt solid #378ef0;
@@ -819,7 +845,8 @@ td:first-child { white-space: nowrap; }
 th { background: #eef3fb; }
 tr { break-inside: avoid; }
 table:not(:has(tr:nth-child(9))) { break-inside: avoid; }
-code { font-family: "Consolas", "BIZ UDGothic", monospace; font-size: 9pt; background: #f2f2f2; padding: 0 2pt; }
+code { font-family: "Consolas", "BIZ UDGothic", monospace; font-size: 9pt; background: #f2f2f2; padding: 0 2pt;
+  overflow-wrap: anywhere; }
 pre { background: #f5f5f5; padding: 6pt 8pt; white-space: pre-wrap; font-size: 8.5pt; line-height: 1.5;
   break-inside: avoid; }
 pre code { background: none; padding: 0; }
@@ -2041,10 +2068,11 @@ fn pdf(book: &Path, lang: &str, title: &str, version: &str) -> Result<()> {
 mod tests {
     use super::arrange;
     use super::{
-        END, Fit, Layout, Place, Shrink, TEXT_BOTTOM, TEXT_TOP, anchor, callouts, chapter_sections,
-        depth, destinations, figures, glossary, index, is_chapter, join_japanese_lines,
-        link_number, links, misnumbered, number_figures, pdf_name, private_paths, refit, region,
-        release_version, relink, results, section_leads, unarrange, with_pages,
+        END, Fit, Layout, Place, Shrink, TEXT_BOTTOM, TEXT_TOP, anchor, book_heading, callouts,
+        chapter_sections, depth, destinations, figures, glossary, index, is_chapter,
+        join_japanese_lines, link_number, links, misnumbered, number_figures, pdf_name,
+        private_paths, refit, region, release_version, relink, results, section_leads, unarrange,
+        with_pages,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
@@ -2517,6 +2545,33 @@ mod tests {
         );
         assert!(is_chapter("03-tutorial.md"));
         assert!(!is_chapter("README.md"));
+    }
+
+    #[test]
+    fn a_marked_heading_starts_a_page() {
+        assert_eq!(
+            book_heading("## 6.2 Clips", false).as_deref(),
+            Some("## 6.2 Clips {#62-clips}\n")
+        );
+        assert_eq!(
+            book_heading("## 6.2 Clips", true).as_deref(),
+            Some("## 6.2 Clips {#62-clips .new-page}\n")
+        );
+        assert_eq!(book_heading("#hashtag", false), None);
+        assert_eq!(book_heading("text", true), None);
+        // The class reaches the HTML as the CSS that starts a page knows it.
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(
+            &mut html,
+            pulldown_cmark::Parser::new_ext(
+                "## 6.2 Clips {#62-clips .new-page}\n",
+                pulldown_cmark::Options::ENABLE_HEADING_ATTRIBUTES,
+            ),
+        );
+        assert!(
+            html.starts_with("<h2 id=\"62-clips\" class=\"new-page\">"),
+            "{html}"
+        );
     }
 
     #[test]

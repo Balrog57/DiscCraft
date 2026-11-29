@@ -102,6 +102,12 @@ the viewer.
 - Drag to move, use handles to resize, Shift-click for multiple selection
 - **Object ▸ Align / Distribute / Arrange** (Bring Forward Ctrl+], Bring to Front Shift+Ctrl+], Send Backward Ctrl+[,
   Send to Back Shift+Ctrl+[). Turning on **Align Relative to Safe Area** uses the safe area frame as the reference
+- **Object ▸ Align ▸** **Left Edges** / **Horizontal Centers** / **Right Edges**, **Top Edges** / **Vertical Centers** /
+  **Bottom Edges**: lines the selected buttons up on the edge or centre of all of them together (of the safe area
+  frame with **Align Relative to Safe Area** on). Select two or more buttons (one is enough relative to the safe area)
+- **Object ▸ Distribute ▸** **Vertically** / **Horizontally**: makes the gaps between the selected buttons equal. With
+  **Distribute Relative to Safe Area** on, they are spread over the whole safe area frame
+- **Edit ▸ Deselect All** (Shift+Ctrl+A): deselects every button selected in the menu
   instead of the canvas
 - **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete)
 - Maximum 36 buttons per menu. Set the **Default button** (the button highlighted first by remote arrow keys) via
@@ -123,12 +129,13 @@ the viewer.
   >
   > - Text created with the Text Tool uses these settings (removed by a single Undo, same as adding)
   > - **Reset** returns to default settings
+  > - **Vertical scale** / **Horizontal scale** stretch the letters' height and width (100 % is the font as it is)
   > - **Kerning** is either **Metrics** (font pairs) or a value from the list (−100 to 200) or entered manually (−1000
   >   to 1000, in 1/1000 em), adjusting spacing between all characters accordingly
-  > - **Tighten** (0–100%) reduces space around Japanese characters by that percentage of the font's glyph-specific
+  > - **Tsume** (0–100%) reduces space around Japanese characters by that percentage of the font's glyph-specific
   >   spacing (measured from outlines): Between kana and kanji, it affects the space after the previous character and
   >   before the next; for full-width punctuation, it affects the open side
-  > - **Character Spacing** determines the width of full-width punctuation (、。「」（）etc.): **None**, **Half-width
+  > - **Mojikumi** determines the width of full-width punctuation (、。「」（）etc.): **None**, **Half-width
   >   punctuation** (all), **Half-width punctuation at line ends** (only at line ends), or two full-width spaces (as per
   >   font)
   > - Vertical tightening relies on standard Japanese font spacing (about 10% of full-width)
@@ -179,7 +186,7 @@ the viewer.
   >   selected image or shape
   > - **New** saves the effects of the selected item
 - **Layer Effects** for images and shapes: Use **Layer Effects…** in Properties (showing the effect name next to it) to
-  add and adjust **Stroke** (outer line), **Outer Glow** and **Inner Glow** (soft light around or inside edges),
+  add and adjust **Stroke** (outer line), **Outer Glow** and **Inner Glow** (soft light around or inside edges; size, **Spread** and opacity),
   **Bevel** (raised edge lit from a specified angle), and **Color Overlay**. Verify immediately in the Menu Viewer.
   These are drawn as seen on disc menus and exported PSDs. Text Properties also have **Layer Effects…**, and button text
   effects are in the button's **Text** tab. Effects remain attached to text when converting to buttons (**Convert to
@@ -236,6 +243,7 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
 **Automatically Route Buttons** and drag arrows:
 [Setting Routing and Numbers Manually](17-advanced.md#173-setting-routing-and-numbers-manually).
 
+<!-- new-page -->
 ## 9.3 Text and Shapes
 
 - Click with the **Text Tool** (T) or **Vertical Text Tool** (Y) to type. Set font, font style, size, leading, tracking,
@@ -291,7 +299,8 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   and adds file items (to existing set if name matches). Copies run in background with progress in status bar. Folders
   of menu/button PSDs can be bulk-added to Library
 - **Object ▸ Drop Shadow…** (Shift+Ctrl+O), **Flip Horizontal / Flip Vertical** (Alt+Ctrl+H / Alt+Ctrl+V), **Rotate ▸**
-  (180°, 90° CW/CCW). Use Rotate Tool (R) for free angles
+  (180°, 90° (Clockwise), 90° (Counterclockwise)). Use Rotate Tool (R) for free angles. The **Drop Shadow** dialog has
+  **Shadow color**, **Opacity**, **Angle**, **Distance**, **Size** and **Spread** (how hard the shadow's edge is)
 - **Guides**: Enter position with **View ▸ New Guide…** (Shift+Alt+Ctrl+:), manage with **Show Guides** (Ctrl+:), **Snap
   to Guides** (Shift+Ctrl+:), **Lock Guides** (Alt+Ctrl+:), **Clear Guides**
 
@@ -320,7 +329,7 @@ Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
   decorations) remain on top. Setting Video to **None** in Motion tab restores PSD background. Editing in PhotoCraft or
   exporting uses PSD as-is; reloading keeps video. Multi-page menus apply video to all pages with same background
   (Encore pages are single-background menus)
-- Loop count and loop points, Duration (max 254 seconds for menus)
+- **Loop #** (how many times it loops) and loop points, Duration (max 254 seconds for menus)
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…) and **Override**
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background
   frame (Blu-ray; [16.1](16-bluray.md#161-pop-up-menus))
@@ -362,5 +371,5 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
 
 ## 9.7 User Operations
 
-Set operations allowed/disallowed via remote during playback in **Menu ▸ Set Menu User Operations…** and **File ▸ Set
-Disc User Operations…** (DVD has 25 types of User Operations; Blu-ray uses UO Mask).
+Set operations allowed/disallowed via remote during playback in **Menu ▸ Set Menu User Operations…**, **Timeline ▸ Set
+Timeline User Operations…** (the timeline open in the viewer) and **File ▸ Set Disc User Operations…** (DVD has 25 types of User Operations; Blu-ray uses UO Mask).

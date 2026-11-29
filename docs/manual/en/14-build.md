@@ -22,7 +22,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Destination | The location to export to. If empty, it creates files in the faint text location (next to the project) ([14.2](#142-destination)) |
 | Disc Info | Usage bar, disc name, size, DVD-ROM / BD-ROM Content ([14.3](#143-disc-info)) |
 | Layer Break | Only for DVD-9. Automatic / Manual. For manual, set it via the timeline and position (timecode / frames / seconds, **Playhead**) |
-| Region Code | Only for DVD. All regions / Custom (1–8) and **Parental level** ([14.4](#144-region-and-parental-level)) |
+| Region Code | Only for DVD. **Valid**: All regions / Custom (1–8) and **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Parental Control | Only for Blu-ray. **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Project Check | Check results (the same rows as the Check Project window) |
 | Result | Errors, number of titles / chapters / size, **Simulate** (run a VM after building to a folder) |
@@ -42,7 +42,7 @@ If empty, files are created in the location indicated by faint text: `<Project N
 
 The usage bar (calculated by **Refresh Usage**) shows the remaining space on the disc. The disc name also becomes the
 ISO volume label. Select the size from the list; for the last option, **Custom**, enter the value in GiB in the adjacent
-field.
+field (the **Custom size** field in the disc's Properties).
 
 > **Details**
 >
@@ -55,7 +55,7 @@ field.
 > - For DVD9 with a manual Layer Break, rows appear for each layer. Layer 0 goes up to the break, with a maximum of
 >   2,086,912 sectors (4,076 MiB); Layer 1 must be less than or equal to Layer 0. If it does not fit, the project check
 >   warns
-> - **DVD-ROM Content** / **BD-ROM Content**: Choose a folder via **Browse…** to include its files and folders in the
+> - **DVD-ROM Content** / **BD-ROM Content**: Choose a folder via **Browse…** (or **File ▸ Select DVD-ROM Folder…**) to include its files and folders in the
 >   disc root, alongside `VIDEO_TS` / `BDMV` (e.g., manuals or photos for PC viewing). This reduces the capacity
 >   available for video. Use **Clear** to remove it. A single file must be under 4 GB, and folders up to 7 levels deep
 
@@ -70,10 +70,10 @@ is entered.
 > - Password prompts occur at the start of the disc and when starting a title from the remote. Players without a level
 >   set play as usual
 > - Timelines, Slideshows, and Chapter Playlists can have their own level via **Parental level** in Properties (disc
->   level, None, or 1–8). Timelines can also specify what to play instead if the level cannot be raised (**When not
->   playing due to restriction**: another title or menu. If unset, it stops)
+>   level, None, or 1–8). Timelines can also specify what to play instead if the level cannot be raised (**If Not
+>   Allowed**: another title or menu. If unset, it stops)
 > - Chapters in a timeline can have alternative video for players with a lower level (DVD standard Parental Block.
->   **Parental Alternative** and **Below this Level** (2–8) in Chapter Properties. The command is
+>   **Parental Alternative** and **For Levels Below** (2–8) in Chapter Properties. The command is
 >   `timeline.setParentalChapter`). Titles become versions per level, and the player selects its own level (no password
 >   prompt)
 > - Project Preview shows the version matching the player's parental level set in Preferences ▸ Preview. Monitor shows
@@ -88,7 +88,7 @@ thirteen, 5 fifteen, 6 seventeen, 7 eighteen and 8 twenty-one. A player set belo
 > **Details**
 >
 > - The **Parental level** of timelines, slideshows and chapter playlists works the same way: on a player below it, a
->   timeline plays its **When not playing due to restriction** link (another title or menu; if unset, it stops). Links
+>   timeline plays its **If Not Allowed** link (another title or menu; if unset, it stops). Links
 >   to a chapter of that title are checked the same way
 > - A chapter's **Parental Alternative** works too: the title becomes versions by age (playlists of the title's
 >   chapters with the alternative video in place), chosen by the player's age. A link to a chapter plays that chapter

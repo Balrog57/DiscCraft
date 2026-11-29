@@ -49,7 +49,7 @@ have used Encore, you can create projects using the same menus and panels. Diffe
 | Notation | Meaning |
 |---|---|
 | **File ▸ Import ▸ Asset…** | Follow the menu items from left to right. Bold text indicates names shown on the screen. |
-| Ctrl+I | Press I while holding down Ctrl. |
+| Ctrl+I | Press I while holding down Ctrl. On a Mac, read Ctrl as ⌘ (Command), Alt as ⌥ (Option) and Shift as ⇧ (the Mac keys are listed in [chapter 19](19-shortcuts.md#19-keyboard-shortcuts)). |
 | `.dcproj` | File or folder names, and characters you type. |
 | [5.1 How to Import](05-assets.md#51-how-to-import) | Links to other chapters or sections (clickable in PDF). |
 

@@ -64,7 +64,8 @@ By default, panels are arranged as follows.
 | Bottom | Timeline Viewer / Slideshow Viewer |
 
 - **Project**: A list of all items (assets, timelines, menus, slideshows, playlists, chapter playlists, folders).
-  Columns can be sorted, shown/hidden, and resized. Right-click options include Open / Rename… / Set as First Play /
+  Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder).
+  Right-click options include Open / Rename… / Set as First Play /
   Replace Asset… / Show in Explorer / Delete, etc.
 - **Menu**: A list of menus and a list of buttons for the selected menu. Right-clicking a menu offers Set as First Play
   / Copy / Clear / Rename… / Edit Menu in PhotoCraft / Open / Preview from Here. Right-clicking a button offers Clear /
@@ -112,7 +113,7 @@ By default, panels are arranged as follows.
   below are icon buttons: **Place**, **Replace**, **Set Background**, **New Menu**, **Add Item**, **Delete Item** (names
   in tooltips; unusable items for the selection are dimmed).
 - **Timeline Viewer**: A timeline (waveform) shaped like FilmCraft, with rulers and track headers in Encore's style. Top
-  left shows **Timeline:** and **Source:**, with orange timecodes below (Source indicates where the playhead position is
+  left shows **Timeline:** and **Source timecode:**, with orange timecodes below (Source indicates where the playhead position is
   within the clip file).
 
   > **Details**

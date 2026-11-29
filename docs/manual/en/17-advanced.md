@@ -194,7 +194,7 @@ effort.
 2. Select the menu and open the **Motion** tab on its sheet. Choose the video for **Background**. The first frame
    appears behind the buttons, and buttons and shapes remain intact. For menus created from PSDs, the video replaces the
    bottom-most layer of the PSD, with other layers remaining on top of the video.
-3. Set **Loop** (seconds of video used for the menu), **Loop Count** (**None** to play once, a number, or **Infinite**),
+3. Set **Loop** (seconds of video used for the menu), **Loop #** (**None** to play once, a number, or **Infinite**),
    and **Loop Point** if you do not want it to start from the beginning.
 4. Set **Duration** (maximum 254 seconds for menus) and the **End Action**, which is the destination when time runs out.
    Without an End Action, motion menus repeat, and still menus stop on the last frame.
@@ -209,7 +209,7 @@ background. Then:
 
 - Hide moved layers in the **Layers** panel. On disc, the layers start empty and appear with the movie, preventing
   double drawing.
-- Set **Loop Count** to **None**. The menu plays once when opened and stops on the last frame (does not repeat).
+- Set **Loop #** to **None**. The menu plays once when opened and stops on the last frame (does not repeat).
 - After **File ▸ Render ▸ Motion Menu**, view it in Project Preview or after building (**Window ▸ Monitor**, F9, **Open
   Build Output**). Until rendering, and always in the Menu Viewer, motion menus display the first frame of the
   background.

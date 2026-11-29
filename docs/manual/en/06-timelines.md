@@ -11,14 +11,19 @@
 ## 6.1 Creation
 
 Select a video asset and choose **File ▸ New ▸ Timeline** (Ctrl+T), or **Timeline ▸ New Timeline**. If no video is
-selected, choose one from the list in the **New Timeline** submenu. A DiscCraft timeline must always start with one
+selected, choose one from the list in the **New Timeline** submenu (or, right-clicking an empty part of the
+Project panel, from **New ▸ Timeline**'s **Video for the timeline** list). A DiscCraft timeline must always start with one
 video.
 
 ![Timeline window opened](../images/en/timelines/window-timeline.png)
 
+The timeline sheet of the Properties panel shows the aspect ratio, the **Encoded Size** (its share of the disc, as
+estimated after **Refresh Usage** in the Build panel), the **Video** and more.
+
 For works edited in FilmCraft, you can use **Timeline ▸ New Timeline from FilmCraft Sequence…**. You can also add
 sequence markers as chapter points to the open timeline using **Timeline ▸ Import FilmCraft Markers…**.
 
+<!-- new-page -->
 ## 6.2 Multiple Video Clips
 
 Dragging another video into the Timeline Viewer places it immediately after the previous clip, creating a chapter at the
@@ -76,11 +81,12 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
 DVD supports up to 99 chapters per title. For menus linking buttons to chapters for scene selection, see
 [Scene Selection Menus with Images](17-advanced.md#171-scene-selection-menus-with-images).
 
+<!-- new-page -->
 ## 6.4 Tracks
 
 **Timeline ▸ Add Audio Track… / Add Subtitle Track…** adds one track at a time from the bottom. **Delete Audio Track /
 Delete Subtitle Track** removes tracks starting from the bottom. In the **Disc** panel (same as Properties when nothing
-is selected), set the default audio track to hear and subtitle to display. In the Monitor, use the speaker button in the
+is selected), **Set Audio** and **Set Subtitle** choose the default audio track to hear and subtitle to display. In the Monitor, use the speaker button in the
 header to select the track to hear.
 
 When a track's file contains multiple audio streams (e.g., different languages in MKV, second stereo pair from a

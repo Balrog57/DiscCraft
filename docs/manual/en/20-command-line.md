@@ -22,7 +22,7 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 ```
 
 - `commands` lists the engine commands (ID, display name, menu location, shortcut, parameters). Use `--json` for JSON
-  output.
+  output. The same list is in [25. Command Reference](25-commands.md#25-command-reference)
 - `exec` runs a single command and outputs the result as JSON. If the project is unsaved, it saves it.
 - `run` executes a JSON Lines script. Each line is one command in the format `{"command": "...", "params": {...}}`.
   Lines starting with `#` or `//` are ignored. A script may be up to 16 MB.
