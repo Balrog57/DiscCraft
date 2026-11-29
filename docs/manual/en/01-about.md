@@ -42,7 +42,7 @@ The video formats for Blu-ray (SD and HD, codecs) are summarized in [Chapter 16]
 
 Screen names and operations align with Adobe Encore (DVD and Blu-ray authoring software; development has ended). If you
 have used Encore, you can create projects using the same menus and panels. Differences are listed in
-[17.10 Not Yet Available](17-advanced.md#1710-not-yet-available).
+[17.11 Not Yet Available](17-advanced.md#1711-not-yet-available).
 
 ## 1.2 How to Read This Manual
 
@@ -91,7 +91,7 @@ given in the [Glossary](24-glossary.md#24-glossary).
 | Test the disc without building | [13.1 Project Preview (Preview Without Building)](13-preview.md#131-project-preview-preview-without-building) |
 | Create folders or ISO images | [14.2 Destination](14-build.md#142-destination) |
 | Write to a disc | [14.7 Writing to a Disc](14-build.md#147-writing-to-a-disc) |
-| Check remaining disc capacity | [14.3 Disc Info](14-build.md#143-disc-info), [17.9 Monitoring Disc Size While Working](17-advanced.md#179-monitoring-disc-size-while-working) |
+| Check remaining disc capacity | [14.3 Disc Info](14-build.md#143-disc-info), [17.10 Monitoring Disc Size While Working](17-advanced.md#1710-monitoring-disc-size-while-working) |
 | Print a disc label | [15. Making a Disc Label](15-labels.md#15-making-a-disc-label) |
 | Create a Blu-ray | [16. Making a Blu-ray Disc](16-bluray.md#16-making-a-blu-ray-disc) |
 | Operate quickly with the keyboard | [19. Keyboard Shortcuts](19-shortcuts.md#19-keyboard-shortcuts) |

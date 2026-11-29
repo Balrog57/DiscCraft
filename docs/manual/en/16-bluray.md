@@ -6,6 +6,7 @@
 >
 > - Create a Blu-ray disc
 > - Use features specific to Blu-ray (HD video, pop-up menus, etc.)
+> - Make a pop-up menu shown over the playing video ([16.1](#161-pop-up-menus))
 
 You can build the same project as a Blu-ray. Switch the authoring mode in **File ▸ Project Settings…** or the **Disc**
 panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
@@ -39,21 +40,7 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray are recorded
   >   without conversion (see [5.1](05-assets.md#51-how-to-import)).
 - Blu-ray supports only HDMV (no BD-J), and menu creation is the same as for DVD.
-- **Pop-up Menu** is a Blu-ray Remote Menu. Create it in the **Pop-up** tab of the menu, and set it as the **Remote
-  Menu** on the timeline.
-
-  > **Details**
-  >
-  > - It can be called up with the remote control during playback.
-  > - Elements drawn by the menu (text, images, buttons as designed) appear over the video (the menu background does
-  >   not).
-  > - Pop-up menus created from PSD files show only button sets and buttons on pages marked `(#)`. Layers that are not
-  >   buttons outside these areas (such as a white Background) do not appear.
-  > - The Menu Viewer also displays only what appears on the disc, over a transparent (checkerboard) background if no
-  >   background timeline is defined.
-  > - Pop-up menus with pages (**Menu ▸ Add New Page**) display all pages together, starting from the first page.
-  > - Buttons to other pages change the page while continuing title playback (up to 254 pages, and up to 254 buttons per
-  >   page. If exceeded, those buttons behave as usual, leaving the title to go to that page's menu).
+- **Pop-up Menu** is a Blu-ray Remote Menu, shown over the video while it plays ([16.1](#161-pop-up-menus)).
 - HD (1080p, 720p) uses H.264, and clips are connected by IDR frames, so they appear exactly at the trimmed position
   (this also applies to clips converted for DVD. MPEG-2 files inserted directly cut at GOP boundaries).
 - DTS files can be included on Blu-ray just as on DVD (the core only).
@@ -61,3 +48,44 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   The project check flags this (**Subtitle Spacing**).
 - The build process is the same (**File ▸ Build ▸ Folder…** / **Image…**). The folder becomes `BDMV` instead of
   `VIDEO_TS`. Project Preview and Monitor play back the built Blu-ray, including pop-up menus.
+
+## 16.1 Pop-up Menus
+
+A pop-up menu is a menu that a Blu-ray shows over the playing video without stopping it. The remote's pop-up menu
+button brings it up and takes it away; use it, for example, to choose another chapter while watching.
+
+1. Make a menu ([9.1](09-menus.md#91-how-to-create-them)). For a menu that chooses chapters, **Menu ▸ Create Chapter
+   Index** does it too ([8.3](08-playlists.md#83-chapter-index)).
+2. Select the menu, and in the **Pop-up** tab of the Properties panel turn on **Set as Blu-ray Pop-up Menu**. A menu
+   with pages is set with all its pages.
+3. **Background Timeline** and **Background Frame** on the same tab choose the video shown behind the menu in the Menu
+   Viewer. They are for seeing how the menu looks over the video, and do not go onto the disc.
+4. In the Properties of the timeline it should pop up over, choose the menu as its **Remote Menu**
+   ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
+
+![The Pop-up tab of a menu's Properties](../images/en/bluray/popup-tab.png)
+
+![A pop-up menu shown over its background frame (the Menu Viewer)](../images/en/bluray/popup-viewer.png)
+
+To make one from a PSD, **File ▸ Import ▸ Pop-up Menu…** (Shift+Ctrl+K) imports it as a menu that is a pop-up menu
+from the start.
+
+Play a title with **File ▸ Preview** and click the **Pop-up Menu** button on the control bar (the grid picture under
+the **Title** and **Menu** buttons): the menu appears over the video, and the arrows and Enter choose its buttons
+([13.1](13-preview.md#131-project-preview-preview-without-building)). Click it again to take it away. A built Blu-ray
+shows it the same way in the Project Preview and the Monitor.
+
+![A pop-up menu brought up over the playing title in the Project Preview](../images/en/bluray/popup-preview.png)
+
+> **Details**
+>
+> - Elements drawn by the menu (text, images, buttons as designed) appear over the video (the menu background does
+>   not).
+> - Pop-up menus created from PSD files show only button sets and buttons on pages marked `(#)`. Layers that are not
+>   buttons outside these areas (such as a white Background) do not appear.
+> - The Menu Viewer also displays only what appears on the disc, over a transparent (checkerboard) background if no
+>   background timeline is defined.
+> - Pop-up menus with pages (**Menu ▸ Add New Page**) display all pages together, starting from the first page.
+> - Buttons to other pages change the page while continuing title playback (up to 254 pages, and up to 254 buttons per
+>   page. If exceeded, those buttons behave as usual, leaving the title to go to that page's menu).
+> - Pop-up menus are Blu-ray only. In a DVD project, the Remote Menu is an ordinary menu shown instead of the video.

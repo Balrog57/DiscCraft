@@ -25,8 +25,8 @@ Names of commands and panels are the ones the English interface shows (**Edit â–
 | [13. Previewing](13-preview.md#13-previewing) | Project Preview, the Monitor |
 | [14. Building](14-build.md#14-building) | Folders, images, DDP, writing to a disc |
 | [15. Making a Disc Label](15-labels.md#15-making-a-disc-label) | Labels for printable discs |
-| [16. Making a Blu-ray Disc](16-bluray.md#16-making-a-blu-ray-disc) | Blu-ray projects |
-| [17. Advanced Techniques](17-advanced.md#17-advanced-techniques) | Scene-selection menus, routes, hidden buttons, highlights, disc size |
+| [16. Making a Blu-ray Disc](16-bluray.md#16-making-a-blu-ray-disc) | Blu-ray projects, pop-up menus |
+| [17. Advanced Techniques](17-advanced.md#17-advanced-techniques) | Scene-selection menus, routes, hidden buttons, highlights, linking by dragging, disc size |
 | [18. Preferences](18-preferences.md#18-preferences) | The settings, page by page |
 | [19. Keyboard Shortcuts](19-shortcuts.md#19-keyboard-shortcuts) | The list |
 | [20. Command Line and Scripts](20-command-line.md#20-command-line-and-scripts) | `disccraft-cli` |

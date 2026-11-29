@@ -241,7 +241,7 @@ Related: [Highlight](#highlight), [Subpicture](#subpicture)
 A mechanism to prevent duplication of commercial discs (CSS for DVD, AACS for Blu-ray). DiscCraft does not include this.
 You can only set the region code flag for DVDs.
 
-→ [17.10 Not Yet Available](17-advanced.md#1710-not-yet-available) · Related: [Region Code](#region-code)
+→ [17.11 Not Yet Available](17-advanced.md#1711-not-yet-available) · Related: [Region Code](#region-code)
 
 ## 24.6 D
 
@@ -334,8 +334,8 @@ A diagram showing disc items (menus, timelines, etc.) as boxes and connections a
 no links or dead ends.
 
 → [10.2 Flowchart](10-navigation.md#102-flowchart),
-[17.8 Using the Flowchart as a Disc Map](17-advanced.md#178-using-the-flowchart-as-a-disc-map) · Related:
-[Navigation](#navigation)
+[17.8 Using the Flowchart as a Disc Map](17-advanced.md#178-using-the-flowchart-as-a-disc-map),
+[17.9 Linking by Dragging](17-advanced.md#179-linking-by-dragging) · Related: [Navigation](#navigation)
 
 ### Frame rate
 
@@ -587,7 +587,8 @@ drag, a gold line runs from the circle to the pointer, and a destination a drop 
 place it cannot link to, the line turns red). Esc cancels. The Motion tab's Video and Audio, a button's transition Asset, a menu's Background, a
 slideshow's audio list and a chapter's Parental Alternative have one too; drop those onto an asset in the Project panel.
 
-→ [17.7 Five Ways to Link Buttons](17-advanced.md#177-five-ways-to-link-buttons) · Related: [Link](#link)
+→ [17.7 Five Ways to Link Buttons](17-advanced.md#177-five-ways-to-link-buttons),
+[17.9 Linking by Dragging](17-advanced.md#179-linking-by-dragging) · Related: [Link](#link)
 
 ### Playhead
 
@@ -614,7 +615,7 @@ the main movie and extras together, for example.
 A menu overlaid on the video during playback on Blu-ray. Viewers can select chapters, etc., without stopping the video.
 Create it in the **Pop-up** tab of the menu and set it as the timeline's Remote Menu.
 
-→ [16. Making a Blu-ray Disc](16-bluray.md#16-making-a-blu-ray-disc) · Related: [Remote Menu](#remote-menu),
+→ [16.1 Pop-up Menus](16-bluray.md#161-pop-up-menus) · Related: [Remote Menu](#remote-menu),
 [HDMV / BD-J](#hdmv--bd-j)
 
 ### Poster frame

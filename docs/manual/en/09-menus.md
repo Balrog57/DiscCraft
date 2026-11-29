@@ -323,7 +323,7 @@ Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 - Loop count and loop points, Duration (max 254 seconds for menus)
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…) and **Override**
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background
-  frame (Blu-ray)
+  frame (Blu-ray; [16.1](16-bluray.md#161-pop-up-menus))
 
 Use **Menu ▸ Create EffectCraft Composition…** to create an EffectCraft project from menu layers, rendering a movie for
 the menu background (Motion Menu). Full details on loops, audio, and hidden layers are in

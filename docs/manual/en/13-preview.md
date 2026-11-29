@@ -24,7 +24,7 @@ The control bar at the bottom contains the following items, from left to right.
 | Magnification | Below the screen icons. It starts at **100%** (actual size, centered). Use **Fit** to match the window size |
 | Audio / Subtitles | Next to the speaker and subtitle icons, select the track to play (only while playing a title) |
 | Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion. For a title: Title Name / Chapter / Playback Time |
-| Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it) |
+| Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it; [16.1](16-bluray.md#161-pop-up-menus)) |
 | Directional Keys | Use the up, down, left, and right of the round directional pad to move between buttons. The center circle is Enter |
 | Playback | Previous Chapter / Stop / Pause / Play / Next Chapter. Below these are **Run the End Action** and a field for the chapter number (**Go to Chapter**) |
 | Exit | **Exit Here** (opens the item you are viewing and exits) and **Exit and Return** (returns to before opening) |

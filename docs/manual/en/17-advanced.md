@@ -5,6 +5,7 @@
 > **In this chapter**
 >
 > - Create advanced menus, such as scene selection menus with images, hidden buttons, and manually drawn routing
+> - Link and route by dragging ([17.9](#179-linking-by-dragging))
 > - Monitor disc size while working
 
 The previous chapters followed the workflow order. This chapter covers the parts that make a disc feel "authored": scene
@@ -262,7 +263,52 @@ Discs with broken playback are usually caused by missing End Actions or orphans.
 
 ![Flowchart of linked menus and timelines](../images/en/navigation/flowchart.png)
 
-## 17.9 Monitoring Disc Size While Working
+## 17.9 Linking by Dragging
+
+As in Encore, links and routes can be made by dragging. Every drag shows gold where a drop links and red where it
+cannot, and Esc cancels it (letting go afterwards changes nothing). **Edit ▸ Undo** (Ctrl+Z) takes back a wrong link.
+
+**A pick whip over a destination**
+
+Press the circle on the left of a link field (the pick whip) and drag: a line runs from the circle to the pointer. Over
+an item in the Project panel, a box in the Flowchart, a chapter marker or a menu button the line turns gold and the
+destination is marked gold; let go there to link ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Over
+something that cannot be a destination (an audio asset, the disc and the like) the line turns red and the pointer shows
+that it cannot drop; letting go there changes nothing.
+
+![A menu's End Action pick whip held over the disc in the Flowchart (it cannot link there, so the line is red)](../images/en/advanced/drag-refused.png)
+
+**A box onto a box in the Flowchart**
+
+Pressing a box in the Flowchart selects its item, which the Properties panel shows. Drag it on to another box: the box
+you pressed stays where it is, a line runs from the right end of its name to the pointer, and the item's name appears
+beside the pointer. Over a box a drop links to, the line and the box's edge turn gold. Let go, and the pressed item's
+end action becomes the item of the box you dropped it on ([10.2](10-navigation.md#102-flowchart)).
+
+![The Main Menu's box dragged onto the Chapters menu's box (a gold line and edge, the name beside the pointer; the Properties panel shows the Main Menu)](../images/en/advanced/drag-box.png)
+
+The disc's box can be dragged the same way: the item of the box you drop it on becomes the First Play
+([10.1](10-navigation.md#101-first-play-and-title-button)).
+
+![The disc dragged onto the Chapters menu's box (the Properties panel shows the disc)](../images/en/advanced/drag-disc.png)
+
+**A route's arrow onto another button**
+
+Turn off **Automatically Route Buttons** for the menu and show the routes with **View ▸ Show Button Routing** (Ctrl+7).
+Drag an arrow onto another button: while you drag, that button is marked gold, and when you let go that arrow key goes
+to that button ([17.3](#173-setting-routing-and-numbers-manually)).
+
+![The first button's Down arrow dragged onto the fourth button (the destination is marked gold)](../images/en/advanced/drag-route.png)
+
+**The Menu Viewer tab's ▼**
+
+The tab's ▼ lists **Close** (closes this menu and shows the one opened before it), **Close All** (empties the viewer) and
+the menus opened in this viewer; choosing one switches to it. The other viewers' tabs work the same way
+([chapter 4](04-screen.md#4-the-screen)).
+
+![The Menu Viewer tab's ▼: Close, Close All and the menus opened in this viewer](../images/en/advanced/drag-tab-list.png)
+
+## 17.10 Monitoring Disc Size While Working
 
 Bit budgeting is deciding the video quality that fits on the disc. Disc capacity is fixed, and only the video bitrate
 can be adjusted.
@@ -281,7 +327,7 @@ can be adjusted.
 - Rough guide for DVD5: just under 1 hour at maximum rate, about 2 hours at a rate most people do not complain about.
   Putting 2 hours of high-motion footage on one disc makes quality degradation noticeable.
 
-## 17.10 Not Yet Available
+## 17.11 Not Yet Available
 
 Listed here so you are not frustrated searching for them.
 

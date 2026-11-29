@@ -11,6 +11,8 @@
 //! - `{"select": "timeline", "id": 1}`: select a project item (asset, timeline, menu, slideshow, playlist,
 //!   chapterPlaylist; `none`).
 //! - `{"command": "disc.setName", "params": {...}}`: an engine command, as the panels send them.
+//! - `{"menuTab": "Pop-up"}`: the tab of the Properties panel's menu sheet (Basic, Motion, Pop-up), as a click on it
+//!   chooses it (M15.25).
 //! - `{"show": "Flowchart"}`: bring a panel to the front (`Panel`; Window ▸ … would close one already in front).
 //! - `{"playhead": 3.5}`: put the selected timeline's playhead at that second.
 //! - `{"build": "iso", "path": "S:/out/disc.iso"}`: start a build (folder, iso or ddp) to that place, as the Build
@@ -21,8 +23,8 @@
 //! - `{"viewports": "native"}`: the other windows (the Project Preview, its full screen) as windows of their own from
 //!   then on, not drawn inside this one: to check how they play, not for pictures.
 //! - `{"previewScreen": 3}`: the Project Preview's picture full screen on display 3 (0: back in its window, M6.571).
-//! - `{"remote": "Enter"}`: a key of the Project Preview's remote (Up, Down, Left, Right, Enter, Title, Menu; Next and
-//!   Previous are its chapter buttons, M6.558).
+//! - `{"remote": "Enter"}`: a key of the Project Preview's remote (Up, Down, Left, Right, Enter, Title, Menu, Popup (a
+//!   Blu-ray's pop-up menu, M15.25); Next and Previous are its chapter buttons, M6.558).
 //! - `{"key": "Escape"}`: a key press, by egui's name for the key, with modifiers before it (`Alt+F` opens the
 //!   File menu, `ArrowDown`, `Enter`).
 //! - `{"press": "Escape"}`: a key press as `key`, but given to the next frame's input as a real key is (so that egui
@@ -187,6 +189,32 @@ fn selection(kind: &str, id: u64) -> Option<Selection> {
         "chapterPlaylist" => Selection::ChapterPlaylist(id),
         _ => return None,
     })
+}
+
+/// The Project Preview's remote key a script names.
+fn remote_key(name: &str) -> Option<crate::monitor::RemoteKey> {
+    use crate::monitor::RemoteKey;
+    Some(match name {
+        "Up" => RemoteKey::Up,
+        "Down" => RemoteKey::Down,
+        "Left" => RemoteKey::Left,
+        "Right" => RemoteKey::Right,
+        "Enter" => RemoteKey::Enter,
+        "Title" => RemoteKey::Title,
+        "Menu" => RemoteKey::Menu,
+        "Popup" => RemoteKey::Popup,
+        _ => return None,
+    })
+}
+
+/// The menu sheet's tab a script names (M15.25), as the sheet numbers them.
+fn menu_tab(name: &str) -> Option<u8> {
+    match name {
+        "Basic" => Some(0),
+        "Motion" => Some(1),
+        "Pop-up" => Some(2),
+        _ => None,
+    }
 }
 
 /// `selection` as a check names it (M6.540): `{"menu": 14}`, as the `select` step names it, or `"none"` (the disc).
@@ -392,19 +420,26 @@ impl DiscCraftApp {
 
     /// The steps about the other windows (M9.78): `viewports` (`"native"`: windows of their own again, a check of how
     /// they play rather than a picture) and `previewScreen` (the Project Preview's picture full screen on that display,
-    /// 0 back in its window, M6.571). Whether `step` was one of them.
-    fn capture_window_step(&mut self, ui: &Ui, step: &Value) -> bool {
+    /// 0 back in its window, M6.571), and `menuTab` (the menu sheet's tab, M15.25). Whether `step` was one of them.
+    fn capture_window_step(&mut self, ui: &Ui, step: &Value) -> Result<bool, String> {
         if step.get("viewports").and_then(Value::as_str) == Some("native") {
             ui.ctx().set_embed_viewports(false);
-            return true;
+            return Ok(true);
         }
         if let Some(display) = step.get("previewScreen").and_then(Value::as_u64) {
             if let Some(open) = self.project_preview.as_mut() {
                 open.set_fullscreen(u32::try_from(display).ok().filter(|display| *display > 0));
             }
-            return true;
+            return Ok(true);
         }
-        false
+        if let Some(name) = step.get("menuTab").and_then(Value::as_str) {
+            let tab = menu_tab(name).ok_or_else(|| format!("no menu tab {name}"))?;
+            // The same place the menu sheet keeps the tab a click chose.
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(egui::Id::unique("menu_sheet_tab"), tab));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Does `step`; `Ok(false)` to end the script.
@@ -485,7 +520,7 @@ impl DiscCraftApp {
                 .ok_or_else(|| format!("no Preferences page {page}"))?;
             self.prefs.open = true;
             self.prefs.category = category;
-        } else if self.capture_window_step(ui, step) {
+        } else if self.capture_window_step(ui, step)? {
             // Done (the other windows' steps).
         } else if let Some(start) = step.get("preview") {
             self.open_project_preview(start.clone());
@@ -494,17 +529,7 @@ impl DiscCraftApp {
             self.capture_chapter_key(name == "Next");
             capture.wait_frames = 10;
         } else if let Some(name) = text("remote") {
-            use crate::monitor::RemoteKey;
-            let key = match name {
-                "Up" => RemoteKey::Up,
-                "Down" => RemoteKey::Down,
-                "Left" => RemoteKey::Left,
-                "Right" => RemoteKey::Right,
-                "Enter" => RemoteKey::Enter,
-                "Title" => RemoteKey::Title,
-                "Menu" => RemoteKey::Menu,
-                _ => return Err(format!("no remote key {name}")),
-            };
+            let key = remote_key(name).ok_or_else(|| format!("no remote key {name}"))?;
             self.send_remote(key);
             capture.wait_frames = 10;
         } else if let Some(name) = text("key") {
