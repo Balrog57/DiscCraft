@@ -166,6 +166,7 @@ pub fn interactive_compositions(stream: &[u8]) -> Result<Vec<InteractiveComposit
                 frame_rate_id,
                 number,
                 popup: false,
+                out_of_mux: false,
                 pages: Vec::new(),
             };
             // The data is at most a 24-bit length; reserve what the segment shows, not what it claims.
@@ -196,7 +197,8 @@ fn composition(
     let mut reader = Reader::new(data);
     let model = reader.u8()?;
     header.popup = model & USER_INTERFACE_POPUP != 0;
-    if model & STREAM_MODEL_OOM == 0 {
+    header.out_of_mux = model & STREAM_MODEL_OOM != 0;
+    if !header.out_of_mux {
         // composition_time_out_pts and selection_time_out_pts.
         reader.skip(10)?;
     }
@@ -447,6 +449,7 @@ mod tests {
             frame_rate_id: 6,
             number: 3,
             popup: true,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 1,
@@ -461,6 +464,7 @@ mod tests {
             frame_rate_id: 4,
             number: 4,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,

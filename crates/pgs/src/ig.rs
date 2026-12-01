@@ -23,6 +23,8 @@ const ACQUISITION_POINT: u8 = 0x40;
 const FIRST_IN_SEQUENCE: u8 = 0x80;
 const LAST_IN_SEQUENCE: u8 = 0x40;
 const USER_INTERFACE_POPUP: u8 = 0x40;
+/// Stream model 1: out of the multiplex, preloaded from a sub-path (M6.585).
+const STREAM_MODEL_OOM: u8 = 0x80;
 const AUTO_ACTION: u8 = 0x80;
 /// A button state's repeat and complete flags (M10.28: both off, as Encore writes them; PowerDVD showed no button
 /// whose states had the complete flag with the animation frame rate code 0).
@@ -108,6 +110,10 @@ pub struct InteractiveComposition {
     pub number: u16,
     /// Whether the user interface model is pop-up.
     pub popup: bool,
+    /// Whether the stream is preloaded, out of the multiplex (stream model 1, M6.585): a pop-up menu in a sub-path's
+    /// clip of its own, as Encore writes it, which the player reads before the title plays and so has wherever the
+    /// title is entered. Such a composition has no composition or selection time-out.
+    pub out_of_mux: bool,
     /// Pages.
     pub pages: Vec<IgPage>,
 }
@@ -152,8 +158,10 @@ fn frame_rate_byte(frame_rate_id: u8) -> u8 {
     code << 4
 }
 
-fn model_byte(popup: bool) -> u8 {
-    if popup { USER_INTERFACE_POPUP } else { 0 }
+fn model_byte(c: &InteractiveComposition) -> u8 {
+    let stream_model = if c.out_of_mux { STREAM_MODEL_OOM } else { 0 };
+    let interface = if c.popup { USER_INTERFACE_POPUP } else { 0 };
+    stream_model | interface
 }
 
 fn sequence_flags(first: bool, last: bool) -> u8 {
@@ -245,9 +253,12 @@ fn push_page(out: &mut Vec<u8>, page: &IgPage) -> Result<(), PgsError> {
 fn composition_data(c: &InteractiveComposition) -> Result<Vec<u8>, PgsError> {
     let mut out = Vec::new();
 
-    out.push(model_byte(c.popup));
-    out.extend_from_slice(&[0u8; 5]);
-    out.extend_from_slice(&[0u8; 5]);
+    out.push(model_byte(c));
+    // The composition and selection time-outs are there only in the multiplexed stream model.
+    if !c.out_of_mux {
+        out.extend_from_slice(&[0u8; 5]);
+        out.extend_from_slice(&[0u8; 5]);
+    }
     push_u24(&mut out, 0);
 
     let page_count = u8::try_from(c.pages.len()).map_err(|_| err("too many pages"))?;
@@ -587,6 +598,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,
@@ -651,6 +663,29 @@ mod tests {
         assert_eq!(segments.first().cloned(), Some(expected));
     }
 
+    /// M6.585: a pop-up preloaded from a sub-path (Encore's): stream model 1 and pop-up in the model byte (0xC0, as
+    /// Encore's), and no composition or selection time-out, so the data is 10 bytes shorter; the reader gives it back.
+    #[test]
+    fn an_out_of_mux_pop_up_has_no_time_outs() {
+        let mut composition = make_composition();
+        composition.popup = true;
+        composition.out_of_mux = true;
+        let segments = ics(&composition).unwrap_or_default();
+        let Some(segment) = segments.first() else {
+            panic!("no segment");
+        };
+        // Segment header (3), video descriptor (5), composition descriptor (3), sequence (1), data length (3).
+        assert_eq!(segment.get(12..15), Some(&[0x00, 0x00, 0x4C][..])); // 86 - 10
+        assert_eq!(segment.get(15), Some(&0xC0));
+        assert_eq!(segment.get(16..20), Some(&[0x00, 0x00, 0x00, 0x01][..])); // user time-out, one page
+        let read = crate::read::interactive_compositions(segment).unwrap_or_default();
+        let Some(back) = read.first() else {
+            panic!("not read back");
+        };
+        assert!(back.popup && back.out_of_mux);
+        assert_eq!(back.pages.len(), 1);
+    }
+
     #[test]
     fn an_acquisition_point_repeats_the_composition_with_its_state() {
         let state_of = |segments: &[crate::TimedSegment]| {
@@ -695,6 +730,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,
@@ -814,6 +850,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,
@@ -836,6 +873,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,
@@ -865,6 +903,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages,
         };
 
@@ -884,6 +923,7 @@ mod tests {
             frame_rate_id: 3,
             number: 0,
             popup: false,
+            out_of_mux: false,
             pages: vec![IgPage {
                 id: 0,
                 default_selected: 0,

@@ -393,8 +393,18 @@ fn a_popups_pages_turn_over_the_playing_title() {
     let out = fixtures().join("bd_popup_pages_out");
     let _ = std::fs::remove_dir_all(&out);
     let _ = build_bdmv(&p, &out).unwrap();
-    // The title's IG: one pop-up composition with both pages, each button drawn in its normal state.
-    let clip = std::fs::read(out.join("BDMV/STREAM/00001.m2ts")).unwrap();
+    // The title's IG: one pop-up composition with both pages, each button drawn in its normal state, in the clip of
+    // its own the title's playlist names in a sub-path (M6.585).
+    let title = disccraft_bdmv::mpls::read_mpls(
+        &std::fs::read(out.join("BDMV/PLAYLIST/00001.mpls")).unwrap(),
+    )
+    .unwrap();
+    let sub_clip = title.sub_paths.first().unwrap().items.first().unwrap().clip;
+    let clip = std::fs::read(out.join(format!(
+        "BDMV/STREAM/{}.m2ts",
+        std::str::from_utf8(&sub_clip).unwrap()
+    )))
+    .unwrap();
     let segments: Vec<u8> = disccraft_m2tsmux::pes_payloads(&clip, disccraft_m2tsmux::IG_PID)
         .unwrap()
         .concat();

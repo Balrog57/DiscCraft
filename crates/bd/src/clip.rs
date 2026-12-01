@@ -17,6 +17,7 @@ use crate::hd::HdTitle;
 use crate::{BdError, frame_rate, invalid, io_error, video_format, write_bytes};
 
 /// A clip written to `STREAM` and `CLIPINF`.
+#[derive(Clone)]
 pub(crate) struct BuiltClip {
     /// Play item referencing this clip.
     pub(crate) play_item: PlayItem,
@@ -30,8 +31,7 @@ pub(crate) struct BuiltClip {
     pub(crate) entry_points: Vec<u32>,
 }
 
-/// A title clip with its elementary streams ready to multiplex (nothing written yet). A pop-up menu's IG stream
-/// can still join it before it is written.
+/// A title clip with its elementary streams ready to multiplex (nothing written yet).
 pub(crate) struct PreparedClip {
     number: u16,
     inputs: Vec<EsInput>,
@@ -46,16 +46,6 @@ pub(crate) struct PreparedClip {
 }
 
 impl PreparedClip {
-    /// The clip number.
-    pub(crate) fn number(&self) -> u16 {
-        self.number
-    }
-
-    /// Clip start in 90 kHz units (where a pop-up menu's display set goes).
-    pub(crate) fn start_90k(&self) -> u64 {
-        u64::from(self.presentation_start).saturating_mul(2)
-    }
-
     /// The clip as a playlist would see it before it is written (play item, marks, duration; no bytes yet).
     pub(crate) fn planned(&self) -> Result<BuiltClip, BdError> {
         Ok(BuiltClip {
@@ -94,16 +84,6 @@ impl PreparedClip {
             .unwrap_or_default();
         points.sort_unstable();
         points
-    }
-
-    /// Adds an interactive graphics stream (a pop-up menu).
-    pub(crate) fn add_ig(&mut self, units: Vec<EsUnit>, stream: Stream) {
-        self.inputs.push(EsInput {
-            pid: stream.pid,
-            kind: StreamKind::Igs,
-            units,
-        });
-        self.streams.push(stream);
     }
 }
 
@@ -756,6 +736,7 @@ pub(crate) fn build_clip_info(
         streams,
         ep_pid: layout.ep_pid,
         ep_map: ep_entries(&layout.ep_map),
+        application_type: 1,
     })
 }
 
@@ -778,6 +759,7 @@ fn build_play_item(
 ) -> Result<PlayItem, BdError> {
     let clip = clip_name(number)?;
     let streams = StnTable {
+        ig_sub_path: None,
         video: vec![*video],
         audio: audio
             .iter()

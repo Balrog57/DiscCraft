@@ -351,7 +351,6 @@ pub fn build_bdmv_with(
         &map,
     )?;
 
-    write_popup_titles(project, &dirs, &mut output, &navigation, pending)?;
     write_menus(
         project,
         &dirs,
@@ -359,6 +358,7 @@ pub fn build_bdmv_with(
         &navigation,
         (next_playlist, cache_dir),
     )?;
+    write_popup_titles(project, &dirs, &mut output, &navigation, pending)?;
     write_navigation(project, &dirs, &mut output, navigation)?;
     copy_backups(&dirs, &mut output)?;
 
@@ -451,17 +451,20 @@ fn remove_existing(path: &Path) -> Result<(), BdError> {
     }
 }
 
-/// A title clip waiting for its pop-up menu (whose button commands exist once the navigation is built).
+/// A title whose playlist waits for its pop-up menu's clip (the menu's button commands exist once the navigation is
+/// built, and the pop-up's clip takes a number after the menus' clips).
 struct PendingPopup {
-    clip: clip::PreparedClip,
+    /// The title (and its clip's) number.
+    number: u16,
+    /// Its written clip.
+    built: BuiltClip,
     /// The pop-up's pages: their menus' indices among the project's menus, the first page first (just the menu
     /// unless its pages pop up together, [`pages::popup_page_groups`]).
     pages: Vec<usize>,
 }
 
-/// Writes every title clip and its playlist. A timeline whose remote menu is a menu gets that menu as a pop-up:
-/// its clip is only prepared here and written by [`write_popup_titles`], after the navigation (and so the menu's
-/// button commands) exists.
+/// Writes every title clip and its playlist. A timeline with a pop-up menu gets its playlist from
+/// [`write_popup_titles`], after the navigation (and so the menu's button commands) and the menus' clips exist.
 fn write_title_clips(
     project: &Project,
     (titles, hd_titles): (&[TitleStreams], &[Option<hd::HdTitle>]),
@@ -502,30 +505,22 @@ fn write_title_clips(
             number,
             uo::uo_mask(&[own, &project.settings.prohibited_ops]),
         );
-        let popup = popup_pages_of(project, title, &popup_groups);
-        let built = match popup {
-            Some(pages) => {
-                let prepared = clip::prepare_clip(title, hd, number, &project.settings)?;
-                let planned = prepared.planned()?;
-                pending.push(PendingPopup {
-                    clip: prepared,
-                    pages,
-                });
-                planned
-            }
-            None => {
-                let built = clip::write_clip(
-                    title,
-                    hd,
-                    number,
-                    &project.settings,
-                    (&dirs.stream, &dirs.clipinf),
-                )?;
-                add_total(output, built.bytes)?;
-                record_title_files(dirs, output, number, &built)?;
-                built
-            }
-        };
+        let built = clip::write_clip(
+            title,
+            hd,
+            number,
+            &project.settings,
+            (&dirs.stream, &dirs.clipinf),
+        )?;
+        add_total(output, built.bytes)?;
+        match popup_pages_of(project, title, &popup_groups) {
+            Some(pages) => pending.push(PendingPopup {
+                number,
+                built: built.clone(),
+                pages,
+            }),
+            None => record_title_files(dirs, output, number, &built, None)?,
+        }
 
         output.reports.push(BdTitleReport {
             title: number,
@@ -635,12 +630,14 @@ fn popup_commands(
         .collect()
 }
 
-/// Records a written title clip's CLPI backup and writes its single-item playlist.
+/// Records a written title clip's CLPI backup and writes its single-item playlist (with `popup`, the sub-path of its
+/// pop-up menu's clip and that IG stream, M6.585).
 fn record_title_files(
     dirs: &Directories,
     output: &mut BuildOutput,
     number: u16,
     built: &BuiltClip,
+    popup: Option<(mpls::SubPath, disccraft_bdmv::Stream)>,
 ) -> Result<(), BdError> {
     let clpi_name = format!("{number:05}.clpi");
     let clpi_path = dirs.clipinf.join(&clpi_name);
@@ -657,6 +654,14 @@ fn record_title_files(
         single_title_playlist(built)?
     };
     playlist.uo_mask = output.title_uo.get(&number).copied().unwrap_or(0);
+    if let Some((sub_path, stream)) = popup {
+        // The IG comes from the sub-path's clip, as Encore lists a pop-up (stream entry type 2).
+        for item in &mut playlist.items {
+            item.streams.ig = vec![stream];
+            item.streams.ig_sub_path = Some(0);
+        }
+        playlist.sub_paths = vec![sub_path];
+    }
     let playlist_bytes =
         mpls::write_mpls(&playlist).map_err(|error| BdError::Bdmv(error.to_string()))?;
     let playlist_size = write_bytes(&playlist_path, &playlist_bytes)?;
@@ -669,8 +674,15 @@ fn record_title_files(
     Ok(())
 }
 
-/// Writes the title clips that carry a pop-up menu: the menu's IG stream (its buttons' commands from the
-/// navigation) joins the clip, and the playlist lists the IG stream so the Pop-up Menu key can show it.
+/// The start of a pop-up menu's clip of its own (45 kHz), as the other clips start (0.3 s).
+const POPUP_CLIP_START: u32 = 13_500;
+
+/// Writes the pop-up menus' clips and the playlists of the titles they pop up over (M6.585, as Encore writes a
+/// pop-up): each pop-up's IG stream (its buttons' commands from the navigation), out of the multiplex, in a clip of
+/// its own (application type 5, no entry points) numbered after every other clip; the title's playlist names that
+/// clip in a sub-path of type 3 (an interactive graphics menu) and lists the IG stream from it, so the player has the
+/// pop-up wherever the title is entered. Until M6.585 the IG was multiplexed once at the title clip's start, and a
+/// title entered at a chapter (as the pop-up's own chapter buttons do) had no pop-up.
 fn write_popup_titles(
     project: &Project,
     dirs: &Directories,
@@ -679,6 +691,7 @@ fn write_popup_titles(
     pending: Vec<PendingPopup>,
 ) -> Result<(), BdError> {
     let menus: Vec<&Menu> = project.menus.values().collect();
+    let mut next_clip = next_free_clip(&dirs.clipinf)?;
     for item in pending {
         let commands = popup_commands(&menus, &item.pages, navigation)?;
         let pages = item
@@ -693,22 +706,99 @@ fn write_popup_titles(
                 Ok((menu, commands.as_slice()))
             })
             .collect::<Result<Vec<_>, BdError>>()?;
-        let (units, stream) = menus::popup_ig_units(project, &pages, item.clip.start_90k())?;
-        let number = item.clip.number();
-        let mut clip = item.clip;
-        clip.add_ig(units, stream);
-        let built = clip::write_prepared(clip, &dirs.stream, &dirs.clipinf)?;
-        add_total(output, built.bytes)?;
-        record_title_files(dirs, output, number, &built)?;
-        // The playlists built so far reference the clip without its IG stream; refresh the record.
-        if let Some(slot) = usize::from(number)
-            .checked_sub(1)
-            .and_then(|index| output.built.get_mut(index))
-        {
-            *slot = built;
-        }
+        let start_90k = u64::from(POPUP_CLIP_START) * 2;
+        let (units, stream) = menus::popup_ig_units(project, &pages, start_90k)?;
+        let clip_number = next_clip;
+        next_clip = next_clip
+            .checked_add(1)
+            .ok_or_else(|| invalid("too many clips"))?;
+        let (sub_path, bytes) = write_popup_clip(dirs, output, clip_number, units, stream)?;
+        add_total(output, bytes)?;
+        record_title_files(
+            dirs,
+            output,
+            item.number,
+            &item.built,
+            Some((sub_path, stream)),
+        )?;
     }
     Ok(())
+}
+
+/// The number after the highest clip in `clipinf` (title and menu clips are numbered from 1).
+fn next_free_clip(clipinf: &Path) -> Result<u16, BdError> {
+    let mut highest = 0u16;
+    for entry in std::fs::read_dir(clipinf).map_err(|error| io_error(clipinf, error))? {
+        let entry = entry.map_err(|error| io_error(clipinf, error))?;
+        let number = entry
+            .path()
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.parse::<u16>().ok());
+        if let Some(number) = number {
+            highest = highest.max(number);
+        }
+    }
+    highest
+        .checked_add(1)
+        .ok_or_else(|| invalid("too many clips"))
+}
+
+/// Writes a pop-up menu's clip of its own (its IG stream alone, with the program's PAT, PMT and PCR) and its CLPI, and
+/// gives the sub-path that names it and the clip's bytes.
+fn write_popup_clip(
+    dirs: &Directories,
+    output: &mut BuildOutput,
+    number: u16,
+    units: Vec<disccraft_m2tsmux::EsUnit>,
+    stream: disccraft_bdmv::Stream,
+) -> Result<(mpls::SubPath, u64), BdError> {
+    // The clip ends a frame after its last segment is presented.
+    let last = units.iter().map(|unit| unit.pts).max().unwrap_or(0);
+    let end = u32::try_from(last.saturating_add(3_754).div_ceil(2))
+        .map_err(|_| invalid("pop-up clip too long"))?
+        .max(POPUP_CLIP_START.saturating_add(1));
+    let m2ts_path = dirs.stream.join(format!("{number:05}.m2ts"));
+    let (layout, m2ts_size) = clip::write_m2ts(
+        &m2ts_path,
+        &[disccraft_m2tsmux::EsInput {
+            pid: stream.pid,
+            kind: disccraft_m2tsmux::StreamKind::Igs,
+            units,
+        }],
+    )?;
+    let info = disccraft_bdmv::clpi::ClipInfo {
+        ts_recording_rate: 6_000_000,
+        source_packets: layout.source_packets,
+        pcr_pid: disccraft_m2tsmux::PCR_PID,
+        pmt_pid: disccraft_m2tsmux::PMT_PID,
+        presentation_start: POPUP_CLIP_START,
+        presentation_end: end,
+        streams: vec![stream],
+        ep_pid: 0,
+        ep_map: Vec::new(),
+        application_type: disccraft_bdmv::clpi::APPLICATION_IG_MENU,
+    };
+    let clpi_name = format!("{number:05}.clpi");
+    let clpi_path = dirs.clipinf.join(&clpi_name);
+    let clpi_size = clip::write_clpi(&clpi_path, &info)?;
+    output
+        .backup_files
+        .push((clpi_path, Path::new("CLIPINF").join(clpi_name), clpi_size));
+    let sub_path = mpls::SubPath {
+        kind: mpls::SUB_PATH_IG_MENU,
+        items: vec![mpls::SubPlayItem {
+            clip: clip::clip_name(number)?,
+            in_time: POPUP_CLIP_START,
+            out_time: end,
+            sync_play_item: 0,
+            sync_start: 0,
+        }],
+    };
+    let bytes = m2ts_size
+        .checked_add(clpi_size)
+        .ok_or_else(|| invalid("clip size overflow"))?;
+    Ok((sub_path, bytes))
 }
 
 /// PlayItem still mode: hold the last picture until the viewer moves on.
@@ -732,6 +822,7 @@ fn manual_slides_playlist(built: &BuiltClip, held: &[bool]) -> Result<mpls::Play
         push_play_item(&mut items, &mut marks, &mut duration_90k, item)?;
     }
     Ok(mpls::PlayList {
+        sub_paths: Vec::new(),
         items,
         marks,
         uo_mask: 0,
@@ -750,6 +841,7 @@ fn single_title_playlist(built: &BuiltClip) -> Result<mpls::PlayList, BdError> {
         .collect();
 
     Ok(mpls::PlayList {
+        sub_paths: Vec::new(),
         items: vec![built.play_item.clone()],
         marks,
         uo_mask: 0,
@@ -888,6 +980,7 @@ fn write_chapter_playlists(
         let playlist_path = dirs.playlist.join(&playlist_name);
         let chapters = marks.len();
         let playlist_bytes = mpls::write_mpls(&mpls::PlayList {
+            sub_paths: Vec::new(),
             items,
             marks,
             uo_mask: uo::uo_mask(&[&playlist.prohibited_ops, &project.settings.prohibited_ops]),
@@ -1007,6 +1100,7 @@ fn write_parental_versions(
             let playlist_name = format!("{number:05}.mpls");
             let playlist_path = dirs.playlist.join(&playlist_name);
             let playlist_bytes = mpls::write_mpls(&mpls::PlayList {
+                sub_paths: Vec::new(),
                 items,
                 marks,
                 uo_mask: uo::uo_mask(&[&timeline.prohibited_ops, &project.settings.prohibited_ops]),
