@@ -6,9 +6,14 @@
 
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use egui::{self, Ui};
 use serde_json::{Value, json};
+
+/// The size of the words over the picture's black ("No video").
+const NOTE_TEXT: f32 = 13.0;
 
 /// リモコンのキー（`preview.key` の `key` に合わせる）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,13 +152,13 @@ pub(crate) fn safe_area_button(ui: &mut Ui, rect: egui::Rect, shown: &mut bool) 
             ui.scope_id().with("monitor_safe_areas"),
             egui::Sense::click(),
         )
-        .on_hover_text(tl!("Show / Hide Safe Areas"));
+        .tip(tl!("Show / Hide Safe Areas"));
     if response.clicked() {
         *shown = !*shown;
     }
     // Encore's bar (M6.476): pressed in while the areas show, a raised box and a gold icon under the pointer.
     let hovered = response.hovered();
-    let box_rect = rect.shrink2(egui::vec2(0.0, 3.0));
+    let box_rect = rect.shrink2(crate::theme::BAR_BOX_INSET);
     if *shown {
         crate::theme::sunken_box(ui.painter(), box_rect);
     } else if hovered {
@@ -161,7 +166,7 @@ pub(crate) fn safe_area_button(ui: &mut Ui, rect: egui::Rect, shown: &mut bool) 
     }
     crate::tool_icons::paint(
         ui.painter(),
-        egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)),
+        egui::Rect::from_center_size(rect.center(), crate::theme::BAR_ICON_SIZE),
         crate::tool_icons::Glyph::SafeArea,
         if hovered {
             crate::theme::HOVER_ICON.get()
@@ -224,7 +229,7 @@ impl DiscCraftApp {
         let surround = if timeline.is_some() {
             crate::theme::PANEL.get()
         } else {
-            egui::Color32::BLACK
+            crate::theme::PICTURE_BLACK
         };
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(surround))
@@ -244,13 +249,14 @@ impl DiscCraftApp {
                     let screen = egui::Rect::from_center_size(area.center(), size);
                     // The same picture goes to the video output (Preferences ▸ Audio/Video Output).
                     self.video_out_frame = Some((texture.clone(), screen_aspect, false));
-                    ui.painter().rect_filled(screen, 0.0, egui::Color32::BLACK);
+                    ui.painter()
+                        .rect_filled(screen, 0.0, crate::theme::PICTURE_BLACK);
                     let picture = fit_picture(screen, screen_aspect);
                     ui.painter().image(
                         texture.id(),
                         picture,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
+                        crate::theme::NO_TINT,
                     );
                     let shown = screen.intersect(area);
                     if let Some(note) = &self.monitor_note {
@@ -280,8 +286,8 @@ impl DiscCraftApp {
                             shown.center(),
                             egui::Align2::CENTER_CENTER,
                             text,
-                            egui::FontId::proportional(13.0),
-                            egui::Color32::GRAY,
+                            egui::FontId::proportional(NOTE_TEXT),
+                            crate::theme::PICTURE_NOTE,
                         );
                     }
                     if self.subtitle_edit.is_some() {
@@ -299,7 +305,7 @@ impl DiscCraftApp {
                                     ui.scope_id().with("monitor_subtitle"),
                                     egui::Sense::click(),
                                 )
-                                .on_hover_text(tl!("Double-click to change the subtitle's text"));
+                                .tip(tl!("Double-click to change the subtitle's text"));
                             if response.double_clicked() {
                                 let seconds = crate::timeline_view::playhead_seconds(ui.ctx(), id);
                                 self.edit_shown_subtitle(id, seconds);
@@ -320,12 +326,12 @@ impl DiscCraftApp {
                         tv_screen(picture.wide, &self.preview_prefs, area, self.monitor_zoom);
                     if screen_rect != frame {
                         ui.painter()
-                            .rect_filled(screen_rect, 0.0, egui::Color32::BLACK);
+                            .rect_filled(screen_rect, 0.0, crate::theme::PICTURE_BLACK);
                     }
                     let clipped = ui.painter().with_clip_rect(screen_rect.intersect(area));
                     if picture.fitted {
                         // A slide: its own shape inside the black frame.
-                        clipped.rect_filled(frame, 0.0, egui::Color32::BLACK);
+                        clipped.rect_filled(frame, 0.0, crate::theme::PICTURE_BLACK);
                         crate::preview_playback::draw_slides(
                             &clipped,
                             frame,
@@ -337,7 +343,7 @@ impl DiscCraftApp {
                             picture.texture.id(),
                             frame,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
+                            crate::theme::NO_TINT,
                         );
                     }
                     if let Some(subtitle) = &picture.subtitle {
@@ -362,7 +368,7 @@ impl DiscCraftApp {
                             tl!("Not previewing. Build first, then choose Open Build Output.")
                                 .to_owned()
                         };
-                        ui.colored_label(egui::Color32::GRAY, text);
+                        ui.colored_label(crate::theme::TEXT_WEAK.get(), text);
                     });
                     return;
                 };
@@ -400,7 +406,10 @@ impl DiscCraftApp {
         let mut zoom = self.monitor_zoom;
         zoom_combo(ui, "monitor_zoom", &mut zoom);
         self.monitor_zoom = zoom;
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 22.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(crate::theme::BAR_SQUARE.x, crate::theme::BAR_CONTROL_HEIGHT),
+            egui::Sense::hover(),
+        );
         safe_area_button(ui, rect, &mut self.show_monitor_safe_areas);
 
         // 中央: プレビュー中はリモコン、それ以外はタイムラインの移動ボタン。
@@ -416,19 +425,18 @@ impl DiscCraftApp {
         ui.add_space((right_at - ui.cursor().min.x).max(gap));
         let right_start = ui.cursor().min.x;
         // ボタンの文字は折り返さない。
-        let open =
-            egui::Button::new(tl!("Open Build Output")).wrap_mode(egui::TextWrapMode::Extend);
+        let open = crate::widgets::button(tl!("Open Build Output"));
         if ui.add(open).clicked() {
             self.open_preview();
         }
-        let exit = egui::Button::new(tl!("Exit Preview")).wrap_mode(egui::TextWrapMode::Extend);
+        let exit = crate::widgets::button(tl!("Exit Preview"));
         if ui.add_enabled(state.open, exit).clicked() {
             self.close_preview();
         }
-        ui.separator();
+        ui.divider();
         match (state.open, timecode) {
             (true, _) => {
-                let _ = ui.strong(state.label.clone()).on_hover_text(tl!("Now"));
+                let _ = ui.strong(state.label.clone()).tip(tl!("Now"));
             }
             // プレビューしていないときは、映しているタイムラインの再生ヘッドの時刻。
             (false, Some(timecode)) => {
@@ -439,7 +447,7 @@ impl DiscCraftApp {
                             .strong()
                             .color(ui.visuals().warn_fg_color),
                     )
-                    .on_hover_text(tl!("Now"));
+                    .tip(tl!("Now"));
             }
             (false, None) => {
                 ui.strong(tl!("Stopped"));
@@ -470,7 +478,7 @@ impl DiscCraftApp {
         if crate::playback::in_gap(&clips, seconds) && !self.is_playing() {
             let black = ctx.load_texture(
                 "monitor_gap_black",
-                egui::ColorImage::filled([4, 3], egui::Color32::BLACK),
+                egui::ColorImage::filled([4, 3], crate::theme::PICTURE_BLACK),
                 egui::TextureOptions::NEAREST,
             );
             self.monitor_note = None;
@@ -522,7 +530,7 @@ impl DiscCraftApp {
                         "monitor_no_picture",
                         egui::ColorImage::filled(
                             [48, usize::try_from(rows).unwrap_or(27)],
-                            egui::Color32::BLACK,
+                            crate::theme::PICTURE_BLACK,
                         ),
                         egui::TextureOptions::NEAREST,
                     )
@@ -601,11 +609,11 @@ impl DiscCraftApp {
         // 1 段に並べる: タイトル / メニュー、十字キーと決定、終了。
         // メニューボタンは再生中だけ押せる。タイトルボタンはメニューでも再生中でも押せる。
         let playing = self.preview.menu.is_none() && self.preview.open;
-        if ui.button(tl!("Title")).clicked() {
+        if ui.push_button(tl!("Title")).clicked() {
             self.send_remote(RemoteKey::Title);
         }
         if ui
-            .add_enabled(playing, egui::Button::new(tl!("Menu")))
+            .add_enabled(playing, crate::widgets::button(tl!("Menu")))
             .clicked()
         {
             self.send_remote(RemoteKey::Menu);
@@ -615,28 +623,28 @@ impl DiscCraftApp {
             && ui
                 .add_enabled(
                     playing && (self.preview.popup_available || self.preview.popup.is_some()),
-                    egui::Button::new(tl!("Pop-up Menu")),
+                    crate::widgets::button(tl!("Pop-up Menu")),
                 )
                 .clicked()
         {
             self.send_remote(RemoteKey::Popup);
         }
-        ui.separator();
+        ui.divider();
         for (text, key) in [
             ("←", RemoteKey::Left),
             ("↑", RemoteKey::Up),
             ("↓", RemoteKey::Down),
             ("→", RemoteKey::Right),
         ] {
-            if ui.button(text).clicked() {
+            if ui.push_button(text).clicked() {
                 self.send_remote(key);
             }
         }
-        if ui.button(tl!("Enter")).clicked() {
+        if ui.push_button(tl!("Enter")).clicked() {
             self.send_remote(RemoteKey::Enter);
         }
-        ui.separator();
-        if ui.button(tl!("Finish")).clicked() {
+        ui.divider();
+        if ui.push_button(tl!("Finish")).clicked() {
             self.send_remote(RemoteKey::Finish);
         }
 
@@ -887,21 +895,26 @@ impl RemoteKey {
 
 /// 拡大率の選択（モニターとメニュービューアのツールバーの左端）。
 pub(crate) fn zoom_combo(ui: &mut Ui, id: &str, zoom: &mut MonitorZoom) {
-    let _ = egui::ComboBox::from_id_salt(id)
+    zoom_combo_of(ui, id, zoom, &MonitorZoom::ALL);
+}
+
+/// [`zoom_combo`] with the magnifications `choices` (the Project Preview's are Encore's 100 % and 50 %, M6.582).
+pub(crate) fn zoom_combo_of(
+    ui: &mut Ui,
+    id: &str,
+    zoom: &mut MonitorZoom,
+    choices: &[MonitorZoom],
+) {
+    let shown = crate::select::Choice::new(tl!("Magnification"), *zoom)
+        .tooltip(tl!("Magnification"))
+        .salt(id)
+        .options(choices.iter().map(|choice| (*choice, choice.label())))
+        .unlisted(zoom.label())
         .width(80.0)
-        .selected_text(zoom.label())
-        .show_ui(ui, |ui| {
-            for choice in MonitorZoom::ALL {
-                if ui
-                    .selectable_label(*zoom == choice, choice.label())
-                    .clicked()
-                {
-                    *zoom = choice;
-                }
-            }
-        })
-        .response
-        .on_hover_text(tl!("Magnification"));
+        .show(ui);
+    if let Some(choice) = shown.picked {
+        *zoom = choice;
+    }
 }
 
 /// The television the previews stand for (Preferences ▸ Preview): the screen in `area` at `zoom`, and where the
@@ -938,7 +951,7 @@ pub(crate) fn tv_screen(
 pub(crate) fn subtitle_color(color: disccraft_project::SubtitleColor) -> egui::Color32 {
     let [r, g, b] = color.rgb;
     let alpha = (u16::from(color.opacity.min(100)) * 255 + 50) / 100;
-    egui::Color32::from_rgba_unmultiplied(r, g, b, u8::try_from(alpha).unwrap_or(255))
+    crate::theme::rgba_unmultiplied(r, g, b, u8::try_from(alpha).unwrap_or(255))
 }
 
 /// 字幕を映像の下の方に、カラーグループの色（文字とストローク）で重ねる。

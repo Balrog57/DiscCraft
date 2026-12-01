@@ -7,6 +7,8 @@
 //! when the box is left or Enter is pressed, as Encore does (`asset.setMetadata`). Schemas the panel does not know
 //! follow, by their namespace, shown only. The search field keeps the properties whose name or value has the text.
 
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use std::collections::HashMap;
 
 use crate::app::DiscCraftApp;
@@ -14,6 +16,9 @@ use crate::i18n::{tl, tlf, tr_ctx};
 use disccraft_engine::metadata::MetadataGroup;
 use disccraft_engine::xmp_schemas::{PropertyKind, PropertySpec, SCHEMAS, SchemaSpec};
 use egui::{RichText, Ui, vec2};
+
+/// The room between a property's name and value, and between properties.
+const GRID_SPACING: egui::Vec2 = egui::vec2(6.0, 2.0);
 
 /// The width of the name column (Encore's is about 170 pixels; longer names are cut with "…").
 const NAME_WIDTH: f32 = 170.0;
@@ -132,7 +137,7 @@ impl DiscCraftApp {
             Some((id, name, path))
         });
         let _ = ui.add(
-            egui::TextEdit::singleline(&mut self.metadata_search)
+            crate::widgets::Text::singleline(&mut self.metadata_search)
                 .hint_text(tl!("Search"))
                 .desired_width(f32::INFINITY),
         );
@@ -146,8 +151,8 @@ impl DiscCraftApp {
                 ui.weak("XMP");
                 if found.is_some() {
                     reload = ui
-                        .small_button(tl!("Reload"))
-                        .on_hover_text(tl!("Reads the file's metadata again"))
+                        .add(crate::widgets::button(tl!("Reload")).small())
+                        .tip(tl!("Reads the file's metadata again"))
                         .clicked();
                 }
             });
@@ -156,10 +161,13 @@ impl DiscCraftApp {
             // No asset: every schema's heading, greyed (as Encore shows them).
             ui.add_enabled_ui(false, |ui| {
                 for schema in SCHEMAS {
-                    egui::CollapsingHeader::new(RichText::new(schema_name(schema)).strong())
-                        .id_salt(("xmp_none", schema.prefix))
-                        .open(Some(false))
-                        .show(ui, |_| {});
+                    let _ = crate::widgets::fold(
+                        ui,
+                        ("xmp_none", schema.prefix),
+                        RichText::new(schema_name(schema)).strong(),
+                        (false, Some(false)),
+                        |_| {},
+                    );
                 }
             });
             return;
@@ -228,14 +236,16 @@ impl DiscCraftApp {
                     } else {
                         RichText::new(schema_name(schema)).strong()
                     };
-                    egui::CollapsingHeader::new(title)
-                        .id_salt(("xmp", schema.prefix))
-                        // A search opens what it finds.
-                        .open((!wanted.is_empty()).then_some(true))
-                        .show(ui, |ui| {
+                    // A search opens what it finds.
+                    let _ = crate::widgets::fold(
+                        ui,
+                        ("xmp", schema.prefix),
+                        title,
+                        (false, (!wanted.is_empty()).then_some(true)),
+                        |ui| {
                             egui::Grid::new(("xmp_grid", schema.prefix))
                                 .num_columns(2)
-                                .spacing(vec2(6.0, 2.0))
+                                .spacing(GRID_SPACING)
                                 .show(ui, |ui| {
                                     for property in rows {
                                         let key = format!("{}:{}", schema.prefix, property.local);
@@ -254,7 +264,8 @@ impl DiscCraftApp {
                                         }
                                     }
                                 });
-                        });
+                        },
+                    );
                 }
                 // Schemas the panel does not know: by their namespace, shown only.
                 for group in metadata.groups.iter().filter(|group| {
@@ -270,13 +281,15 @@ impl DiscCraftApp {
                     if items.is_empty() {
                         continue;
                     }
-                    egui::CollapsingHeader::new(RichText::new(&group.name).strong())
-                        .id_salt(("xmp_other", &group.namespace))
-                        .open((!wanted.is_empty()).then_some(true))
-                        .show(ui, |ui| {
+                    let _ = crate::widgets::fold(
+                        ui,
+                        ("xmp_other", &group.namespace),
+                        RichText::new(&group.name).strong(),
+                        (false, (!wanted.is_empty()).then_some(true)),
+                        |ui| {
                             egui::Grid::new(("xmp_other_grid", &group.namespace))
                                 .num_columns(2)
-                                .spacing(vec2(6.0, 2.0))
+                                .spacing(GRID_SPACING)
                                 .show(ui, |ui| {
                                     for (name, value) in items {
                                         let _ = name_cell(ui, 12.0, name.as_str());
@@ -284,7 +297,8 @@ impl DiscCraftApp {
                                         ui.end_row();
                                     }
                                 });
-                        });
+                        },
+                    );
                 }
             });
         if let Some((key, value)) = commit {
@@ -350,7 +364,7 @@ fn property_row(
             return None;
         }
         _ => {
-            let _ = name_cell(ui, 12.0, name).on_hover_text(name);
+            let _ = name_cell(ui, 12.0, name).tip(name);
         }
     }
     match property.kind {
@@ -358,52 +372,52 @@ fn property_row(
         | PropertyKind::LanguageAlternative
         | PropertyKind::Ordered
         | PropertyKind::Unordered => {
-            let mut response =
-                ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+            let shown = crate::widgets::Text::singleline(value)
+                .label(name.to_string())
+                .desired_width(f32::INFINITY)
+                .show(ui);
             if matches!(
                 property.kind,
                 PropertyKind::Ordered | PropertyKind::Unordered
             ) {
-                response = response.on_hover_text(tl!("Separate several with ;"));
+                let _ = shown.response.clone().tip(tl!("Separate several with ;"));
             }
-            if response.lost_focus() && *value != as_read {
+            if shown.lost_focus() && *value != as_read {
                 commit = Some(value.clone());
             }
         }
         PropertyKind::Rating => {
-            let before = value.clone();
-            egui::ComboBox::from_id_salt(("xmp_rating", schema.prefix))
-                .selected_text(rating_label(value))
-                .width(ui.available_width().max(60.0))
-                .show_ui(ui, |ui| {
-                    for choice in ["", "-1", "0", "1", "2", "3", "4", "5"] {
-                        let _ = ui.selectable_value(value, choice.to_owned(), rating_label(choice));
-                    }
-                });
-            if *value != before {
-                commit = Some(value.clone());
+            let width = ui.available_width().max(60.0);
+            if let Some(choice) = crate::select::Choice::new(name.to_string(), value.clone())
+                .salt(("xmp_rating", schema.prefix))
+                .options(
+                    ["", "-1", "0", "1", "2", "3", "4", "5"]
+                        .map(|choice| (choice.to_owned(), rating_label(choice))),
+                )
+                .unlisted(rating_label(value))
+                .width(width)
+                .show(ui)
+                .picked
+            {
+                value.clone_from(&choice);
+                commit = Some(choice);
             }
         }
         PropertyKind::Boolean => {
-            let mut on = value.eq_ignore_ascii_case("true");
-            let unset = value.trim().is_empty();
-            if ui
-                .add(egui::Checkbox::without_text(&mut on).indeterminate(unset))
-                .clicked()
-            {
+            let current = (!value.trim().is_empty()).then(|| value.eq_ignore_ascii_case("true"));
+            if let (_, Some(on)) = ui.check_mixed(current, name.to_string()) {
                 *value = if on { "True" } else { "False" }.to_owned();
                 commit = Some(value.clone());
             }
         }
         PropertyKind::ShownBoolean => {
-            let mut on = simple
+            let on = simple
                 .as_deref()
                 .is_some_and(|text| text.eq_ignore_ascii_case("true"));
             let unset = simple.is_none();
-            let _ = ui.add_enabled(
-                false,
-                egui::Checkbox::without_text(&mut on).indeterminate(unset),
-            );
+            let _ = ui.add_enabled_ui(false, |ui| {
+                ui.check_mixed((!unset).then_some(on), name.to_string())
+            });
         }
         PropertyKind::Shown | PropertyKind::Structure => {
             let text = simple.map(|text| display_date(&text)).unwrap_or_default();

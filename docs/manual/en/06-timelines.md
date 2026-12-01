@@ -11,9 +11,10 @@
 ## 6.1 Creation
 
 Select a video asset and choose **File ▸ New ▸ Timeline** (Ctrl+T), or **Timeline ▸ New Timeline**. If no video is
-selected, choose one from the list in the **New Timeline** submenu (or, right-clicking an empty part of the
-Project panel, from **New ▸ Timeline**'s **Video for the timeline** list). A DiscCraft timeline must always start with one
-video.
+selected, an empty timeline (named **Timeline 1** and so on) is made and opens in the Timeline panel. Right-clicking an
+empty part of the Project panel and choosing **New ▸ Timeline** does the same. Drag a video from the Project panel onto
+an empty timeline and it becomes the first clip. A timeline without video is an error in the project check (it cannot
+be built).
 
 ![Timeline window opened](../images/en/timelines/window-timeline.png)
 
@@ -111,7 +112,8 @@ Dolby Digital.
 > - Monitor and Preview also play the trimmed range.
 > - You can place multiple clips on one track (up to 99): Right-click the track at the desired start position and choose
 >   **Add Audio Clip Here ▸** from a project audio file, or drag an audio file from the Project panel to the track row
->   (a line indicates the clip's start position; dropping outside the track row creates a new track).
+>   (wherever it is dropped on the row, it is butted on to the end of the track's last clip, and a line marks that
+>   place; dropping outside the track row creates a new track).
 > - Each clip displays the waveform of its respective file.
 > - Clips cannot overlap: Overlapping additions are rejected, dragged clips stop at adjacent clips, and edges do not
 >   cross adjacent clips.
@@ -128,7 +130,7 @@ The limits are 8 audio tracks and 32 subtitle tracks.
 
 ## 6.5 End Action, Override, Remote Menu
 
-The Timeline sheet in Properties has three link fields.
+The Timeline sheet in Properties has three link fields and a field for the Blu-ray pop-up menu.
 
 ![Timeline Properties](../images/en/timelines/properties-timeline.png)
 
@@ -136,7 +138,8 @@ The Timeline sheet in Properties has three link fields.
 |---|---|
 | End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Do Nothing) |
 | Override | Destination after the End Action target finishes (e.g., Warning → Main Movie → Extras Menu flow) |
-| Remote Menu | Menu displayed by the remote control's Menu button (Pop-up Menu on Blu-ray) |
+| Remote Menu | Menu displayed by the remote control's Menu button |
+| Pop-up Menu | On a Blu-ray, the menu shown over the video by the remote control's Pop-up Menu button while the timeline plays. Only menus with **Set as Blu-ray Pop-up Menu** are listed ([16.1](16-bluray.md#161-pop-up-menus)) |
 
 There are five ways to set links ([Five Ways to Link Buttons](17-advanced.md#177-five-ways-to-link-buttons)). The three
 fastest methods:

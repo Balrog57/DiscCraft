@@ -7,9 +7,9 @@
 use crate::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 use crate::new_project::NewProjectForm;
-use crate::theme;
 
-use egui::{Align, Context, Id, Layout, Modal};
+use craft_ui::sections::DialogRole;
+use egui::Context;
 use std::path::PathBuf;
 
 /// 確認のあとに実行する操作。
@@ -38,7 +38,7 @@ impl DiscCraftApp {
     }
 
     /// 確認ダイアログを描く（保留中の操作があるときだけ）。
-    pub(crate) fn show_confirm(&mut self, ctx: &Context) {
+    pub(crate) fn show_confirm(&mut self, ui: &mut egui::Ui) {
         if self.pending_action.is_none() {
             return;
         }
@@ -53,34 +53,24 @@ impl DiscCraftApp {
                 |name| name.to_string_lossy().into_owned(),
             );
 
-        let mut choice = None;
-        let response = Modal::new(Id::unique("confirm_save")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(tlf!("Save changes to {name}?", name = name));
-            ui.add_space(10.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // 右から左に並ぶので、キャンセルが右端になる。M6.510: ボタンはほかの Craft アプリのダイアログと同じく
-                // 両端が丸く、既定の「はい」は青。
-                if ui.add(theme::dialog_button(tl!("Cancel"))).clicked() {
-                    choice = Some(Choice::Cancel);
-                }
-                if ui.add(theme::dialog_button(tl!("No"))).clicked() {
-                    choice = Some(Choice::Discard);
-                }
-                if ui.add(theme::default_button(tl!("Yes"))).clicked() {
-                    choice = Some(Choice::Save);
-                }
+        // M9.90: the Craft dialog's footer puts Yes (the default), No and Cancel in the platform's order.
+        let answer = crate::widgets::dialog("confirm_save", "DiscCraft")
+            .button(tl!("Yes"), DialogRole::Accept)
+            .button(tl!("No"), DialogRole::Alternate)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.label(tlf!("Save changes to {name}?", name = name));
             });
-        });
-
-        if response.should_close() {
-            self.pending_action = None;
-            return;
-        }
-
-        let Some(choice) = choice else {
-            return;
+        let choice = match answer {
+            crate::widgets::DialogAnswer::Open => return,
+            crate::widgets::DialogAnswer::Picked(0) => Choice::Save,
+            crate::widgets::DialogAnswer::Picked(1) => Choice::Discard,
+            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+                Choice::Cancel
+            }
         };
+        let ctx = &ui.ctx().clone();
 
         match choice {
             Choice::Cancel => self.pending_action = None,

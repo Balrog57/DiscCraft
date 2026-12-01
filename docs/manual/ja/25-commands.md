@@ -105,7 +105,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.import` — タイムラインとして読み込み（ファイル ▸ 読み込み）  
   `{"paths": [string]}`
 - `timeline.create` — タイムラインを作成（タイムライン）  
-  `{"asset": id, "name"?: string}`
+  `{"asset"?: id (left out: an empty timeline), "name"?: string}`
 - `timeline.addChapter` — チャプターを追加（タイムライン）。C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — ビデオクリップを追加（タイムライン）  
@@ -136,6 +136,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"timeline": id, "chapter": from 0 (the chapter's number - 1), "level": 2-8 (players below this level play the alternative) | null (no alternative), "asset"?: id (the alternative video; needed with level)}`
 - `timeline.setMenuRemote` — リモコンメニューを設定（タイムライン）  
   `{"timeline": id, "target": Link}`
+- `timeline.setPopupMenu` — ポップアップメニューを設定（タイムライン）  
+  `{"timeline": id, "menu": id | null}`
 - `timeline.list` — タイムラインの一覧（タイムライン）。取り消せない  
   `{}`
 - `timeline.addAudioTrack` — オーディオトラックを追加（タイムライン）  
@@ -409,7 +411,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.removeGraphic` — グラフィックを削除（メニュー）  
   `{"menu": id, "index": n}`
 - `menu.pasteButtons` — ボタンを貼り付け（編集）  
-  `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool}]}`
+  `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool, "button"?: Button (the whole button copied, as a project saves it; placed at rect)}]}`
 - `menu.removeButtons` — ボタンを削除 (複数)（編集）  
   `{"menu": id, "buttons": [index]}`
 - `menu.reorderButtons` — ボタンの番号を並べ替え（メニュー）  

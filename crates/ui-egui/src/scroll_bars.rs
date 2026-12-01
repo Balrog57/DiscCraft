@@ -2,7 +2,13 @@
 //! that steps (held, it repeats), a press on the track pages, the thumb drags. The thumb shows only while there is
 //! something to scroll, and both arrows are dim while there is not.
 
+use craft_theme::ColorToken;
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
+
+/// The size of a horizontal bar's ◂ / ▸.
+const ARROW_ACROSS: egui::Vec2 = egui::vec2(7.0, 12.0);
+/// The size of a vertical bar's ▴ / ▾.
+const ARROW_DOWN: egui::Vec2 = egui::vec2(10.0, 6.0);
 
 /// Thickness of a bar with its edges (Encore: 18).
 pub(crate) const BAR: f32 = 18.0;
@@ -16,23 +22,31 @@ const REPEAT_EVERY: f64 = 0.05;
 
 /// The bar's outer edge, the line inside it and its track (Encore: 26, 50 and 55).
 const EDGE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(26), Color32::from_gray(170));
+    crate::theme::Shade::new(crate::theme::gray(26), crate::theme::gray(170))
+        .role(ColorToken::LineBorder);
 const INNER: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(50), Color32::from_gray(225));
+    crate::theme::Shade::new(crate::theme::gray(50), crate::theme::gray(225))
+        .role(ColorToken::LineDivider);
 const TRACK: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(55), Color32::from_gray(232));
+    crate::theme::Shade::new(crate::theme::gray(55), crate::theme::gray(232))
+        .role(ColorToken::SurfaceSunken);
 /// The thumb: its dark edge, a light line inside it and its face (Encore: 6, 78 and 64).
 const THUMB_EDGE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(6), Color32::from_gray(140));
+    crate::theme::Shade::new(crate::theme::gray(6), crate::theme::gray(140))
+        .role(ColorToken::LineKnobEdge);
 const THUMB_LIGHT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(78), Color32::from_gray(252));
+    crate::theme::Shade::new(crate::theme::gray(78), crate::theme::gray(252))
+        .role(ColorToken::SurfaceRaised);
 const THUMB_FACE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(64), Color32::from_gray(215));
+    crate::theme::Shade::new(crate::theme::gray(64), crate::theme::gray(215))
+        .role(ColorToken::SurfaceKnob);
 /// An arrow while there is something to scroll, and while there is not (Encore: 172 and 102).
 const ARROW: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(172), Color32::from_gray(80));
+    crate::theme::Shade::new(crate::theme::gray(172), crate::theme::gray(80))
+        .role(ColorToken::TextMuted);
 const ARROW_DIM: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(102), Color32::from_gray(170));
+    crate::theme::Shade::new(crate::theme::gray(102), crate::theme::gray(170))
+        .role(ColorToken::TextDisabled);
 
 /// Which way a bar scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,8 +248,8 @@ fn draw_bar(ui: &Ui, rect: Rect, axis: Axis, found: Option<(f32, f32)>, active: 
     };
     // Encore: 10 wide and 6 high up and down, 12 high and 7 wide left and right.
     let (back_dir, on_dir, size) = match axis {
-        Axis::Horizontal => (vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(7.0, 12.0)),
-        Axis::Vertical => (vec2(0.0, -1.0), vec2(0.0, 1.0), vec2(10.0, 6.0)),
+        Axis::Horizontal => (vec2(-1.0, 0.0), vec2(1.0, 0.0), ARROW_ACROSS),
+        Axis::Vertical => (vec2(0.0, -1.0), vec2(0.0, 1.0), ARROW_DOWN),
     };
     painter.add(arrow(back.center(), back_dir, size, color));
     painter.add(arrow(on.center(), on_dir, size, color));

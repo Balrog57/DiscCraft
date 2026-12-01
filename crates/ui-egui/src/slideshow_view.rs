@@ -6,9 +6,17 @@
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 use crate::timeline_view::ticks_to_seconds;
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_project::{AssetId, AssetKind, TransitionKind, format_time};
 use egui::{Rect, Sense, Ui, vec2};
+
+/// Where a slide's number and length start in its picture.
+const SLIDE_TEXT_AT: egui::Vec2 = egui::vec2(4.0, 2.0);
+/// The size of a slide's words.
+const SLIDE_TEXT: f32 = 11.0;
 
 /// スライドのタイルの大きさ。
 const TILE: egui::Vec2 = egui::Vec2::new(132.0, 92.0);
@@ -36,14 +44,14 @@ impl DiscCraftApp {
                     self.slide_tiles(ui, id, &slideshow.slides);
                 });
             });
-            ui.separator();
+            ui.divider();
             ui.vertical(|ui| {
                 ui.set_width(OPTIONS_WIDTH);
                 self.slideshow_options(ui, id, slideshow.audio);
             });
         });
 
-        ui.separator();
+        ui.divider();
         ui.label(tlf!(
             "Total duration: {time}",
             time = self.duration_text(ticks_to_seconds(total))
@@ -92,10 +100,9 @@ impl DiscCraftApp {
                 if response.clicked() || response.secondary_clicked() {
                     focus = Some(index);
                 }
-                let _ = response.context_menu(|ui| {
-                    if ui.button(tl!("Clear")).clicked() {
+                crate::widgets::context_menu(ui, &response, tl!("Slideshow"), |ui| {
+                    if ui.menu_item(tl!("Clear")).clicked() {
                         remove = Some(index);
-                        ui.close();
                     }
                 });
             }
@@ -129,7 +136,7 @@ impl DiscCraftApp {
             let _ = audio;
             self.slideshow_audio_rows(ui, id);
         });
-        ui.add_space(4.0);
+        ui.add_space(crate::theme::TIGHT_GAP);
         ui.group(|ui| {
             ui.set_width(ui.available_width());
             self.slide_duration_row(ui, id, "options");
@@ -154,8 +161,8 @@ impl DiscCraftApp {
         };
         let mut manual = current;
         if ui
-            .checkbox(&mut manual, tl!("Manual advance"))
-            .on_hover_text(tl!(
+            .check(&mut manual, tl!("Manual advance"))
+            .tip(tl!(
                 "Each slide holds until the viewer presses Next or Enter (DVD)"
             ))
             .changed()
@@ -173,8 +180,8 @@ impl DiscCraftApp {
             .is_some_and(|slideshow| slideshow.random_pan_zoom);
         let mut wanted = random;
         if ui
-            .checkbox(&mut wanted, tl!("Random Pan & Zoom"))
-            .on_hover_text(tl!("Apply a random pan and zoom effect to all slides"))
+            .check(&mut wanted, tl!("Random Pan & Zoom"))
+            .tip(tl!("Apply a random pan and zoom effect to all slides"))
             .changed()
         {
             let _ = self.run_command(
@@ -194,21 +201,13 @@ impl DiscCraftApp {
         else {
             return;
         };
-        let mut chosen = None;
-        egui::ComboBox::from_id_salt(("slideshow_transition", salt, id))
-            .selected_text(transition_label(current))
+        let chosen = crate::select::Choice::new(tl!("Transition:"), current)
+            .salt((salt, id))
+            .options(TransitionKind::ALL.map(|kind| (kind, transition_label(kind))))
             .width(150.0)
-            .show_ui(ui, |ui| {
-                for kind in TransitionKind::ALL {
-                    if ui
-                        .selectable_label(current == kind, transition_label(kind))
-                        .clicked()
-                    {
-                        chosen = Some(kind);
-                    }
-                }
-            });
-        if let Some(kind) = chosen.filter(|kind| *kind != current) {
+            .show(ui)
+            .picked;
+        if let Some(kind) = chosen {
             let _ = self.run_command(
                 "slideshow.setTransition",
                 serde_json::json!({ "slideshow": id, "kind": kind.as_str() }),
@@ -295,7 +294,7 @@ impl DiscCraftApp {
                         None => ui.label(""),
                     };
                     if crate::icons::icon_button(ui, crate::icons::Icon::Close, false)
-                        .on_hover_text(tl!("Remove"))
+                        .tip(tl!("Remove"))
                         .clicked()
                     {
                         remove = Some(index);
@@ -316,18 +315,18 @@ impl DiscCraftApp {
             // M6.526 (Encore: a pick whip beside the audio list): an audio dropped from the Project panel is added.
             let slot = crate::pickwhip::AssetSlot::SlideshowAudio(id);
             self.asset_pick_whip(ui, slot);
-            let field = egui::ComboBox::from_id_salt(("slideshow_audio_add", id))
-                .selected_text(tl!("Add audio…"))
+            // A list that adds what is picked: it shows "Add audio…", never a pick.
+            let field = crate::select::Choice::new(tl!("Add audio…"), None)
+                .options(
+                    assets
+                        .iter()
+                        .map(|(asset, name)| (Some(*asset), name.clone())),
+                )
+                .unlisted(tl!("Add audio…"))
                 .width(200.0)
-                .show_ui(ui, |ui| {
-                    for (asset, name) in &assets {
-                        if ui.selectable_label(false, name).clicked() {
-                            chosen = Some(*asset);
-                        }
-                    }
-                })
-                .response;
-            crate::pickwhip::mark_asset_source(ui, slot, field.rect);
+                .show(ui);
+            chosen = field.picked.flatten();
+            crate::pickwhip::mark_asset_source(ui, slot, field.response.rect);
         });
         if let Some(asset) = chosen {
             let _ = self.run_command(
@@ -337,7 +336,7 @@ impl DiscCraftApp {
         }
         let mut fit = slideshow.fit_to_audio;
         if ui
-            .checkbox(&mut fit, tl!("Fit Slideshow to Audio Duration"))
+            .check(&mut fit, tl!("Fit Slideshow to Audio Duration"))
             .changed()
         {
             let _ = self.run_command(
@@ -346,7 +345,7 @@ impl DiscCraftApp {
             );
         }
         let mut looped = slideshow.loop_audio;
-        if ui.checkbox(&mut looped, tl!("Loop Audio")).changed() {
+        if ui.check(&mut looped, tl!("Loop Audio")).changed() {
             let _ = self.run_command(
                 "slideshow.setAudioOptions",
                 serde_json::json!({ "slideshow": id, "loop": looped }),
@@ -362,19 +361,16 @@ impl DiscCraftApp {
             .and_then(|asset| assets.iter().find(|(id, _)| *id == asset))
             .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
 
-        let mut chosen: Option<Option<AssetId>> = None;
-        egui::ComboBox::from_id_salt(("slideshow_audio", id))
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(audio.is_none(), tl!("None")).clicked() {
-                    chosen = Some(None);
-                }
-                for (asset, name) in &assets {
-                    if ui.selectable_label(audio == Some(*asset), name).clicked() {
-                        chosen = Some(Some(*asset));
-                    }
-                }
-            });
+        let chosen: Option<Option<AssetId>> = crate::select::Choice::new(tl!("Audio:"), audio)
+            .option(None, tl!("None"))
+            .options(
+                assets
+                    .iter()
+                    .map(|(asset, name)| (Some(*asset), name.clone())),
+            )
+            .unlisted(current)
+            .show(ui)
+            .picked;
 
         if let Some(asset) = chosen {
             let value = asset.map_or(serde_json::Value::Null, |asset| {
@@ -396,22 +392,22 @@ impl DiscCraftApp {
             .map_or_else(|| tl!("Image asset").to_owned(), |(_, name)| name.clone());
 
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt(("slide_asset", id))
-                .selected_text(current)
+            if let Some(asset) = crate::select::Choice::new(tl!("Image asset"), self.slide_asset)
+                .options(
+                    images
+                        .iter()
+                        .map(|(asset, name)| (Some(*asset), name.clone())),
+                )
+                .unlisted(current)
                 .width(150.0)
-                .show_ui(ui, |ui| {
-                    for (asset, name) in &images {
-                        if ui
-                            .selectable_label(self.slide_asset == Some(*asset), name)
-                            .clicked()
-                        {
-                            self.slide_asset = Some(*asset);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked
+            {
+                self.slide_asset = asset;
+            }
             let add = ui.add_enabled(
                 self.slide_asset.is_some(),
-                egui::Button::new(tl!("Add Slide")),
+                crate::widgets::button(tl!("Add Slide")),
             );
             if add.clicked()
                 && let Some(asset) = self.slide_asset
@@ -456,29 +452,38 @@ fn slide_tile(
     let visuals = ui.visuals();
     let painter = ui.painter();
     let picture = Rect::from_min_size(rect.min, vec2(TILE.x, TILE.y - 34.0));
-    painter.rect_filled(picture, 2.0, visuals.extreme_bg_color);
+    painter.rect_filled(
+        picture,
+        crate::theme::FRAME_RADIUS,
+        visuals.extreme_bg_color,
+    );
     if let Some(texture) = texture {
         crate::project_panel::draw_fitted(painter, picture.shrink(1.0), texture);
     }
     let frame_stroke = if selected {
-        egui::Stroke::new(2.0, visuals.selection.stroke.color)
+        egui::Stroke::new(crate::theme::THICK_LINE, visuals.selection.stroke.color)
     } else if response.hovered() {
         visuals.widgets.hovered.bg_stroke
     } else {
         visuals.widgets.noninteractive.bg_stroke
     };
-    painter.rect_stroke(rect, 2.0, frame_stroke, egui::StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        crate::theme::FRAME_RADIUS,
+        frame_stroke,
+        egui::StrokeKind::Inside,
+    );
     painter.rect_stroke(
         picture,
-        2.0,
+        crate::theme::FRAME_RADIUS,
         visuals.widgets.noninteractive.bg_stroke,
         egui::StrokeKind::Inside,
     );
     painter.text(
-        picture.left_top() + vec2(4.0, 2.0),
+        picture.left_top() + SLIDE_TEXT_AT,
         egui::Align2::LEFT_TOP,
         index.saturating_add(1).to_string(),
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(SLIDE_TEXT),
         visuals.weak_text_color(),
     );
     if texture.is_none() {
@@ -486,7 +491,7 @@ fn slide_tile(
             picture.center(),
             egui::Align2::CENTER_CENTER,
             name,
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(SLIDE_TEXT),
             visuals.text_color(),
         );
     }
@@ -494,7 +499,7 @@ fn slide_tile(
         egui::pos2(rect.center().x, picture.max.y + 4.0),
         egui::Align2::CENTER_TOP,
         in_point,
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(SLIDE_TEXT),
         visuals.text_color(),
     );
     response

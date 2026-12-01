@@ -15,6 +15,22 @@ use disccraft_project::{GraphicKind, Menu, MenuId, ShapeKind};
 use egui::{Color32, Rect, Sense, Ui, pos2, vec2};
 use serde_json::json;
 
+/// The width of a group row's ▸ / ▾ opener.
+const OPENER_WIDTH: f32 = 14.0;
+/// The size of the opener's triangle.
+const OPENER_TEXT: f32 = 9.0;
+/// The room a press beside the opener still opens it.
+const OPENER_SLACK: egui::Vec2 = egui::vec2(2.0, 0.0);
+/// The width of the column of a row's kind icon.
+const ICON_COLUMN: f32 = 18.0;
+/// The size of a row's kind icon and of its eye.
+const ICON_SIZE: egui::Vec2 = egui::vec2(13.0, 13.0);
+/// The size of a row's name.
+const NAME_TEXT: f32 = 12.0;
+/// The size of the faint mark drawn where a hidden layer's eye is.
+const EYE_MARK: egui::Vec2 = egui::vec2(11.0, 8.0);
+/// The rounding of that mark.
+const EYE_RADIUS: f32 = 2.5;
 /// A row's height.
 const ROW: f32 = 20.0;
 /// The width of the eye, lock and button-mark columns.
@@ -249,26 +265,27 @@ impl DiscCraftApp {
             );
             painter.rect_stroke(
                 cell.shrink(2.0),
-                2.0,
+                crate::theme::FRAME_RADIUS,
                 visuals.widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             );
         }
         let opener = Rect::from_min_size(
             pos2(rect.min.x + COLUMN * 3.0 + 2.0, rect.min.y),
-            vec2(14.0, ROW),
+            vec2(OPENER_WIDTH, ROW),
         );
         painter.text(
             opener.center(),
             egui::Align2::CENTER_CENTER,
             if open { "▼" } else { "▶" },
-            egui::FontId::proportional(9.0),
+            egui::FontId::proportional(OPENER_TEXT),
             color,
         );
-        let icon_rect = Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(18.0, ROW));
+        let icon_rect =
+            Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         crate::icons::paint(
             painter,
-            Rect::from_center_size(icon_rect.center(), vec2(13.0, 13.0)),
+            Rect::from_center_size(icon_rect.center(), ICON_SIZE),
             Icon::Folder,
             color,
         );
@@ -276,14 +293,14 @@ impl DiscCraftApp {
             pos2(icon_rect.max.x + 4.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             format!("(#) {}", tlf!("Page {n}", n = number)),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(NAME_TEXT),
             color,
         );
         if !response.clicked() {
             return None;
         }
         let at = response.interact_pointer_pos()?;
-        if opener.expand2(vec2(2.0, 0.0)).contains(at) {
+        if opener.expand2(OPENER_SLACK).contains(at) {
             return Some(LayerClick::TogglePage);
         }
         Some(LayerClick::ShowPage)
@@ -316,7 +333,7 @@ impl DiscCraftApp {
         let glyph = |at: Rect, icon: Icon, tint: Color32| {
             crate::icons::paint(
                 painter,
-                Rect::from_center_size(at.center(), vec2(13.0, 13.0)),
+                Rect::from_center_size(at.center(), ICON_SIZE),
                 icon,
                 tint,
             );
@@ -327,7 +344,7 @@ impl DiscCraftApp {
         for divider in [eye, lock, mark] {
             painter.rect_stroke(
                 divider.shrink(2.0),
-                2.0,
+                crate::theme::FRAME_RADIUS,
                 visuals.widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             );
@@ -339,8 +356,8 @@ impl DiscCraftApp {
             glyph(lock, Icon::Lock, if own { color } else { faint });
         }
         if matches!(row, LayerRow::Button(_)) {
-            let mark = Rect::from_center_size(mark.center(), vec2(11.0, 8.0));
-            painter.rect_filled(mark, 2.5, faint);
+            let mark = Rect::from_center_size(mark.center(), EYE_MARK);
+            painter.rect_filled(mark, EYE_RADIUS, faint);
         }
         // The name, after the opener of a button set and the layer's icon.
         let indent = nest
@@ -352,7 +369,7 @@ impl DiscCraftApp {
             };
         let opener = Rect::from_min_size(
             pos2(rect.min.x + COLUMN * 3.0 + 2.0 + indent, rect.min.y),
-            vec2(14.0, ROW),
+            vec2(OPENER_WIDTH, ROW),
         );
         if let LayerRow::Button(index) = row {
             let open = !self.collapsed_layers.contains(&(menu.id, index));
@@ -360,17 +377,18 @@ impl DiscCraftApp {
                 opener.center(),
                 egui::Align2::CENTER_CENTER,
                 if open { "▼" } else { "▶" },
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(OPENER_TEXT),
                 color,
             );
         }
-        let icon_rect = Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(18.0, ROW));
+        let icon_rect =
+            Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, layer_icon(menu, row), color);
         painter.text(
             pos2(icon_rect.max.x + 4.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             self.layer_name(menu, row),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(NAME_TEXT),
             color,
         );
 
@@ -385,7 +403,7 @@ impl DiscCraftApp {
             return own.then_some(LayerClick::ToggleLocked(row));
         }
         if let LayerRow::Button(index) = row
-            && opener.expand2(vec2(2.0, 0.0)).contains(at)
+            && opener.expand2(OPENER_SLACK).contains(at)
         {
             return Some(LayerClick::ToggleOpen(index));
         }
@@ -770,7 +788,7 @@ impl DiscCraftApp {
         for divider in [eye, lock, mark] {
             painter.rect_stroke(
                 divider.shrink(2.0),
-                2.0,
+                crate::theme::FRAME_RADIUS,
                 visuals.widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             );
@@ -778,7 +796,7 @@ impl DiscCraftApp {
         let glyph = |at: Rect, icon: Icon, tint: Color32| {
             crate::icons::paint(
                 painter,
-                Rect::from_center_size(at.center(), vec2(13.0, 13.0)),
+                Rect::from_center_size(at.center(), ICON_SIZE),
                 icon,
                 tint,
             );
@@ -789,20 +807,20 @@ impl DiscCraftApp {
             glyph(eye, Icon::Eye, if state.is_some() { color } else { faint });
         }
         if node.button.is_some() {
-            let mark = Rect::from_center_size(mark.center(), vec2(11.0, 8.0));
-            painter.rect_filled(mark, 2.5, faint);
+            let mark = Rect::from_center_size(mark.center(), EYE_MARK);
+            painter.rect_filled(mark, EYE_RADIUS, faint);
         }
         let indent = INDENT * row.depth as f32;
         let opener = Rect::from_min_size(
             pos2(rect.min.x + COLUMN * 3.0 + 2.0 + indent, rect.min.y),
-            vec2(14.0, ROW),
+            vec2(OPENER_WIDTH, ROW),
         );
         if node.group {
             painter.text(
                 opener.center(),
                 egui::Align2::CENTER_CENTER,
                 if open { "▼" } else { "▶" },
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(OPENER_TEXT),
                 color,
             );
         }
@@ -815,20 +833,21 @@ impl DiscCraftApp {
         } else {
             Icon::Image
         };
-        let icon_rect = Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(18.0, ROW));
+        let icon_rect =
+            Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, icon, if node.visible { color } else { faint });
         painter.text(
             pos2(icon_rect.max.x + 4.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             node.name.clone(),
-            egui::FontId::proportional(12.0),
+            egui::FontId::proportional(NAME_TEXT),
             if node.visible { color } else { faint },
         );
         if !response.clicked() {
             return None;
         }
         let at = response.interact_pointer_pos()?;
-        if node.group && opener.expand2(vec2(2.0, 0.0)).contains(at) {
+        if node.group && opener.expand2(OPENER_SLACK).contains(at) {
             return Some(PsdClick::Toggle(row.path.clone()));
         }
         if let Some(button) = node.button {

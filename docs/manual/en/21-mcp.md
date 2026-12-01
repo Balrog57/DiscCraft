@@ -79,11 +79,26 @@ the window's picture, `disccraft_screenshot`, is added.
 >
 > - The control channel opens only with `--control`. It listens on `127.0.0.1` only, so other computers cannot reach
 >   it, and it does not open unless `DISCCRAFT_CONTROL_TOKEN` holds 64 hexadecimal characters (the status bar says why).
-> - Requests are one JSON object a line (`{"id", "token", "method", "params"}`). A request whose token does not match,
->   a line that is not JSON, or one longer than 16 MiB gets one error and the connection is closed. At most 16
->   connections are served at once, and one idle for two minutes is closed.
+> - The control channel is the other Craft apps' (PhotoCraft and the like). A connection first signs in with the token
+>   within 10 seconds (`{"id": 1, "method": "auth", "params": {"token": …}}`). After that, requests are one JSON object
+>   a line (`{"id", "method", "params"}`), and so are the replies. A token that does not match closes the connection;
+>   a line longer than 1 MiB gets an error and the connection is closed. At most 16 connections are served at once,
+>   one idle for 30 seconds is closed, and a request the window does not answer within 60 seconds gets an error.
 > - Methods: `ping`, `status` (the project's file, whether it has unsaved changes, the status bar's text, the interface
->   language), `command` (`{"command", "params"}`), `inspect`, `screenshot` (`{"png": base64, "width", "height"}`).
+>   language), `command` (`{"command", "params"}`; `engine.execute`, as the other Craft apps call it, works too),
+>   `inspect`, `screenshot` (`{"png": base64, "width", "height"}`).
+> - Input as a person gives it (as in the other Craft apps): `ui.click` (`{"x", "y"}`, with `button`, `count` and
+>   modifier keys), `ui.move`, `ui.drag`, `ui.wheel`, `ui.key` (`{"key": "Z", "command": true}` is Ctrl+Z, ⌘Z on a
+>   Mac), `ui.release`, `ui.type` (`{"text"}`), `ui.focus`, `ui.drop` (`{"paths"}`, files dropped). Positions are in
+>   points from the window's top left. The reply comes once the window has handled the input.
+> - DiscCraft's own: `ui.select` (`{"kind", "id"}`: selects a Project panel item; `kind` is `asset`, `timeline`,
+>   `menu`, `slideshow`, `playlist`, `chapterPlaylist` or `none`), `ui.show` (`{"panel"}`: a panel to the front),
+>   `ui.action` (`{"action"}`: a menu command), `ui.preview` (opens the Project Preview, or says why it cannot),
+>   `ui.remote` (`{"key"}`: the preview's remote: `Up`, `Down`, `Left`, `Right`, `Enter`, `Title`, `Menu`, `Popup`,
+>   `Next`, `Previous`) and `ui.closePreview`.
+> - The input and DiscCraft methods are for scripts and tests that connect to the control channel themselves; the
+>   `--bridge` tools do not have them (what the tools do stays inside the folders of
+>   [21.1](#211-the-folders-the-tools-may-use)).
 > - `--bridge` accepts loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`).
 > - Do not put the token on a command line: give it only to DiscCraft and the bridge, through the same environment
 >   variable.

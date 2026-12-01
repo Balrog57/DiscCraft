@@ -99,51 +99,71 @@ pub(crate) fn draw_psd_page(
     };
     let canvas = (pages.shared.width, pages.shared.height);
     for set in sets {
-        let button = set_button(menu, set);
-        if button.is_some_and(|button| button.hidden) {
-            continue;
-        }
-        let to_frame =
-            |[x, y, w, h]: [u32; 4]| canvas_to_frame([x, y, w, h], canvas, (width, height));
-        let (place, frame_place) = match button {
-            Some(button) => (button.content_box(), button.thumbnail_placed()),
-            None => (
-                to_frame(set.bounds),
-                set.frame.as_ref().map(|(bounds, _)| to_frame(*bounds)),
-            ),
+        // M6.579: a copy of a PSD button refers to the same set and draws it at its own place.
+        let buttons = set_buttons(menu, set);
+        let drawn: Vec<Option<&Button>> = if buttons.is_empty() {
+            vec![None]
+        } else {
+            buttons.into_iter().map(Some).collect()
         };
-        let turned = button.filter(|button| !button.orientation.is_identity());
-        // The video frame under the set's other layers, where the button's video goes: turned as the video is, by
-        // the free angle about the content's centre.
-        if let (Some((_, frame)), Some(frame_place)) = (&set.frame, frame_place) {
-            let frame = rgba_source(frame.clone())?;
-            match turned {
-                Some(button) => {
-                    let angle = button.orientation.angle;
-                    let only_angle = Orientation::default().with_angle(i32::from(angle));
-                    let moved = turned_place(frame_place, button.content_centre(), angle);
-                    crate::graphic::blend_oriented_into(
-                        &frame,
-                        moved,
-                        only_angle,
-                        (width, height),
-                        rgb,
-                    );
-                }
-                None => blend_scaled_into(&frame, frame_place, width, height, rgb),
-            }
+        for button in drawn {
+            draw_set(set, button, canvas, (width, height), rgb)?;
         }
-        let picture = rgba_source(set.picture.clone())?;
+    }
+    Ok(())
+}
+
+/// Draws one PSD button set for `button` (at its content box, turned as it is), or where the PSD has it for a set
+/// that no button is.
+fn draw_set(
+    set: &disccraft_photo::PsdButtonPicture,
+    button: Option<&Button>,
+    canvas: (u32, u32),
+    (width, height): (u16, u16),
+    rgb: &mut [u8],
+) -> Result<(), MenuError> {
+    if button.is_some_and(|button| button.hidden) {
+        return Ok(());
+    }
+    let to_frame = |[x, y, w, h]: [u32; 4]| canvas_to_frame([x, y, w, h], canvas, (width, height));
+    let (place, frame_place) = match button {
+        Some(button) => (button.content_box(), button.thumbnail_placed()),
+        None => (
+            to_frame(set.bounds),
+            set.frame.as_ref().map(|(bounds, _)| to_frame(*bounds)),
+        ),
+    };
+    let turned = button.filter(|button| !button.orientation.is_identity());
+    // The video frame under the set's other layers, where the button's video goes: turned as the video is, by
+    // the free angle about the content's centre.
+    if let (Some((_, frame)), Some(frame_place)) = (&set.frame, frame_place) {
+        let frame = rgba_source(frame.clone())?;
         match turned {
-            Some(button) => crate::graphic::blend_oriented_into(
-                &picture,
-                place,
-                button.orientation,
-                (width, height),
-                rgb,
-            ),
-            None => blend_scaled_into(&picture, place, width, height, rgb),
+            Some(button) => {
+                let angle = button.orientation.angle;
+                let only_angle = Orientation::default().with_angle(i32::from(angle));
+                let moved = turned_place(frame_place, button.content_centre(), angle);
+                crate::graphic::blend_oriented_into(
+                    &frame,
+                    moved,
+                    only_angle,
+                    (width, height),
+                    rgb,
+                );
+            }
+            None => blend_scaled_into(&frame, frame_place, width, height, rgb),
         }
+    }
+    let picture = rgba_source(set.picture.clone())?;
+    match turned {
+        Some(button) => crate::graphic::blend_oriented_into(
+            &picture,
+            place,
+            button.orientation,
+            (width, height),
+            rgb,
+        ),
+        None => blend_scaled_into(&picture, place, width, height, rgb),
     }
     Ok(())
 }
@@ -202,24 +222,26 @@ fn button_page(menu: &Menu, pages: &disccraft_photo::PsdPages) -> Option<usize> 
     }
 }
 
-/// The button a PSD's button set is: the one with its layer id, else (a button from before the ids were kept,
-/// M10.49) the only one without an id that has its name.
-fn set_button<'m>(menu: &'m Menu, set: &disccraft_photo::PsdButtonPicture) -> Option<&'m Button> {
-    if let Some(id) = set.layer_id
-        && let Some(button) = menu
+/// The buttons a PSD's button set is: those with its layer id (the button made from it and its copies, M6.579),
+/// else (a button from before the ids were kept, M10.49) the only one without an id that has its name.
+fn set_buttons<'m>(menu: &'m Menu, set: &disccraft_photo::PsdButtonPicture) -> Vec<&'m Button> {
+    if let Some(id) = set.layer_id {
+        let with_id: Vec<&Button> = menu
             .buttons
             .iter()
-            .find(|button| button.psd_layer == Some(id))
-    {
-        return Some(button);
+            .filter(|button| button.psd_layer == Some(id))
+            .collect();
+        if !with_id.is_empty() {
+            return with_id;
+        }
     }
     let mut named = menu
         .buttons
         .iter()
         .filter(|button| button.psd_layer.is_none() && button.name == set.name);
     match (named.next(), named.next()) {
-        (Some(button), None) => Some(button),
-        _ => None,
+        (Some(button), None) => vec![button],
+        _ => Vec::new(),
     }
 }
 

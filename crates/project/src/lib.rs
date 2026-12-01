@@ -112,6 +112,7 @@ pub use menu::{
 };
 pub use menu::{MAX_TEXT_SCALE, MIN_TEXT_SCALE, TextAntialias, TextScript};
 pub use model::BdVideo;
+pub use model::NO_VIDEO;
 pub use model::{
     Asset, AssetKind, AudioClip, AudioTrack, Capacity, Chapter, DiscKind, DiscSettings,
     MAX_AUDIO_CLIPS, Menu, Project, SubtitleColor, SubtitleColorSet, SubtitleDefault,

@@ -6,6 +6,8 @@
 //! subtitles (M6.491) are taken out of the disc afterwards on a thread of their own, each laid as a subtitle track
 //! when it is out.
 
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -231,19 +233,23 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn bluray_import_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn bluray_import_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.bluray_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = egui::Modal::new(egui::Id::unique("bluray_import_dialog")).show(ctx, |ui| {
+        let chosen = draft.chosen.is_some();
+        let answer = crate::widgets::dialog("bluray_import_dialog", tl!("Import from Blu-ray"))
+            .button_if(tl!("Import"), craft_ui::sections::DialogRole::Accept, chosen)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
             ui.set_width(620.0);
-            ui.heading(tl!("Import from Blu-ray"));
             if let Some(title) = &draft.title {
                 ui.label(title);
             }
             ui.small(&draft.path);
-            ui.add_space(6.0);
+            ui.add_space(crate::theme::GAP);
+            let current = draft.chosen;
+            let picked = crate::widgets::radio_group(ui, tl!("Blu-ray playlist"), current, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
@@ -264,18 +270,13 @@ impl DiscCraftApp {
                                     continue;
                                 }
                                 let usable = row.problem.is_none();
-                                let picked = ui
-                                    .add_enabled(
-                                        usable,
-                                        egui::RadioButton::new(
-                                            draft.chosen == Some(row.playlist),
-                                            format!("{:05}", row.playlist),
-                                        ),
+                                let _ = ui.add_enabled_ui(usable, |ui| {
+                                    crate::widgets::radio(
+                                        ui,
+                                        Some(row.playlist),
+                                        format!("{:05}", row.playlist),
                                     )
-                                    .clicked();
-                                if picked {
-                                    draft.chosen = Some(row.playlist);
-                                }
+                                });
                                 ui.label(length_text(row.seconds));
                                 ui.label(row.chapters.to_string());
                                 ui.label(row.clips.to_string());
@@ -291,36 +292,25 @@ impl DiscCraftApp {
                             }
                         });
                 });
-            let _ = ui.checkbox(
+            });
+            if let Some(chosen) = picked {
+                draft.chosen = chosen;
+            }
+            let _ = ui.check(
                 &mut draft.show_short,
                 tl!("Show playlists shorter than a minute"),
             );
             let _ = ui
-                .checkbox(&mut draft.with_menu, tl!("Make the disc's menu a menu too"))
-                .on_hover_text(tl!(
+                .check(&mut draft.with_menu, tl!("Make the disc's menu a menu too"))
+                .tip(tl!(
                     "The first menu the disc shows becomes a motion menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further."
                 ));
-            ui.add_space(4.0);
+            ui.add_space(crate::theme::TIGHT_GAP);
             ui.small(tl!(
                 "The playlist's clips are laid out in order with its chapters and the sound DiscCraft reads (LPCM, AC-3). Subtitles are not imported. Encrypted discs cannot be read; a disc image is read once it is mounted as a drive."
             ));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(draft.chosen.is_some(), crate::theme::default_button(tl!("Import")))
-                    .clicked()
-                {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-            });
         });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match (done, draft.chosen) {
+        match (answer.accepted(), draft.chosen) {
             (Some(true), Some(playlist)) => {
                 self.bluray_dialog = None;
                 self.finish_bluray_import(&draft.path, playlist);

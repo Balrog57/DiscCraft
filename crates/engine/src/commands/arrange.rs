@@ -15,7 +15,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Paste Buttons",
         menu: &["Edit"],
         shortcut: None,
-        params: r#"{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool}]}"#,
+        params: r#"{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool, "button"?: Button (the whole button copied, as a project saves it; placed at rect)}]}"#,
         enabled: always_enabled,
         run: run_paste,
         journal: true,
@@ -102,10 +102,18 @@ fn run_paste(session: &mut Session, params: &Value) -> CommandResult {
     Ok(object(&[("buttons", Value::Array(added))]))
 }
 
-/// One element of `menu.pasteButtons`.
+/// One element of `menu.pasteButtons`: with `button` (M6.579), the whole button copied (its effects, text format,
+/// shadow, subpicture, video thumbnail, PSD button set…), placed at `rect`; without it, a plain button from `label`,
+/// `rect`, `target` and `autoActivate`.
 fn pasted_button(item: &Value) -> Result<Button, String> {
-    let label = req_str(item, "label")?;
     let rect = rect_of(req_value(item, "rect")?)?;
+    if let Some(whole) = opt_value(item, "button") {
+        let mut button = serde_json::from_value::<Button>(whole.clone())
+            .map_err(|error| format!("\"button\" must be a button: {error}"))?;
+        button.rect = rect;
+        return Ok(button);
+    }
+    let label = req_str(item, "label")?;
     let link = match opt_value(item, "target") {
         Some(value) => serde_json::from_value::<Link>(value.clone())
             .map_err(|error| format!("\"target\" must be a valid link: {error}"))?,
@@ -334,6 +342,52 @@ mod tests {
             &json!({ "menu": menu, "buttons": ["x"] }),
         );
         assert!(bad.is_err());
+        Ok(())
+    }
+
+    /// M6.579: a copied button keeps what it looks like (its effects, text format, PSD set and subpicture); only
+    /// its place, its name and its hand-set routes are the copy's own.
+    #[test]
+    fn a_pasted_button_keeps_its_look() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let menu = new_menu(&mut session, 1)?;
+        let id = disccraft_project::MenuId(menu);
+        let mut original = session
+            .project
+            .menu(id)
+            .and_then(|menu| menu.buttons.first().cloned())
+            .ok_or("missing button")?;
+        original.label = "Back".to_string();
+        original.label_font_style = Some("Bold".to_string());
+        original.label_format.bold = true;
+        original.effects.stroke = Some(disccraft_project::StrokeEffect {
+            color: [1, 1, 1],
+            opacity: 100,
+            size: 3,
+        });
+        original.psd_layer = Some(42);
+        original.routes = Some([1, 1, 1, 1]);
+        let whole = serde_json::to_value(&original)?;
+        let pasted = session.execute(
+            "menu.pasteButtons",
+            &json!({ "menu": menu, "buttons": [
+                { "label": "Back", "rect": { "x": 300, "y": 200, "w": 100, "h": 40 }, "button": whole }
+            ] }),
+        )?;
+        assert_eq!(pasted.get("buttons"), Some(&json!([1])));
+        let copy = session
+            .project
+            .menu(id)
+            .and_then(|menu| menu.buttons.get(1).cloned())
+            .ok_or("missing copy")?;
+        assert_eq!(copy.label, "Back");
+        assert_eq!(copy.name, original.name, "Encore's copy keeps its name");
+        assert_eq!(copy.label_font_style.as_deref(), Some("Bold"));
+        assert!(copy.label_format.bold);
+        assert_eq!(copy.effects, original.effects);
+        assert_eq!(copy.psd_layer, Some(42));
+        assert_eq!((copy.rect.x, copy.rect.y), (300, 200));
+        assert_eq!(copy.routes, None);
         Ok(())
     }
 

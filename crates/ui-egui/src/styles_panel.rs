@@ -8,6 +8,8 @@
 //! goes on the selected image or shape. Both through `menu.applyStyle`. The General set is built in (DiscCraft's
 //! own); the User set is yours (`styles.json` in the library's folder).
 
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -280,15 +282,12 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             ui.label(tl!("Set:"));
             let label = |user: bool| if user { tl!("User") } else { tl!("General") };
-            let before = self.styles.user_set;
-            egui::ComboBox::from_id_salt("styles_set")
-                .selected_text(label(self.styles.user_set))
-                .show_ui(ui, |ui| {
-                    for user in [false, true] {
-                        let _ = ui.selectable_value(&mut self.styles.user_set, user, label(user));
-                    }
-                });
-            if before != self.styles.user_set {
+            if let Some(user) = crate::select::Choice::new(tl!("Set:"), self.styles.user_set)
+                .options([false, true].map(|user| (user, label(user))))
+                .show(ui)
+                .picked
+            {
+                self.styles.user_set = user;
                 self.styles.selected = None;
             }
         });
@@ -312,8 +311,8 @@ impl DiscCraftApp {
                 ),
             ] {
                 if ui
-                    .selectable_label(self.styles.filter == filter, label)
-                    .on_hover_text(hint)
+                    .toggle(self.styles.filter == filter, label)
+                    .tip(hint)
                     .clicked()
                     && self.styles.filter != filter
                 {
@@ -354,7 +353,7 @@ impl DiscCraftApp {
                     } else {
                         crate::i18n::t(&style.name).to_owned()
                     };
-                    let row = ui.selectable_label(self.styles.selected == Some(index), name);
+                    let row = ui.list_row(self.styles.selected == Some(index), name.clone());
                     if row.clicked() {
                         self.styles.selected = Some(index);
                     }
@@ -363,15 +362,15 @@ impl DiscCraftApp {
                     }
                 }
             });
-        ui.separator();
+        ui.divider();
         let chosen = self.styles.selected.filter(|index| *index < styles.len());
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
                     chosen.is_some() && has_target,
-                    egui::Button::new(tl!("Apply")),
+                    crate::widgets::button(tl!("Apply")),
                 )
-                .on_hover_text(tl!(
+                .tip(tl!(
                     "Puts the style on the selected text, the text of the selected buttons, or the selected image or shape"
                 ))
                 .clicked()
@@ -379,8 +378,8 @@ impl DiscCraftApp {
                 apply = chosen;
             }
             if ui
-                .add_enabled(has_target, egui::Button::new(tl!("New")))
-                .on_hover_text(tl!(
+                .add_enabled(has_target, crate::widgets::button(tl!("New")))
+                .tip(tl!(
                     "Keeps the look of the selected text, button, image or shape as a style of the User set"
                 ))
                 .clicked()
@@ -390,7 +389,7 @@ impl DiscCraftApp {
             if ui
                 .add_enabled(
                     self.styles.user_set && chosen.is_some(),
-                    egui::Button::new(tl!("Delete")),
+                    crate::widgets::button(tl!("Delete")),
                 )
                 .clicked()
                 && let Some(index) = chosen
@@ -407,14 +406,17 @@ impl DiscCraftApp {
             let mut done = None;
             ui.horizontal(|ui| {
                 ui.label(tl!("Name:"));
-                let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(140.0));
-                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let field = crate::widgets::Text::singleline(&mut name)
+                    .label(tl!("Name:"))
+                    .desired_width(140.0)
+                    .show(ui);
+                if field.submitted() {
                     done = Some(true);
                 }
-                if ui.button(tl!("OK")).clicked() {
+                if ui.push_button(tl!("OK")).clicked() {
                     done = Some(true);
                 }
-                if ui.button(tl!("Cancel")).clicked() {
+                if ui.push_button(tl!("Cancel")).clicked() {
                     done = Some(false);
                 }
             });

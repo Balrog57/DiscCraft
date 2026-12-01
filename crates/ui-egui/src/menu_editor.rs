@@ -120,8 +120,8 @@ pub(crate) const MIN_SIDE: u16 = 8;
 /// title safe (80 %) of the picture, as Encore outlines them.
 pub(crate) fn paint_safe_areas(painter: &egui::Painter, rect: egui::Rect) {
     for (fraction, color) in [
-        (0.10_f32, egui::Color32::from_white_alpha(90)),
-        (0.05_f32, egui::Color32::from_white_alpha(45)),
+        (0.10_f32, crate::theme::white_alpha(90)),
+        (0.05_f32, crate::theme::white_alpha(45)),
     ] {
         let inset_x = (rect.width() * fraction * 0.5)
             .min(rect.width() * 0.4)
@@ -132,7 +132,7 @@ pub(crate) fn paint_safe_areas(painter: &egui::Painter, rect: egui::Rect) {
         let _ = painter.rect_stroke(
             rect.shrink2(egui::vec2(inset_x, inset_y)),
             0.0,
-            egui::Stroke::new(1.0, color),
+            egui::Stroke::new(crate::theme::HAIRLINE, color),
             egui::StrokeKind::Inside,
         );
     }
@@ -265,7 +265,7 @@ pub(crate) fn dragged_rect(
 }
 
 /// The outline of a button that overlaps another one (red, as in Encore's Menu Viewer).
-const OVERLAP_COLOR: egui::Color32 = egui::Color32::from_rgb(0xff, 0x30, 0x30);
+const OVERLAP_COLOR: egui::Color32 = crate::theme::rgb(0xff, 0x30, 0x30);
 
 impl DiscCraftApp {
     pub(crate) fn menu_editor(&mut self, ui: &mut Ui, id: MenuId) {
@@ -402,7 +402,7 @@ impl DiscCraftApp {
     /// 切り取り / コピー / 貼り付け / 複製 / 消去、名前の変更…、整列 / 均等配置。
     fn canvas_context_menu(
         &mut self,
-        ui: &Ui,
+        ui: &mut Ui,
         menu: &Menu,
         frame: (u16, u16),
         response: &egui::Response,
@@ -419,7 +419,7 @@ impl DiscCraftApp {
             }
         }
         let mut chosen = Vec::new();
-        let _ = response.context_menu(|ui| {
+        crate::widgets::context_menu(ui, response, tl!("Menu"), |ui| {
             use crate::menu_model::MenuSink;
             let mut sink = crate::menu_model::EguiSink::new(ui);
             self.clipboard_items(&mut sink);
@@ -431,9 +431,6 @@ impl DiscCraftApp {
             sink.action(Action::Rename, self.primary_button().is_some());
             sink.separator();
             self.object_items(&mut sink);
-            if !sink.chosen.is_empty() {
-                sink.ui.close();
-            }
             chosen = sink.chosen;
         });
         for command in chosen {
@@ -494,7 +491,7 @@ impl DiscCraftApp {
             moving.unwrap_or(&cached.handle).id(),
             rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
+            crate::theme::NO_TINT,
         );
         self.draw_buttons(ui, menu, frame, rect, highlight);
         Some(rect)
@@ -506,7 +503,7 @@ impl DiscCraftApp {
     /// メニュー ▸ ボタンを追加。
     fn canvas_controls(&mut self, ui: &mut Ui, menu: MenuId) {
         use crate::tool_icons::{Glyph, bar_button, bar_divider};
-        ui.spacing_mut().item_spacing.x = 4.0;
+        crate::theme::item_gap_x(ui, crate::theme::TIGHT_GAP);
         let mut zoom = self.menu_zoom;
         crate::monitor::zoom_combo(ui, "menu_viewer_zoom", &mut zoom);
         self.menu_zoom = zoom;
@@ -679,7 +676,7 @@ impl DiscCraftApp {
                 };
                 let [tr, tg, tb] = color;
                 (opacity > 0).then(|| {
-                    egui::Color32::from_rgba_unmultiplied(
+                    crate::theme::rgba_unmultiplied(
                         tr,
                         tg,
                         tb,
@@ -718,7 +715,7 @@ impl DiscCraftApp {
                         let whole =
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                         ui.painter()
-                            .image(texture.id(), canvas_rect, whole, egui::Color32::WHITE);
+                            .image(texture.id(), canvas_rect, whole, crate::theme::NO_TINT);
                     }
                 } else {
                     for (n, mask) in (1_u8..).zip(&cached.highlights) {
@@ -731,21 +728,21 @@ impl DiscCraftApp {
 
             let color = match look {
                 Some(HighlightPreview::Selected) if lit => {
-                    egui::Color32::from_rgba_unmultiplied(r, g, b, selected_alpha)
+                    crate::theme::rgba_unmultiplied(r, g, b, selected_alpha)
                 }
                 Some(HighlightPreview::Activated) if lit => {
-                    egui::Color32::from_rgba_unmultiplied(ar, ag, ab, activated_alpha)
+                    crate::theme::rgba_unmultiplied(ar, ag, ab, activated_alpha)
                 }
                 Some(_) if normal.opacity > 0 => {
                     let [nr, ng, nb] = normal.color;
-                    egui::Color32::from_rgba_unmultiplied(
+                    crate::theme::rgba_unmultiplied(
                         nr,
                         ng,
                         nb,
                         disccraft_project::opacity_to_alpha(normal.opacity),
                     )
                 }
-                _ => egui::Color32::from_white_alpha(if active { 160 } else { 70 }),
+                _ => crate::theme::white_alpha(if active { 160 } else { 70 }),
             };
 
             let overlaps = overlapping.get(index).copied().unwrap_or(false);
@@ -756,7 +753,7 @@ impl DiscCraftApp {
                 let _ = ui.painter().rect_stroke(
                     frame_rect,
                     0.0,
-                    egui::Stroke::new(2.0, egui::Color32::WHITE),
+                    egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::ON_CONTENT),
                     egui::StrokeKind::Middle,
                 );
                 let corners = [
@@ -768,7 +765,7 @@ impl DiscCraftApp {
                 ];
                 let _ = ui.painter().add(egui::Shape::dashed_line(
                     &corners,
-                    egui::Stroke::new(2.0, OVERLAP_COLOR),
+                    egui::Stroke::new(crate::theme::THICK_LINE, OVERLAP_COLOR),
                     5.0,
                     4.0,
                 ));
@@ -798,7 +795,7 @@ impl DiscCraftApp {
                 ];
                 let _ = ui.painter().add(egui::Shape::dashed_line(
                     &corners,
-                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(110)),
+                    egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::white_alpha(110)),
                     4.0,
                     3.0,
                 ));
@@ -811,7 +808,7 @@ impl DiscCraftApp {
                 );
 
                 ui.painter()
-                    .rect_filled(handle, 0.0, egui::Color32::from_rgb(r, g, b));
+                    .rect_filled(handle, 0.0, crate::theme::rgb(r, g, b));
             }
         }
     }
@@ -1131,11 +1128,11 @@ impl DiscCraftApp {
         let area = egui::Rect::from_two_pos(marquee.origin, point);
         if !released {
             let painter = ui.painter();
-            painter.rect_filled(area, 0.0, egui::Color32::from_white_alpha(24));
+            painter.rect_filled(area, 0.0, crate::theme::white_alpha(24));
             let _ = painter.rect_stroke(
                 area,
                 0.0,
-                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(200)),
+                egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::white_alpha(200)),
                 egui::StrokeKind::Inside,
             );
             return;
@@ -1566,7 +1563,7 @@ fn highlight_mask(
                 .and_then(|row| row.checked_add(x))
                 .and_then(|i| pixels.get_mut(i))
         {
-            *pixel = egui::Color32::WHITE;
+            *pixel = crate::theme::MASK;
         }
     }
     Some(egui::ColorImage {

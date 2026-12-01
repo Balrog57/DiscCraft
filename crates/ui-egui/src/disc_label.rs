@@ -11,9 +11,11 @@
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 use crate::photocraft::{CraftApp, find_app, open_with_default_app, unique_path};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_menu::label::{DiscLabel, LabelNames, first_menu, named_chapters};
 use disccraft_project::{MenuBackground, MenuId};
-use egui::{Context, Id, Modal};
 use std::path::{Path, PathBuf};
 
 /// The most entries of the project's folder looked at for a label made before labels were linked.
@@ -258,7 +260,7 @@ impl DiscCraftApp {
     }
 
     /// The Create Disc Label dialog (drawn while it is open).
-    pub(crate) fn disc_label_window(&mut self, ctx: &Context) {
+    pub(crate) fn disc_label_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut dialog) = self.disc_label.clone() else {
             return;
         };
@@ -278,12 +280,12 @@ impl DiscCraftApp {
             .disc_label
             .as_deref()
             .map(PathBuf::from);
-        let mut done = None;
         let mut choice = None;
-        let response = Modal::new(Id::unique("disc_label")).show(ctx, |ui| {
+        let answer = crate::widgets::dialog("disc_label", tl!("Create Disc Label"))
+            .button(tl!("Create"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
             ui.set_width(460.0);
-            ui.strong(tl!("Create Disc Label"));
-            ui.add_space(6.0);
             // M6.509: the label linked to the project.
             ui.horizontal_wrapped(|ui| {
                 ui.label(tl!("This project's label:"));
@@ -295,13 +297,13 @@ impl DiscCraftApp {
                         );
                         if path.is_file() {
                             ui.strong(name.as_ref())
-                                .on_hover_text(path.display().to_string());
+                                .tip(path.display().to_string());
                         } else {
                             ui.colored_label(
                                 ui.visuals().warn_fg_color,
                                 tlf!("{name} (missing)", name = name),
                             )
-                            .on_hover_text(path.display().to_string());
+                            .tip(path.display().to_string());
                         }
                     }
                     None => {
@@ -341,7 +343,7 @@ impl DiscCraftApp {
             ui.weak(tl!(
                 "The label made is linked to the project and kept when the project is saved (an earlier label's file stays where it is)."
             ));
-            ui.separator();
+            ui.divider();
             ui.label(if dialog.designcraft.is_some() {
                 tl!(
                     "Makes the disc's face at its real size in DesignCraft, to print on a printable disc on the printer's disc tray."
@@ -351,38 +353,39 @@ impl DiscCraftApp {
                     "DesignCraft was not found: makes the disc's face at its real size for PhotoCraft instead, to print on a printable disc on the printer's disc tray."
                 )
             });
-            ui.add_space(8.0);
+            ui.add_space(crate::theme::WIDE_GAP);
             egui::Grid::new("disc_label_grid")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(tl!("Printable area:"));
                     ui.vertical(|ui| {
-                        egui::ComboBox::from_id_salt("disc_label_printable")
-                            .selected_text(dialog.printable.label())
-                            .show_ui(ui, |ui| {
-                                for kind in [Printable::Wide, Printable::Standard, Printable::Custom] {
-                                    if ui.selectable_label(dialog.printable == kind, kind.label()).clicked() {
-                                        dialog.printable = kind;
-                                        if let Some((inner, outer)) = kind.ring() {
-                                            dialog.inner_mm = inner;
-                                            dialog.outer_mm = outer;
-                                        }
-                                    }
-                                }
-                            });
+                        if let Some(kind) = crate::select::Choice::new(tl!("Printable area:"), dialog.printable)
+                            .options(
+                                [Printable::Wide, Printable::Standard, Printable::Custom]
+                                    .map(|kind| (kind, kind.label())),
+                            )
+                            .show(ui)
+                            .picked
+                        {
+                            dialog.printable = kind;
+                            if let Some((inner, outer)) = kind.ring() {
+                                dialog.inner_mm = inner;
+                                dialog.outer_mm = outer;
+                            }
+                        }
                         ui.add_enabled_ui(dialog.printable == Printable::Custom, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(tl!("Inner"));
                                 ui.add(
-                                    egui::DragValue::new(&mut dialog.inner_mm)
+                                    crate::widgets::Number::new(&mut dialog.inner_mm)
                                         .range(15.0..=60.0)
                                         .speed(0.5)
                                         .suffix(" mm"),
                                 );
                                 ui.label(tl!("Outer"));
                                 ui.add(
-                                    egui::DragValue::new(&mut dialog.outer_mm)
+                                    crate::widgets::Number::new(&mut dialog.outer_mm)
                                         .range(80.0..=120.0)
                                         .speed(0.5)
                                         .suffix(" mm"),
@@ -398,11 +401,15 @@ impl DiscCraftApp {
                     // A PSD's pixels only: DesignCraft sets the text as type and places the picture as it is.
                     if dialog.designcraft.is_none() {
                         ui.label(tl!("Resolution:"));
-                        ui.horizontal(|ui| {
-                            for dpi in [300.0_f32, 600.0] {
-                                ui.radio_value(&mut dialog.dpi, dpi, format!("{dpi:.0} dpi"));
-                            }
-                        });
+                        if let Some(dpi) = crate::widgets::radio_group(ui, tl!("Resolution:"), dialog.dpi, |ui| {
+                            ui.horizontal(|ui| {
+                                for dpi in [300.0_f32, 600.0] {
+                                    let _ = crate::widgets::radio(ui, dpi, format!("{dpi:.0} dpi"));
+                                }
+                            });
+                        }) {
+                            dialog.dpi = dpi;
+                        }
                         ui.end_row();
                     }
 
@@ -411,54 +418,34 @@ impl DiscCraftApp {
                         .background
                         .and_then(|id| menus.iter().find(|(menu, _)| *menu == id))
                         .map_or_else(|| tl!("None (white)").to_owned(), |(_, name)| name.clone());
-                    egui::ComboBox::from_id_salt("disc_label_background")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(dialog.background.is_none(), tl!("None (white)"))
-                                .clicked()
-                            {
-                                dialog.background = None;
-                            }
-                            for (id, name) in &menus {
-                                if ui
-                                    .selectable_label(dialog.background == Some(*id), name)
-                                    .clicked()
-                                {
-                                    dialog.background = Some(*id);
-                                }
-                            }
-                        });
+                    if let Some(background) = crate::select::Choice::new(tl!("Background:"), dialog.background)
+                        .option(None, tl!("None (white)"))
+                        .options(menus.iter().map(|(id, name)| (Some(*id), name.clone())))
+                        .unlisted(current)
+                        .show(ui)
+                        .picked
+                    {
+                        dialog.background = background;
+                    }
                     ui.end_row();
 
                     ui.label(tl!("Disc name:"));
-                    ui.add(egui::TextEdit::singleline(&mut dialog.title).desired_width(300.0));
+                    ui.add(crate::widgets::Text::singleline(&mut dialog.title).desired_width(300.0));
                     ui.end_row();
 
                     ui.label(tl!("Chapters:"));
-                    ui.add_enabled(
-                        !chapters.is_empty(),
-                        egui::Checkbox::new(
+                    ui.add_enabled_ui(!chapters.is_empty(), |ui| {
+                        ui.check(
                             &mut dialog.chapters,
                             tlf!("The chapter names ({count})", count = chapters.len()),
-                        ),
-                    )
-                    .on_disabled_hover_text(tl!("No chapter has a name of its own"));
+                        )
+                    })
+                    .inner
+                    .disabled_tip(tl!("No chapter has a name of its own"));
                     ui.end_row();
                 });
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-                if ui.add(crate::theme::default_button(tl!("Create"))).clicked() {
-                    done = Some(true);
-                }
-            });
         });
-        if response.should_close() {
-            done = Some(false);
-        }
+        let mut done = answer.accepted();
         if let Some(choice) = choice {
             // Opening the label is what the dialog was opened for: it closes.
             if choice == LabelChoice::Open {

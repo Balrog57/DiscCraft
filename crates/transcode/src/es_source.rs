@@ -5,6 +5,12 @@
 //! can be decoded from it on). The media reader has no reader for a bare stream (M6.572), so the units are read here
 //! by the index and decoded with craft-video's track decoder: from the key unit at or before the picture asked for,
 //! and, for the picture after it (playback), on from where the decoder is.
+//!
+//! M6.580: an MPEG-2 video elementary stream (`.m2v`) is opened here too. The media reader read such a file whole into
+//! memory (a tester's 5 GB title took 5 GB in the Project Preview); here its pictures are listed by DiscCraft's own
+//! stream parser, reading the file a chunk at a time ([`disccraft_psmux::es::parse_video_reader`]), and each is read
+//! when it is decoded. The pictures are shown one frame apart in display order, as the media reader showed them (a
+//! stream with repeated fields is timed by the source's pulldown timeline as before).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -58,6 +64,9 @@ pub(crate) fn open(
     reader: &SharedReader,
     head: &[u8],
 ) -> Result<Option<Arc<dyn MediaSource>>, TranscodeError> {
+    if head.starts_with(&MPEG2_SEQUENCE_HEADER) {
+        return open_mpeg2(name, path, reader).map(Some);
+    }
     let Some(codec) = codec_of(head) else {
         return Ok(None);
     };
@@ -68,6 +77,91 @@ pub(crate) fn open(
     let units = read_h264_index(&index)?;
     let source = EsSource::new(name, reader.clone(), units, codec)?;
     Ok(Some(Arc::new(source)))
+}
+
+/// The start of an MPEG-2 (or MPEG-1) video elementary stream: its sequence header's start code (ISO/IEC 13818-2
+/// 6.2.2.1).
+const MPEG2_SEQUENCE_HEADER: [u8; 4] = [0, 0, 1, 0xb3];
+
+/// 90 kHz units a frame of MPEG-2 frame rate code `code` (ISO/IEC 13818-2 Table 6-4), 0 when it is not one.
+fn mpeg2_frame_step(code: u8) -> i64 {
+    match code {
+        1 => 3754,
+        2 => 3750,
+        3 => 3600,
+        4 => 3003,
+        5 => 3000,
+        6 => 1800,
+        7 => 1501,
+        8 => 1500,
+        _ => 0,
+    }
+}
+
+/// An MPEG-2 video elementary stream, its pictures listed by reading it a chunk at a time and shown one frame apart in
+/// display order (M6.580).
+fn open_mpeg2(
+    name: &str,
+    path: &Path,
+    reader: &SharedReader,
+) -> Result<Arc<dyn MediaSource>, TranscodeError> {
+    let file = std::fs::File::open(path)
+        .map_err(|error| TranscodeError::Decode(format!("{}: {error}", path.display())))?;
+    let stream = disccraft_psmux::es::parse_video_reader(std::io::BufReader::new(file), 0)
+        .map_err(|error| TranscodeError::Decode(format!("{name}: {error}")))?;
+    let units = mpeg2_units(&stream)?;
+    let source = EsSource::new(name, reader.clone(), units, CodecId::Mpeg2Video)?;
+    Ok(Arc::new(source))
+}
+
+/// The access units of a parsed MPEG-2 stream in decode order, each picture timed by its place in display order (one
+/// frame of the sequence's rate apart); an I picture is a key unit.
+fn mpeg2_units(
+    stream: &disccraft_psmux::es::VideoStream,
+) -> Result<Vec<AccessUnit>, TranscodeError> {
+    let step = match mpeg2_frame_step(stream.sequence.frame_rate_code) {
+        0 => 3600,
+        step => step,
+    };
+    // Display order from the parser's times (which count repeated fields), then one frame apart.
+    let mut order: Vec<(i64, usize)> = stream
+        .pictures
+        .iter()
+        .enumerate()
+        .map(|(at, picture)| (picture.pts, at))
+        .collect();
+    order.sort_unstable();
+    let mut shown_at = vec![0_i64; stream.pictures.len()];
+    for (rank, (_, at)) in order.iter().enumerate() {
+        if let Some(slot) = shown_at.get_mut(*at) {
+            *slot = i64::try_from(rank).unwrap_or(i64::MAX).saturating_mul(step);
+        }
+    }
+    stream
+        .pictures
+        .iter()
+        .zip(shown_at)
+        .enumerate()
+        .map(|(at, (picture, pts))| {
+            let len = u32::try_from(picture.len)
+                .ok()
+                .filter(|len| *len <= MAX_UNIT_BYTES)
+                .ok_or_else(|| {
+                    TranscodeError::Decode(format!(
+                        "picture {at} is too large ({} bytes)",
+                        picture.len
+                    ))
+                })?;
+            Ok(AccessUnit {
+                offset: u64::try_from(picture.offset).unwrap_or(u64::MAX),
+                len,
+                pts,
+                // Decode order is the stream's: a step a picture.
+                dts: i64::try_from(at).unwrap_or(i64::MAX).saturating_mul(step),
+                keyframe: picture.kind == disccraft_psmux::es::PictureType::I,
+            })
+        })
+        .collect()
 }
 
 /// An elementary stream and its index.
@@ -185,6 +279,7 @@ impl EsSource {
                 par: par_of(&probe),
                 codec: match codec {
                     CodecId::Hevc => "HEVC".to_owned(),
+                    CodecId::Mpeg2Video => "MPEG-2".to_owned(),
                     _ => "H.264".to_owned(),
                 },
                 pixel_format: if probe.bit_depth() > 8 {
@@ -301,16 +396,26 @@ fn par_of(frame: &Decoded) -> (u32, u32) {
         .unwrap_or((1, 1))
 }
 
-/// A picture's colours, from its stream's code points (BT.709 when it does not say: the disc's HD).
+/// A picture's colours, from its stream's code points; where it does not say, by its size as the media reader takes
+/// them (M6.580): BT.601 for SD (625 lines' primaries up to 576 lines, 525 lines' up to 480), BT.709 for HD.
 fn color_of(frame: &Decoded) -> ColorInfo {
     let tags = frame.color;
+    let height = frame.height();
+    let sd = height <= 576;
     ColorInfo {
-        matrix: Matrix::from_code(tags.matrix).unwrap_or(Matrix::Bt709),
+        matrix: Matrix::from_code(tags.matrix).unwrap_or(if sd {
+            Matrix::Bt601
+        } else {
+            Matrix::Bt709
+        }),
         transfer: Transfer::from_code(tags.transfer).unwrap_or(Transfer::Bt709),
         primaries: match tags.primaries {
+            1 => Primaries::Bt709,
             5 => Primaries::Bt601_625,
-            6 => Primaries::Bt601_525,
+            6 | 7 => Primaries::Bt601_525,
             9 => Primaries::Bt2020,
+            _ if height <= 480 => Primaries::Bt601_525,
+            _ if sd => Primaries::Bt601_625,
             _ => Primaries::Bt709,
         },
         range: if tags.full_range {
@@ -471,8 +576,122 @@ impl MediaSource for EsSource {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::{codec_of, rate_of};
     use craft_media::CodecId;
+    use filmcraft_media::reader::SharedReader;
+    use std::sync::Arc;
+
+    /// M6.580: an MPEG-2 video elementary stream opened here, a picture at a time, shows what the media reader showed
+    /// when it read the file whole: the same size, rate and length, and at each time the same picture with the same
+    /// colours (SD PAL interlaced, NTSC progressive with B pictures, HD interlaced; ffmpeg made the streams).
+    #[test]
+    fn an_mpeg2_stream_shows_what_the_media_reader_showed() {
+        use filmcraft_media::{FrameRequest, MediaSource};
+        use filmcraft_time::Tick;
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("disccraft-m2v-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases: [(&str, &str, &[&str]); 3] = [
+            (
+                "pal.m2v",
+                "testsrc2=size=720x576:rate=25:duration=3",
+                &[
+                    "-flags",
+                    "+ildct+ilme",
+                    "-vf",
+                    "setfield=tff",
+                    "-g",
+                    "12",
+                    "-bf",
+                    "2",
+                ],
+            ),
+            (
+                "ntsc.m2v",
+                "testsrc2=size=720x480:rate=30000/1001:duration=3",
+                &["-g", "15", "-bf", "2"],
+            ),
+            (
+                "hd.m2v",
+                "testsrc2=size=1920x1080:rate=25:duration=2",
+                &[
+                    "-flags",
+                    "+ildct+ilme",
+                    "-vf",
+                    "setfield=tff",
+                    "-g",
+                    "12",
+                    "-bf",
+                    "2",
+                ],
+            ),
+        ];
+        for (name, source, extra) in cases {
+            let path = dir.join(name);
+            let status = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    source,
+                    "-c:v",
+                    "mpeg2video",
+                    "-b:v",
+                    "8M",
+                ])
+                .args(extra)
+                .args(["-f", "mpeg2video"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}");
+            let reader: SharedReader =
+                Arc::new(filmcraft_media::reader::FileReader::open(&path).unwrap());
+            let whole =
+                filmcraft_codecs::mpeg::MpegSource::open_reader(name, reader.clone()).unwrap();
+            let ours = super::open_mpeg2(name, &path, &reader).unwrap();
+            let (a, b) = (whole.info(), ours.info());
+            let (va, vb) = (a.video.as_ref().unwrap(), b.video.as_ref().unwrap());
+            assert_eq!((va.width, va.height), (vb.width, vb.height), "{name}");
+            assert_eq!(va.frame_rate, vb.frame_rate, "{name}");
+            assert_eq!(a.duration, b.duration, "{name}");
+            let step = Tick(crate::TICKS_PER_SECOND * va.frame_rate.den / va.frame_rate.num);
+            // Forwards, then back (a seek), then on.
+            for frame in [0_i64, 1, 2, 5, 13, 40, 3, 26, 27, 28] {
+                let time = Tick(step.0 * frame);
+                let x = whole.video_frame(FrameRequest::full(time)).unwrap();
+                let y = ours.video_frame(FrameRequest::full(time)).unwrap();
+                assert_eq!((x.width, x.height), (y.width, y.height), "{name} {frame}");
+                assert_eq!(x.color, y.color, "{name} {frame}: colours");
+                let planes = |data: &filmcraft_frame::PixelData| match data {
+                    filmcraft_frame::PixelData::Yuv8 { planes, chroma, .. } => (
+                        format!("{chroma:?}"),
+                        planes
+                            .iter()
+                            .map(|plane| plane.as_slice().to_vec())
+                            .collect::<Vec<_>>(),
+                    ),
+                    other => (format!("{other:?}").chars().take(40).collect(), Vec::new()),
+                };
+                let (pa, pb) = (planes(&x.data), planes(&y.data));
+                assert_eq!(pa.0, pb.0, "{name} {frame}: chroma");
+                assert!(
+                    !pa.1.is_empty() && pa.1 == pb.1,
+                    "{name} {frame}: the picture differs"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_streams_codec_is_its_first_units() {

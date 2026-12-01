@@ -613,7 +613,7 @@ the main movie and extras together, for example.
 *ポップアップメニュー*
 
 A menu overlaid on the video during playback on Blu-ray. Viewers can select chapters, etc., without stopping the video.
-Create it in the **Pop-up** tab of the menu and set it as the timeline's Remote Menu.
+Create it in the **Pop-up** tab of the menu and choose it as the timeline's **Pop-up Menu** in its Properties.
 
 → [16.1 Pop-up Menus](16-bluray.md#161-pop-up-menus) · Related: [Remote Menu](#remote-menu),
 [HDMV / BD-J](#hdmv--bd-j)
@@ -690,7 +690,7 @@ players from other regions.
 *リモコンメニュー*
 
 The menu that appears when the viewer presses the Menu button on the remote during playback. You set this for each
-timeline. On Blu-ray, this becomes a Pop-up Menu.
+timeline. A Blu-ray pop-up menu is chosen in a field of its own, **Pop-up Menu**.
 
 → [6.5 End Action, Override, Remote Menu](06-timelines.md#65-end-action-override-remote-menu) · Related:
 [Pop-up Menu](#pop-up-menu), [Title Button](#title-button)

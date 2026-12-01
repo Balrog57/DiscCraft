@@ -70,9 +70,9 @@ DiscCraft writes VIDEO_TS / BDMV folders and ISO images, and on Windows also wri
 |---|---|
 | Needs a decision | Threading text from a frame's overset "+" into another frame. Encore's documentation only has the text reflow inside its box when the box is made bigger with a text tool; no threading into another frame was found. Whether to add what Encore does not have |
 | Upstream | A menu of the menu bar opened with Alt+letter (Alt held while the letter is pressed, the usual way) does not take its items' letters; the arrow keys and Enter work. It comes from the menu bar of craft-libs, reported as [issue #4003](https://github.com/storytold/craft-libs/issues/4003) |
-| Needs a decision | The interface's colours (theme) as the other Craft apps have them, with the theme choice shared (Encore's colours now; the typefaces became the Craft ones in 0.1.0-alpha.18) |
-| Needs a decision | Dialogs, preferences, buttons and other parts as the other Craft apps have them (craft-ui). A large piece of work, and the screens would look less like Encore's |
-| Planned | Driving a running DiscCraft from outside (`disccraft --control` and `disccraft-cli mcp --bridge`, as in the other Craft apps) can run project commands, read the status and take pictures of the window. Input to the window (clicks, keys) and driving the Project Preview are not there yet |
+| Planned | The interface's colours (theme): from 0.1.0-alpha.20 the other Craft apps' theme system (appearance, a dark and a light theme, shared with the other apps), with DiscCraft (Encore)'s colours one of the themes. The timeline's track headers, the flowchart and the scroll bars follow the theme too (the colours of what is in the project, such as clips and subtitles, stay as they are) |
+| Planned | Dialogs, preferences, buttons and other parts as the other Craft apps have them (craft-ui): from 0.1.0-alpha.20 the drop-down lists are the other Craft apps' (filtering, moving with the keys). The other parts (buttons, checkboxes, text fields, dialogs and so on) follow in turn, and the screens look less like Encore's |
+| Planned | Driving a running DiscCraft from outside (`disccraft --control` and `disccraft-cli mcp --bridge`): from 0.1.0-alpha.20 it is the other Craft apps' control channel, and besides project commands, the status and pictures of the window it takes input to the window (clicks, keys, text) and drives the Project Preview (open, remote, close). Left: moving the manual's capture script onto it |
 
 ## 6. Releases and packages
 

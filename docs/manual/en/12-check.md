@@ -25,11 +25,11 @@ indicates a good location), use the same icons.
 | Title Button | Whether the Title Button is a menu |
 | Playlist | Empty playlists and slideshows, Chapter Playlists with no entries, slides with invalid Duration |
 | Override | Override settings |
-| Remote Menu | Whether the Remote Menu is a menu |
+| Remote Menu | Whether the Remote Menu is a menu. On a Blu-ray, a pop-up menu that no timeline chooses as its **Pop-up Menu** (it does not appear on the disc) |
 | Overlapping Buttons | Buttons with overlapping Highlights, menus with too many buttons |
 | Menu Total Size | Menus without buttons, Duration, mixed 4:3 and 16:9 aspect ratios |
 | Disc capacity | Whether capacity is exceeded, whether bitrate is too low |
-| Chapters and Trims | More than 99 chapters, first chapter not at the beginning, incorrect order |
+| Chapters and Trims | More than 99 chapters, first chapter not at the beginning, incorrect order, an empty timeline without video (an error: drag a video onto it) |
 | Timeline Bitrate Too High | Timelines on DVD where the total of video and Audio tracks used as-is exceeds 9.8 Mbps |
 | Subtitle Text Overflow | Subtitles where text does not fit within title safe margins (11 or more lines at standard NTSC size, or long lines that cannot wrap). Shows Subtitle Track and in/out times |
 | Subtitle Spacing | On Blu-ray (HD or PAL), subtitles with a gap of less than 5 frames from the previous subtitle on the same track. Not checked for DVD |

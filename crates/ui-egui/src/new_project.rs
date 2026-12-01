@@ -4,11 +4,11 @@
 //! Location" group and a "Project Settings" group with the authoring mode, the TV standard and a summary of the
 //! transcode settings DiscCraft will use. Only text and standard widgets are used (no images or icons).
 
+use crate::widgets::CraftWidgets as _;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::{tl, tlf};
 use disccraft_project::{BdCodec, BdVideo, Capacity, DiscKind, VideoStandard};
-use egui::text::{CCursor, CCursorRange};
 use egui::{Align, Layout, Ui};
 
 /// Tabs of the New Project dialog.
@@ -183,23 +183,19 @@ pub(crate) enum FormAction {
 const TAB_HEIGHT: f32 = 252.0;
 
 /// Draw the dialog contents. Returns OK or Cancel when pressed.
-pub(crate) fn draw_new_project(ui: &mut Ui, form: &mut NewProjectForm) -> Option<FormAction> {
-    ui.heading(if form.settings {
-        tl!("Project Settings")
-    } else {
-        tl!("New Project")
-    });
-    ui.horizontal(|ui| {
-        for (tab, label) in [
+pub(crate) fn draw_new_project(ui: &mut Ui, form: &mut NewProjectForm) {
+    if let Some(tab) = crate::widgets::segmented(
+        ui,
+        tl!("New Project"),
+        form.tab,
+        [
             (NewProjectTab::Basic, tl!("Basic")),
             (NewProjectTab::Advanced, tl!("Advanced")),
-        ] {
-            if ui.selectable_label(form.tab == tab, label).clicked() {
-                form.tab = tab;
-            }
-        }
-    });
-    ui.separator();
+        ],
+    ) {
+        form.tab = tab;
+    }
+    ui.divider();
 
     // Both tabs take the same height so the dialog does not change size when switching tabs.
     let size = egui::vec2(ui.available_width(), TAB_HEIGHT);
@@ -208,14 +204,14 @@ pub(crate) fn draw_new_project(ui: &mut Ui, form: &mut NewProjectForm) -> Option
         match form.tab {
             NewProjectTab::Basic => {
                 draw_name_group(ui, form);
-                ui.add_space(4.0);
+                ui.add_space(crate::theme::TIGHT_GAP);
                 draw_settings_group(ui, form);
             }
             NewProjectTab::Advanced => draw_advanced_group(ui, form),
         }
     });
 
-    ui.add_space(6.0);
+    ui.add_space(crate::theme::GAP);
     ui.label(tl!(
         "You can change the authoring mode and TV standard later in the disc properties."
     ));
@@ -226,9 +222,6 @@ pub(crate) fn draw_new_project(ui: &mut Ui, form: &mut NewProjectForm) -> Option
         " "
     };
     ui.small(note);
-    ui.add_space(6.0);
-
-    draw_buttons(ui, form)
 }
 
 /// The "Name and Location" group.
@@ -253,45 +246,35 @@ fn draw_name_group(ui: &mut Ui, form: &mut NewProjectForm) {
 
 /// The name field; on the first frame it takes the focus with the whole name selected, ready to be typed over.
 fn draw_name_field(ui: &mut Ui, form: &mut NewProjectForm) {
-    let output = egui::TextEdit::singleline(&mut form.name)
+    let field = crate::widgets::Text::singleline(&mut form.name)
+        .label(tl!("Name:"))
         .desired_width(240.0)
+        .request_focus(form.focus_name)
+        .select_on_focus()
         .show(ui);
-
-    if form.focus_name {
+    // Asked again until the field has it (the dialog's first pass may show no field yet).
+    if field.has_focus() {
         form.focus_name = false;
-        output.response.request_focus();
-        let mut state = output.state;
-        let end = form.name.chars().count();
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
-        state.store(ui.ctx(), output.response.id);
     }
 }
 
 /// The location field with a drop-down of recent folders and a Browse button.
 fn draw_location_field(ui: &mut Ui, form: &mut NewProjectForm) {
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut form.location).desired_width(216.0));
+        ui.add(crate::widgets::Text::singleline(&mut form.location).desired_width(216.0));
 
-        let mut picked = None;
-        egui::ComboBox::from_id_salt("new_project_history")
-            .selected_text("")
-            .width(16.0)
-            .show_ui(ui, |ui| {
-                if form.history.is_empty() {
-                    ui.label(tl!("No recent folders"));
-                }
-                for folder in &form.history {
-                    if ui
-                        .selectable_label(*folder == form.location, folder.as_str())
-                        .clicked()
-                    {
-                        picked = Some(folder.clone());
-                    }
-                }
-            });
-        if let Some(folder) = picked {
+        // The folders used before: a pick goes into the field (the list's face stays empty).
+        let mut history = crate::select::Choice::new(tl!("Location:"), None)
+            .unlisted("")
+            .width(24.0)
+            .list_width(300.0);
+        if form.history.is_empty() {
+            history.add_enabled(None, tl!("No recent folders"), false);
+        }
+        for folder in &form.history {
+            history.add(Some(folder.clone()), folder.clone());
+        }
+        if let Some(folder) = history.show(ui).picked.flatten() {
             form.location = folder;
         }
 
@@ -315,10 +298,15 @@ fn draw_settings_group(ui: &mut Ui, form: &mut NewProjectForm) {
             .show(ui, |ui| {
                 ui.label(tl!("Authoring mode:"));
                 ui.horizontal(|ui| {
-                    let before = form.kind;
-                    ui.radio_value(&mut form.kind, DiscKind::BluRay, "Blu-ray");
-                    ui.radio_value(&mut form.kind, DiscKind::Dvd, "DVD");
-                    if form.kind != before {
+                    let picked =
+                        crate::widgets::radio_group(ui, tl!("Authoring mode:"), form.kind, |ui| {
+                            ui.horizontal(|ui| {
+                                let _ = crate::widgets::radio(ui, DiscKind::BluRay, "Blu-ray");
+                                let _ = crate::widgets::radio(ui, DiscKind::Dvd, "DVD");
+                            });
+                        });
+                    if let Some(kind) = picked {
+                        form.kind = kind;
                         form.fit_capacity();
                     }
                 });
@@ -331,17 +319,17 @@ fn draw_settings_group(ui: &mut Ui, form: &mut NewProjectForm) {
                 // A Blu-ray's video: HD from the start, SD only when picked (M6.357).
                 if form.kind == DiscKind::BluRay {
                     ui.label(tl!("Blu-ray video:"));
-                    egui::ComboBox::from_id_salt("new_project_bd_video")
-                        .selected_text(crate::properties::bd_video_name(form.bd_video))
-                        .show_ui(ui, |ui| {
-                            for video in BdVideo::ALL {
-                                ui.selectable_value(
-                                    &mut form.bd_video,
-                                    video,
-                                    crate::properties::bd_video_name(video),
-                                );
-                            }
-                        });
+                    if let Some(video) =
+                        crate::select::Choice::new(tl!("Blu-ray video:"), form.bd_video)
+                            .options(
+                                BdVideo::ALL
+                                    .map(|video| (video, crate::properties::bd_video_name(video))),
+                            )
+                            .show(ui)
+                            .picked
+                    {
+                        form.bd_video = video;
+                    }
                     ui.end_row();
                 }
 
@@ -362,13 +350,16 @@ fn draw_settings_group(ui: &mut Ui, form: &mut NewProjectForm) {
 
 fn draw_standard_combo(ui: &mut Ui, form: &mut NewProjectForm) {
     let before = form.standard;
-    egui::ComboBox::from_id_salt("new_project_standard")
-        .selected_text(standard_label(form.standard))
-        .show_ui(ui, |ui| {
-            for standard in [VideoStandard::Ntsc, VideoStandard::Pal] {
-                ui.selectable_value(&mut form.standard, standard, standard_label(standard));
-            }
-        });
+    if let Some(standard) = crate::select::Choice::new(tl!("TV standard:"), form.standard)
+        .options(
+            [VideoStandard::Ntsc, VideoStandard::Pal]
+                .map(|standard| (standard, standard_label(standard))),
+        )
+        .show(ui)
+        .picked
+    {
+        form.standard = standard;
+    }
     form.follow_standard(before);
 }
 
@@ -398,50 +389,36 @@ fn draw_advanced_group(ui: &mut Ui, form: &mut NewProjectForm) {
             .spacing([8.0, 6.0])
             .show(ui, |ui| {
                 ui.label(tl!("Aspect ratio:"));
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut form.wide, false, "4:3");
-                    ui.radio_value(&mut form.wide, true, "16:9");
-                });
+                if let Some(wide) =
+                    crate::widgets::radio_group(ui, tl!("Aspect ratio:"), form.wide, |ui| {
+                        ui.horizontal(|ui| {
+                            let _ = crate::widgets::radio(ui, false, "4:3");
+                            let _ = crate::widgets::radio(ui, true, "16:9");
+                        });
+                    })
+                {
+                    form.wide = wide;
+                }
                 ui.end_row();
 
                 ui.label(tl!("Disc capacity:"));
                 let choices = Capacity::choices(form.kind);
                 // Blu-ray has four sizes (BDXL included), so they wrap.
-                ui.horizontal_wrapped(|ui| {
-                    for capacity in choices.iter().copied() {
-                        let label = capacity_label(&capacity);
-                        ui.radio_value(&mut form.capacity, capacity, label);
-                    }
-                });
+                if let Some(capacity) =
+                    crate::widgets::radio_group(ui, tl!("Disc capacity:"), form.capacity, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for capacity in choices.iter().copied() {
+                                let _ =
+                                    crate::widgets::radio(ui, capacity, capacity_label(&capacity));
+                            }
+                        });
+                    })
+                {
+                    form.capacity = capacity;
+                }
                 ui.end_row();
             });
     });
-}
-
-/// OK and Cancel, right-aligned in that order.
-fn draw_buttons(ui: &mut Ui, form: &NewProjectForm) -> Option<FormAction> {
-    let mut action = None;
-    // A one-row strip: a right-to-left layout on its own would take (and centre within) all the remaining height.
-    let size = egui::vec2(ui.available_width(), 24.0);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        // Right-to-left: Cancel is added first so that OK ends up on its left.
-        if ui
-            .add_sized([80.0, 22.0], crate::theme::dialog_button(tl!("Cancel")))
-            .clicked()
-        {
-            action = Some(FormAction::Cancel);
-        }
-        if ui
-            .add_enabled(
-                form.is_valid(),
-                crate::theme::default_button(tl!("OK")).min_size([80.0, 22.0].into()),
-            )
-            .clicked()
-        {
-            action = Some(FormAction::Ok);
-        }
-    });
-    action
 }
 
 /// Lines describing the transcode settings DiscCraft uses for this mode, standard and (on a Blu-ray) video format.

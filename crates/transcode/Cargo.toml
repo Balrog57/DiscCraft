@@ -16,8 +16,10 @@ disccraft-psmux.workspace = true
 disccraft-m2tsmux.workspace = true
 # DV (M6.410): the media reader lists DV in an AVI but has no decoder for it.
 disccraft-dv.workspace = true
-# The AC-3 decoder: a raw .ac3 file is decoded for the monitor's sound and its waveform (never for the disc).
-craft-audio = { workspace = true, features = ["ac3-decode"] }
+# The AC-3 decoder: a raw .ac3 file is decoded for the monitor's sound and its waveform (never for the disc). `decode`:
+# its streaming decoder, which reads a sound file (AIFF, AAC, MPEG audio, AC-3, FLAC) a block at a time (M6.583); FLAC
+# through symphonia (MPL-2.0, used unmodified).
+craft-audio = { workspace = true, features = ["ac3-decode", "decode"] }
 # `ogg`: the Theora stream of an Ogg file (M6.567).
 craft-media = { workspace = true, features = ["ogg", "mxf"] }
 # Inflates the zlib-compressed subtitle tracks of a Matroska file (M6.422).
@@ -33,8 +35,9 @@ filmcraft-frame.workspace = true
 filmcraft-color.workspace = true
 filmcraft-time.workspace = true
 # Hap, uncompressed 10-bit RGB and Theora (M6.567): the media reader lists them but has no decoder for them. H.264
-# decoding for an HD Blu-ray clip's encode in the build's cache, which the Project Preview plays (M6.573).
-craft-video = { workspace = true, features = ["h264-encode", "h264-decode", "hap", "rawvideo", "theora-decode"] }
+# decoding for an HD Blu-ray clip's encode in the build's cache, which the Project Preview plays (M6.573). MPEG-2
+# decoding for an MPEG-2 video elementary stream, read a picture at a time instead of whole (M6.580).
+craft-video = { workspace = true, features = ["h264-encode", "h264-decode", "hap", "rawvideo", "theora-decode", "mpeg2-decode"] }
 thiserror.workspace = true
 rayon.workspace = true
 

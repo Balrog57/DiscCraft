@@ -5,8 +5,10 @@ use crate::app::{DiscCraftApp, Selection};
 use crate::flowchart::{NodeId, Port, command_for_port};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{link_label, link_targets};
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_project::{Link, MenuId};
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
 
 /// What the dialog sets.
@@ -126,7 +128,7 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn link_window(&mut self, ctx: &Context) {
+    pub(crate) fn link_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.link_dialog.clone() else {
             return;
         };
@@ -149,80 +151,68 @@ impl DiscCraftApp {
             targets
         };
         let project = self.session.project.clone();
-        let mut done = None;
-        let response = Modal::new(Id::unique("link_dialog")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading(tl!("Specify Link"));
-            let what = match &state.target {
-                LinkTarget::Buttons(_, buttons) if buttons.len() > 1 => {
-                    tlf!("Link of {n} buttons", n = buttons.len())
-                }
-                LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. }) => {
-                    tl!("Link of the button").to_string()
-                }
-                LinkTarget::EndAction(_) | LinkTarget::Port(Port::EndAction(_)) => {
-                    tl!("End action").to_string()
-                }
-                LinkTarget::Port(_) => tl!("This link").to_string(),
-            };
-            ui.label(what);
-            // M6.525: a filter box, as in the link fields' lists: typing narrows the list, Enter takes the first
-            // target left (once something is typed).
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut state.filter)
+        let answer = crate::widgets::dialog("link_dialog", tl!("Specify Link"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(420.0);
+                let what = match &state.target {
+                    LinkTarget::Buttons(_, buttons) if buttons.len() > 1 => {
+                        tlf!("Link of {n} buttons", n = buttons.len())
+                    }
+                    LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. }) => {
+                        tl!("Link of the button").to_string()
+                    }
+                    LinkTarget::EndAction(_) | LinkTarget::Port(Port::EndAction(_)) => {
+                        tl!("End action").to_string()
+                    }
+                    LinkTarget::Port(_) => tl!("This link").to_string(),
+                };
+                ui.label(what);
+                // M6.525: a filter box, as in the link fields' lists: typing narrows the list, Enter takes the first
+                // target left (once something is typed).
+                let edit = crate::widgets::Text::singleline(&mut state.filter)
+                    .label(tl!("Filter"))
                     .hint_text(tl!("Filter"))
-                    .desired_width(f32::INFINITY),
-            );
-            if edit.lost_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                && let Some((_, link)) = first_kept(&targets, &state.filter)
-            {
-                state.chosen = link.clone();
-            }
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    link_list(ui, &targets, &state.filter, &mut state.chosen)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+                if edit.submitted()
+                    && let Some((_, link)) = first_kept(&targets, &state.filter)
+                {
+                    state.chosen = link.clone();
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        link_list(ui, &targets, &state.filter, &mut state.chosen)
+                    });
+                ui.add_space(crate::theme::GAP);
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Link:"));
+                    ui.strong(link_label(&project, &state.chosen));
                 });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(tl!("Link:"));
-                ui.strong(link_label(&project, &state.chosen));
-            });
-            if is_button {
-                // Encore のダイアログの「オーディオ」「字幕」: 飛ぶときに選ぶトラック。
-                if let Some(audio) = crate::properties::audio_choice_row(
-                    ui,
-                    tl!("Audio:"),
-                    "link_dialog_audio",
-                    state.audio,
-                ) {
-                    state.audio = audio;
-                }
-                if let Some(subtitle) = crate::properties::subtitle_choice_row(
-                    ui,
-                    tl!("Subtitle:"),
-                    "link_dialog_subtitle",
-                    state.subtitle,
-                ) {
-                    state.subtitle = subtitle;
-                }
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
+                if is_button {
+                    // Encore のダイアログの「オーディオ」「字幕」: 飛ぶときに選ぶトラック。
+                    if let Some(audio) = crate::properties::audio_choice_row(
+                        ui,
+                        tl!("Audio:"),
+                        "link_dialog_audio",
+                        state.audio,
+                    ) {
+                        state.audio = audio;
+                    }
+                    if let Some(subtitle) = crate::properties::subtitle_choice_row(
+                        ui,
+                        tl!("Subtitle:"),
+                        "link_dialog_subtitle",
+                        state.subtitle,
+                    ) {
+                        state.subtitle = subtitle;
+                    }
                 }
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        match answer.accepted() {
             Some(true) => {
                 self.link_dialog = None;
                 self.apply_link_dialog(&state);
@@ -321,16 +311,19 @@ fn link_list(ui: &mut Ui, targets: &[(String, Link)], filter: &str, chosen: &mut
         }
         let open = rows.iter().any(|(_, link)| link == chosen);
         let filtering = !filter.trim().is_empty();
-        egui::CollapsingHeader::new(heading)
-            .default_open(open || rows.len() <= 8)
-            .open(filtering.then_some(true))
-            .show(ui, |ui| {
+        let _ = crate::widgets::fold(
+            ui,
+            ("link_heading", heading),
+            heading,
+            (open || rows.len() <= 8, filtering.then_some(true)),
+            |ui| {
                 for (name, link) in rows {
-                    if ui.selectable_label(link == chosen, name).clicked() {
+                    if ui.list_row(link == chosen, name.clone()).clicked() {
                         *chosen = link.clone();
                     }
                 }
-            });
+            },
+        );
     }
 }
 

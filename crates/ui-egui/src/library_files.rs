@@ -655,7 +655,11 @@ impl crate::DiscCraftApp {
             egui::Sense::hover(),
         );
         let painter = ui.painter_at(outer);
-        painter.rect_filled(outer, 2.0, ui.visuals().extreme_bg_color);
+        painter.rect_filled(
+            outer,
+            crate::theme::FRAME_RADIUS,
+            ui.visuals().extreme_bg_color,
+        );
         if let Some(texture) = texture {
             let size = texture.size_vec2();
             let scale = (outer.width() / size.x.max(1.0))
@@ -666,7 +670,7 @@ impl crate::DiscCraftApp {
                 texture.id(),
                 rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                crate::theme::NO_TINT,
             );
         }
     }

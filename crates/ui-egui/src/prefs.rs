@@ -10,9 +10,37 @@
 use crate::DiscCraftApp;
 use crate::i18n::{Language, tl, tlf};
 use crate::theme::Shade;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_theme::ColorToken;
 
 use disccraft_project::VideoStandard;
-use egui::{Context, Id, Ui};
+use egui::{Id, Ui};
+
+/// The height of a setting's row.
+const ROW_HEIGHT: f32 = 22.0;
+/// The room above a group of settings.
+const GROUP_SPACE: f32 = 10.0;
+/// The rounding of a group's edge.
+const GROUP_RADIUS: u8 = 4;
+/// The room inside a group's edge (more on top, under its title).
+const GROUP_PADDING: egui::Margin = egui::Margin {
+    left: 12,
+    right: 12,
+    top: 14,
+    bottom: 8,
+};
+/// How far in a group's title (and a category's name in the list) starts.
+const TITLE_INSET: f32 = 10.0;
+/// The room cleared on each side of a group's title in its edge.
+const TITLE_ROOM: egui::Vec2 = egui::vec2(4.0, 0.0);
+/// The rounding of the category list.
+const LIST_RADIUS: f32 = 3.0;
+/// How far in a setting that belongs to the one above stands.
+const SUB_SETTING_INDENT: f32 = 22.0;
+
+/// The room between the rows of a page.
+const ROW_GAP: f32 = 5.0;
 
 /// 環境設定の分類。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -81,20 +109,18 @@ const WIDE_CHOICE_WIDTH: f32 = 320.0;
 /// The space around the dialog's body.
 const SIDE: f32 = 20.0;
 
-/// The title bar's ground.
-const TITLE_BAR: Shade = Shade::gray(50, 226);
 /// The category list's ground, its selected row and a row under the pointer.
-const LIST_GROUND: Shade = Shade::gray(46, 250);
-const LIST_HOVER: Shade = Shade::gray(64, 236);
+const LIST_GROUND: Shade = Shade::gray(46, 250).role(ColorToken::SurfaceSunken);
+const LIST_HOVER: Shade = Shade::gray(64, 236).role(ColorToken::StateHover);
 /// The edge of a group of settings.
-const GROUP_EDGE: Shade = Shade::gray(92, 196);
+const GROUP_EDGE: Shade = Shade::gray(92, 196).role(ColorToken::LineBorder);
 
 /// A setting's row: its label right-aligned in the label column, then what sets it.
 fn field<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
         let width = LABEL_WIDTH.min(ui.available_width() * 0.45);
         let _ = ui.allocate_ui_with_layout(
-            egui::vec2(width, 22.0),
+            egui::vec2(width, ROW_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if !label.is_empty() {
@@ -123,21 +149,16 @@ fn note(ui: &mut Ui, text: impl Into<String>) {
             );
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(crate::theme::GAP);
 }
 
 /// A group of settings: a thin rounded edge with its title set into the top edge (as FilmCraft's Preferences).
 fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
-    ui.add_space(10.0);
+    ui.add_space(GROUP_SPACE);
     let framed = egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, GROUP_EDGE.get()))
-        .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 12,
-            top: 14,
-            bottom: 8,
-        })
+        .stroke(egui::Stroke::new(crate::theme::HAIRLINE, GROUP_EDGE.get()))
+        .corner_radius(egui::CornerRadius::same(GROUP_RADIUS))
+        .inner_margin(GROUP_PADDING)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add(ui);
@@ -146,17 +167,14 @@ fn group(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = crate::theme::TEXT_WEAK.get();
     let galley = ui.painter().layout_no_wrap(title.to_owned(), font, color);
-    let at = edge.left_top() + egui::vec2(10.0, -galley.size().y / 2.0);
+    let at = edge.left_top() + egui::vec2(TITLE_INSET, -galley.size().y / 2.0);
     ui.painter().rect_filled(
-        egui::Rect::from_min_size(
-            at - egui::vec2(4.0, 0.0),
-            galley.size() + egui::vec2(8.0, 0.0),
-        ),
+        egui::Rect::from_min_size(at - TITLE_ROOM, galley.size() + TITLE_ROOM * 2.0),
         0.0,
         ui.visuals().window_fill,
     );
     ui.painter().galley(at, galley, color);
-    ui.add_space(2.0);
+    ui.add_space(crate::theme::HAIR_GAP);
 }
 
 /// 環境設定ダイアログの状態。
@@ -170,53 +188,21 @@ pub(crate) struct PrefsWindow {
 
 impl DiscCraftApp {
     /// 環境設定ダイアログを描く（開いているときだけ）。
-    pub(crate) fn prefs_window(&mut self, ctx: &Context) {
+    pub(crate) fn prefs_window(&mut self, ui: &mut Ui) {
         if !self.prefs.open {
             return;
         }
 
-        // As FilmCraft's Preferences (M6.512): a dialog with round corners in the middle of the window, over the
-        // dimmed interface, its title in a bar on top, the categories in a list on the left and the page on the
-        // right. The settings take effect as they are changed, so the one button closes it (Esc and a click
-        // outside do too).
-        let mut close = false;
-        let visuals = ctx.global_style().visuals.clone();
-        let frame = egui::Frame::new()
-            .fill(visuals.window_fill)
-            .stroke(visuals.window_stroke)
-            .corner_radius(egui::CornerRadius::same(10))
-            .inner_margin(egui::Margin::ZERO);
-        let response = egui::Modal::new(Id::unique("prefs_window"))
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(DIALOG_WIDTH);
-                egui::Frame::new()
-                    .fill(TITLE_BAR.get())
-                    .corner_radius(egui::CornerRadius {
-                        nw: 10,
-                        ne: 10,
-                        sw: 0,
-                        se: 0,
-                    })
-                    .inner_margin(egui::Margin::symmetric(0, 7))
-                    .show(ui, |ui| {
-                        ui.set_width(DIALOG_WIDTH);
-                        ui.vertical_centered(|ui| ui.strong(tl!("Preferences")));
-                    });
-                ui.add_space(14.0);
+        // As FilmCraft's Preferences (M6.512), now Craft's own dialog (M9.90): the title in the dialog's band, the
+        // categories in a list on the left and the page on the right. The settings take effect as they are changed,
+        // so the one button closes it (Esc and the close action do too).
+        let answer = crate::widgets::dialog("prefs_window", tl!("Preferences"))
+            .button(tl!("Close"), craft_ui::sections::DialogRole::Accept)
+            .show(ui, |ui| {
+                ui.set_width(DIALOG_WIDTH - 2.0 * SIDE);
                 self.prefs_contents(ui);
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(SIDE);
-                        if ui.add(crate::theme::default_button(tl!("Close"))).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(14.0);
             });
-        if close || response.should_close() {
+        if answer.accepted().is_some() {
             self.prefs.open = false;
         }
     }
@@ -224,7 +210,6 @@ impl DiscCraftApp {
     /// 左の分類と右の設定。
     fn prefs_contents(&mut self, ui: &mut Ui) {
         ui.horizontal_top(|ui| {
-            ui.add_space(SIDE);
             self.prefs_categories(ui);
             ui.add_space(SIDE);
             let width = DIALOG_WIDTH - LIST_WIDTH - 3.0 * SIDE;
@@ -236,7 +221,7 @@ impl DiscCraftApp {
                     .auto_shrink([false, false])
                     .max_height(BODY_HEIGHT)
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
+                        crate::theme::item_gap_y(ui, ROW_GAP);
                         match self.prefs.category {
                             PrefsCategory::General => self.prefs_general(ui),
                             PrefsCategory::Timelines => self.prefs_timelines(ui),
@@ -258,9 +243,9 @@ impl DiscCraftApp {
             ui.allocate_exact_size(egui::vec2(LIST_WIDTH, BODY_HEIGHT), egui::Sense::hover());
         ui.painter().rect(
             list,
-            3.0,
+            LIST_RADIUS,
             LIST_GROUND.get(),
-            egui::Stroke::new(1.0, crate::theme::BORDER.get()),
+            egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::BORDER.get()),
             egui::StrokeKind::Inside,
         );
         let font = egui::TextStyle::Body.resolve(ui.style());
@@ -292,7 +277,7 @@ impl DiscCraftApp {
                 ui.painter()
                     .layout_no_wrap(category.label().to_owned(), font.clone(), color);
             ui.painter().galley(
-                row.left_center() + egui::vec2(10.0, -galley.size().y / 2.0),
+                row.left_center() + egui::vec2(TITLE_INSET, -galley.size().y / 2.0),
                 galley,
                 color,
             );
@@ -314,20 +299,14 @@ impl DiscCraftApp {
     fn prefs_general(&mut self, ui: &mut Ui) {
         field(ui, tl!("Default TV standard:"), |ui| {
             let current = crate::workspace::load_default_standard();
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("prefs_standard")
+            let chosen = crate::select::Choice::new(tl!("Default TV standard:"), current)
+                .options(
+                    [VideoStandard::Ntsc, VideoStandard::Pal]
+                        .map(|standard| (standard, standard_label(standard))),
+                )
                 .width(CHOICE_WIDTH)
-                .selected_text(standard_label(current))
-                .show_ui(ui, |ui| {
-                    for standard in [VideoStandard::Ntsc, VideoStandard::Pal] {
-                        if ui
-                            .selectable_label(current == standard, standard_label(standard))
-                            .clicked()
-                        {
-                            chosen = Some(standard);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
             if let Some(standard) = chosen
                 && let Err(error) = crate::workspace::save_default_standard(standard)
             {
@@ -336,15 +315,16 @@ impl DiscCraftApp {
         });
         note(ui, tl!("Used as the TV standard of new projects."));
         field(ui, tl!("Playback quality:"), |ui| {
-            let mut quality = self.playback_quality;
-            egui::ComboBox::from_id_salt("prefs_playback_quality")
-                .width(CHOICE_WIDTH)
-                .selected_text(quality.label())
-                .show_ui(ui, |ui| {
-                    for choice in crate::workspace::PlaybackQuality::ALL {
-                        let _ = ui.selectable_value(&mut quality, choice, choice.label());
-                    }
-                });
+            let quality =
+                crate::select::Choice::new(tl!("Playback quality:"), self.playback_quality)
+                    .options(
+                        crate::workspace::PlaybackQuality::ALL
+                            .map(|choice| (choice, choice.label())),
+                    )
+                    .width(CHOICE_WIDTH)
+                    .show(ui)
+                    .picked
+                    .unwrap_or(self.playback_quality);
             if quality != self.playback_quality {
                 self.playback_quality = quality;
                 if let Err(error) = crate::workspace::save_playback_quality(quality) {
@@ -369,19 +349,12 @@ impl DiscCraftApp {
                     tlf!("Every {n} minutes", n = minutes)
                 }
             };
-            egui::ComboBox::from_id_salt("prefs_autosave")
+            chosen = crate::select::Choice::new(tl!("Autosave:"), minutes)
+                .options(crate::recovery::interval_choices().map(|choice| (choice, label(choice))))
+                .unlisted(label(minutes))
                 .width(CHOICE_WIDTH)
-                .selected_text(label(minutes))
-                .show_ui(ui, |ui| {
-                    for choice in crate::recovery::interval_choices() {
-                        if ui
-                            .selectable_label(minutes == choice, label(choice))
-                            .clicked()
-                        {
-                            chosen = Some(choice);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         note(
             ui,
@@ -400,7 +373,7 @@ impl DiscCraftApp {
         // M9.65: off until the user turns it on; Help ▸ Check for Updates… asks at any time.
         let mut at_start = crate::workspace::load_check_updates_at_start();
         let toggled = field(ui, "", |ui| {
-            ui.checkbox(&mut at_start, tl!("Check for updates at startup"))
+            ui.check(&mut at_start, tl!("Check for updates at startup"))
                 .changed()
         });
         note(
@@ -422,7 +395,7 @@ impl DiscCraftApp {
         let mut prefs = self.timeline_prefs.clone();
         field(ui, tl!("Still duration:"), |ui| {
             let _ = ui.add(
-                egui::DragValue::new(&mut prefs.still_seconds)
+                crate::widgets::Number::new(&mut prefs.still_seconds)
                     .range(1..=3600)
                     .suffix(tl!(" s")),
             );
@@ -430,7 +403,7 @@ impl DiscCraftApp {
         note(ui, tl!("The slide duration of new slideshows."));
         field(ui, tl!("Subtitle duration:"), |ui| {
             let _ = ui.add(
-                egui::DragValue::new(&mut prefs.subtitle_seconds)
+                crate::widgets::Number::new(&mut prefs.subtitle_seconds)
                     .range(1..=60)
                     .suffix(tl!(" s")),
             );
@@ -438,14 +411,14 @@ impl DiscCraftApp {
         note(ui, tl!("The length of a subtitle added in the Monitor."));
         field(ui, tl!("Audio language:"), |ui| {
             let _ = ui.add(
-                egui::TextEdit::singleline(&mut prefs.audio_language)
+                crate::widgets::Text::singleline(&mut prefs.audio_language)
                     .char_limit(3)
                     .desired_width(48.0),
             );
         });
         field(ui, tl!("Subtitle language:"), |ui| {
             let _ = ui.add(
-                egui::TextEdit::singleline(&mut prefs.subtitle_language)
+                crate::widgets::Text::singleline(&mut prefs.subtitle_language)
                     .char_limit(3)
                     .desired_width(48.0),
             );
@@ -457,7 +430,7 @@ impl DiscCraftApp {
             ),
         );
         field(ui, "", |ui| {
-            let _ = ui.checkbox(&mut prefs.snap_subtitles, tl!("Snap subtitle clips"));
+            let _ = ui.check(&mut prefs.snap_subtitles, tl!("Snap subtitle clips"));
         });
         note(
             ui,
@@ -481,29 +454,17 @@ impl DiscCraftApp {
         let names = crate::audio_out::device_names();
         let mut chosen: Option<Option<String>> = None;
         field(ui, tl!("Audio output device:"), |ui| {
-            egui::ComboBox::from_id_salt("prefs_audio_device")
+            // A device that is not there now still shows by its name.
+            let shown = current
+                .clone()
+                .unwrap_or_else(|| tl!("System default").to_string());
+            chosen = crate::select::Choice::new(tl!("Audio output device:"), current.clone())
+                .option(None, tl!("System default"))
+                .options(names.iter().map(|name| (Some(name.clone()), name.clone())))
+                .unlisted(shown)
                 .width(WIDE_CHOICE_WIDTH)
-                .selected_text(
-                    current
-                        .clone()
-                        .unwrap_or_else(|| tl!("System default").to_string()),
-                )
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(current.is_none(), tl!("System default"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for name in &names {
-                        if ui
-                            .selectable_label(current.as_deref() == Some(name.as_str()), name)
-                            .clicked()
-                        {
-                            chosen = Some(Some(name.clone()));
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         note(
             ui,
@@ -543,26 +504,25 @@ impl DiscCraftApp {
         let current = self.video_output;
         let mut output = current;
         field(ui, tl!("Video output:"), |ui| {
-            egui::ComboBox::from_id_salt("prefs_video_output")
+            let displays = 1..=u32::try_from(displays.len()).unwrap_or(0);
+            if let Some(picked) = crate::select::Choice::new(tl!("Video output:"), current)
+                .options(
+                    [VideoOutput::Off, VideoOutput::Window]
+                        .into_iter()
+                        .chain(displays.map(VideoOutput::Display))
+                        .map(|choice| (choice, label(choice))),
+                )
+                .unlisted(label(current))
                 .width(WIDE_CHOICE_WIDTH)
-                .selected_text(label(current))
-                .show_ui(ui, |ui| {
-                    let _ =
-                        ui.selectable_value(&mut output, VideoOutput::Off, label(VideoOutput::Off));
-                    let _ = ui.selectable_value(
-                        &mut output,
-                        VideoOutput::Window,
-                        label(VideoOutput::Window),
-                    );
-                    for number in 1..=u32::try_from(displays.len()).unwrap_or(0) {
-                        let choice = VideoOutput::Display(number);
-                        let _ = ui.selectable_value(&mut output, choice, label(choice));
-                    }
-                });
+                .show(ui)
+                .picked
+            {
+                output = picked;
+            }
         });
         let mut background_off = !self.video_output_in_background;
         let toggled = field(ui, "", |ui| {
-            ui.checkbox(
+            ui.check(
                 &mut background_off,
                 tl!("Disable video output when in the background"),
             )
@@ -614,7 +574,7 @@ impl DiscCraftApp {
                         }
                     }
                 });
-                ui.add_space(2.0);
+                ui.add_space(crate::theme::HAIR_GAP);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add(crate::theme::dialog_button(tl!("Browse…")))
@@ -668,7 +628,7 @@ impl DiscCraftApp {
         let mut clean = |app: &mut Self, ui: &mut Ui| {
             if ui
                 .add_enabled(has_cache, crate::theme::dialog_button(tl!("Clean")))
-                .on_hover_text(tl!(
+                .tip(tl!(
                     "Forgets the lengths, sizes and thumbnails remembered of media files; they are read again when needed"
                 ))
                 .clicked()
@@ -742,16 +702,12 @@ impl DiscCraftApp {
         };
         let mut chosen = None;
         field(ui, tl!("Transcodes at a time:"), |ui| {
-            egui::ComboBox::from_id_salt("prefs_parallel_transcodes")
+            chosen = crate::select::Choice::new(tl!("Transcodes at a time:"), current)
+                .options((0..=cores).map(|most| (most, label(most))))
+                .unlisted(label(current))
                 .width(CHOICE_WIDTH)
-                .selected_text(label(current))
-                .show_ui(ui, |ui| {
-                    for most in 0..=cores {
-                        if ui.selectable_label(current == most, label(most)).clicked() {
-                            chosen = Some(most);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         note(
             ui,
@@ -771,11 +727,11 @@ impl DiscCraftApp {
         let mut hardware = crate::workspace::load_hardware_encoder();
         let encoders = disccraft_platform::hardware_h264_encoders();
         let toggled = field(ui, "", |ui| {
-            ui.add_enabled(
-                !encoders.is_empty(),
-                egui::Checkbox::new(&mut hardware, tl!("Use the hardware encoder for HD H.264")),
-            )
-            .on_disabled_hover_text(tl!("This computer has no hardware H.264 encoder"))
+            ui.add_enabled_ui(!encoders.is_empty(), |ui| {
+                ui.check(&mut hardware, tl!("Use the hardware encoder for HD H.264"))
+            })
+            .inner
+            .disabled_tip(tl!("This computer has no hardware H.264 encoder"))
             .changed()
         });
         note(
@@ -803,21 +759,15 @@ impl DiscCraftApp {
         };
         let mut chosen_speed = None;
         field(ui, tl!("Hardware encoding:"), |ui| {
-            ui.add_enabled_ui(hardware && !encoders.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("prefs_hardware_speed")
-                    .width(CHOICE_WIDTH)
-                    .selected_text(speed_label(speed))
-                    .show_ui(ui, |ui| {
-                        for choice in disccraft_platform::HardwareSpeed::ALL {
-                            if ui
-                                .selectable_label(speed == choice, speed_label(choice))
-                                .clicked()
-                            {
-                                chosen_speed = Some(choice);
-                            }
-                        }
-                    });
-            });
+            chosen_speed = crate::select::Choice::new(tl!("Hardware encoding:"), speed)
+                .options(
+                    disccraft_platform::HardwareSpeed::ALL
+                        .map(|choice| (choice, speed_label(choice))),
+                )
+                .enabled(hardware && !encoders.is_empty())
+                .width(CHOICE_WIDTH)
+                .show(ui)
+                .picked;
         });
         note(
             ui,
@@ -834,7 +784,7 @@ impl DiscCraftApp {
         // M12.52: the pictures that go through RGB scaled and converted on the graphics card.
         let mut gpu = crate::workspace::load_gpu_conversion();
         let toggled = field(ui, "", |ui| {
-            ui.checkbox(
+            ui.check(
                 &mut gpu,
                 tl!("Use the graphics card to scale and convert pictures"),
             )
@@ -865,41 +815,45 @@ impl DiscCraftApp {
                 (true, false) => tl!("4:3 Letterbox"),
                 (true, true) => tl!("4:3 Pan & Scan"),
             };
-            let mut mode = (prefs.tv_4x3, prefs.pan_scan);
-            egui::ComboBox::from_id_salt("prefs_tv_mode")
+            let current = (prefs.tv_4x3, prefs.pan_scan);
+            if let Some(mode) = crate::select::Choice::new(tl!("TV mode:"), current)
+                .options(
+                    [(false, false), (true, false), (true, true)].map(|mode| (mode, label(mode))),
+                )
+                .unlisted(label(current))
                 .width(CHOICE_WIDTH)
-                .selected_text(label(mode))
-                .show_ui(ui, |ui| {
-                    for choice in [(false, false), (true, false), (true, true)] {
-                        let _ = ui.selectable_value(&mut mode, choice, label(choice));
-                    }
-                });
-            (prefs.tv_4x3, prefs.pan_scan) = mode;
+                .show(ui)
+                .picked
+            {
+                (prefs.tv_4x3, prefs.pan_scan) = mode;
+            }
         });
         field(ui, tl!("Player region code:"), |ui| {
             let label = |region: u8| match region {
                 0 => tl!("All regions"),
                 region => crate::build_view::region_label(region),
             };
-            egui::ComboBox::from_id_salt("prefs_player_region")
-                .width(WIDE_CHOICE_WIDTH)
-                .selected_text(label(prefs.region))
-                .show_ui(ui, |ui| {
-                    for region in 0..=8 {
-                        let _ = ui.selectable_value(&mut prefs.region, region, label(region));
-                    }
-                });
+            if let Some(region) =
+                crate::select::Choice::new(tl!("Player region code:"), prefs.region)
+                    .options((0..=8).map(|region| (region, label(region))))
+                    .unlisted(label(prefs.region))
+                    .width(WIDE_CHOICE_WIDTH)
+                    .show(ui)
+                    .picked
+            {
+                prefs.region = region;
+            }
         });
         field(ui, tl!("Audio language:"), |ui| {
             let _ = ui.add(
-                egui::TextEdit::singleline(&mut prefs.audio_language)
+                crate::widgets::Text::singleline(&mut prefs.audio_language)
                     .char_limit(3)
                     .desired_width(48.0),
             );
         });
         field(ui, tl!("Subtitle language:"), |ui| {
             let _ = ui.add(
-                egui::TextEdit::singleline(&mut prefs.subtitle_language)
+                crate::widgets::Text::singleline(&mut prefs.subtitle_language)
                     .char_limit(3)
                     .desired_width(48.0),
             );
@@ -909,25 +863,27 @@ impl DiscCraftApp {
                 0 => tl!("None").to_string(),
                 level => level.to_string(),
             };
-            egui::ComboBox::from_id_salt("prefs_player_parental")
-                .width(CHOICE_WIDTH)
-                .selected_text(label(prefs.parental_level))
-                .show_ui(ui, |ui| {
-                    for level in 0..=8 {
-                        let _ = ui.selectable_value(&mut prefs.parental_level, level, label(level));
-                    }
-                });
+            if let Some(level) =
+                crate::select::Choice::new(tl!("Player parental level:"), prefs.parental_level)
+                    .options((0..=8).map(|level| (level, label(level))))
+                    .unlisted(label(prefs.parental_level))
+                    .width(CHOICE_WIDTH)
+                    .show(ui)
+                    .picked
+            {
+                prefs.parental_level = level;
+            }
         });
         field(ui, tl!("Preview playback quality:"), |ui| {
-            let mut quality = prefs.quality();
-            egui::ComboBox::from_id_salt("prefs_preview_quality")
+            let current = prefs.quality();
+            let quality = crate::select::Choice::new(tl!("Preview playback quality:"), current)
+                .options(
+                    crate::workspace::PlaybackQuality::ALL.map(|choice| (choice, choice.label())),
+                )
                 .width(CHOICE_WIDTH)
-                .selected_text(quality.label())
-                .show_ui(ui, |ui| {
-                    for choice in crate::workspace::PlaybackQuality::ALL {
-                        let _ = ui.selectable_value(&mut quality, choice, choice.label());
-                    }
-                });
+                .show(ui)
+                .picked
+                .unwrap_or(current);
             prefs.quality = (quality != crate::workspace::PlaybackQuality::High).then_some(quality);
         });
         note(
@@ -979,13 +935,13 @@ impl DiscCraftApp {
                         "horizontal",
                     )
                 };
-                if ui.checkbox(moves, move_label).changed() {
+                if ui.check(moves, move_label).changed() {
                     change = Some(serde_json::json!({ key: *moves }));
                 }
                 ui.add_enabled_ui(*moves, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        if ui.checkbox(wraps, wrap_label).changed() {
+                        ui.add_space(SUB_SETTING_INDENT);
+                        if ui.check(wraps, wrap_label).changed() {
                             change = Some(serde_json::json!({ format!("{key}Wrap"): *wraps }));
                         }
                         let name = |mode: disccraft_project::WrapMode| match (mode, vertical) {
@@ -1002,33 +958,27 @@ impl DiscCraftApp {
                                 tl!("Wrap to Next Row")
                             }
                         };
-                        ui.add_enabled_ui(*wraps, |ui| {
-                            egui::ComboBox::from_id_salt(("prefs_wrap", key))
-                                .width(CHOICE_WIDTH)
-                                .selected_text(name(*mode))
-                                .show_ui(ui, |ui| {
-                                    for choice in [
-                                        disccraft_project::WrapMode::SameLine,
-                                        disccraft_project::WrapMode::NextLine,
-                                    ] {
-                                        if ui
-                                            .selectable_label(*mode == choice, name(choice))
-                                            .clicked()
-                                            && *mode != choice
-                                        {
-                                            change = Some(serde_json::json!({
-                                                format!("{key}WrapMode"): choice.as_str()
-                                            }));
-                                        }
-                                    }
-                                });
-                        });
+                        let modes = [
+                            disccraft_project::WrapMode::SameLine,
+                            disccraft_project::WrapMode::NextLine,
+                        ];
+                        if let Some(choice) = crate::select::Choice::new(wrap_label, *mode)
+                            .options(modes.map(|choice| (choice, name(choice))))
+                            .enabled(*wraps)
+                            .width(CHOICE_WIDTH)
+                            .show(ui)
+                            .picked
+                        {
+                            change = Some(serde_json::json!({
+                                format!("{key}WrapMode"): choice.as_str()
+                            }));
+                        }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(crate::theme::TIGHT_GAP);
             }
             if ui
-                .checkbox(
+                .check(
                     &mut routing.exclude_next_previous,
                     tl!("Exclude Next and Previous Buttons"),
                 )
@@ -1041,20 +991,20 @@ impl DiscCraftApp {
         });
         group(ui, tl!("Button Sync Defaults"), |ui| {
             if ui
-                .checkbox(&mut defaults.sync_name, tl!("Sync Button Text and Name"))
+                .check(&mut defaults.sync_name, tl!("Sync Button Text and Name"))
                 .changed()
             {
                 change = Some(serde_json::json!({ "syncButtonNames": defaults.sync_name }));
             }
             if ui
-                .checkbox(&mut defaults.name_from_link, tl!("Set Name from Link"))
+                .check(&mut defaults.name_from_link, tl!("Set Name from Link"))
                 .changed()
             {
                 change =
                     Some(serde_json::json!({ "nameButtonsFromLinks": defaults.name_from_link }));
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(crate::theme::TIGHT_GAP);
         ui.add(
             egui::Label::new(
                 egui::RichText::new(tl!(
@@ -1073,60 +1023,73 @@ impl DiscCraftApp {
     /// 「表示方法」: 表示言語。
     fn prefs_interface(&mut self, ui: &mut Ui) {
         field(ui, tl!("Language:"), |ui| {
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("prefs_language")
+            let chosen = crate::select::Choice::new(tl!("Language:"), self.language)
+                .options(Language::ALL.map(|language| (language, language.name())))
                 .width(CHOICE_WIDTH)
-                .selected_text(self.language.name())
-                .show_ui(ui, |ui| {
-                    for language in Language::ALL {
-                        if ui
-                            .selectable_label(self.language == language, language.name())
-                            .clicked()
-                        {
-                            chosen = Some(language);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
             if let Some(language) = chosen {
                 self.set_language(language);
             }
         });
-        // Encore's Brightness (its slider from dark to light): the dark look, as Encore starts, or the light one
-        // (M6.480).
-        field(ui, tl!("Brightness:"), |ui| {
-            let current = if crate::theme::is_light() {
-                crate::theme::Appearance::Light
-            } else {
-                crate::theme::Appearance::Dark
-            };
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("prefs_brightness")
+        // M9.81: the appearance and a theme for each look, as the other Craft apps choose them (shared with them).
+        let current = self.themes.choice().clone();
+        let mut chosen = None;
+        field(ui, tl!("Appearance:"), |ui| {
+            let modes: Vec<_> = crate::theme_choice::ModeSetting::ALL
+                .into_iter()
+                .map(|mode| (mode, mode.label().to_owned()))
+                .collect();
+            let name = tl!("Appearance:").trim_end_matches(':');
+            let shown = crate::select::Choice::new(name, current.mode)
+                .options(modes)
                 .width(CHOICE_WIDTH)
-                .selected_text(current.label())
-                .show_ui(ui, |ui| {
-                    for appearance in crate::theme::Appearance::ALL {
-                        if ui
-                            .selectable_label(current == appearance, appearance.label())
-                            .clicked()
-                        {
-                            chosen = Some(appearance);
-                        }
-                    }
+                .show(ui);
+            if let Some(mode) = shown.picked {
+                chosen = Some(crate::theme_choice::ThemeChoice {
+                    mode,
+                    ..current.clone()
                 });
-            if let Some(appearance) = chosen.filter(|chosen| *chosen != current) {
-                self.set_appearance(ui.ctx(), appearance);
             }
         });
+        for dark in [true, false] {
+            let label = if dark {
+                tl!("Dark Theme:")
+            } else {
+                tl!("Light Theme:")
+            };
+            let options = self.themes.options(dark);
+            let id = if dark { &current.dark } else { &current.light };
+            field(ui, label, |ui| {
+                let name = label.trim_end_matches(':');
+                let shown = crate::select::Choice::new(name, id.clone())
+                    .options(options)
+                    .width(CHOICE_WIDTH)
+                    .show(ui);
+                if let Some(option) = shown.picked {
+                    let mut next = current.clone();
+                    if dark {
+                        next.dark = option;
+                    } else {
+                        next.light = option;
+                    }
+                    chosen = Some(next);
+                }
+            });
+        }
+        if let Some(choice) = chosen.filter(|choice| *choice != current) {
+            self.set_theme_choice(choice);
+        }
     }
 
-    /// 画面の明るさを切り替えて設定に保存する（次のフレームから新しい明るさで描く）。
-    pub(crate) fn set_appearance(&mut self, ctx: &Context, appearance: crate::theme::Appearance) {
-        crate::theme::set_appearance(ctx, appearance);
-        self.status = tlf!("Brightness: {name}", name = appearance.label());
-        if let Err(error) = crate::workspace::save_appearance(appearance) {
+    /// Takes the interface's theme choice (shared with the other Craft apps) and saves it; the next frame draws in
+    /// it.
+    pub(crate) fn set_theme_choice(&mut self, choice: crate::theme_choice::ThemeChoice) {
+        self.themes.choose(choice.clone());
+        self.status = tl!("The interface's theme changed").to_owned();
+        if let Err(error) = crate::workspace::save_theme_choice(&choice) {
             self.status = tlf!(
-                "Brightness: {name} (could not save: {error})",
-                name = appearance.label(),
+                "The interface's theme changed (it could not be saved: {error})",
                 error
             );
         }

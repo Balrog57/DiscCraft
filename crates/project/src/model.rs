@@ -1455,6 +1455,10 @@ pub struct ClipTrim {
 /// The most video clips on one timeline.
 pub const MAX_TIMELINE_CLIPS: usize = 99;
 
+/// The video of an empty timeline (M6.579): no asset has id 0 (ids start at 1), so [`Timeline::videos`] leaves it
+/// out and a check reports the timeline as empty.
+pub const NO_VIDEO: AssetId = AssetId(0);
+
 /// One authored title timeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1491,6 +1495,11 @@ pub struct Timeline {
     /// Menu remote target.
     #[serde(default)]
     pub menu_remote: Link,
+    /// Encore's timeline "Set Pop-up Menu" (M6.579): the Blu-ray pop-up menu the remote's Pop-up Menu key opens
+    /// over this title (a menu set as a Blu-ray pop-up menu). Not set: the remote menu when that is a pop-up menu
+    /// (the rule before), else no pop-up ([`Project::timeline_popup`]).
+    #[serde(default, skip_serializing_if = "Link::is_not_set")]
+    pub popup_menu: Link,
     /// The timeline's own colour set for its subtitles (`None`: the default set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_colors: Option<SubtitleColorSet>,
@@ -1626,11 +1635,18 @@ impl Timeline {
         self.video_gaps.iter().any(|gap| *gap > 0)
     }
 
-    /// The video clips in playing order: the first and the ones butted on to it.
+    /// The video clips in playing order: the first and the ones butted on to it (none on an empty timeline).
     pub fn videos(&self) -> Vec<AssetId> {
         std::iter::once(self.video)
+            .filter(|video| *video != NO_VIDEO)
             .chain(self.more_video.iter().copied())
             .collect()
+    }
+
+    /// Whether the timeline has no video yet (M6.579: Encore's New Timeline with nothing selected; the first video
+    /// dropped on it becomes its first clip).
+    pub fn is_empty(&self) -> bool {
+        self.video == NO_VIDEO
     }
 
     /// Whether this timeline is 16:9: its own choice, else the disc's.
@@ -1930,6 +1946,14 @@ impl Project {
         }
     }
 
+    /// Add an empty timeline (M6.579: Encore's New Timeline with no video selected): no video yet ([`NO_VIDEO`]),
+    /// its first chapter at zero; named "Timeline n" unless `name` is given.
+    pub fn add_empty_timeline(&mut self, name: Option<String>) -> Result<TimelineId, ProjectError> {
+        let name =
+            name.unwrap_or_else(|| self.words.timeline(self.timelines.len().saturating_add(1)));
+        self.insert_timeline(NO_VIDEO, name)
+    }
+
     pub fn add_timeline(
         &mut self,
         video: AssetId,
@@ -1941,14 +1965,22 @@ impl Project {
             ));
         }
 
-        let id = crate::ids::TimelineId(self.alloc_id()?);
         let default_name = self
             .assets
             .get(&video)
             .map(|a| a.name.clone())
             .unwrap_or_default();
         let name = name.unwrap_or(default_name);
+        self.insert_timeline(video, name)
+    }
 
+    /// A new timeline of `video` (or [`NO_VIDEO`]) named `name`, its first chapter at zero.
+    fn insert_timeline(
+        &mut self,
+        video: AssetId,
+        name: String,
+    ) -> Result<TimelineId, ProjectError> {
+        let id = crate::ids::TimelineId(self.alloc_id()?);
         self.timelines.insert(
             id,
             Timeline {
@@ -1972,6 +2004,7 @@ impl Project {
                 end_action: Link::NotSet,
                 // Encore CS6: a new timeline's Menu Remote is "Return to Last Menu".
                 menu_remote: Link::LastMenu,
+                popup_menu: Link::NotSet,
                 override_link: None,
                 prohibited_ops: Vec::new(),
                 description: String::new(),
@@ -2047,19 +2080,24 @@ impl Project {
                 "only a video asset goes on the video track".to_string(),
             ));
         }
-        if join <= Tick::ZERO {
-            return Err(ProjectError::Invalid(
-                "the clips before the new one have no length".to_string(),
-            ));
-        }
         let timeline = self
             .timelines
             .get_mut(&tl)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
+        if join <= Tick::ZERO && timeline.video != NO_VIDEO {
+            return Err(ProjectError::Invalid(
+                "the clips before the new one have no length".to_string(),
+            ));
+        }
         if timeline.more_video.len() >= MAX_TIMELINE_CLIPS.saturating_sub(1) {
             return Err(ProjectError::Invalid(format!(
                 "a timeline holds at most {MAX_TIMELINE_CLIPS} video clips"
             )));
+        }
+        // M6.579: on an empty timeline the video becomes its first clip, where its first chapter is.
+        if timeline.video == NO_VIDEO {
+            timeline.video = asset;
+            return Ok(0);
         }
         timeline.more_video.push(asset);
         if let Some(index) = timeline.chapters.iter().position(|c| c.time == join) {

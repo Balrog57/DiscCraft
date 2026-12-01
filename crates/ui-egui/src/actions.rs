@@ -4,7 +4,7 @@
 //! that their hands already know them (docs/ui-parity.md §3). `COMMAND` is Ctrl on Windows/Linux and Cmd on macOS.
 
 use crate::i18n::tl;
-use egui::{AtomExt as _, Context, Event, Key, KeyboardShortcut, Modifiers, Ui};
+use egui::{Context, Event, Key, KeyboardShortcut, Modifiers, Ui};
 use std::cmp::Ordering;
 
 /// A command reachable from the menu bar and, for most, from the keyboard.
@@ -1133,71 +1133,38 @@ pub(crate) fn pasted_text(ctx: &Context) -> Option<String> {
     })
 }
 
-/// A menu item for `action` with its shortcut text; returns whether it was clicked.
+/// A menu row for `action` with its shortcut text (craft-ui's `MenuItem`); returns whether it ran.
 pub(crate) fn menu_item(ui: &mut Ui, action: Action, enabled: bool) -> bool {
-    let button = egui::Button::new(action.label()).shortcut_text(action.shortcut_text(ui.ctx()));
-    ui.add_enabled(enabled, button).clicked()
+    use craft_ui::contract::{Props as _, Show as _};
+    let enabled = enabled && ui.is_enabled();
+    let shortcut = action.shortcut_text(ui.ctx());
+    let mut row = craft_ui::menu::MenuItem::new(action.label().to_owned()).enabled(enabled);
+    if !shortcut.is_empty() {
+        row = row.shortcut(shortcut);
+    }
+    row.show(ui).ran
 }
 
-/// Width of the check mark column in checkable menu items.
-const CHECK_WIDTH: f32 = 16.0;
-
-/// A checkable menu item (panel visibility, overlays); returns whether it was clicked. Like Encore, a checked item
-/// shows a check mark in a column on the left instead of a highlighted background, so the open panels read at a
-/// glance and the labels stay aligned.
+/// A checkable menu row (panel visibility, overlays): a check mark while `checked`, as Encore's (craft-ui's
+/// `MenuItem`); returns whether it ran.
 pub(crate) fn menu_check(ui: &mut Ui, action: Action, checked: bool) -> bool {
-    let response = ui.add(check_column_button(ui, action));
-    if checked {
-        paint_check(ui, &response, true);
+    use craft_ui::contract::Show as _;
+    let shortcut = action.shortcut_text(ui.ctx());
+    let mut row = craft_ui::menu::MenuItem::new(action.label().to_owned()).check(checked);
+    if !shortcut.is_empty() {
+        row = row.shortcut(shortcut);
     }
-    response.clicked()
+    row.show(ui).ran
 }
 
-/// The label of a menu item or submenu that is not an action, in a menu with checkable items: behind the check
-/// mark column, where theirs start (Encore lines every label of such a menu up).
-pub(crate) fn indented(label: String) -> (egui::Atom<'static>, egui::Atom<'static>) {
-    ("".atom_size(egui::vec2(CHECK_WIDTH, 0.0)), label.into())
-}
-
-/// A checkable menu item that is not an action (a flowchart node's ボタンを表示): its label behind the check mark
-/// column, the mark there when `checked`. Returns whether it was clicked.
+/// A checkable menu row that is not an action (a flowchart node's ボタンを表示): the mark while `checked`. Returns
+/// whether it ran.
 pub(crate) fn menu_check_label(ui: &mut Ui, label: String, checked: bool) -> bool {
-    let response = ui.add(egui::Button::new(indented(label)));
-    if checked {
-        paint_check(ui, &response, true);
-    }
-    response.clicked()
-}
-
-/// The button of a menu item whose label is behind the check mark column.
-fn check_column_button(ui: &Ui, action: Action) -> egui::Button<'static> {
-    egui::Button::new(("".atom_size(egui::vec2(CHECK_WIDTH, 0.0)), action.label()))
-        .shortcut_text(action.shortcut_text(ui.ctx()))
-}
-
-/// Draws the check mark of a checked menu item in its column, on the middle of the row. It is drawn as two
-/// strokes, not as a font's "✔": the glyph comes from a fallback font whose line sits lower than the label's, so
-/// the mark hung below its row.
-fn paint_check(ui: &Ui, response: &egui::Response, enabled: bool) {
-    let rect = response.rect;
-    let padding = ui.spacing().button_padding.x;
-    let center = egui::pos2(rect.left() + padding + CHECK_WIDTH * 0.5, rect.center().y);
-    let size = (CHECK_WIDTH * 0.3).min(rect.height() * 0.28);
-    let color = if enabled {
-        ui.style().interact(response).text_color()
-    } else {
-        ui.visuals().widgets.noninteractive.text_color()
-    };
-    let stroke = egui::Stroke::new(1.6, color);
-    let knee = center + egui::vec2(-size * 0.3, size * 0.75);
-    ui.painter().line(
-        vec![
-            center + egui::vec2(-size, 0.05 * size),
-            knee,
-            center + egui::vec2(size, -size * 0.8),
-        ],
-        stroke,
-    );
+    use craft_ui::contract::Show as _;
+    craft_ui::menu::MenuItem::new(label)
+        .check(checked)
+        .show(ui)
+        .ran
 }
 
 #[cfg(test)]

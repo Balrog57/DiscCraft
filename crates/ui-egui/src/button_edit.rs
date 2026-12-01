@@ -30,6 +30,11 @@ pub(crate) struct ClipButton {
     /// 自動アクティベート。
     #[serde(default, rename = "autoActivate")]
     pub(crate) auto_activate: bool,
+    /// The whole button as it was copied (M6.579): its effects, text format, shadow, subpicture, video thumbnail,
+    /// PSD button set and the rest go with it, as Encore's copy of a button set does. Left out by the copies of
+    /// versions before, which pasted only the four fields above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) button: Option<Box<disccraft_project::Button>>,
 }
 
 /// システムのクリップボードに書く JSON。別の DiscCraft のウィンドウにも貼り付けられる。
@@ -191,6 +196,7 @@ impl DiscCraftApp {
                 rect: button.rect,
                 target: button.link.clone(),
                 auto_activate: button.auto_activate,
+                button: Some(Box::new(button.clone())),
             })
             .collect()
     }
@@ -566,6 +572,7 @@ mod tests {
             rect,
             target: Link::Stop,
             auto_activate: true,
+            button: None,
         }
     }
 

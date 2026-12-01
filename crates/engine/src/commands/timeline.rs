@@ -26,7 +26,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Timeline",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "name"?: string}"#,
+        params: r#"{"asset"?: id (left out: an empty timeline), "name"?: string}"#,
         enabled: always_enabled,
         run: run_create,
         journal: true,
@@ -179,6 +179,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"timeline": id, "target": Link}"#,
         enabled: always_enabled,
         run: run_set_menu_remote,
+        journal: true,
+    },
+    CommandSpec {
+        id: "timeline.setPopupMenu",
+        label: "Set Pop-up Menu",
+        menu: &["Timeline"],
+        shortcut: None,
+        params: r#"{"timeline": id, "menu": id | null}"#,
+        enabled: always_enabled,
+        run: run_set_popup_menu,
         journal: true,
     },
     CommandSpec {
@@ -496,8 +506,17 @@ pub(crate) fn req_paths(params: &Value) -> Result<Vec<String>, String> {
 }
 
 fn run_create(session: &mut Session, params: &Value) -> CommandResult {
-    let asset = AssetId(req_u64(params, "asset")?);
     let name = opt_str(params, "name")?;
+    // M6.579: without an asset, an empty timeline (Encore's New Timeline with nothing selected).
+    if params.get("asset").is_none_or(Value::is_null) {
+        let id = session
+            .project
+            .add_empty_timeline(name)
+            .map_err(|error| error.to_string())?;
+        session.project.adopt_first_play(id);
+        return Ok(object(&[("timeline", Value::from(id.0))]));
+    }
+    let asset = AssetId(req_u64(params, "asset")?);
     let id = session
         .project
         .add_timeline(asset, name)
@@ -800,6 +819,10 @@ fn clip_spans(
 fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let asset = AssetId(req_u64(params, "asset")?);
+    let was_empty = session
+        .project
+        .timeline(timeline)
+        .is_some_and(disccraft_project::Timeline::is_empty);
     let spans = clip_spans(session, timeline)?;
     let join = spans.last().map_or(Tick::ZERO, |(_, start, length)| {
         Tick(start.0.saturating_add(length.0))
@@ -808,7 +831,19 @@ fn run_append_video(session: &mut Session, params: &Value) -> CommandResult {
         .project
         .append_timeline_video(timeline, asset, join)
         .map_err(|error| error.to_string())?;
-    let sound = place_own_sound(session, timeline, asset, join)?;
+    // M6.579: the first video on an empty timeline makes it what a timeline made from that video is (its sound
+    // streams as tracks, its aspect, its first chapter's poster, the chapters the file carries).
+    let sound = if was_empty {
+        take_source_streams(session, timeline);
+        take_first_chapter_poster(session, timeline);
+        let _ = source_chapters(session, timeline);
+        session
+            .project
+            .timeline(timeline)
+            .and_then(|found| (!found.audio.is_empty()).then_some(0))
+    } else {
+        place_own_sound(session, timeline, asset, join)?
+    };
     Ok(object(&[
         ("clip", Value::from(spans.len())),
         ("chapter", Value::from(chapter)),
@@ -1624,6 +1659,42 @@ fn run_set_menu_remote(session: &mut Session, params: &Value) -> CommandResult {
     };
 
     timeline.menu_remote = target;
+    Ok(empty_object())
+}
+
+/// Encore's timeline "Set Pop-up Menu" (M6.579): the Blu-ray pop-up menu the remote's Pop-up Menu key opens over the
+/// title, a menu set as a Blu-ray pop-up menu (any of its pages names it; the first page is kept), or none (null).
+fn run_set_popup_menu(session: &mut Session, params: &Value) -> CommandResult {
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let menu = match params.get("menu") {
+        None => return Err("parameter \"menu\" is required (a menu id or null)".to_string()),
+        Some(Value::Null) => None,
+        Some(value) => Some(disccraft_project::MenuId(value.as_u64().ok_or_else(
+            || "parameter \"menu\" must be a menu id or null".to_string(),
+        )?)),
+    };
+    let target = match menu {
+        None => Link::NotSet,
+        Some(menu) => {
+            let Some(found) = session.project.menu(menu) else {
+                return Err(format!("menu {} does not exist", menu.0));
+            };
+            if !found.popup {
+                return Err(format!(
+                    "menu {} is not set as a Blu-ray pop-up menu (the menu's Pop-up tab)",
+                    menu.0
+                ));
+            }
+            Link::Menu {
+                id: session.project.menu_root(menu),
+                button: None,
+            }
+        }
+    };
+    let Some(timeline) = session.project.timeline_mut(timeline) else {
+        return Err(format!("timeline {} does not exist", timeline.0));
+    };
+    timeline.popup_menu = target;
     Ok(empty_object())
 }
 
@@ -2641,6 +2712,51 @@ mod tests {
     /// M13.17: a chapter gets a parental alternative (a video, for players below a level from 2 to 8), another one
     /// replaces it, `level` null takes it away; a sound, a chapter that does not exist and a level out of range are
     /// refused.
+    /// M6.579: Encore's New Timeline with nothing selected makes an empty timeline, which the check reports until
+    /// a video is put on it; the first video dropped becomes its first clip, at its first chapter.
+    #[test]
+    fn an_empty_timeline_takes_its_first_video() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let created = session.execute("timeline.create", &serde_json::json!({}))?;
+        let id = disccraft_project::TimelineId(
+            created
+                .get("timeline")
+                .and_then(Value::as_u64)
+                .ok_or("timeline")?,
+        );
+        let timeline = session.project.timeline(id).ok_or("timeline")?;
+        assert!(timeline.is_empty());
+        assert!(timeline.videos().is_empty());
+        assert_eq!(timeline.name, "Timeline 1");
+        let check = |session: &Session| {
+            session
+                .project
+                .check()
+                .iter()
+                .any(|problem| problem.code == "emptyTimeline")
+        };
+        assert!(check(&session));
+
+        let asset = session.project.add_asset(Path::new("no-such-movie.m2v"))?;
+        session.execute(
+            "timeline.appendVideo",
+            &serde_json::json!({ "timeline": id.0, "asset": asset.0 }),
+        )?;
+        let timeline = session.project.timeline(id).ok_or("timeline")?;
+        assert_eq!(timeline.video, asset);
+        assert!(timeline.more_video.is_empty());
+        assert_eq!(timeline.chapters.len(), 1);
+        assert!(!check(&session));
+        session.undo()?;
+        assert!(
+            session
+                .project
+                .timeline(id)
+                .is_some_and(disccraft_project::Timeline::is_empty)
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_chapter_gets_a_parental_alternative() -> Result<(), Box<dyn Error>> {
         let dir =

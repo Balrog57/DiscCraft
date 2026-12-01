@@ -7,7 +7,7 @@
 > - Learn what you can decide on each page of the Preferences
 
 Choose **Edit ▸ Preferences…** (Ctrl+K). Select a category in the list on the left to see its settings on the right.
-Settings take effect when changed, and the window closes with **Close** (Esc, or clicking outside). Item labels are
+Settings take effect when changed, and the window closes with **Close** (Esc, or the × at the top right). Item labels are
 aligned in a right-justified column, and descriptions appear in small text below the input fields.
 
 ![Preferences (General)](../images/en/preferences/prefs-general.png)
@@ -140,7 +140,11 @@ which computer builds it).
 
 - **Language**: English / 日本語. On macOS it can also be switched in the app menu's **Language**. Until you choose manually, it follows the
   OS display language on each launch (Japanese for Japanese OS, English otherwise).
-- **Brightness**: **Dark** (default) or **Light** (dark text on light gray panels). Switches immediately and persists to
-  the next launch.
+- **Appearance**: **System** (follows the OS's dark or light), **Dark** (default) or **Light**.
+- **Dark Theme** / **Light Theme**: the theme for each appearance: **DiscCraft (Encore)** (default; DiscCraft's colours,
+  after Encore's), the built-in themes the other Craft apps have, or a theme in the Craft theme library.
+- They switch at once and persist to the next launch. The appearance and the themes are shared with the other Craft
+  apps (PhotoCraft and the rest): changing them in one changes them in the others (DiscCraft (Encore) is DiscCraft's
+  own; the other apps show their default instead).
 
 ![Preferences (Interface)](../images/en/preferences/prefs-interface.png)

@@ -10,11 +10,27 @@ use crate::flowchart::NodeId;
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::link_label;
 use crate::timeline_view::{frame_rate, ticks_to_seconds, timecode};
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_build::OutputKind;
 use disccraft_project::{AssetId, AssetKind, DiscKind, MenuId, TimelineId};
 use egui::Ui;
 use serde_json::{Value, json};
+
+/// The size of a kind's icon before a row's name (a film, a menu, a picture, a folder…).
+const KIND_ICON: egui::Vec2 = egui::vec2(14.0, 12.0);
+/// How far a kind's icon stands in from its box.
+const KIND_ICON_INSET: egui::Vec2 = egui::vec2(0.5, 1.0);
+/// The rounding of a kind icon's shapes.
+const KIND_ICON_RADIUS: f32 = 1.0;
+/// How far the front picture of a slideshow's icon stands from the one behind it.
+const KIND_ICON_STACK: egui::Vec2 = egui::vec2(3.0, 3.0);
+/// The height of a folder icon's tab.
+const KIND_ICON_TAB: egui::Vec2 = egui::vec2(0.0, 3.0);
+/// The rounding of that tab.
+const KIND_ICON_TAB_RADIUS: f32 = 0.5;
 
 /// アセットの `asset.probe` の結果（アセットごとに 1 回だけ問い合わせて覚える）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -408,7 +424,7 @@ impl DiscCraftApp {
         egui::Panel::bottom("project_tools").show(ui, |ui| self.project_tools(ui));
 
         self.project_summary(ui);
-        ui.separator();
+        ui.divider();
 
         let mut rows = self.project_rows();
         // Encore と同じく、見出しで並べ替える（初めは名前の昇順）。
@@ -429,7 +445,9 @@ impl DiscCraftApp {
                 if response.clicked() {
                     self.select(Selection::None);
                 }
-                let _ = response.context_menu(|ui| self.project_background_menu(ui));
+                crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                    self.project_background_menu(ui)
+                });
             });
     }
 
@@ -465,13 +483,13 @@ impl DiscCraftApp {
             let (rect, _) = ui.allocate_exact_size(SUMMARY_THUMBNAIL, egui::Sense::hover());
             let visuals = ui.visuals();
             ui.painter()
-                .rect_filled(rect, 2.0, visuals.extreme_bg_color);
+                .rect_filled(rect, crate::theme::FRAME_RADIUS, visuals.extreme_bg_color);
             if let Some(texture) = &texture {
                 draw_fitted(ui.painter(), rect, texture);
             }
             ui.painter().rect_stroke(
                 rect,
-                2.0,
+                crate::theme::FRAME_RADIUS,
                 visuals.widgets.noninteractive.bg_stroke,
                 egui::StrokeKind::Inside,
             );
@@ -485,7 +503,7 @@ impl DiscCraftApp {
                     .add(
                         egui::Label::new(egui::RichText::new(row.name.clone()).strong()).truncate(),
                     )
-                    .on_hover_text(row.name.clone());
+                    .tip(row.name.clone());
 
                 // 種類と寸法（例: ビデオ, 1280x720）、デュレーションとフレームレート（例: 00:00:06:00 24 fps）。
                 let probe = match row.selection {
@@ -524,7 +542,7 @@ impl DiscCraftApp {
                             egui::Label::new(egui::RichText::new(asset.path.clone()).small())
                                 .truncate(),
                         )
-                        .on_hover_text(asset.path.clone());
+                        .tip(asset.path.clone());
                 }
             });
         }
@@ -690,7 +708,9 @@ impl DiscCraftApp {
                         edges.push((column.index(), edge));
                     }
                     // Encore の見出しの右クリック: 表示しない / 列の表示 / 非表示 ▸。
-                    let _ = response.context_menu(|ui| self.column_menu(ui, *column));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.column_menu(ui, *column)
+                    });
                 }
                 fill.cell(ui);
                 ui.end_row();
@@ -726,7 +746,9 @@ impl DiscCraftApp {
                     if response.clicked() || response.secondary_clicked() {
                         self.select(row.selection);
                     }
-                    let _ = response.context_menu(|ui| self.object_menu_items(ui, row.selection));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.object_menu_items(ui, row.selection)
+                    });
                     if let Some(node) = row.node {
                         let _ = self.pick_whip_target(ui, &response, node);
                     }
@@ -826,17 +848,16 @@ impl DiscCraftApp {
                 row_glyph(ui, RowIcon::Folder);
                 match self.renaming_folder.as_mut() {
                     Some((renaming, text)) if *renaming == folder => {
-                        let response = ui.add(
-                            egui::TextEdit::singleline(text)
-                                .desired_width(160.0)
-                                .id(egui::Id::unique("folder_rename").with(folder)),
-                        );
-                        // 初めの 1 回だけフォーカスを渡す（毎フレーム渡すと Enter で外れたことが分からない）。
-                        if !response.has_focus() && !response.lost_focus() {
-                            response.request_focus();
-                        }
-                        if response.lost_focus() {
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        // The field takes the keyboard while nothing has it; Enter or a click elsewhere names the
+                        // folder, Escape leaves the name as it was.
+                        let response = crate::widgets::Text::singleline(text)
+                            .label(tl!("Name:"))
+                            .desired_width(160.0)
+                            .id_salt(("folder_rename", folder))
+                            .focus_when_none()
+                            .show(ui);
+                        if response.lost_focus() || response.escaped() {
+                            if response.escaped() {
                                 cancel_rename = true;
                             } else {
                                 committed_name = Some(text.clone());
@@ -902,23 +923,21 @@ impl DiscCraftApp {
                 self.collapsed_folders.push(folder);
             }
         }
-        let _ = response.context_menu(|ui| {
+        crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
             // ここで作った項目はこのフォルダーに入る。
             self.new_item_folder = Some(folder);
             let timeline = match self.selection {
                 Selection::Timeline(id) => Some(id),
                 _ => None,
             };
-            ui.menu_button(tl!("New"), |ui| self.new_items(ui, None, timeline));
+            crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, None, timeline));
             self.new_item_folder = None;
-            ui.separator();
-            if ui.button(tl!("Rename…")).clicked() {
+            ui.divider();
+            if ui.menu_item(tl!("Rename…")).clicked() {
                 self.renaming_folder = Some((folder, row.name.clone()));
-                ui.close();
             }
-            if ui.button(tl!("Clear")).clicked() {
+            if ui.menu_item(tl!("Clear")).clicked() {
                 let _ = self.run_command("project.removeFolder", json!({ "folder": folder }));
-                ui.close();
             }
         });
         ui.end_row();
@@ -991,23 +1010,19 @@ impl DiscCraftApp {
     /// 見出しの右クリック: 表示しない / 列の表示 / 非表示 ▸（Encore と同じ）。
     fn column_menu(&mut self, ui: &mut Ui, column: ProjectColumn) {
         if ui
-            .add_enabled(
-                column != ProjectColumn::Name,
-                egui::Button::new(tl!("Hide")),
-            )
+            .menu_item_enabled(column != ProjectColumn::Name, tl!("Hide"))
             .clicked()
         {
             self.set_project_column_shown(column, false);
-            ui.close();
         }
-        let _ = ui.menu_button(tl!("Show / Hide Columns"), |ui| {
+        crate::widgets::submenu(ui, tl!("Show / Hide Columns"), |ui| {
             for candidate in ProjectColumn::SHOWN {
                 let mut shown = self.project_column_shown(candidate);
                 if ui
-                    .add_enabled(
-                        candidate != ProjectColumn::Name,
-                        egui::Checkbox::new(&mut shown, candidate.label()),
-                    )
+                    .add_enabled_ui(candidate != ProjectColumn::Name, |ui| {
+                        ui.check(&mut shown, candidate.label())
+                    })
+                    .inner
                     .changed()
                 {
                     self.set_project_column_shown(candidate, shown);
@@ -1132,30 +1147,31 @@ impl DiscCraftApp {
             } else {
                 "▼".to_owned()
             };
+            // M9.91: a Craft menu of the kinds, each a row with a check mark that turns it on or off.
             let mut filter = self.project_filter;
-            let _ = egui::containers::menu::MenuButton::new(filter_label)
-                .config(
-                    egui::containers::menu::MenuConfig::new()
-                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
-                )
-                .ui(ui, |ui| {
-                    ui.checkbox(&mut filter.assets, tl!("Assets"));
-                    ui.checkbox(&mut filter.menus, tl!("Menus"));
-                    ui.checkbox(&mut filter.timelines, tl!("Timelines"));
-                    ui.checkbox(&mut filter.slideshows, tl!("Slideshows"));
-                    ui.checkbox(&mut filter.playlists, tl!("Playlists"));
-                    ui.checkbox(&mut filter.chapter_playlists, tl!("Chapter Playlists"));
-                })
-                .0
-                .on_hover_text(tl!("Toggle the kinds of items shown"));
+            let _ = crate::widgets::menu_button(ui, filter_label, |ui| {
+                for (shown, label) in [
+                    (&mut filter.assets, tl!("Assets")),
+                    (&mut filter.menus, tl!("Menus")),
+                    (&mut filter.timelines, tl!("Timelines")),
+                    (&mut filter.slideshows, tl!("Slideshows")),
+                    (&mut filter.playlists, tl!("Playlists")),
+                    (&mut filter.chapter_playlists, tl!("Chapter Playlists")),
+                ] {
+                    if ui.menu_check(*shown, label).clicked() {
+                        *shown = !*shown;
+                    }
+                }
+            })
+            .tip(tl!("Toggle the kinds of items shown"));
             self.project_filter = filter;
-            if ui.button(tl!("Import…")).clicked() {
+            if ui.push_button(tl!("Import…")).clicked() {
                 self.import_assets();
             }
             let selection = self.selection;
             let delete = ui
-                .add_enabled(selection != Selection::None, egui::Button::new(tl!("Delete")))
-                .on_hover_text(tl!(
+                .add_enabled(selection != Selection::None, crate::widgets::button(tl!("Delete")))
+                .tip(tl!(
                     "Delete the selected item. Links to it become not set. An asset that is in use cannot be deleted."
                 ));
             if delete.clicked() {
@@ -1165,7 +1181,7 @@ impl DiscCraftApp {
                 Selection::Asset(id) => Some(id),
                 _ => None,
             };
-            ui.menu_button(tl!("New"), |ui| self.new_items(ui, asset, None));
+            let _ = crate::widgets::menu_button(ui, tl!("New"), |ui| self.new_items(ui, asset, None));
         });
     }
 
@@ -1517,6 +1533,10 @@ impl DiscCraftApp {
         if let Some(probe) = self.durations.get(&id.0) {
             return *probe;
         }
+        // M6.579: an empty timeline's video (no asset) has nothing to probe.
+        if !self.session.project.assets.contains_key(&id) {
+            return ProbeInfo::default();
+        }
 
         let value = self.run_query(
             "asset.probe",
@@ -1604,27 +1624,21 @@ impl DiscCraftApp {
     /// メニューのタブ: メニューの表と、選んだメニューのボタンの表。
     pub(crate) fn menus_tab(&mut self, ui: &mut Ui) {
         let project = &self.session.project;
-        // Every menu, and under each its later pages (M6.276): a page is reached from here as well as with the
-        // viewer's page buttons, so it is not lost from sight when another menu was looked at in between.
+        // One row a menu, as in Encore (M6.579: the rows of its later pages, M6.276, read as menus of their own); a
+        // page is reached with the viewer's page buttons and the Layers panel's page groups, and its menu's row stays
+        // selected while it is shown.
         let listed: Vec<MenuId> = project
             .menus
             .keys()
             .filter(|id| !project.is_menu_page(**id))
-            .flat_map(|id| project.menu_pages(*id))
+            .copied()
             .collect();
         let menus: Vec<MenuRow> = listed
             .iter()
             .filter_map(|id| project.menu(*id).map(|menu| (id, menu)))
             .map(|(id, menu)| MenuRow {
                 id: *id,
-                name: if project.is_menu_page(*id) {
-                    format!(
-                        "    {}",
-                        tlf!("Page {n}", n = project.menu_page_number(*id))
-                    )
-                } else {
-                    menu.name.clone()
-                },
+                name: menu.name.clone(),
                 end_action: link_label(project, &menu.end_action),
                 override_link: menu.override_link.as_ref().map_or_else(
                     || tl!("Not set").to_owned(),
@@ -1645,7 +1659,7 @@ impl DiscCraftApp {
             _ => crate::theme::SortKey::Text(row.description.clone()),
         });
         let selected = menus.iter().position(|row| match self.selection {
-            Selection::Menu(menu) => menu == row.id,
+            Selection::Menu(menu) => self.session.project.menu_root(menu) == row.id,
             _ => false,
         });
         // Encore と同じく、上にメニューの表、下に選んだメニューのボタンの表（境目はドラッグで動かせる）。
@@ -1715,8 +1729,9 @@ impl DiscCraftApp {
                         self.select(Selection::Menu(*id));
                     }
                     // Encore's own right-click menu for this panel (M6.338).
-                    let _ =
-                        response.context_menu(|ui| self.tab_item_menu(ui, Selection::Menu(*id)));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.tab_item_menu(ui, Selection::Menu(*id))
+                    });
                     let _ = self.pick_whip_target(ui, &response, NodeId::Menu(*id));
                     ui.end_row();
                 }
@@ -1730,13 +1745,25 @@ impl DiscCraftApp {
         let Some(id) = self.viewer_menu() else {
             return;
         };
-        let Some(menu) = self.session.project.menu(id).cloned() else {
-            return;
-        };
+        let project = &self.session.project;
+        let root = project.menu_root(id);
+        // M6.579: as in Encore, every page's buttons, each with its page's number (Encore's ページ番号, 0 for the
+        // first page); a row picks its page in the viewer.
+        let pages: Vec<(MenuId, usize, disccraft_project::Menu)> = project
+            .menu_pages(root)
+            .into_iter()
+            .filter_map(|page| {
+                project
+                    .menu(page)
+                    .map(|menu| (page, project.menu_page_number(page), menu.clone()))
+            })
+            .collect();
 
         let fill = crate::theme::TableFill::new(ui, "menu_buttons_grid");
         // 行の中身を先に作り、見出しで並べ替える（Encore と同じ。初めは番号順）。
         struct ButtonRow {
+            page: MenuId,
+            page_number: usize,
             index: usize,
             name: String,
             kind: &'static str,
@@ -1744,11 +1771,17 @@ impl DiscCraftApp {
             override_link: String,
             label: String,
         }
-        let mut rows: Vec<ButtonRow> = menu
-            .buttons
+        let mut rows: Vec<ButtonRow> = pages
             .iter()
-            .enumerate()
-            .map(|(index, button)| ButtonRow {
+            .flat_map(|(page, page_number, menu)| {
+                menu.buttons
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, button)| (*page, *page_number, index, button))
+            })
+            .map(|(page, page_number, index, button)| ButtonRow {
+                page,
+                page_number,
                 index,
                 name: if button.name.is_empty() {
                     tlf!("Button {n}", n = index.saturating_add(1))
@@ -1756,14 +1789,15 @@ impl DiscCraftApp {
                     button.name.clone()
                 },
                 kind: crate::properties::button_kind_label(button.kind),
-                link: link_label(&self.session.project, &button.link),
+                link: link_label(project, &button.link),
                 override_link: button.override_link.as_ref().map_or_else(
                     || tl!("Not set").to_owned(),
-                    |link| link_label(&self.session.project, link),
+                    |link| link_label(project, link),
                 ),
                 label: button.label.clone(),
             })
             .collect();
+        let menu_name = crate::menu_editor::menu_title(project, root);
         let mut sort = self
             .table_sorts
             .get("menu_buttons_grid")
@@ -1772,25 +1806,27 @@ impl DiscCraftApp {
                 column: 1,
                 ascending: true,
             });
+        // Small integers are exact; a page's buttons stay together by number.
+        let numbered = |row: &ButtonRow| {
+            row.page_number
+                .saturating_mul(1000)
+                .saturating_add(row.index) as f64
+        };
         crate::theme::sort_rows(&mut rows, sort, |row, column| match column {
             0 => crate::theme::SortKey::Text(row.name.clone()),
             3 => crate::theme::SortKey::Text(row.kind.to_owned()),
-            4 => crate::theme::SortKey::Text(menu.name.clone()),
+            4 => crate::theme::SortKey::Text(menu_name.clone()),
             5 => crate::theme::SortKey::Text(row.link.clone()),
             6 => crate::theme::SortKey::Text(row.override_link.clone()),
             7 => crate::theme::SortKey::Text(row.label.clone()),
-            // Small integers are exact.
-            _ => crate::theme::SortKey::Number(row.index as f64),
+            _ => crate::theme::SortKey::Number(numbered(row)),
         });
+        let primary = self.primary_button();
         let selected_row = rows
             .iter()
-            .position(|row| Some(row.index) == self.primary_button());
-        // Encore の 名前 / 番号 / … / メニュー / リンク / 上書き / … / ボタンテキスト のうち DiscCraft にある列。
-        let page = self.session.project.menu_page_number(id);
-        let menu_name = crate::menu_editor::menu_title(
-            &self.session.project,
-            self.session.project.menu_root(id),
-        );
+            .position(|row| row.page == id && Some(row.index) == primary);
+        // Encore の 名前 / 番号 / ページ番号 / … / メニュー / リンク / 上書き / … / ボタンテキスト のうち DiscCraft に
+        // ある列。
         let mut columns = self.table_columns("menu_buttons_grid", 8);
         let table = crate::theme::table_selecting("menu_buttons_grid", selected_row)
             .num_columns(9)
@@ -1814,36 +1850,38 @@ impl DiscCraftApp {
                 ui.end_row();
 
                 for row in &rows {
-                    let index = row.index;
+                    let (page, index) = (row.page, row.index);
                     let selected =
-                        self.selection == Selection::Menu(id) && self.button_selected(index);
+                        self.selection == Selection::Menu(page) && self.button_selected(index);
                     // 名前の欄は選択の表示だけ（いくつも選んだときも分かるように）。押すのは行全体。
                     let first = columns
-                        .cell(ui, 0, |ui| ui.selectable_label(selected, row.name.as_str()))
+                        .cell(ui, 0, |ui| ui.list_row(selected, row.name.as_str()))
                         .1;
                     let _ = columns.label(ui, 1, index.saturating_add(1).to_string());
-                    let _ = columns.label(ui, 2, page.to_string());
+                    let _ = columns.label(ui, 2, row.page_number.to_string());
                     let _ = columns.label(ui, 3, row.kind);
                     let _ = columns.label(ui, 4, menu_name.as_str());
                     let _ = columns.label(ui, 5, row.link.as_str());
                     let _ = columns.label(ui, 6, row.override_link.as_str());
                     let last = columns.label(ui, 7, row.label.as_str());
-                    let row_id = egui::Id::unique("menu_buttons_row").with(index);
+                    let row_id = egui::Id::unique("menu_buttons_row").with((page.0, index));
                     let response =
                         crate::theme::table_row(ui, row_id, first, fill.row_end(first, last));
                     if response.clicked() {
                         let modifiers = ui.input(|i| i.modifiers);
-                        if modifiers.shift || modifiers.command {
-                            self.toggle_button(id, index);
+                        if (modifiers.shift || modifiers.command) && page == id {
+                            self.toggle_button(page, index);
                         } else {
-                            self.select_only_button(id, index);
+                            self.select_only_button(page, index);
                         }
                     }
                     // Right click selects the button too, and shows Encore's menu for it (M6.338).
                     if response.secondary_clicked() && !selected {
-                        self.select_only_button(id, index);
+                        self.select_only_button(page, index);
                     }
-                    let _ = response.context_menu(|ui| self.tab_button_menu(ui, id, index));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.tab_button_menu(ui, page, index)
+                    });
                     ui.end_row();
                 }
             });
@@ -1979,7 +2017,7 @@ impl DiscCraftApp {
                         .map_or_else(|| NO_VALUE.to_owned(), |bytes| format_bytes(*bytes));
                     let _ = columns.cell(ui, 4, |ui| {
                         ui.label(size)
-                            .on_hover_text(tl!("Estimated size on the disc after the build"))
+                            .tip(tl!("Estimated size on the disc after the build"))
                     });
                     let _ = columns.label(ui, 5, row.remote.as_str());
                     let last = columns.label(ui, 6, row.chapters.to_string());
@@ -1991,7 +2029,9 @@ impl DiscCraftApp {
                         self.select(selection);
                     }
                     // Encore's own right-click menu for this panel (M6.338).
-                    let _ = response.context_menu(|ui| self.tab_item_menu(ui, selection));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.tab_item_menu(ui, selection)
+                    });
                     let _ = self.pick_whip_target(ui, &response, NodeId::Timeline(row.id));
                     ui.end_row();
                 }
@@ -2076,7 +2116,9 @@ impl DiscCraftApp {
                     if response.double_clicked() {
                         self.open_chapter(ui.ctx(), id, index);
                     }
-                    let _ = response.context_menu(|ui| self.tab_chapter_menu(ui, id, index));
+                    crate::widgets::context_menu(ui, &response, tl!("Project"), |ui| {
+                        self.tab_chapter_menu(ui, id, index)
+                    });
                     ui.end_row();
                 }
             });
@@ -2136,7 +2178,7 @@ pub(crate) fn draw_fitted(
     rect: egui::Rect,
     texture: &egui::TextureHandle,
 ) {
-    draw_fitted_tinted(painter, rect, texture, egui::Color32::WHITE);
+    draw_fitted_tinted(painter, rect, texture, crate::theme::NO_TINT);
 }
 
 /// [`draw_fitted`] の色を掛けたもの（フローチャートの薄い繰り返しのノード）。
@@ -2360,33 +2402,33 @@ impl RowIcon {
     /// 絵の色（種類ごとに少しずつ違う色）。
     pub(crate) fn color(self) -> egui::Color32 {
         match self {
-            Self::Video | Self::Timeline => egui::Color32::from_rgb(120, 170, 225),
-            Self::Audio => egui::Color32::from_rgb(130, 200, 140),
-            Self::Image | Self::Slideshow => egui::Color32::from_rgb(220, 190, 110),
-            Self::Subtitle => egui::Color32::from_rgb(190, 150, 220),
-            Self::Menu => egui::Color32::from_rgb(230, 140, 100),
-            Self::Playlist | Self::ChapterPlaylist => egui::Color32::from_rgb(200, 200, 200),
-            Self::Folder => egui::Color32::from_rgb(225, 190, 120),
-            Self::Other => egui::Color32::from_gray(150),
+            Self::Video | Self::Timeline => crate::theme::rgb(120, 170, 225),
+            Self::Audio => crate::theme::rgb(130, 200, 140),
+            Self::Image | Self::Slideshow => crate::theme::rgb(220, 190, 110),
+            Self::Subtitle => crate::theme::rgb(190, 150, 220),
+            Self::Menu => crate::theme::rgb(230, 140, 100),
+            Self::Playlist | Self::ChapterPlaylist => crate::theme::rgb(200, 200, 200),
+            Self::Folder => crate::theme::rgb(225, 190, 120),
+            Self::Other => crate::theme::gray(150),
         }
     }
 }
 
 /// 名前の前の 14 x 12 の絵（DiscCraft の簡単な図形。種類ごとに形と色を変える）。
 fn row_glyph(ui: &mut Ui, icon: RowIcon) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(KIND_ICON, egui::Sense::hover());
     paint_glyph(ui.painter(), rect, icon, 1.0);
 }
 
 /// [`row_glyph`] の絵を `rect`（14 x 12）に描く。`fade` は濃さ（1 でそのまま。フローチャートのノードの隅にも使う）。
 pub(crate) fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, icon: RowIcon, fade: f32) {
     let color = icon.color().gamma_multiply(fade);
-    let stroke = egui::Stroke::new(1.0, color);
-    let r = rect.shrink2(egui::vec2(0.5, 1.0));
+    let stroke = egui::Stroke::new(crate::theme::HAIRLINE, color);
+    let r = rect.shrink2(KIND_ICON_INSET);
     match icon {
         // フィルムの帯: 枠と上下の穴。
         RowIcon::Video => {
-            painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
             for i in 0..3_u8 {
                 let x = r.left() + 2.5 + f32::from(i) * 4.0;
                 painter.vline(x, r.top()..=r.top() + 2.0, stroke);
@@ -2404,7 +2446,7 @@ pub(crate) fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, icon: RowIc
         }
         // 枠の中の山。
         RowIcon::Image => {
-            painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
             painter.add(egui::Shape::convex_polygon(
                 vec![
                     egui::pos2(r.left() + 2.0, r.bottom() - 1.5),
@@ -2417,7 +2459,12 @@ pub(crate) fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, icon: RowIc
         }
         // 吹き出しの中の 2 行。
         RowIcon::Subtitle => {
-            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                r,
+                crate::theme::FRAME_RADIUS,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
             painter.hline(
                 (r.left() + 2.5)..=(r.right() - 2.5),
                 r.center().y - 1.5,
@@ -2435,12 +2482,12 @@ pub(crate) fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, icon: RowIc
                 egui::pos2(r.left(), r.center().y - 2.5),
                 egui::pos2(r.right(), r.center().y + 2.5),
             );
-            painter.rect_filled(band, 1.0, color);
+            painter.rect_filled(band, KIND_ICON_RADIUS, color);
             painter.vline(r.left() + 5.0, r.top()..=r.bottom(), stroke);
         }
         // 枠の中の 3 つのボタン（メニュー）。
         RowIcon::Menu => {
-            painter.rect_stroke(r, 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(r, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
             for i in 0..3_u8 {
                 let y = r.top() + 2.5 + f32::from(i) * 3.0;
                 painter.hline((r.left() + 4.0)..=(r.right() - 4.0), y, stroke);
@@ -2482,22 +2529,27 @@ pub(crate) fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, icon: RowIc
         }
         // 重なった 2 枚（スライドショー）。
         RowIcon::Slideshow => {
-            let back = egui::Rect::from_min_max(r.min, r.max - egui::vec2(3.0, 3.0));
-            let front = egui::Rect::from_min_max(r.min + egui::vec2(3.0, 3.0), r.max);
-            painter.rect_stroke(back, 1.0, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(front, 1.0, crate::theme::PANEL);
-            painter.rect_stroke(front, 1.0, stroke, egui::StrokeKind::Inside);
+            let back = egui::Rect::from_min_max(r.min, r.max - KIND_ICON_STACK);
+            let front = egui::Rect::from_min_max(r.min + KIND_ICON_STACK, r.max);
+            painter.rect_stroke(back, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(front, KIND_ICON_RADIUS, crate::theme::PANEL);
+            painter.rect_stroke(front, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
         }
         RowIcon::Other => {
-            painter.rect_stroke(r.shrink(1.5), 1.0, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                r.shrink(1.5),
+                KIND_ICON_RADIUS,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
         }
         // フォルダー: タブ付きの箱。
         RowIcon::Folder => {
-            let body = egui::Rect::from_min_max(r.min + egui::vec2(0.0, 3.0), r.max);
-            painter.rect_filled(body, 1.0, color.gamma_multiply(0.35));
-            painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Inside);
+            let body = egui::Rect::from_min_max(r.min + KIND_ICON_TAB, r.max);
+            painter.rect_filled(body, KIND_ICON_RADIUS, color.gamma_multiply(0.35));
+            painter.rect_stroke(body, KIND_ICON_RADIUS, stroke, egui::StrokeKind::Inside);
             let tab = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 6.0, r.min.y + 3.0));
-            painter.rect_filled(tab, 0.5, color);
+            painter.rect_filled(tab, KIND_ICON_TAB_RADIUS, color);
         }
     }
 }

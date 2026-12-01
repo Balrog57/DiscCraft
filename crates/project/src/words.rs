@@ -80,6 +80,11 @@ impl Words {
         )
     }
 
+    /// "Timeline 3" / "タイムライン 3" (an empty timeline, M6.579).
+    pub fn timeline(self, number: impl std::fmt::Display) -> String {
+        format!("{} {number}", self.pick("Timeline", "タイムライン"))
+    }
+
     /// "Slideshow 3" / "スライドショー 3".
     pub fn slideshow(self, number: impl std::fmt::Display) -> String {
         format!("{} {number}", self.pick("Slideshow", "スライドショー"))

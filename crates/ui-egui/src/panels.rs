@@ -1,6 +1,9 @@
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::link_label;
+use crate::widgets::CraftWidgets as _;
+use crate::widgets::DialogAnswer;
+use craft_ui::sections::DialogRole;
 
 use disccraft_project::{AssetId, AssetKind, MenuId};
 
@@ -10,8 +13,10 @@ impl DiscCraftApp {
     /// フローチャートとリンク一覧。
     pub(crate) fn flowchart_panel(&mut self, ui: &mut Ui) {
         self.flowchart_view(ui);
-        ui.separator();
-        ui.collapsing(tl!("Link list"), |ui| self.link_overview(ui));
+        ui.divider();
+        let _ = crate::widgets::fold(ui, "link_list", tl!("Link list"), (false, None), |ui| {
+            self.link_overview(ui);
+        });
     }
 
     pub(crate) fn rename_field(&mut self, ui: &mut Ui) {
@@ -29,13 +34,16 @@ impl DiscCraftApp {
 
         // Encore: the name field runs to the panel's right edge (M6.464).
         let width = (ui.available_width() - 8.0).max(200.0);
-        let response =
-            ui.add(egui::TextEdit::singleline(&mut self.rename_value).desired_width(width));
-        if std::mem::take(&mut self.focus_rename) {
-            response.request_focus();
+        let response = crate::widgets::Text::singleline(&mut self.rename_value)
+            .label(tl!("Name:"))
+            .desired_width(width)
+            .request_focus(self.focus_rename)
+            .show(ui);
+        if response.has_focus() {
+            self.focus_rename = false;
         }
 
-        let committed = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let committed = response.submitted();
 
         if committed && self.rename_value.trim() != current.trim() {
             let name = self.rename_value.clone();
@@ -60,35 +68,28 @@ impl DiscCraftApp {
     }
 
     /// 「再生リストの名前」ダイアログ（Encore の 新規 ▸ 再生リスト…）: 名前を入れて OK（Enter）で作る。
-    pub(crate) fn playlist_name_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn playlist_name_window(&mut self, ui: &mut Ui) {
         let Some(mut name) = self.playlist_name_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = egui::Modal::new(egui::Id::unique("playlist_name_dialog")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(tl!("Playlist Name"));
-            ui.label(tl!("Enter a name for the playlist:"));
-            let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(300.0));
-            if !field.has_focus() && !field.lost_focus() {
-                field.request_focus();
-            }
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                done = Some(true);
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("playlist_name_dialog", tl!("Playlist Name"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.label(tl!("Enter a name for the playlist:"));
+                let field = crate::widgets::Text::singleline(&mut name)
+                    .label(tl!("Playlist Name"))
+                    .desired_width(300.0)
+                    .focus_when_none()
+                    .show(ui);
+                submitted |= field.submitted();
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
+        let done = match answer {
+            DialogAnswer::Picked(0) => Some(true),
+            DialogAnswer::Picked(_) | DialogAnswer::Closed => Some(false),
+            DialogAnswer::Open => submitted.then_some(true),
+        };
         match done {
             Some(true) => {
                 self.playlist_name_dialog = None;

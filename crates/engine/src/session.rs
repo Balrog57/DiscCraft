@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 /// Project check errors an edit may bring in, as Encore lets them be made in its editors: overlapping buttons (a
 /// button moved, grown or turned onto another). The project check reports them and a DVD build refuses them.
-const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap"];
+/// M6.579: an empty timeline too (Encore's New Timeline with nothing selected), until a video is put on it.
+const EDITS_MAY_MAKE: &[&str] = &["buttonsOverlap", "emptyTimeline"];
 
 /// Maximum number of undo snapshots retained.
 pub const UNDO_LIMIT: usize = 100;

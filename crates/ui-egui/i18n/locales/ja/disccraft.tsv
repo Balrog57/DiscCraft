@@ -488,6 +488,8 @@
 	Slideshow: {name}	スライドショー: {name}
 	Playlist: {name}	プレイリスト: {name}
 	Remote Menu:	リモコンメニュー:
+	Pop-up Menu:	ポップアップメニュー:
+	The Blu-ray pop-up menu the remote's Pop-up Menu button opens over this timeline (menus set as a Blu-ray pop-up menu)	このタイムラインの再生中にリモコンのポップアップメニューボタンで開く Blu-ray のポップアップメニュー（Blu-ray ポップアップメニューとして設定したメニュー）
 	This timeline has no menu remote	このタイムラインにはリモコンメニューがありません
 	Select a timeline first	先にタイムラインを選択してください
 	Cannot play: {message}	再生できません: {message}
@@ -760,11 +762,11 @@
 	Played after the button is activated, before its link.	ボタンが決定されたあと、リンク先の前に再生されます。
 	Pop-up	ポップアップ
 	Set as Blu-ray Pop-up Menu	Blu-ray ポップアップメニューとして設定
-	A Blu-ray pop-up menu belongs to the timelines whose remote menu it is: it appears over the video while they play. On a DVD, and when this is off, the remote menu goes to the menu instead.	Blu-ray のポップアップメニューは、それをリモコンメニューにしているタイムラインのものです。それらの再生中にビデオの上に出ます。DVD では、またはこれがオフのときは、リモコンのメニューボタンでこのメニューに移ります。
+	A Blu-ray pop-up menu opens over the video of the timelines that choose it as their Pop-up Menu (in the timeline's properties). On a DVD, and when this is off, it is an ordinary menu.	Blu-ray のポップアップメニューは、タイムラインのプロパティの「ポップアップメニュー」でこれを選んだタイムラインの再生中に、ビデオの上に開きます。DVD では、またはこれがオフのときは、ふつうのメニューです。
 	(Motion tab)	(モーションタブ)
 	Background Timeline:	背景のタイムライン:
 	Background Frame:	背景のフレーム:
-	To see how the pop-up looks over the video, choose a background timeline and frame above (the viewer only).	ビデオの上でポップアップがどう見えるかは、上で背景のタイムラインとフレームを選ぶと確かめられます (ビューアーのみ)。
+	To see how the pop-up looks over the video, choose one of those timelines and a frame above (the viewer only).	ビデオの上でポップアップがどう見えるかは、上でそのタイムラインのどれかとフレームを選ぶと確かめられます (ビューアーのみ)。
 	Loop #:	ループ回数:
 	Infinite	無限
 	Without an end action the menu repeats (None: it stops on the last picture).	終了時の動作がないとメニューは繰り返します (「なし」: 最後の画で止まります)。
@@ -1192,6 +1194,7 @@
 	CBR, 1 Pass	CBR、1 パス
 	VBR, 1 Pass	VBR、1 パス
 	Encoding:	エンコーディング:
+	Encoding	エンコーディング
 	VBR 2 Pass measures the whole video first and gives hard scenes more of the bits (it takes twice as long). CBR keeps the rate at the bit rate. For a DVD's video.	VBR 2 パスはまずビデオ全体を調べ、難しい場面に多くのビットを割り当てます (時間は 2 倍かかります)。CBR はビットレートを一定に保ちます。DVD のビデオ用です。
 	Named video bit rates and encodings, offered in Transcode Settings. They are kept with DiscCraft's settings, for every project.	トランスコード設定で選べる、名前を付けたビデオのビットレートとエンコーディングです。DiscCraft の設定に保存し、どのプロジェクトでも使えます。
 	Toggle text item display	テキスト項目の表示を切り替え
@@ -1872,6 +1875,7 @@ xmp:tiff	Copyright	著作権
 	Set ROM Content Folder	ROM コンテンツのフォルダーを設定
 	Set Regions	リージョンを設定
 	Set Remote Menu	リモコンメニューを設定
+	Set Pop-up Menu	ポップアップメニューを設定
 	Set Slide Duration	スライドの長さを設定
 	Set Slide Name and Description	スライドの名前と説明を設定
 	Set Slide Pan and Zoom	スライドのパンとズームを設定
@@ -1944,3 +1948,13 @@ xmp:tiff	Copyright	著作権
 	Balanced	バランス
 	Fastest	速さを優先
 	How the hardware encoder weighs speed against picture quality. On NVIDIA's encoder Balanced is about 1.4 times as fast as Best Quality with the same pictures; other makers' encoders weigh it their own way.	ハードウェアエンコーダーの、速さと画質の釣り合い。NVIDIA のエンコーダーでは、バランスは画質を優先の約 1.4 倍の速さで、絵は同じです。ほかのメーカーのエンコーダーは、それぞれの釣り合いで符号化します。
+	Appearance:	外観:
+	Dark Theme:	ダークテーマ:
+	Light Theme:	ライトテーマ:
+	The interface's theme changed	画面のテーマを変更しました
+	The interface's theme changed (it could not be saved: {error})	画面のテーマを変更しました（保存できませんでした: {error}）
+	DiscCraft (Encore)	DiscCraft (Encore)
+	No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties.	このポップアップメニューを開くタイムラインがありません。タイムラインのプロパティの「ポップアップメニュー」で選んでください。
+	The timeline has no video: drag a video from the Project panel onto it.	タイムラインにビデオがありません。プロジェクトパネルからビデオをドラッグしてください。
+	Drag a video from the Project panel onto the timeline	プロジェクトパネルからビデオをタイムラインにドラッグしてください
+	Drop the chapter marker on a button to link it	チャプターマーカーはボタンの上にドロップするとリンクできます

@@ -6,6 +6,8 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_platform::burn::{self, BurnError, BurnRequest, BurnStep, Media, Recorder};
 use egui::{self, Ui};
@@ -14,6 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+/// How far in the number of copies stands.
+const COPIES_INDENT: f32 = 16.0;
 
 /// The most copies written in one go (Encore's Copies box).
 pub(crate) const MAX_COPIES: u32 = 99;
@@ -375,18 +380,14 @@ impl DiscCraftApp {
                             .disc
                             .chosen_recorder()
                             .map_or_else(|| tl!("Not found").to_owned(), Recorder::label);
-                        egui::ComboBox::from_id_salt("build_recorder")
+                        chosen = crate::select::Choice::new(tl!("Recorder:"), self.disc.recorder.clone())
+                            .options(recorders.iter().map(|recorder| (Some(recorder.id.clone()), recorder.label())))
+                            .unlisted(current)
                             .width(width)
-                            .selected_text(current)
-                            .show_ui(ui, |ui| {
-                                for recorder in &recorders {
-                                    let on = self.disc.recorder.as_deref() == Some(recorder.id.as_str());
-                                    if ui.selectable_label(on, recorder.label()).clicked() {
-                                        chosen = Some(recorder.id.clone());
-                                    }
-                                }
-                            });
-                        if ui.button(tl!("Refresh")).clicked() {
+                            .show(ui)
+                            .picked
+                            .flatten();
+                        if ui.push_button(tl!("Refresh")).clicked() {
                             refresh = true;
                         }
                     });
@@ -395,23 +396,24 @@ impl DiscCraftApp {
                     ui.label(tl!("Write Speed:"));
                     ui.horizontal(|ui| {
                         self.write_speed_combo(ui);
-                        ui.add_space(16.0);
+                        ui.add_space(COPIES_INDENT);
                         ui.label(tl!("Copies:"));
-                        ui.add(egui::DragValue::new(&mut self.disc.copies).range(1..=MAX_COPIES));
+                        ui.add(crate::widgets::Number::new(&mut self.disc.copies).range(1..=MAX_COPIES));
                     });
                     ui.end_row();
 
                     ui.label("");
                     ui.vertical(|ui| {
                         let mut test = false;
-                        ui.add_enabled(false, egui::Checkbox::new(&mut test, tl!("Run test before writing")))
-                            .on_disabled_hover_text(tl!(
+                        ui.add_enabled_ui(false, |ui| ui.check(&mut test, tl!("Run test before writing")))
+                            .inner
+                            .disabled_tip(tl!(
                                 "Windows' disc writing (IMAPI2) has no test mode: the disc is written at once"
                             ));
-                        ui.checkbox(&mut self.disc.erase_rewritable, tl!("Auto-erase rewritable discs"));
+                        ui.check(&mut self.disc.erase_rewritable, tl!("Auto-erase rewritable discs"));
                         // M9.38: DiscCraft's own (Encore has no verify).
-                        ui.checkbox(&mut self.disc.verify, tl!("Verify the disc after writing"))
-                            .on_hover_text(tl!(
+                        ui.check(&mut self.disc.verify, tl!("Verify the disc after writing"))
+                            .tip(tl!(
                                 "Reads the disc back and compares it with the image, sector by sector, before it comes out"
                             ));
                     });
@@ -454,27 +456,17 @@ impl DiscCraftApp {
             (Some(speed), Some(media)) => format!("{}x", media.kind.speed_factor(speed)),
             _ => tl!("Maximum").to_owned(),
         };
-        let mut chosen = None;
-        ui.add_enabled_ui(!speeds.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt("build_write_speed")
-                .selected_text(text(self.disc.speed))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.disc.speed.is_none(), text(None))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for speed in &speeds {
-                        if ui
-                            .selectable_label(self.disc.speed == Some(*speed), text(Some(*speed)))
-                            .clicked()
-                        {
-                            chosen = Some(Some(*speed));
-                        }
-                    }
-                });
-        });
+        let chosen = crate::select::Choice::new(tl!("Write Speed:"), self.disc.speed)
+            .option(None, text(None))
+            .options(
+                speeds
+                    .iter()
+                    .map(|speed| (Some(*speed), text(Some(*speed)))),
+            )
+            .unlisted(text(self.disc.speed))
+            .enabled(!speeds.is_empty())
+            .show(ui)
+            .picked;
         if let Some(speed) = chosen {
             self.disc.speed = speed;
         }
@@ -646,17 +638,34 @@ impl DiscCraftApp {
     }
 
     /// The question between copies or after a failure.
-    pub(crate) fn show_writer_prompt(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_writer_prompt(&mut self, ui: &mut Ui) {
         let Some(prompt) = self.disc.prompt.clone() else {
             return;
         };
-        let mut choice = None;
-        let _ = egui::Modal::new(egui::Id::unique("disc_writer_prompt")).show(ctx, |ui| {
+        let title = match &prompt {
+            WriterPrompt::NextCopy => tl!("Next Disc"),
+            WriterPrompt::Failed(_) | WriterPrompt::Refused(_) => {
+                tl!("The disc could not be written")
+            }
+        };
+        let dialog = crate::widgets::dialog("disc_writer_prompt", title);
+        // Nothing was written for a refused image: only OK (the session ends as Cancel ends it).
+        let refused = matches!(prompt, WriterPrompt::Refused(_));
+        let dialog = match prompt {
+            WriterPrompt::Refused(_) => {
+                dialog.button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            }
+            WriterPrompt::NextCopy => dialog
+                .button(tl!("Write"), craft_ui::sections::DialogRole::Accept)
+                .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel),
+            WriterPrompt::Failed(_) => dialog
+                .button(tl!("Try Again"), craft_ui::sections::DialogRole::Accept)
+                .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel),
+        };
+        let answer = dialog.show(ui, |ui| {
             ui.set_width(440.0);
             match &prompt {
                 WriterPrompt::NextCopy => {
-                    ui.strong(tl!("Next Disc"));
-                    ui.add_space(6.0);
                     ui.label(tlf!(
                         "Insert a blank disc for copy {copy} of {copies}.",
                         copy = self.disc.copy,
@@ -664,32 +673,11 @@ impl DiscCraftApp {
                     ));
                 }
                 WriterPrompt::Failed(text) | WriterPrompt::Refused(text) => {
-                    ui.strong(tl!("The disc could not be written"));
-                    ui.add_space(6.0);
                     ui.label(text);
                 }
             }
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Nothing was written for a refused image: only OK (the session ends as Cancel ends it).
-                if let WriterPrompt::Refused(_) = prompt {
-                    if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                        choice = Some(false);
-                    }
-                    return;
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    choice = Some(false);
-                }
-                let go = match prompt {
-                    WriterPrompt::NextCopy => tl!("Write"),
-                    WriterPrompt::Failed(_) | WriterPrompt::Refused(_) => tl!("Try Again"),
-                };
-                if ui.add(crate::theme::default_button(go)).clicked() {
-                    choice = Some(true);
-                }
-            });
         });
+        let choice = answer.accepted().map(|go| go && !refused);
         match choice {
             Some(true) => {
                 self.disc.prompt = None;

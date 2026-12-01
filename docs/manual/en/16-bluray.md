@@ -40,7 +40,7 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray are recorded
   >   without conversion (see [5.1](05-assets.md#51-how-to-import)).
 - Blu-ray supports only HDMV (no BD-J), and menu creation is the same as for DVD.
-- **Pop-up Menu** is a Blu-ray Remote Menu, shown over the video while it plays ([16.1](#161-pop-up-menus)).
+- **Pop-up Menu** is a Blu-ray menu shown over the video while it plays ([16.1](#161-pop-up-menus)).
 - HD (1080p, 720p) uses H.264, and clips are connected by IDR frames, so they appear exactly at the trimmed position
   (this also applies to clips converted for DVD. MPEG-2 files inserted directly cut at GOP boundaries).
 - DTS files can be included on Blu-ray just as on DVD (the core only).
@@ -58,10 +58,12 @@ button brings it up and takes it away; use it, for example, to choose another ch
    Index** does it too ([8.3](08-playlists.md#83-chapter-index)).
 2. Select the menu, and in the **Pop-up** tab of the Properties panel turn on **Set as Blu-ray Pop-up Menu**. A menu
    with pages is set with all its pages.
-3. **Background Timeline** and **Background Frame** on the same tab choose the video shown behind the menu in the Menu
-   Viewer. They are for seeing how the menu looks over the video, and do not go onto the disc.
-4. In the Properties of the timeline it should pop up over, choose the menu as its **Remote Menu**
-   ([6.5](06-timelines.md#65-end-action-override-remote-menu)).
+3. In the Properties of the timeline it should pop up over, choose the menu as its **Pop-up Menu**
+   ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Only menus set as pop-ups are listed. A pop-up menu that
+   no timeline chooses does not appear on the disc (the project check warns about it).
+4. **Background Timeline** and **Background Frame** on the menu's **Pop-up** tab choose the video shown behind the menu
+   in the Menu Viewer. The list holds the timelines that chose this menu in step 3. They are for seeing how the menu
+   looks over the video, and do not go onto the disc. A menu with pages gets the same video on every page.
 
 ![The Pop-up tab of a menu's Properties](../images/en/bluray/popup-tab.png)
 
@@ -88,4 +90,6 @@ shows it the same way in the Project Preview and the Monitor.
 > - Pop-up menus with pages (**Menu ▸ Add New Page**) display all pages together, starting from the first page.
 > - Buttons to other pages change the page while continuing title playback (up to 254 pages, and up to 254 buttons per
 >   page. If exceeded, those buttons behave as usual, leaving the title to go to that page's menu).
-> - Pop-up menus are Blu-ray only. In a DVD project, the Remote Menu is an ordinary menu shown instead of the video.
+> - Pop-up menus are Blu-ray only. In a DVD project, they are ordinary menus shown instead of the video.
+> - A timeline from a project made with an earlier version whose **Remote Menu** is a pop-up menu also brings that
+>   pop-up up (its **Pop-up Menu** takes over when one is chosen).

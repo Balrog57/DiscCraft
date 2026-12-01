@@ -4,6 +4,59 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.20 (2026-12-01)
+
+### Interface and themes
+
+- Themes (**Edit ▸ Preferences… ▸ Interface**): the appearance (System / Dark / Light) and a dark and a light theme (DiscCraft (Encore) or the themes the Crafting Apps share). The choice is shared with the other Crafting Apps
+- Every colour on screen follows the theme (timeline headers, the Flowchart, scroll bars and the rest)
+- Drop-down lists, check boxes, radio buttons, buttons, number and text fields, colour wells, tabs, context menus, dialogs and tooltips are now the same components as in the other Crafting Apps. Dialogs take Enter to confirm and Esc to cancel, and keyboard focus stays inside them
+
+### Behaving as Encore does (tester reports)
+
+- Copying and pasting a button carries its effects, text formatting, subpicture, PSD button set and name with it (its shape used to break)
+- The Menus panel lists each menu on one row (no row per page); the button list below shows the buttons of every page with their page numbers
+- Each timeline can have its own pop-up menu (**Pop-up Menu:** in the Properties panel). On Blu-ray, a pop-up did not appear with the remote unless the remote menu was the pop-up; fixed. The check warns about a pop-up no timeline opens
+- An empty timeline can be made without choosing a video and filled later (**Timeline ▸ New Timeline** and the like). A video with sound goes in as video. A timeline left empty is an error in the check
+- Sound dropped on an audio track is placed right after the last clip, not at the pointer (it could end up a frame off the video's cut)
+- A timeline's chapter marker dragged out of the timeline and dropped on a menu button links that button to the chapter
+
+### Project Preview
+
+- The window now behaves as Encore's: it is the size of the disc's picture, cannot be resized or maximized, and zooms 100% or 50% (an HD Blu-ray shows at 1920 × 1080). It shrinks to fit when the screen is too small
+- Maximizing or resizing the window no longer makes playback heavy
+
+### Memory
+
+- MPEG-2 video elementary streams (.m2v) are no longer read into memory whole: previewing a 5 GB title takes about 1.6 GB instead of about 7 GB
+- Sound files (AIFF, AAC, MP3, MP2, AC-3, FLAC) are decoded as they are played instead of whole when opened: a 10-minute stereo file takes a few MB instead of about 300 MB (FLAC about 60 MB). In one project with long soundtracks, memory right after opening went from about 2 GB to about 0.5 GB
+
+### AI agents and command line
+
+- Controlling a running DiscCraft (`disccraft --control`) now uses the mechanism the Crafting Apps share: it can send clicks, drags, wheel turns, keys and text, and open the Project Preview and press its remote. Use `disccraft-cli mcp --bridge` from the same version
+
+### Dependencies
+
+- craft-libs, FilmCraft, PhotoCraft, EffectCraft and SoundCraft brought up to date
+- NOTICE now lists symphonia (MPL-2.0, unmodified), which decodes FLAC
+
+### Documentation
+
+- Manual: themes (chapter 18), copying buttons and empty timelines (chapters 6 and 9), a timeline's pop-up menu (16), dragging chapter markers (17), the preview's zoom (13), the check (12) and the glossary
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. DTS and Dolby TrueHD sound are not imported; the disc's subtitles come into a Blu-ray project only, not yet into a DVD project
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- Ogg (Vorbis) sound is still decoded whole when it is opened
+- In menus that have not been measured, automatic routing can still go elsewhere than Encore's
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+- A PSD button moved, resized or rotated in DiscCraft is still as it was in the PSD when the menu is opened in PhotoCraft
+
 ## 0.1.0-alpha.19 (2026-11-29)
 
 ### Project Preview

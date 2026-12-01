@@ -59,6 +59,7 @@ pub use pixel_aspect::{
 };
 pub use session::{document_metadata, document_of, set_compositions};
 pub mod slideshow;
+mod sound_file;
 mod source;
 mod ts_audio;
 pub mod ts_index;

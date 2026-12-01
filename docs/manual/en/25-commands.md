@@ -109,7 +109,7 @@ prints, made from DiscCraft's commands.
 - `timeline.import` — Import as Timeline (File ▸ Import)  
   `{"paths": [string]}`
 - `timeline.create` — Create Timeline (Timeline)  
-  `{"asset": id, "name"?: string}`
+  `{"asset"?: id (left out: an empty timeline), "name"?: string}`
 - `timeline.addChapter` — Add Chapter (Timeline); C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — Add Video Clip (Timeline)  
@@ -140,6 +140,8 @@ prints, made from DiscCraft's commands.
   `{"timeline": id, "chapter": from 0 (the chapter's number - 1), "level": 2-8 (players below this level play the alternative) | null (no alternative), "asset"?: id (the alternative video; needed with level)}`
 - `timeline.setMenuRemote` — Set Remote Menu (Timeline)  
   `{"timeline": id, "target": Link}`
+- `timeline.setPopupMenu` — Set Pop-up Menu (Timeline)  
+  `{"timeline": id, "menu": id | null}`
 - `timeline.list` — List Timelines (Timeline); not undoable  
   `{}`
 - `timeline.addAudioTrack` — Add Audio Track (Timeline)  
@@ -413,7 +415,7 @@ prints, made from DiscCraft's commands.
 - `menu.removeGraphic` — Delete Graphic (Menu)  
   `{"menu": id, "index": n}`
 - `menu.pasteButtons` — Paste Buttons (Edit)  
-  `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool}]}`
+  `{"menu": id, "buttons": [{"label": string, "rect": {"x": int, "y": int, "w": int, "h": int}, "target"?: Link, "autoActivate"?: bool, "button"?: Button (the whole button copied, as a project saves it; placed at rect)}]}`
 - `menu.removeButtons` — Delete Buttons (Edit)  
   `{"menu": id, "buttons": [index]}`
 - `menu.reorderButtons` — Reorder Button Numbers (Menu)  

@@ -102,6 +102,8 @@ impl ReachState {
             self.push_pending(link);
         }
         self.push_pending(&timeline.menu_remote);
+        // M6.579: the pop-up menu the title opens is reached from it.
+        self.push_pending(&timeline.popup_menu);
     }
 
     /// Queues edges from a menu.

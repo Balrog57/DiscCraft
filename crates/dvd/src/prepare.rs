@@ -5406,8 +5406,11 @@ pub fn estimate(project: &Project) -> Result<Estimate, DvdError> {
         probe_seconds(path)
             .map_err(|err| DvdError::Unsupported(format!("probe {}: {err}", path.display())))
     };
-    // Counted as the build makes it: with the clips' own sound (M6.378).
-    estimate_with_probe(&with_clip_sounds(project), &probe)
+    // Counted as the build makes it: with the clips' own sound (M6.378). An empty timeline (M6.579: no video yet)
+    // puts nothing on the disc; the project check reports it.
+    let mut counted = with_clip_sounds(project);
+    counted.timelines.retain(|_, timeline| !timeline.is_empty());
+    estimate_with_probe(&counted, &probe)
 }
 
 /// The project as a build plays it (M6.378): a title of several clips (or with an empty stretch before a clip) and

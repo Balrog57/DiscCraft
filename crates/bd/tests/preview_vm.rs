@@ -377,10 +377,13 @@ fn a_popups_pages_turn_over_the_playing_title() {
         Link::Timeline { id: t, chapter: 1 },
     )
     .unwrap();
-    p.timeline_mut(t).unwrap().menu_remote = Link::Menu {
-        id: popup,
+    // M6.579: the timeline's own "Set Pop-up Menu" (here a later page names it), its Menu remote left as a new
+    // timeline has it (Return to Last Menu).
+    p.timeline_mut(t).unwrap().popup_menu = Link::Menu {
+        id: page,
         button: None,
     };
+    assert_eq!(p.timeline(t).unwrap().menu_remote, Link::LastMenu);
     p.settings.first_play = Link::Menu {
         id: menu,
         button: None,

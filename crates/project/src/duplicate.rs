@@ -151,6 +151,7 @@ impl Project {
         };
         retarget(&mut copy.end_action);
         retarget(&mut copy.menu_remote);
+        retarget(&mut copy.popup_menu);
         copy.override_link.iter_mut().for_each(retarget);
         let _ = self.timelines.insert(twin, copy);
         self.place_like(id.0, twin.0);

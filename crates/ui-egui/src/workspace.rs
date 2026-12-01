@@ -428,7 +428,7 @@ fn store_options(dir: Option<&Path>) -> craft_settings::OpenOptions<Saved> {
     };
     craft_settings::OpenOptions::new(craft_settings::Location::Dir(dir.to_path_buf())).legacy(vec![
         craft_settings::LegacyFile {
-            path: dir.join(LEGACY_FILE),
+            paths: vec![dir.join(LEGACY_FILE)],
             parse: parse_legacy,
         },
     ])
@@ -436,10 +436,16 @@ fn store_options(dir: Option<&Path>) -> craft_settings::OpenOptions<Saved> {
 
 /// The settings of a `workspace.json` (the versions before M9.62): read as they always were, a file that is not
 /// DiscCraft's settings refused.
-fn parse_legacy(bytes: &[u8]) -> Result<(Saved, Vec<craft_settings::SectionError>), String> {
-    serde_json::from_slice::<Saved>(bytes)
-        .map(|saved| (saved, Vec::new()))
-        .map_err(|error| error.to_string())
+fn parse_legacy(
+    inputs: &[craft_settings::migrate::LegacyInput<'_>],
+) -> Result<(Saved, Vec<craft_settings::SectionError>), String> {
+    match inputs.first() {
+        Some(Ok(Some(bytes))) => serde_json::from_slice::<Saved>(bytes)
+            .map(|saved| (saved, Vec::new()))
+            .map_err(|error| error.to_string()),
+        Some(Err(error)) => Err(error.to_string()),
+        Some(Ok(None)) | None => Err(format!("no {LEGACY_FILE}")),
+    }
 }
 
 /// Opens the settings once at start (M9.62): a user's `workspace.json` from before is written to `config.toml` now, so
@@ -851,15 +857,28 @@ pub(crate) fn load_hide_tools() -> bool {
     load_settings().hide_tools
 }
 
-/// Reads the screen's brightness (Preferences ▸ Interface, M6.480): dark unless the light look was chosen.
-pub(crate) fn load_appearance() -> crate::theme::Appearance {
-    load_settings().appearance.unwrap_or_default()
+/// Reads the interface's theme (Preferences ▸ Interface, M9.81). A config.toml from before has the brightness of
+/// M6.480 instead: its light look becomes the light appearance, with DiscCraft's palette.
+pub(crate) fn load_theme_choice() -> crate::theme_choice::ThemeChoice {
+    let settings = load_settings();
+    settings.theme.unwrap_or_else(|| {
+        let mode = if settings.appearance == Some(crate::theme::Appearance::Light) {
+            crate::theme_choice::ModeSetting::Light
+        } else {
+            crate::theme_choice::ModeSetting::Dark
+        };
+        crate::theme_choice::ThemeChoice {
+            mode,
+            ..crate::theme_choice::ThemeChoice::default()
+        }
+    })
 }
 
-/// Saves the screen's brightness (the other settings stay).
-pub(crate) fn save_appearance(appearance: crate::theme::Appearance) -> Result<(), String> {
+/// Saves the interface's theme (the other settings stay; the brightness of before goes).
+pub(crate) fn save_theme_choice(choice: &crate::theme_choice::ThemeChoice) -> Result<(), String> {
     let mut settings = load_settings();
-    settings.appearance = Some(appearance);
+    settings.theme = Some(choice.clone());
+    settings.appearance = None;
     save(&settings)
 }
 
@@ -1296,6 +1315,10 @@ pub(crate) struct Saved {
     /// Preferences ▸ Interface ▸ Brightness (M6.480). `None`: the dark look, as Encore starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) appearance: Option<crate::theme::Appearance>,
+    /// Preferences ▸ Interface ▸ Appearance and its themes (M9.81). `None`: DiscCraft's palette in the dark look (or
+    /// the light one, from `appearance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) theme: Option<crate::theme_choice::ThemeChoice>,
     /// Preferences ▸ General: ask GitHub for a newer release at every start (M9.65). Off: DiscCraft asks only when
     /// Help ▸ Check for Updates… is chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1709,6 +1732,10 @@ mod tests {
             gpu_conversion: true,
             playback_quality: Some(PlaybackQuality::High),
             appearance: Some(crate::theme::Appearance::Light),
+            theme: Some(crate::theme_choice::ThemeChoice {
+                mode: crate::theme_choice::ModeSetting::System,
+                ..crate::theme_choice::ThemeChoice::default()
+            }),
             check_updates_at_start: true,
             autosave_minutes: Some(5),
         }

@@ -2,40 +2,38 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftWidgets as _;
 
-use egui::{Context, Id, Modal};
+use craft_ui::sections::DialogRole;
 
 impl DiscCraftApp {
     /// 「DiscCraft について」ダイアログ（開いているときだけ描く）。
-    pub(crate) fn about_window(&mut self, ctx: &Context) {
+    pub(crate) fn about_window(&mut self, ui: &mut egui::Ui) {
         if !self.about_open {
             return;
         }
-        let mut close = false;
-        let response = Modal::new(Id::unique("about_disccraft")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading("DiscCraft");
-            ui.label(tlf!(
-                "Version {version}",
-                version = crate::help::version_text()
-            ));
-            ui.add_space(6.0);
-            ui.label(tl!("DVD and Blu-ray authoring."));
-            ui.label(tlf!(
-                "License: {license}",
-                license = env!("CARGO_PKG_LICENSE")
-            ));
-            ui.add_space(6.0);
-            // The community and the project, as FilmCraft's About shows them.
-            let _ = ui.hyperlink_to(tl!("Join the ArtCraft Discord"), crate::help::DISCORD);
-            let _ = ui.hyperlink_to("getartcraft.com", crate::help::WEBSITE);
-            let _ = ui.hyperlink_to(tl!("DiscCraft on GitHub"), crate::help::GITHUB);
-            ui.add_space(6.0);
-            if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                close = true;
-            }
-        });
-        if close || response.should_close() {
+        let answer = crate::widgets::dialog("about_disccraft", tl!("About DiscCraft"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.label(egui::RichText::new("DiscCraft").heading());
+                ui.label(tlf!(
+                    "Version {version}",
+                    version = crate::help::version_text()
+                ));
+                ui.add_space(crate::theme::GAP);
+                ui.label(tl!("DVD and Blu-ray authoring."));
+                ui.label(tlf!(
+                    "License: {license}",
+                    license = env!("CARGO_PKG_LICENSE")
+                ));
+                ui.add_space(crate::theme::GAP);
+                // The community and the project, as FilmCraft's About shows them.
+                let _ = ui.web_link(tl!("Join the ArtCraft Discord"), crate::help::DISCORD);
+                let _ = ui.web_link("getartcraft.com", crate::help::WEBSITE);
+                let _ = ui.web_link(tl!("DiscCraft on GitHub"), crate::help::GITHUB);
+            });
+        if answer.accepted().is_some() {
             self.about_open = false;
         }
     }

@@ -9,8 +9,11 @@
 use crate::actions::Action;
 use crate::app::DiscCraftApp;
 use crate::i18n::{Language, tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
-use egui::{Context, Id, Modal};
+use craft_ui::sections::DialogRole;
+use egui::Context;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -240,42 +243,38 @@ impl DiscCraftApp {
     }
 
     /// ヘルプ ▸ システム互換性レポート…（開いているときだけ描く）。
-    pub(crate) fn system_report_window(&mut self, ctx: &Context) {
+    pub(crate) fn system_report_window(&mut self, ui: &mut egui::Ui) {
         if !self.system_report_open {
             return;
         }
         let rows = system_report(self.language);
-        let mut close = false;
-        let response = Modal::new(Id::unique("system_report")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading(tl!("System Compatibility Report"));
-            ui.add_space(6.0);
-            egui::Grid::new("system_report_rows")
-                .num_columns(2)
-                .spacing([12.0, 4.0])
-                .striped(true)
-                .show(ui, |ui| {
-                    for (label, value) in &rows {
-                        let _ = ui.label(*label);
-                        let _ = ui.add(egui::Label::new(value.as_str()).wrap());
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
+        // Copy stays open (the report goes to the clipboard); Close is the answer.
+        let answer = crate::widgets::dialog("system_report", tl!("System Compatibility Report"))
+            .button(tl!("Close"), DialogRole::Accept)
+            .footer(|ui| {
                 if ui
-                    .add(crate::theme::dialog_button(tl!("Copy")))
-                    .on_hover_text(tl!("Copies the report, to paste into a problem report."))
+                    .push_button(tl!("Copy"))
+                    .tip(tl!("Copies the report, to paste into a problem report."))
                     .clicked()
                 {
                     ui.ctx().copy_text(report_text(&rows));
                 }
-                if ui.add(crate::theme::default_button(tl!("Close"))).clicked() {
-                    close = true;
-                }
+            })
+            .show(ui, |ui| {
+                ui.set_width(560.0);
+                egui::Grid::new("system_report_rows")
+                    .num_columns(2)
+                    .spacing([12.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (label, value) in &rows {
+                            let _ = ui.label(*label);
+                            let _ = ui.add(egui::Label::new(value.as_str()).wrap());
+                            ui.end_row();
+                        }
+                    });
             });
-        });
-        if close || response.should_close() {
+        if answer.accepted().is_some() {
             self.system_report_open = false;
         }
     }

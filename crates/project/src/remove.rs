@@ -265,6 +265,7 @@ impl Project {
         for timeline in self.timelines.values_mut() {
             visit(&mut timeline.end_action);
             visit(&mut timeline.menu_remote);
+            visit(&mut timeline.popup_menu);
             if let Some(link) = timeline.override_link.as_mut() {
                 visit(link);
             }

@@ -8,9 +8,13 @@ use crate::DiscCraftApp;
 use crate::app::Selection;
 use crate::flowchart::{NodeId, link_to};
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
+use craft_ui::sections::DialogRole;
 use disccraft_project::TimelineId;
-use egui::{Context, Id, Modal, Ui};
+use egui::{Context, Ui};
 
 /// 「一定間隔でチャプターポイントを追加」ダイアログの状態。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,26 +43,20 @@ impl DiscCraftApp {
         };
         self.transcode_items(ui, asset);
 
-        ui.separator();
+        ui.divider();
         // 開く: メニュー、タイムライン、スライドショー、再生リスト（アセットは灰色）。
-        if ui
-            .add_enabled(asset.is_none(), egui::Button::new(tl!("Open")))
-            .clicked()
-        {
+        if ui.menu_item_enabled(asset.is_none(), tl!("Open")).clicked() {
             self.select(selection);
-            ui.close();
         }
         let path = asset
             .and_then(|id| self.session.project.assets.get(&id))
             .map(|asset| asset.path.clone());
         if ui
-            .add_enabled(path.is_some(), egui::Button::new(tl!("Show in Explorer")))
+            .menu_item_enabled(path.is_some(), tl!("Show in Explorer"))
             .clicked()
+            && let Some(path) = path
         {
-            if let Some(path) = path {
-                self.reveal_in_file_manager(std::path::Path::new(&path));
-            }
-            ui.close();
+            self.reveal_in_file_manager(std::path::Path::new(&path));
         }
         // アセットは作ったアプリで開ける（Encore では編集メニューの「オリジナルを編集」）。
         if crate::actions::menu_item(ui, crate::actions::Action::EditOriginal, asset.is_some())
@@ -66,83 +64,66 @@ impl DiscCraftApp {
         {
             self.select(selection);
             self.edit_original(id);
-            ui.close();
         }
-        if ui.button(tl!("Rename…")).clicked() {
+        if ui.menu_item(tl!("Rename…")).clicked() {
             self.select(selection);
             self.start_rename();
-            ui.close();
         }
         if let Selection::Menu(id) = selection
             && crate::actions::menu_item(ui, crate::actions::Action::EditMenuInPhotoCraft, true)
         {
             self.edit_menu_in_photocraft(id);
-            ui.close();
         }
 
         // アセットを置き換え… / アセットを検索…（検索はオフラインのときだけ）/ フッテージを変換…（まだない）。
-        ui.separator();
+        ui.divider();
         if ui
-            .add_enabled(asset.is_some(), egui::Button::new(tl!("Replace Asset…")))
+            .menu_item_enabled(asset.is_some(), tl!("Replace Asset…"))
             .clicked()
+            && let Some(id) = asset
         {
-            if let Some(id) = asset {
-                self.relink_asset(id);
-            }
-            ui.close();
+            self.relink_asset(id);
         }
         let offline = asset
             .and_then(|id| self.session.project.assets.get(&id))
             .is_some_and(|asset| asset.offline);
         if ui
-            .add_enabled(offline, egui::Button::new(tl!("Locate Asset…")))
+            .menu_item_enabled(offline, tl!("Locate Asset…"))
             .clicked()
+            && let Some(id) = asset
         {
-            if let Some(id) = asset {
-                self.relink_asset(id);
-            }
-            ui.close();
+            self.relink_asset(id);
         }
         // Interpret Footage…: the pixel aspect ratio a video asset's pictures are taken to have (M6.252).
         let interpreted = asset.filter(|id| self.can_interpret_footage(*id));
         if ui
-            .add_enabled(
-                interpreted.is_some(),
-                egui::Button::new(tl!("Interpret Footage…")),
-            )
+            .menu_item_enabled(interpreted.is_some(), tl!("Interpret Footage…"))
             .clicked()
+            && let Some(id) = interpreted
         {
-            if let Some(id) = interpreted {
-                self.open_interpret_footage(id);
-            }
-            ui.close();
+            self.open_interpret_footage(id);
         }
 
-        ui.separator();
-        ui.menu_button(tl!("New"), |ui| self.new_items(ui, asset, timeline));
+        ui.divider();
+        crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, asset, timeline));
         self.move_to_folder_items(ui, selection);
 
         // Encore と同じく、ファーストプレイの項目は「ファーストプレイを解除」になる。
-        ui.separator();
+        ui.divider();
         self.first_play_items(ui, selection, false);
 
-        ui.separator();
+        ui.divider();
         // 切り取りは Encore でも灰色。コピーは項目を覚え、貼り付けはその複製を作る（アセットは複製しない）。
-        let _ = ui.add_enabled(false, egui::Button::new(tl!("Cut")));
-        if ui
-            .add_enabled(asset.is_none(), egui::Button::new(tl!("Copy")))
-            .clicked()
-        {
+        let _ = ui.menu_item_enabled(false, tl!("Cut"));
+        if ui.menu_item_enabled(asset.is_none(), tl!("Copy")).clicked() {
             self.copy_item(ui.ctx(), selection);
-            ui.close();
         }
         self.paste_item(ui);
-        if ui.button(tl!("Clear")).clicked() {
+        if ui.menu_item(tl!("Clear")).clicked() {
             self.remove_object(selection);
-            ui.close();
         }
 
-        ui.separator();
+        ui.divider();
         let linked = matches!(
             selection,
             Selection::Menu(_)
@@ -155,16 +136,14 @@ impl DiscCraftApp {
         if linked && crate::actions::menu_item(ui, crate::actions::Action::SpecifyLink, true) {
             self.select(selection);
             self.open_link_dialog();
-            ui.close();
         }
         // Encore と同じく最後に「ここからプレビューする」。
         let previews = linked && !matches!(selection, Selection::Playlist(_));
         if ui
-            .add_enabled(previews, egui::Button::new(tl!("Preview from Here")))
+            .menu_item_enabled(previews, tl!("Preview from Here"))
             .clicked()
         {
             self.preview_from(selection);
-            ui.close();
         }
     }
 
@@ -175,63 +154,45 @@ impl DiscCraftApp {
         // The asset's own bit rate (M6.251); automatic leaves it to the build.
         let settable = asset.filter(|id| self.has_transcode_settings(*id));
         if ui
-            .add_enabled(
-                settable.is_some(),
-                egui::Button::new(tl!("Transcode Settings…")),
-            )
+            .menu_item_enabled(settable.is_some(), tl!("Transcode Settings…"))
             .clicked()
+            && let Some(id) = settable
         {
-            if let Some(id) = settable {
-                self.open_transcode_settings(id);
-            }
-            ui.close();
+            self.open_transcode_settings(id);
         }
         let untranscoded = asset
             .and_then(|id| self.transcode_state(id))
             .is_some_and(|state| state == TranscodeState::Untranscoded);
         let idle = !self.build_job.is_running() && !self.transcode_job.is_running();
         if ui
-            .add_enabled(
-                untranscoded && idle,
-                egui::Button::new(tl!("Transcode Now")),
-            )
+            .menu_item_enabled(untranscoded && idle, tl!("Transcode Now"))
             .clicked()
         {
             self.start_transcode_now(asset);
-            ui.close();
         }
         // Revert to Original: the asset's transcodes are taken out of the build's cache.
         let transcoded = asset
             .and_then(|id| self.transcode_state(id))
             .is_some_and(|state| state == TranscodeState::Transcoded);
         if ui
-            .add_enabled(
-                transcoded && idle,
-                egui::Button::new(tl!("Revert to Original")),
-            )
+            .menu_item_enabled(transcoded && idle, tl!("Revert to Original"))
             .clicked()
+            && let Some(id) = asset
         {
-            if let Some(id) = asset {
-                self.revert_to_original(id);
-            }
-            ui.close();
+            self.revert_to_original(id);
         }
         // Locate Transcoded File ▸ DVD… / Blu-ray…: files transcoded elsewhere (or by an earlier build whose source
         // is gone) take the video's place in a build of that kind.
         let video = asset.filter(|id| self.is_video_asset(*id));
-        let _ = ui.menu_button(tl!("Locate Transcoded File"), |ui| {
+        crate::widgets::submenu(ui, tl!("Locate Transcoded File"), |ui| {
             for (kind, label) in [
                 (disccraft_project::DiscKind::Dvd, tl!("DVD…")),
                 (disccraft_project::DiscKind::BluRay, tl!("Blu-ray…")),
             ] {
-                if ui
-                    .add_enabled(video.is_some(), egui::Button::new(label))
-                    .clicked()
+                if ui.menu_item_enabled(video.is_some(), label).clicked()
+                    && let Some(id) = video
                 {
-                    if let Some(id) = video {
-                        self.locate_transcoded(id, kind);
-                    }
-                    ui.close();
+                    self.locate_transcoded(id, kind);
                 }
             }
         });
@@ -240,16 +201,14 @@ impl DiscCraftApp {
     /// The right-click menu of the flowchart's background (Encore: すべてのサムネールを表示 / 新規 ▸ / 読み込み ▸ /
     /// プレビュー).
     pub(crate) fn flow_background_menu(&mut self, ui: &mut Ui) {
-        // Encore's order: すべて自動レイアウト, then 新規 / 読み込み, then プレビュー (without its shortcut), each label
-        // behind the check mark column.
-        let indented = |label: &str| crate::actions::indented(label.to_owned());
+        // Encore's order: すべて自動レイアウト, then 新規 / 読み込み, then プレビュー (without its shortcut).
         self.flow_thumbnails_item(ui);
-        ui.separator();
+        ui.divider();
         self.flow_auto_layout_all_item(ui);
-        ui.separator();
-        ui.menu_button(indented(tl!("New")), |ui| self.new_items(ui, None, None));
-        ui.menu_button(indented(tl!("Import")), |ui| self.import_items(ui));
-        ui.separator();
+        ui.divider();
+        crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, None, None));
+        crate::widgets::submenu(ui, tl!("Import"), |ui| self.import_items(ui));
+        ui.divider();
         self.flow_preview_item(ui);
     }
 
@@ -257,9 +216,9 @@ impl DiscCraftApp {
     /// each after a separator).
     pub(crate) fn flow_panel_menu(&mut self, ui: &mut Ui) {
         self.flow_thumbnails_item(ui);
-        ui.separator();
+        ui.divider();
         self.flow_auto_layout_all_item(ui);
-        ui.separator();
+        ui.divider();
         self.flow_preview_item(ui);
     }
 
@@ -271,28 +230,22 @@ impl DiscCraftApp {
             self.flow_thumbnails,
         ) {
             self.toggle_flow_thumbnails();
-            ui.close();
         }
     }
 
     /// Encore の「すべて自動レイアウト」: 手で動かしたノードを、すべて自動の配置に戻す（動かしていなければ選べない）。
     fn flow_auto_layout_all_item(&mut self, ui: &mut Ui) {
         let moved = !self.session.project.flowchart.is_empty();
-        let label = crate::actions::indented(tl!("Auto Layout All").to_owned());
-        if ui.add_enabled(moved, egui::Button::new(label)).clicked() {
+        let label = tl!("Auto Layout All").to_owned();
+        if ui.menu_item_enabled(moved, label).clicked() {
             let _ = self.run_command("flowchart.arrange", serde_json::json!({}));
-            ui.close();
         }
     }
 
     /// プレビュー (without its shortcut, behind the check mark column).
     fn flow_preview_item(&mut self, ui: &mut Ui) {
-        if ui
-            .button(crate::actions::indented(tl!("Preview").to_owned()))
-            .clicked()
-        {
+        if ui.menu_item(tl!("Preview").to_owned()).clicked() {
             self.run_action(ui, crate::actions::Action::Preview);
-            ui.close();
         }
     }
 
@@ -300,10 +253,9 @@ impl DiscCraftApp {
     fn flow_auto_layout_item(&mut self, ui: &mut Ui, node: NodeId) {
         let key = crate::flowchart::node_key(node);
         let moved = self.session.project.flowchart.contains_key(&key);
-        let label = crate::actions::indented(tl!("Auto Layout").to_owned());
-        if ui.add_enabled(moved, egui::Button::new(label)).clicked() {
+        let label = tl!("Auto Layout").to_owned();
+        if ui.menu_item_enabled(moved, label).clicked() {
             let _ = self.run_command("flowchart.arrange", serde_json::json!({ "node": key }));
-            ui.close();
         }
     }
 
@@ -312,18 +264,15 @@ impl DiscCraftApp {
     /// first play).
     pub(crate) fn flow_node_menu(&mut self, ui: &mut Ui, node: NodeId) {
         let selection = node_selection(node);
-        // Encore lines every label of this menu up behind the check mark column, and shows no shortcuts.
-        let indented = |label: &str| crate::actions::indented(label.to_owned());
+        // Encore shows no shortcuts in this menu (a Craft menu lines its labels up behind the mark column).
         if selection != Selection::None {
-            if ui.button(indented(tl!("Open"))).clicked() {
+            if ui.menu_item(tl!("Open")).clicked() {
                 self.select(selection);
-                ui.close();
             }
             self.flow_auto_layout_item(ui, node);
-            if ui.button(indented(tl!("Rename…"))).clicked() {
+            if ui.menu_item(tl!("Rename…")).clicked() {
                 self.select(selection);
                 self.start_rename();
-                ui.close();
             }
             if let Selection::Menu(id) = selection {
                 // Encore の「ボタンを表示」: 外すとノードのボタンのポートを畳む。
@@ -334,20 +283,18 @@ impl DiscCraftApp {
                     } else {
                         self.flow_hidden_buttons.retain(|menu| *menu != id);
                     }
-                    ui.close();
                 }
-                ui.separator();
+                ui.divider();
                 let edit = crate::actions::Action::EditMenuInPhotoCraft.label();
-                if ui.button(indented(edit)).clicked() {
+                if ui.menu_item(edit).clicked() {
                     self.edit_menu_in_photocraft(id);
-                    ui.close();
                 }
             }
-            ui.separator();
+            ui.divider();
         }
         if selection == Selection::None {
             self.flow_auto_layout_item(ui, node);
-            ui.separator();
+            ui.divider();
         }
         // リンクの指定: ディスクはファーストプレイ、ほかはエンドアクション。
         let project = &self.session.project;
@@ -393,7 +340,7 @@ impl DiscCraftApp {
             ),
         };
         let mut chosen = None;
-        let _ = ui.menu_button(indented(tl!("Specify Link")), |ui| {
+        crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
             let port = if node == NodeId::FirstPlay {
                 crate::flowchart::Port::FirstPlay
             } else {
@@ -405,9 +352,7 @@ impl DiscCraftApp {
                 &targets,
                 crate::properties::link_back_here(&port),
             );
-            if chosen.is_some() {
-                ui.close();
-            }
+            if chosen.is_some() {}
         });
         if let Some(link) = chosen {
             match node {
@@ -422,17 +367,15 @@ impl DiscCraftApp {
         if selection == Selection::None {
             return;
         }
-        ui.separator();
+        ui.divider();
         self.first_play_items(ui, selection, true);
-        ui.separator();
-        if ui.button(indented(tl!("Clear"))).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Clear")).clicked() {
             self.remove_object(selection);
-            ui.close();
         }
-        ui.separator();
-        if ui.button(indented(tl!("Preview from Here"))).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.preview_from(selection);
-            ui.close();
         }
     }
 
@@ -440,35 +383,29 @@ impl DiscCraftApp {
     /// 設定 (を解除) / コピー / 消去 / 名前の変更… / (a menu: メニューを PhotoCraft で編集) / 開く / ここからプレビューする.
     pub(crate) fn tab_item_menu(&mut self, ui: &mut Ui, selection: Selection) {
         self.first_play_items(ui, selection, false);
-        ui.separator();
-        if ui.button(tl!("Copy")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Copy")).clicked() {
             self.copy_item(ui.ctx(), selection);
-            ui.close();
         }
-        if ui.button(tl!("Clear")).clicked() {
+        if ui.menu_item(tl!("Clear")).clicked() {
             self.remove_object(selection);
-            ui.close();
         }
-        if ui.button(tl!("Rename…")).clicked() {
+        if ui.menu_item(tl!("Rename…")).clicked() {
             self.select(selection);
             self.start_rename();
-            ui.close();
         }
-        ui.separator();
+        ui.divider();
         if let Selection::Menu(id) = selection
             && crate::actions::menu_item(ui, crate::actions::Action::EditMenuInPhotoCraft, true)
         {
             self.edit_menu_in_photocraft(id);
-            ui.close();
         }
-        if ui.button(tl!("Open")).clicked() {
+        if ui.menu_item(tl!("Open")).clicked() {
             self.select(selection);
-            ui.close();
         }
-        ui.separator();
-        if ui.button(tl!("Preview from Here")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.preview_from(selection);
-            ui.close();
         }
     }
 
@@ -480,16 +417,14 @@ impl DiscCraftApp {
         menu: disccraft_project::MenuId,
         index: usize,
     ) {
-        if ui.button(tl!("Clear")).clicked() {
+        if ui.menu_item(tl!("Clear")).clicked() {
             self.select_only_button(menu, index);
             self.remove_selected_buttons();
-            ui.close();
         }
-        ui.separator();
-        if ui.button(tl!("Open in Menu Viewer")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Open in Menu Viewer")).clicked() {
             self.select_only_button(menu, index);
             self.show_panel(crate::workspace::Panel::MenuViewer);
-            ui.close();
         }
         let link = self
             .session
@@ -499,44 +434,35 @@ impl DiscCraftApp {
             .map(|button| button.link.clone())
             .filter(|link| link_to_item(link).is_some());
         if ui
-            .add_enabled(link.is_some(), egui::Button::new(tl!("Open Link")))
+            .menu_item_enabled(link.is_some(), tl!("Open Link"))
             .clicked()
+            && let Some(link) = link
         {
-            if let Some(link) = link {
-                self.follow_link(ui.ctx(), &link);
-            }
-            ui.close();
+            self.follow_link(ui.ctx(), &link);
         }
-        ui.separator();
-        if ui.button(tl!("Preview from Here")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.preview_from_button(menu, index);
-            ui.close();
         }
     }
 
     /// The right-click menu of a chapter in the Timelines panel's lower table (Encore, M6.338): 消去 / 開く /
     /// ここからプレビューする (the title from that chapter). The first chapter cannot be removed.
     pub(crate) fn tab_chapter_menu(&mut self, ui: &mut Ui, timeline: TimelineId, chapter: usize) {
-        if ui
-            .add_enabled(chapter > 0, egui::Button::new(tl!("Clear")))
-            .clicked()
-        {
+        if ui.menu_item_enabled(chapter > 0, tl!("Clear")).clicked() {
             let _ = self.run_command(
                 "timeline.removeChapter",
                 serde_json::json!({"timeline": timeline.0, "chapter": chapter}),
             );
-            ui.close();
         }
-        ui.separator();
-        if ui.button(tl!("Open")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Open")).clicked() {
             self.open_chapter(ui.ctx(), timeline, chapter);
-            ui.close();
         }
-        ui.separator();
-        if ui.button(tl!("Preview from Here")).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("Preview from Here")).clicked() {
             self.chapter_focus = Some((timeline, chapter));
             self.preview_from(Selection::Timeline(timeline));
-            ui.close();
         }
     }
 
@@ -598,16 +524,16 @@ impl DiscCraftApp {
                 )
             })
             .collect();
-        let _ = ui.menu_button(tl!("Move to Folder"), |ui| {
+        crate::widgets::submenu(ui, tl!("Move to Folder"), |ui| {
             let mut target: Option<Option<u64>> = None;
             if ui
-                .selectable_label(current.is_none(), tl!("Project root"))
+                .menu_check(current.is_none(), tl!("Project root"))
                 .clicked()
             {
                 target = Some(None);
             }
             for (id, name) in &folders {
-                if ui.selectable_label(current == Some(*id), name).clicked() {
+                if ui.menu_check(current == Some(*id), name).clicked() {
                     target = Some(Some(*id));
                 }
             }
@@ -616,7 +542,6 @@ impl DiscCraftApp {
                     "project.moveToFolder",
                     serde_json::json!({ "id": item, "folder": folder }),
                 );
-                ui.close();
             }
         });
     }
@@ -628,49 +553,35 @@ impl DiscCraftApp {
         let is_first_play = link
             .as_ref()
             .is_some_and(|link| same_target(link, &self.session.project.settings.first_play));
-        let label = |text: &str| {
-            if indent {
-                egui::Button::new(crate::actions::indented(text.to_owned()))
-            } else {
-                egui::Button::new(text.to_owned())
-            }
-        };
+        let _ = indent;
         if is_first_play {
-            if ui.add(label(tl!("Clear First Play"))).clicked() {
+            if ui.menu_item(tl!("Clear First Play")).clicked() {
                 self.set_first_play(&disccraft_project::Link::NotSet);
-                ui.close();
             }
         } else if ui
-            .add_enabled(link.is_some(), label(tl!("Set as First Play")))
+            .menu_item_enabled(link.is_some(), tl!("Set as First Play"))
             .clicked()
+            && let Some(link) = link
         {
-            if let Some(link) = link {
-                self.set_first_play(&link);
-            }
-            ui.close();
+            self.set_first_play(&link);
         }
     }
 
     /// 読み込み ▸ の項目（Encore のプロジェクトパネル・フローチャート: アセット… / メニュー… / ポップアップメニュー…）。
     fn import_items(&mut self, ui: &mut Ui) {
-        if ui.button(tl!("Asset…")).clicked() {
+        if ui.menu_item(tl!("Asset…")).clicked() {
             self.import_assets();
-            ui.close();
         }
-        if ui.button(tl!("Menu…")).clicked() {
-            ui.close();
+        if ui.menu_item(tl!("Menu…")).clicked() {
             self.import_menu_file(crate::menu_commands::MenuImport::Menu);
         }
-        if ui.button(tl!("Pop-up Menu…")).clicked() {
-            ui.close();
+        if ui.menu_item(tl!("Pop-up Menu…")).clicked() {
             self.import_menu_file(crate::menu_commands::MenuImport::Popup);
         }
-        if ui.button(tl!("Timeline…")).clicked() {
-            ui.close();
+        if ui.menu_item(tl!("Timeline…")).clicked() {
             self.import_timeline_files();
         }
-        if ui.button(tl!("Slideshow…")).clicked() {
-            ui.close();
+        if ui.menu_item(tl!("Slideshow…")).clicked() {
             self.import_slideshow_files();
         }
     }
@@ -678,27 +589,23 @@ impl DiscCraftApp {
     /// The right-click menu of an empty part of the Project panel (Encore: 読み込み ▸ / 新規 ▸ / 切り取り / コピー /
     /// 貼り付け / 消去).
     pub(crate) fn project_background_menu(&mut self, ui: &mut Ui) {
-        ui.menu_button(tl!("Import"), |ui| self.import_items(ui));
-        ui.separator();
-        ui.menu_button(tl!("New"), |ui| self.new_items(ui, None, None));
+        crate::widgets::submenu(ui, tl!("Import"), |ui| self.import_items(ui));
+        ui.divider();
+        crate::widgets::submenu(ui, tl!("New"), |ui| self.new_items(ui, None, None));
         // Encore: 切り取り / コピー / 貼り付け / 消去 follow, all grey where nothing is chosen.
-        ui.separator();
+        ui.divider();
         for label in [tl!("Cut"), tl!("Copy")] {
-            let _ = ui.add_enabled(false, egui::Button::new(label));
+            let _ = ui.menu_item_enabled(false, label);
         }
         self.paste_item(ui);
-        let _ = ui.add_enabled(false, egui::Button::new(tl!("Clear")));
+        let _ = ui.menu_item_enabled(false, tl!("Clear"));
     }
 
     /// 貼り付け: コピーしてある項目（メニュー、タイムライン、スライドショー、再生リスト、チャプター再生リスト）の
     /// 複製を作って選ぶ。コピーした項目がもうなければ灰色。
     fn paste_item(&mut self, ui: &mut Ui) {
         let copied = self.copyable_item(self.project_clipboard).is_some();
-        if ui
-            .add_enabled(copied, egui::Button::new(tl!("Paste")))
-            .clicked()
-        {
-            ui.close();
+        if ui.menu_item_enabled(copied, tl!("Paste")).clicked() {
             self.duplicate_item(self.project_clipboard);
         }
     }
@@ -782,13 +689,11 @@ impl DiscCraftApp {
         timeline: Option<TimelineId>,
     ) {
         // Encore の並び: フォルダーが先頭。
-        if ui.button(tl!("Folder")).clicked() {
+        if ui.menu_item(tl!("Folder")).clicked() {
             self.create_folder(self.new_item_folder);
-            ui.close();
         }
-        if ui.button(tl!("Menu")).clicked() {
+        if ui.menu_item(tl!("Menu")).clicked() {
             self.create_menu();
-            ui.close();
         }
         let videos: Vec<(disccraft_project::AssetId, String)> = self
             .session
@@ -801,35 +706,22 @@ impl DiscCraftApp {
         let chosen_video = asset.filter(|id| videos.iter().any(|(video, _)| video == id));
         match chosen_video {
             Some(video) => {
-                if ui.button(tl!("Timeline")).clicked() {
+                if ui.menu_item(tl!("Timeline")).clicked() {
                     self.create_timeline(video);
-                    ui.close();
                 }
             }
-            None if videos.is_empty() => {
-                let _ = ui
-                    .add_enabled(false, egui::Button::new(tl!("Timeline")))
-                    .on_disabled_hover_text(tl!("Import a video first"));
-            }
+            // M6.579: with no video chosen, an empty timeline (Encore), to drag videos onto.
             None => {
-                ui.menu_button(tl!("Timeline"), |ui| {
-                    ui.label(tl!("Video for the timeline:"));
-                    for (video, name) in &videos {
-                        if ui.button(name).clicked() {
-                            self.create_timeline(*video);
-                            ui.close();
-                        }
-                    }
-                });
+                if ui.menu_item(tl!("Timeline")).clicked() {
+                    self.create_empty_timeline();
+                }
             }
         }
-        if ui.button(tl!("Slideshow")).clicked() {
+        if ui.menu_item(tl!("Slideshow")).clicked() {
             self.create_slideshow();
-            ui.close();
         }
-        if ui.button(tl!("Playlist")).clicked() {
+        if ui.menu_item(tl!("Playlist")).clicked() {
             self.create_playlist();
-            ui.close();
         }
         self.new_chapter_playlist_item(ui, timeline);
     }
@@ -845,23 +737,21 @@ impl DiscCraftApp {
             .collect();
         match timeline.filter(|id| timelines.iter().any(|(timeline, _)| timeline == id)) {
             Some(timeline) => {
-                if ui.button(tl!("Chapter Playlist")).clicked() {
+                if ui.menu_item(tl!("Chapter Playlist")).clicked() {
                     self.create_chapter_playlist(timeline);
-                    ui.close();
                 }
             }
             None if timelines.is_empty() => {
                 let _ = ui
-                    .add_enabled(false, egui::Button::new(tl!("Chapter Playlist")))
-                    .on_disabled_hover_text(tl!("Create a timeline first"));
+                    .menu_item_enabled(false, tl!("Chapter Playlist"))
+                    .disabled_tip(tl!("Create a timeline first"));
             }
             None => {
-                ui.menu_button(tl!("Chapter Playlist"), |ui| {
+                crate::widgets::submenu(ui, tl!("Chapter Playlist"), |ui| {
                     ui.label(tl!("Master timeline:"));
                     for (timeline, name) in &timelines {
-                        if ui.button(name).clicked() {
+                        if ui.menu_item(name).clicked() {
                             self.create_chapter_playlist(*timeline);
-                            ui.close();
                         }
                     }
                 });
@@ -890,46 +780,34 @@ impl DiscCraftApp {
     }
 
     /// 「一定間隔でチャプターポイントを追加」ダイアログ（開いているときだけ描く）。
-    pub(crate) fn chapter_interval_dialog(&mut self, ctx: &Context) {
+    pub(crate) fn chapter_interval_dialog(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.chapter_interval else {
             return;
         };
 
-        let mut done = None;
-        let response = Modal::new(Id::unique("chapter_interval")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(tl!("Add Chapter Points at Interval"));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(tl!("Interval:"));
-                ui.add(
-                    egui::DragValue::new(&mut state.minutes)
-                        .range(0.5..=120.0)
-                        .speed(0.5)
-                        .suffix(tl!(" min")),
-                );
-            });
-            let count = interval_times(state.duration, state.minutes).len();
-            ui.small(tl!(
-                "Chapter points are added at every interval from the start."
-            ));
-            ui.label(tlf!("{count} chapter points will be added.", count = count));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-            });
-        });
+        let answer =
+            crate::widgets::dialog("chapter_interval", tl!("Add Chapter Points at Interval"))
+                .button(tl!("OK"), DialogRole::Accept)
+                .button(tl!("Cancel"), DialogRole::Cancel)
+                .show(ui, |ui| {
+                    ui.set_width(320.0);
+                    ui.horizontal(|ui| {
+                        ui.label(tl!("Interval:"));
+                        ui.add(
+                            crate::widgets::Number::new(&mut state.minutes)
+                                .range(0.5..=120.0)
+                                .speed(0.5)
+                                .suffix(tl!(" min")),
+                        );
+                    });
+                    let count = interval_times(state.duration, state.minutes).len();
+                    ui.small(tl!(
+                        "Chapter points are added at every interval from the start."
+                    ));
+                    ui.label(tlf!("{count} chapter points will be added.", count = count));
+                });
 
-        if response.should_close() {
-            done = Some(false);
-        }
-
-        match done {
+        match answer.accepted() {
             Some(true) => {
                 self.chapter_interval = None;
                 self.add_chapters_at_interval(state);

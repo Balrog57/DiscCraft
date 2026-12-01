@@ -9,6 +9,11 @@ use disccraft_project::{Menu, MenuId};
 use egui::{Pos2, Ui};
 use serde_json::json;
 
+/// The size of a route's arrows.
+const ROUTE_TEXT: f32 = 10.0;
+/// The size of a button's number.
+const ROUTE_NUMBER_TEXT: f32 = 11.0;
+
 /// A route being dragged from a button's edge handle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RouteDrag {
@@ -112,18 +117,18 @@ impl DiscCraftApp {
     ) {
         let routes = disccraft_menu::button_routes(menu, &self.session.project.settings.routing);
         let painter = ui.painter();
-        let white = egui::Color32::WHITE;
-        let font = egui::FontId::proportional(10.0);
-        let bold = egui::FontId::proportional(11.0);
+        let white = crate::theme::ON_CONTENT;
+        let font = egui::FontId::proportional(ROUTE_TEXT);
+        let bold = egui::FontId::proportional(ROUTE_NUMBER_TEXT);
         for (index, (button, route)) in menu.buttons.iter().zip(routes).enumerate() {
             let rect = to_canvas(button.rect, frame, canvas);
             let fill = if self.selection == Selection::Menu(menu.id) && self.button_selected(index)
             {
-                egui::Color32::from_rgb(0, 150, 60)
+                crate::theme::rgb(0, 150, 60)
             } else {
-                egui::Color32::BLACK
+                crate::theme::EDGE_ON_CONTENT
             };
-            let stroke = egui::Stroke::new(1.0, white);
+            let stroke = egui::Stroke::new(crate::theme::HAIRLINE, white);
             let targets = [route.0, route.1, route.2, route.3];
             for (direction, target) in targets.iter().enumerate() {
                 let cell = route_handle(rect, direction);
@@ -166,7 +171,7 @@ impl DiscCraftApp {
             return;
         }
         let painter = ui.painter();
-        let color = egui::Color32::from_rgb(120, 200, 255);
+        let color = crate::theme::GUIDE_ACCENT.get();
         if let Some(drag) = self.route_drag.filter(|drag| drag.menu == menu.id)
             && let Some(button) = menu.buttons.get(drag.button)
         {
@@ -176,7 +181,10 @@ impl DiscCraftApp {
                 crate::pickwhip::mark_target(painter, to_canvas(target.rect, frame, canvas));
             }
             let from = route_handle(to_canvas(button.rect, frame, canvas), drag.direction).center();
-            painter.line_segment([from, drag.now], egui::Stroke::new(2.0, color));
+            painter.line_segment(
+                [from, drag.now],
+                egui::Stroke::new(crate::theme::THICK_LINE, color),
+            );
         }
     }
 

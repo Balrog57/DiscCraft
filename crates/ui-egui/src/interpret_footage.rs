@@ -5,6 +5,7 @@
 //! [list]" / "Ignore alpha channel" (for pictures: video assets carry none) / OK and Cancel. A picture the size of a
 //! DVD frame has SD pixels of its own (Encore: "SD NTSC (0.9091)").
 
+use crate::widgets::CraftWidgets as _;
 use disccraft_project::{AssetId, AssetKind};
 use serde_json::{Value, json};
 
@@ -110,16 +111,15 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn interpret_footage_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn interpret_footage_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.interpret_footage_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response =
-            egui::Modal::new(egui::Id::unique("interpret_footage_dialog")).show(ctx, |ui| {
+        let answer = crate::widgets::dialog("interpret_footage_dialog", tl!("Interpret Footage"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
                 ui.set_width(420.0);
-                ui.heading(tl!("Interpret Footage"));
-                ui.add_space(4.0);
                 ui.label(tl!("Pixel Aspect Ratio"));
                 // Encore names a DVD-sized picture's own shape "SD NTSC (0.9091)" (a 720 x 480 PNG; the PAL one by
                 // the same pattern).
@@ -129,56 +129,56 @@ impl DiscCraftApp {
                     Some(aspect) => aspect_text(aspect),
                     None => tl!("Unknown").to_string(),
                 };
-                ui.scope(|ui| {
-                    ui.radio_value(
-                        &mut draft.specify,
-                        false,
-                        format!("{} {own}", tl!("Use the asset's pixel aspect ratio:")),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut draft.specify,
-                            true,
-                            tl!("Specify pixel aspect ratio:"),
+                // The two ways as one group: the file's, or one chosen in the list beside the second.
+                let shown_aspect = draft.chosen;
+                let mut chosen_aspect = None;
+                if let Some(specify) = crate::widgets::radio_group(
+                    ui,
+                    tl!("Specify pixel aspect ratio:"),
+                    draft.specify,
+                    |ui| {
+                        let _ = crate::widgets::radio(
+                            ui,
+                            false,
+                            format!("{} {own}", tl!("Use the asset's pixel aspect ratio:")),
                         );
-                        egui::ComboBox::from_id_salt("interpret_footage_choice")
+                        ui.horizontal(|ui| {
+                            let _ =
+                                crate::widgets::radio(ui, true, tl!("Specify pixel aspect ratio:"));
+                            if let Some((_, aspect)) = crate::select::Choice::new(
+                                tl!("Specify pixel aspect ratio:"),
+                                choice_of(shown_aspect),
+                            )
+                            .options(
+                                CHOICES
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, (name, _))| (Some(index), crate::i18n::t(name))),
+                            )
+                            .unlisted(aspect_text(shown_aspect))
                             .width(230.0)
-                            .selected_text(aspect_text(draft.chosen))
-                            .show_ui(ui, |ui| {
-                                for (name, aspect) in CHOICES {
-                                    if ui
-                                        .selectable_label(
-                                            choice_of(draft.chosen) == choice_of(aspect),
-                                            crate::i18n::t(name),
-                                        )
-                                        .clicked()
-                                    {
-                                        draft.chosen = aspect;
-                                        draft.specify = true;
-                                    }
-                                }
-                            });
-                    });
-                });
+                            .show(ui)
+                            .picked
+                            .flatten()
+                            .and_then(|index| CHOICES.get(index))
+                            {
+                                chosen_aspect = Some(*aspect);
+                            }
+                        });
+                    },
+                ) {
+                    draft.specify = specify;
+                }
+                if let Some(aspect) = chosen_aspect {
+                    draft.chosen = aspect;
+                    draft.specify = true;
+                }
                 // A video asset carries no alpha channel.
-                let _ = ui.add_enabled(
-                    draft.picture,
-                    egui::Checkbox::new(&mut draft.ignore_alpha, tl!("Ignore alpha channel")),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                        done = Some(true);
-                    }
-                    if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                        done = Some(false);
-                    }
+                let _ = ui.add_enabled_ui(draft.picture, |ui| {
+                    ui.check(&mut draft.ignore_alpha, tl!("Ignore alpha channel"))
                 });
             });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        match answer.accepted() {
             Some(true) if draft.picture => {
                 self.interpret_footage_dialog = None;
                 let aspect = draft

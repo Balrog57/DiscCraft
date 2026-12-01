@@ -2,7 +2,7 @@
 
 DVD / Blu-ray の変換した音声（48 kHz・16 ビットの WAV、モノラルかステレオ）を AC-3（Dolby Digital）の生のストリームにする。
 
-- 符号化: craft-libs の `craft-audio`（MIT OR Apache-2.0、revision 6bfe8e7678dd470432b949154e78ec1f92fc64fc、feature
+- 符号化: craft-libs の `craft-audio`（MIT OR Apache-2.0、revision 1c3d82795a1e3a8fc9063643b14669844abd37c2、feature
   `ac3-encode`）。ETSI TS 102 366 V1.4.1 から書かれたエンコーダを公開 API（`ac3::encoder::{Encoder, Config}`）からだけ
   使い、その実装は読まない（AGENTS.md ルール 3）。
 - このクレートが受け持つこと: WAV（RIFF）の読み取り（ファイルより長いと書かれたデータは、ファイルの終わりまで）、
