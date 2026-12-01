@@ -1,0 +1,3 @@
+# craft-design-lint baseline: finding counts per file and rule.
+# `check --baseline` fails when a count rises; regenerate with `check --write-baseline`.
+

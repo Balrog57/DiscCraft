@@ -6,6 +6,8 @@
 //! the Go To In / Out braces as at `48fce6769713ae38a6a889ec87d38da8db3d793c`)
 //! unchanged but for FilmCraft's `button`, which uses its theme tokens: DiscCraft's [`icon_button`] follows egui's
 //! visuals instead. Keep the drawing in step with FilmCraft's so the same action looks the same in every Craft app.
+//!
+//! design: allow(the drawings' numbers are places on the icons' own 16-unit grid, kept as FilmCraft draws them, not sizes of the interface)
 //
 // Kept as FilmCraft wrote it, so two lints DiscCraft denies are allowed here: the indexing is into a point list by
 // indices inside its own length (`i < n`, `(i + 1) % n`), and the icon names (`IconView`) are FilmCraft's. Icons

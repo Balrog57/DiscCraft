@@ -11,6 +11,7 @@
 use crate::app::DiscCraftApp;
 use crate::disc_writer::WriterPrompt;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_platform::BurnStep;
 use disccraft_platform::taskbar::{self, TaskbarProgress};
@@ -96,7 +97,8 @@ impl DiscCraftApp {
     }
 
     /// The Build Progress dialog while a build or a writing runs, and the taskbar button after it.
-    pub(crate) fn show_build_progress(&mut self, ctx: &Context) {
+    pub(crate) fn show_build_progress(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         let running = self.job_running();
         self.update_taskbar(ctx, running);
         if !running {
@@ -104,74 +106,79 @@ impl DiscCraftApp {
             return;
         }
         let writing = self.writing_step();
-        let mut stop = false;
-        let mut cancel = false;
-        let _ = egui::Modal::new(egui::Id::unique("build_progress")).show(ctx, |ui| {
-            ui.set_width(480.0);
-            ui.strong(tl!("Build Progress"));
-            ui.add_space(6.0);
-            let left = match &writing {
-                Some((what, fraction, _)) => {
-                    ui.label(what.as_str());
-                    ui.add(
-                        egui::ProgressBar::new(*fraction)
-                            .show_percentage()
-                            .animate(true),
-                    );
-                    self.writing_seconds_left(*fraction)
-                }
-                None => {
-                    self.build_step_bars(ui);
-                    None
-                }
-            };
-            let elapsed = writing.as_ref().map_or_else(
-                || self.build_job.elapsed_seconds(),
-                |(_, _, seconds)| *seconds,
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(tlf!(
-                    "Elapsed: {time}",
-                    time = crate::build_panel::elapsed_text(elapsed)
-                ));
-                if let Some(left) = left {
-                    ui.add_space(12.0);
+        // As Craft's job progress: Cancel (Stop while a disc is written) in the footer, the times beside it. Escape
+        // and the close action are the build's Cancel; they do not stop a writing, which would spoil a write-once
+        // disc.
+        let button = match &writing {
+            Some(_) => craft_ui::sections::FooterButton::new(
+                tl!("Stop"),
+                craft_ui::sections::DialogRole::Destructive,
+            )
+            .tooltip(tl!(
+                "Stops writing; a write-once disc stopped part way cannot be used again"
+            )),
+            None if self.build_job.cancelling => craft_ui::sections::FooterButton::new(
+                tl!("Cancelling…"),
+                craft_ui::sections::DialogRole::Cancel,
+            )
+            .enabled(false),
+            None => craft_ui::sections::FooterButton::new(
+                tl!("Cancel"),
+                craft_ui::sections::DialogRole::Cancel,
+            )
+            .tooltip(tl!(
+                "Stops the build; what is already transcoded is kept for the next build"
+            )),
+        };
+        let mut left = None;
+        let elapsed = writing.as_ref().map_or_else(
+            || self.build_job.elapsed_seconds(),
+            |(_, _, seconds)| *seconds,
+        );
+        let answer = crate::widgets::dialog("build_progress", tl!("Build Progress"))
+            .footer_button(button)
+            .show(ui, |ui| {
+                ui.set_width(480.0);
+                left = match &writing {
+                    Some((what, fraction, _)) => {
+                        ui.label(format!(
+                            "{what}  {}",
+                            crate::build_panel::percent_text(*fraction)
+                        ));
+                        let _ = ui.progress(Some(*fraction));
+                        self.writing_seconds_left(*fraction)
+                    }
+                    None => {
+                        self.build_step_bars(ui);
+                        None
+                    }
+                };
+                ui.add_space(crate::theme::TIGHT_GAP);
+                ui.horizontal(|ui| {
                     ui.label(tlf!(
-                        "Time left: about {time}",
-                        time = crate::build_panel::elapsed_text(left)
+                        "Elapsed: {time}",
+                        time = crate::build_panel::elapsed_text(elapsed)
                     ));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if writing.is_some() {
-                        stop = ui
-                            .add(crate::theme::dialog_button(tl!("Stop")))
-                            .on_hover_text(tl!(
-                                "Stops writing; a write-once disc stopped part way cannot be used again"
-                            ))
-                            .clicked();
-                    } else {
-                        let label = if self.build_job.cancelling {
-                            tl!("Cancelling…")
-                        } else {
-                            tl!("Cancel")
-                        };
-                        cancel = ui
-                            .add_enabled(!self.build_job.cancelling, crate::theme::dialog_button(label))
-                            .on_hover_text(tl!(
-                                "Stops the build; what is already transcoded is kept for the next build"
-                            ))
-                            .clicked();
+                    if let Some(left) = left {
+                        ui.add_space(crate::theme::GROUP_GAP);
+                        ui.label(tlf!(
+                            "Time left: about {time}",
+                            time = crate::build_panel::elapsed_text(left)
+                        ));
                     }
                 });
+                if cfg!(windows) {
+                    ui.add_space(crate::theme::TIGHT_GAP);
+                    ui.weak(tl!(
+                        "The window can be minimized: the taskbar button shows how far it is."
+                    ));
+                }
             });
-            if cfg!(windows) {
-                ui.add_space(4.0);
-                ui.weak(tl!(
-                    "The window can be minimized: the taskbar button shows how far it is."
-                ));
-            }
-        });
+        let pressed = matches!(answer, crate::widgets::DialogAnswer::Picked(_));
+        let stop = writing.is_some() && pressed;
+        let cancel = writing.is_none()
+            && !self.build_job.cancelling
+            && (pressed || answer == crate::widgets::DialogAnswer::Closed);
         if stop {
             self.disc.stop();
             self.status = tl!("Stopping…").to_owned();

@@ -1,5 +1,5 @@
 //! M9.74: `disccraft-cli mcp --bridge`'s tools go through a control channel as the running application serves it
-//! (here a stand-in on a free loopback port, speaking craft-control-protocol with a session token).
+//! (here a stand-in window on a free loopback port, behind the same craft-automation server with a session token).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,39 +15,37 @@ use std::net::{SocketAddr, TcpListener};
 const TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 /// A stand-in for the application's control channel: `command` echoes what it was asked, `inspect` and `screenshot`
-/// answer as the application does, anything else is refused.
+/// answer as the application does, anything else is refused. The server is the application's (craft-automation's);
+/// a thread answers its requests in the window's place.
 fn control_channel() -> SocketAddr {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = listener.local_addr().unwrap();
+    let ctx = egui::Context::default();
+    let (requests, listening) = craft_automation::server::listen(
+        0,
+        TOKEN.to_owned(),
+        craft_ui::runtime::windows::WindowHost::of(&ctx),
+    )
+    .unwrap();
+    let address = listening.addr;
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            std::thread::spawn(move || {
-                let read = stream.try_clone().unwrap();
-                craft_control_protocol::serve_lines(
-                    read,
-                    stream,
-                    TOKEN,
-                    1 << 20,
-                    |method, params| {
-                        Some(match method.as_str() {
-                            "command" => json!({ "ok": true, "result": { "ran": params } }),
-                            // The window's project, as the application answers `status`.
-                            "status" => {
-                                json!({ "ok": true, "result": { "project": project_file().to_string_lossy(), "unsaved": true } })
-                            }
-                            "inspect" => {
-                                json!({ "ok": true, "result": { "inspect": {}, "check": [] } })
-                            }
-                            "screenshot" => {
-                                json!({ "ok": true, "result": { "png": "iVBORw0KGgo=", "width": 640, "height": 480 } })
-                            }
-                            other => {
-                                json!({ "ok": false, "error": format!("unknown method `{other}`") })
-                            }
-                        })
-                    },
-                );
-            });
+        // The server stops when `listening` goes; it lives as long as the stand-in window.
+        let _listening = listening;
+        while let Ok(request) = requests.recv() {
+            let params = &request.params;
+            let reply = match request.method.as_str() {
+                "command" => json!({ "ok": true, "result": { "ran": params } }),
+                // The window's project, as the application answers `status`.
+                "status" => {
+                    json!({ "ok": true, "result": { "project": project_file().to_string_lossy(), "unsaved": true } })
+                }
+                "inspect" => json!({ "ok": true, "result": { "inspect": {}, "check": [] } }),
+                "screenshot" => {
+                    json!({ "ok": true, "result": { "png": "iVBORw0KGgo=", "width": 640, "height": 480 } })
+                }
+                other => json!({ "ok": false, "error": format!("unknown method `{other}`") }),
+            };
+            if request.dispatch.start() {
+                let _ = request.reply.send(reply);
+            }
         }
     });
     address

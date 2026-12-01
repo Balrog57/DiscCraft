@@ -10,6 +10,8 @@ use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::theme::bar_frame;
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftWidgets as _;
 use crate::workspace::{Panel, WorkspaceId, WorkspacePreset, permissions};
 
 use craft_behavior::dock::{Action, Node, PanelState, Permissions, Target};
@@ -18,6 +20,17 @@ use craft_ui::docking::{DockConfig, DockEvent, DockPanels, PanelSpec, PanelSpecs
 use craft_ui::patterns::dock::DockArea;
 use disccraft_project::{MenuId, TimelineId};
 use egui::{Sense, Ui};
+
+/// The size of a tab's grip (2 × 3 dots).
+const GRIP: egui::Vec2 = egui::vec2(4.0, 9.0);
+/// The box of a panel's ≡ under the pointer.
+const MENU_MARK_BOX: egui::Vec2 = egui::vec2(18.0, 16.0);
+/// The size of the ≡ itself.
+const MENU_MARK: egui::Vec2 = egui::vec2(14.0, 14.0);
+/// The room a viewer's list of what it can show opens in before it was shown once.
+const VIEWER_LIST_ROOM: egui::Vec2 = egui::vec2(400.0, 300.0);
+/// The size of a viewer tab's ▾.
+const VIEWER_ARROW: egui::Vec2 = egui::vec2(8.0, 5.0);
 
 /// ビューアのタブの ▼ のリストで選んだもの（M6.539。Encore: 閉じる / すべて閉じる、区切り、そのビューアで開いた項目）。
 #[derive(Clone, Copy, PartialEq)]
@@ -349,7 +362,7 @@ impl DiscCraftApp {
         // つまみ: 2 列 × 3 段の点（Encore と同じ。グループの前面のタブ）。
         let grip = egui::Rect::from_center_size(
             egui::pos2(rect.left() + GRIP_INSET, rect.center().y),
-            egui::vec2(4.0, 9.0),
+            GRIP,
         );
         for column in 0..2 {
             for row in 0..3 {
@@ -576,19 +589,14 @@ impl DiscCraftApp {
 
     fn workspace_choice(&mut self, ui: &mut Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("workspace_preset")
-                .selected_text(self.workspace.label())
-                .show_ui(ui, |ui| {
-                    for id in self.workspace_ids() {
-                        if ui
-                            .selectable_label(self.workspace == id, id.label())
-                            .clicked()
-                        {
-                            chosen = Some(id);
-                        }
-                    }
-                });
+            let chosen = crate::select::Choice::new(tl!("Workspace:"), self.workspace.clone())
+                .options(self.workspace_ids().into_iter().map(|id| {
+                    let label = id.label();
+                    (id, label)
+                }))
+                .unlisted(self.workspace.label())
+                .show(ui)
+                .picked;
             ui.label(tl!("Workspace:"));
             if let Some(id) = chosen {
                 self.set_workspace(id);
@@ -608,9 +616,13 @@ impl DiscCraftApp {
     /// パネルの中身。押されたパネルを覚える（Delete キーなどの対象）。
     fn panel_body(&mut self, ui: &mut Ui, panel: Panel) {
         let area = ui.max_rect();
-        if ui.input(|i| {
-            i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| area.contains(at))
-        }) {
+        // Not a press on a modal dialog over it (M9.90).
+        if !self.modal_open
+            && ui.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|at| area.contains(at))
+            })
+        {
             self.active_panel = Some(panel);
         }
         match panel {
@@ -918,21 +930,18 @@ impl DiscContent<'_> {
         let (panels, _) = group_of(self.app.dock.layout(), panel);
         let floating = self.app.floating(panel);
         let place = egui::Rect::from_min_size(at, egui::Vec2::ZERO);
-        let shown = egui::Popup::new(
-            id,
-            ui.ctx().clone(),
-            egui::PopupAnchor::Position(at),
-            egui::LayerId::new(egui::Order::Foreground, id),
-        )
-        .kind(egui::PopupKind::Menu)
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .style(egui::containers::menu::menu_style)
-        .open_memory(opening.then_some(egui::SetOpenCommand::Bool(true)))
-        .show(|ui| {
-            ui.set_min_width(180.0);
-            self.panel_menu_items(ui, place, (&panels, panel, floating), true);
-        });
-        if shown.is_none() && !opening {
+        // A Craft menu where the tab was right-clicked, open until a row runs or it is closed (M9.89).
+        let opener = ui.interact(place, id, Sense::hover());
+        let mut open = true;
+        crate::widgets::anchored_menu(
+            ui,
+            &opener,
+            craft_ui::contract::overlay::Anchor::Point(at),
+            &mut open,
+            tl!("Panel Menu"),
+            |ui| self.panel_menu_items(ui, place, (&panels, panel, floating), true),
+        );
+        if !open && !opening {
             self.app.tab_menu = None;
         }
     }
@@ -940,7 +949,7 @@ impl DiscContent<'_> {
     /// `area` の真ん中のパネルのメニューのボタン（Craft の ≡ のアイコン）。押すと前面のパネル `active` のメニューが
     /// 開く。
     fn menu_button(&mut self, ui: &mut Ui, area: egui::Rect, active: Panel) {
-        let rect = egui::Rect::from_center_size(area.center(), egui::vec2(18.0, 16.0));
+        let rect = egui::Rect::from_center_size(area.center(), MENU_MARK_BOX);
         let response = ui.interact(
             rect,
             egui::Id::unique("panel_menu_button").with(active),
@@ -948,26 +957,27 @@ impl DiscContent<'_> {
         );
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Panel Menu")));
-        let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
-        if response.hovered() || open {
-            ui.painter()
-                .rect_filled(rect, 2.0, crate::craft_timeline::style::HOVER);
+        if response.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                crate::theme::FRAME_RADIUS,
+                crate::craft_timeline::style::HOVER,
+            );
         }
-        let color = if response.hovered() || open {
+        let color = if response.hovered() {
             crate::theme::TEXT_STRONG.get()
         } else {
             crate::theme::TEXT.get()
         };
         icons::paint(
             ui.painter(),
-            egui::Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)),
+            egui::Rect::from_center_size(rect.center(), MENU_MARK),
             Icon::Hamburger,
             color,
         );
         let (panels, _) = group_of(self.app.dock.layout(), active);
         let floating = self.app.floating(active);
-        let _ = egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(180.0);
+        crate::widgets::popup_menu(ui, &response, tl!("Panel Menu"), |ui| {
             self.panel_menu_items(ui, rect, (&panels, active, floating), false);
         });
     }
@@ -984,16 +994,7 @@ impl DiscContent<'_> {
         tab: bool,
     ) {
         let item = |ui: &mut Ui, enabled: bool, label: &str| {
-            let clicked = ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(crate::actions::indented(label.to_owned())),
-                )
-                .clicked();
-            if clicked {
-                ui.close();
-            }
-            clicked
+            ui.menu_item_enabled(enabled, label).clicked()
         };
         let float = self.float_rect(active, button);
         if item(ui, !floating, tl!("Undock Panel")) {
@@ -1026,7 +1027,7 @@ impl DiscContent<'_> {
             self.maximize = Some(maximized.unwrap_or(active));
         }
         if has_panel_items(active) {
-            ui.separator();
+            ui.divider();
             self.app.panel_items(ui, active);
         }
     }
@@ -1041,7 +1042,7 @@ impl DiscContent<'_> {
             .unwrap_or_else(|| {
                 egui::Rect::from_min_size(
                     egui::pos2(button.left(), button.bottom()),
-                    egui::vec2(400.0, 300.0),
+                    VIEWER_LIST_ROOM,
                 )
             })
     }
@@ -1166,7 +1167,7 @@ fn viewer_tab_box(
     }
     let ctx = ui.ctx().clone();
     let id = egui::Id::unique("viewer_tab_choices").with(panel);
-    let was_open = egui::Popup::is_id_open(&ctx, id);
+    let was_open = ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     let layer = ui.layer_id();
     let (over, clicked) = ctx.input(|input| {
         let at = input
@@ -1182,34 +1183,30 @@ fn viewer_tab_box(
     let hovered = over || was_open;
     // 名前の文字はそのまま見えるように、塗りはごく薄く。
     let fill = if hovered {
-        crate::theme::Shade::new(
-            egui::Color32::from_white_alpha(16),
-            egui::Color32::from_black_alpha(18),
-        )
-        .get()
+        crate::theme::Shade::new(crate::theme::white_alpha(16), crate::theme::black_alpha(18))
+            .role(craft_theme::ColorToken::StateHover)
+            .get()
     } else {
-        crate::theme::Shade::new(
-            egui::Color32::from_white_alpha(6),
-            egui::Color32::from_black_alpha(7),
-        )
-        .get()
+        crate::theme::Shade::new(crate::theme::white_alpha(6), crate::theme::black_alpha(7))
+            .role(craft_theme::ColorToken::StateStripe)
+            .get()
     };
     painter.rect(
         rect,
-        2.0,
+        crate::theme::FRAME_RADIUS,
         fill,
-        egui::Stroke::new(1.0, crate::theme::GUTTER),
+        egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUTTER),
         egui::StrokeKind::Inside,
     );
     let divider = rect.right() - 20.0;
     painter.vline(
         divider,
         egui::Rangef::new(rect.top() + 3.0, rect.bottom() - 3.0),
-        egui::Stroke::new(1.0, crate::theme::TEXT_WEAK),
+        egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::TEXT_WEAK),
     );
     let arrow = egui::Rect::from_center_size(
         egui::pos2(rect.right() - 10.0, rect.center().y),
-        egui::vec2(8.0, 5.0),
+        VIEWER_ARROW,
     );
     let color = if hovered {
         crate::theme::TEXT_STRONG
@@ -1222,29 +1219,38 @@ fn viewer_tab_box(
         egui::Stroke::NONE,
     ));
     let mut chosen = None;
-    let _ = egui::Popup::new(id, ctx, rect, layer)
-        .open_memory(opening.then_some(egui::SetOpenCommand::Bool(true)))
-        .kind(egui::PopupKind::Menu)
-        .layout(egui::Layout::top_down_justified(egui::Align::Min))
-        .style(egui::containers::menu::menu_style)
-        .gap(0.0)
-        .show(|ui| {
-            if ui.button(tl!("Close")).clicked() {
-                chosen = Some(TabChoice::Close);
-            }
-            if ui.button(tl!("Close All")).clicked() {
-                chosen = Some(TabChoice::CloseAll);
-            }
-            let _ = ui.separator();
-            for (selection, name) in choices {
-                if ui
-                    .selectable_label(current == Some(*selection), name)
-                    .clicked()
-                {
-                    chosen = Some(TabChoice::Show(*selection));
+    // A Craft menu under the box (M9.89), open from the click that opened it until a row runs or it is closed.
+    // A click in the box opens the list, and another closes it (a press on the box is no press outside the list).
+    let closing = over && clicked && was_open;
+    let mut open = (was_open || opening) && !closing;
+    if open {
+        let opener = ui.interact(rect, id.with("opener"), Sense::hover());
+        crate::widgets::anchored_menu(
+            ui,
+            &opener,
+            craft_ui::contract::overlay::Anchor::Rect(rect),
+            &mut open,
+            panel.title(),
+            |ui| {
+                if ui.menu_item(tl!("Close")).clicked() {
+                    chosen = Some(TabChoice::Close);
                 }
-            }
-        });
+                if ui.menu_item(tl!("Close All")).clicked() {
+                    chosen = Some(TabChoice::CloseAll);
+                }
+                let _ = ui.divider();
+                for (selection, name) in choices {
+                    if ui
+                        .menu_check(current == Some(*selection), name.clone())
+                        .clicked()
+                    {
+                        chosen = Some(TabChoice::Show(*selection));
+                    }
+                }
+            },
+        );
+    }
+    ctx.data_mut(|data| data.insert_temp(id, open));
     chosen
 }
 
@@ -1262,7 +1268,7 @@ fn paint_focus(painter: &egui::Painter, body: egui::Rect, tab: Option<egui::Rect
         .collect();
     painter.add(egui::Shape::closed_line(
         points,
-        egui::Stroke::new(1.0, crate::theme::FOCUS_OUTLINE),
+        egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::FOCUS_OUTLINE),
     ));
 }
 
@@ -1456,6 +1462,7 @@ mod tests {
     #[test]
     fn the_viewer_box_opens_on_a_click_and_leaves_drags_to_the_tab() {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let tab = Rect::from_min_size(pos2(100.0, 20.0), egui::vec2(200.0, 24.0));
         let inside = pos2(160.0, 32.0);
         let id = egui::Id::unique("viewer_tab_choices").with(Panel::TimelineViewer);
@@ -1487,7 +1494,10 @@ mod tests {
             frame(Vec::new());
         };
         click(inside);
-        assert!(egui::Popup::is_id_open(&ctx, id), "a click opens the list");
+        assert!(
+            ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false),
+            "a click opens the list"
+        );
         let registered = ctx.viewport(|viewport| {
             viewport
                 .prev_pass
@@ -1499,7 +1509,7 @@ mod tests {
         assert!(!registered, "the box takes no press");
         click(inside);
         assert!(
-            !egui::Popup::is_id_open(&ctx, id),
+            !ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false),
             "another click closes it"
         );
 
@@ -1513,7 +1523,10 @@ mod tests {
         }
         frame(vec![button(inside + egui::vec2(100.0, 0.0), false)]);
         frame(Vec::new());
-        assert!(!egui::Popup::is_id_open(&ctx, id), "a drag opens nothing");
+        assert!(
+            !ctx.data(|data| data.get_temp::<bool>(id)).unwrap_or(false),
+            "a drag opens nothing"
+        );
     }
 
     /// M9.58: a floating panel's front tab gets the grip a docked one has.

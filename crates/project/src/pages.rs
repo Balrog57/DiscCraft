@@ -22,6 +22,26 @@ impl Project {
         self.menu_root(menu) != menu
     }
 
+    /// The pop-up menu the remote's Pop-up Menu key opens over `timeline` on a Blu-ray disc (M6.579): its "Set
+    /// Pop-up Menu", else (as before) its remote menu when that is a pop-up menu. Only a menu set as a Blu-ray pop-up
+    /// menu that has buttons pops up.
+    pub fn timeline_popup(&self, timeline: &crate::Timeline) -> Option<MenuId> {
+        // Its own names the pop-up by any page (the first page is meant); the remote menu names the page it shows.
+        let id = match (&timeline.popup_menu, &timeline.menu_remote) {
+            (crate::Link::Menu { id, .. }, _) => self.menu_root(*id),
+            (crate::Link::NotSet, crate::Link::Menu { id, .. }) => *id,
+            _ => return None,
+        };
+        let has_buttons = self.menu_pages(id).iter().any(|page| {
+            self.menu(*page)
+                .is_some_and(|menu| !menu.buttons.is_empty())
+        });
+        self.menus
+            .get(&id)
+            .filter(|menu| menu.popup && has_buttons)
+            .map(|_| id)
+    }
+
     /// The pages of the menu `menu` belongs to, the first page first.
     pub fn menu_pages(&self, menu: MenuId) -> Vec<MenuId> {
         let root = self.menu_root(menu);

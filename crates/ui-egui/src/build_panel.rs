@@ -1,5 +1,6 @@
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_build::{BuildOptions, BuildReport, OutputKind, STEP_IMAGE, build_with_progress};
 use disccraft_project::Project;
@@ -320,13 +321,19 @@ pub(crate) fn parse_problems(value: &Value) -> Vec<ProblemView> {
 pub(crate) fn step_bars(ui: &mut Ui, steps: &[(String, f32)]) {
     if steps.is_empty() {
         ui.label(tl!("Preparing…"));
-        ui.add(egui::ProgressBar::new(0.0).animate(true));
+        let _ = ui.progress(None);
         return;
     }
+    // craft-ui's bar shows no number: the share done goes after the step's name.
     for (step, fraction) in steps {
-        ui.label(step.as_str());
-        ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+        ui.label(format!("{step}  {}", percent_text(*fraction)));
+        let _ = ui.progress(Some(*fraction));
     }
+}
+
+/// `fraction` (0 to 1) as a whole percentage, "42%".
+pub(crate) fn percent_text(fraction: f32) -> String {
+    format!("{:.0}%", (fraction.clamp(0.0, 1.0) * 100.0).floor())
 }
 
 /// The words for a step a build reports: writing the image, or transcoding a medium (its name).
@@ -373,7 +380,7 @@ pub(crate) fn problem_label(
 ) -> egui::Response {
     match crate::theme::Status::of_severity(severity) {
         Some(status) => crate::theme::status_label(ui, status, text),
-        None => ui.colored_label(egui::Color32::GRAY, text),
+        None => ui.colored_label(crate::theme::TEXT_WEAK.get(), text),
     }
 }
 
@@ -582,81 +589,63 @@ impl DiscCraftApp {
 
     /// The dialog of [`Self::request_build`]: Show opens the Check Project window (and does not build), Ignore and
     /// Continue builds, Cancel does nothing.
-    pub(crate) fn show_build_prompt(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_build_prompt(&mut self, ui: &mut Ui) {
         if !self.build_prompt {
             return;
         }
-        let mut choice = None;
-        let response = egui::Modal::new(egui::Id::unique("build_check_prompt")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.strong(tl!("Check Project"));
-            ui.add_space(6.0);
-            ui.label(tl!(
-                "The project has problems, so the disc may not play correctly. Do you want to look at them?"
-            ));
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Right to left, so Cancel ends up on the right as in Encore.
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    choice = Some(0);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Ignore and Continue"))).clicked() {
-                    choice = Some(1);
-                }
-                if ui.add(crate::theme::default_button(tl!("Show"))).clicked() {
-                    choice = Some(2);
-                }
+        // As Encore's: Show, Ignore and Continue, Cancel (the footer puts them in the platform's order).
+        let answer = crate::widgets::dialog("build_check_prompt", tl!("Check Project"))
+            .button(tl!("Show"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Ignore and Continue"), craft_ui::sections::DialogRole::Alternate)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(420.0);
+                ui.label(tl!(
+                    "The project has problems, so the disc may not play correctly. Do you want to look at them?"
+                ));
             });
-        });
-        if response.should_close() {
-            self.build_prompt = false;
-            return;
-        }
-        match choice {
-            Some(1) => {
-                self.build_prompt = false;
-                self.start_build();
-            }
-            Some(2) => {
+        match answer {
+            crate::widgets::DialogAnswer::Open => {}
+            crate::widgets::DialogAnswer::Picked(0) => {
                 self.build_prompt = false;
                 self.check_window.open = true;
             }
-            Some(_) => self.build_prompt = false,
-            None => {}
+            crate::widgets::DialogAnswer::Picked(1) => {
+                self.build_prompt = false;
+                self.start_build();
+            }
+            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+                self.build_prompt = false;
+            }
         }
     }
 
     /// The dialog of a build that failed (M6.503): why, until **OK**; **Copy** puts the error on the clipboard. A
     /// build that was stopped does not show it.
-    pub(crate) fn show_build_failure(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_build_failure(&mut self, ui: &mut Ui) {
         let Some(error) = self.build_failure.clone() else {
             return;
         };
-        let mut close = false;
-        let response = egui::Modal::new(egui::Id::unique("build_failure")).show(ctx, |ui| {
+        let answer = crate::widgets::dialog("build_failure", tl!("Build Failed"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .footer(|ui| {
+                if ui.push_button(tl!("Copy")).clicked() {
+                    ui.ctx().copy_text(error.clone());
+                }
+            })
+            .show(ui, |ui| {
             ui.set_width(480.0);
-            ui.strong(tl!("Build Failed"));
-            ui.add_space(6.0);
             ui.label(tl!(
                 "The build stopped with this error. What was already transcoded stays for the next build."
             ));
-            ui.add_space(6.0);
+            ui.add_space(crate::theme::GAP);
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .show(ui, |ui| {
                     crate::theme::status_label(ui, crate::theme::Status::Error, error.as_str());
                 });
-            ui.add_space(10.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    close = true;
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Copy"))).clicked() {
-                    ui.ctx().copy_text(error.clone());
-                }
-            });
         });
-        if close || response.should_close() {
+        if answer.accepted().is_some() {
             self.build_failure = None;
         }
     }

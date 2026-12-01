@@ -74,9 +74,23 @@
 >
 > - 操作の口（コントロールチャンネル）は、`--control` を付けたときだけ開く。`127.0.0.1` の上だけで待ち、外のコンピューター
 >   からはつながらない。`DISCCRAFT_CONTROL_TOKEN` が 16 進数 64 文字でなければ開かない（ステータスバーに理由が出る）
-> - 要求は 1 行に 1 つの JSON（`{"id", "token", "method", "params"}`）。トークンが合わない要求、JSON でない行、16 MiB を
->   超える行には 1 回だけエラーを返して接続を閉じる。同時の接続は 16 まで、2 分なにも来ない接続は閉じる
+> - 操作の口は、ほかの Craft のアプリ（PhotoCraft など）と同じ。接続したら最初に 10 秒以内にトークンでサインインする
+>   （`{"id": 1, "method": "auth", "params": {"token": …}}`）。そのあとの要求は 1 行に 1 つの JSON（`{"id", "method", "params"}`）で、
+>   答えも 1 行に 1 つ。トークンが合わないと接続を閉じる。1 MiB を超える行にはエラーを返して閉じる。同時の接続は 16 まで、
+>   30 秒なにも来ない接続は閉じる。窓が 60 秒以内に答えない要求にはエラーを返す
 > - メソッド: `ping`、`status`（プロジェクトのファイル、保存していない変更の有無、ステータスバーの文、表示言語）、
->   `command`（`{"command", "params"}`）、`inspect`、`screenshot`（`{"png": base64, "width", "height"}`）
+>   `command`（`{"command", "params"}`。ほかの Craft のアプリと同じ `engine.execute` でもよい）、`inspect`、
+>   `screenshot`（`{"png": base64, "width", "height"}`）
+> - 人の操作と同じ入力（ほかの Craft のアプリと同じ）: `ui.click`（`{"x", "y"}`。`button`、`count`、修飾キー）、`ui.move`、
+>   `ui.drag`、`ui.wheel`、`ui.key`（`{"key": "Z", "command": true}` で Ctrl+Z。Mac では ⌘Z）、`ui.release`、`ui.type`
+>   （`{"text"}`）、`ui.focus`、`ui.drop`（`{"paths"}`。ファイルのドロップ）。座標は窓の左上からのポイント。答えは窓がその入力を
+>   処理してから返る
+> - DiscCraft の操作: `ui.select`（`{"kind", "id"}`。プロジェクトパネルの項目を選ぶ。`kind` は `asset`、`timeline`、`menu`、
+>   `slideshow`、`playlist`、`chapterPlaylist`、`none`）、`ui.show`（`{"panel"}`。パネルを前に）、`ui.action`（`{"action"}`。
+>   メニューのコマンド）、`ui.preview`（プロジェクトプレビューを開く。開けないときは理由を返す）、`ui.remote`（`{"key"}`。
+>   プレビューのリモコン: `Up`、`Down`、`Left`、`Right`、`Enter`、`Title`、`Menu`、`Popup`、`Next`、`Previous`）、
+>   `ui.closePreview`
+> - 入力と DiscCraft の操作のメソッドは、操作の口に直接つなぐスクリプトやテストのためのもので、`--bridge` のツールには
+>   ない（ツールの操作は [21.1](#211-ツールが使えるフォルダー) のフォルダーの中に限るため）
 > - `--bridge` のアドレスはループバック（`127.0.0.1`、`localhost`、`[::1]`）だけを受け付ける
 > - トークンはコマンドラインに書かない。同じ環境変数で、DiscCraft とブリッジにだけ渡す

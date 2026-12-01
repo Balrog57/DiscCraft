@@ -74,9 +74,10 @@ their original colors (gradients and blurred edges intact) in Blu-ray.
 ### Menu Pages
 
 Use **Menu ▸ Add New Page** to create the next page of the open menu (same background and settings). A page is a single
-menu with empty content, so buttons are placed on that page. Pages are listed below the menu in the Menu panel as **Page
-1**, **Page 2**, etc., and the current page appears in the Viewer tabs. You can also switch pages using the arrows below
-the viewer.
+menu with empty content, so buttons are placed on that page. In the Menus panel a menu with pages is still one row, and
+the button table under it lists the buttons of every page with a **Page Number** (0 for the first page); choosing a
+button's row shows its page in the viewer. The current page appears in the Viewer tabs. You can also switch pages using
+the arrows below the viewer.
 
 > **Details**
 >
@@ -109,7 +110,9 @@ the viewer.
   **Distribute Relative to Safe Area** on, they are spread over the whole safe area frame
 - **Edit ▸ Deselect All** (Shift+Ctrl+A): deselects every button selected in the menu
   instead of the canvas
-- **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete)
+- **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete). A copy keeps the name, the
+  link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when pasted
+  into another menu
 - Maximum 36 buttons per menu. Set the **Default button** (the button highlighted first by remote arrow keys) via
   Properties or right-click
 - For 16:9 DVD menus, if there are 18 or fewer buttons, highlights for 4:3 TVs viewing the menu in letterbox are

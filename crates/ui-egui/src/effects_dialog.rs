@@ -5,11 +5,14 @@
 
 use crate::app::{DiscCraftApp, rgb_from_f32, rgb_to_f32};
 use crate::i18n::tl;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_project::{
     BevelEffect, GlowEffect, LayerEffects, MAX_EFFECT_SIZE, Menu, MenuId, OverlayEffect,
     StrokeEffect,
 };
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
 
 /// What the dialog's effects are on.
@@ -164,8 +167,8 @@ impl DiscCraftApp {
             crate::properties::prop_label(ui, tl!("Effects:"));
             let named = crate::menu_graphic::effects_summary(&effects);
             if ui
-                .button(tl!("Layer Effects…"))
-                .on_hover_text(named.clone())
+                .push_button(tl!("Layer Effects…"))
+                .tip(named.clone())
                 .clicked()
             {
                 self.open_effects_for(menu, target);
@@ -186,33 +189,25 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn effects_window(&mut self, ctx: &Context) {
+    pub(crate) fn effects_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.effects_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = Modal::new(Id::unique("effects_dialog")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading(tl!("Layer Effects"));
-            ui.add_space(4.0);
-            crate::theme::dialog_body(ui, "effects_dialog_body", 130.0, |ui| {
-                effect_fields(ui, &mut state);
+        let mut preview = state.preview;
+        let answer = crate::widgets::dialog("effects_dialog", tl!("Layer Effects"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .footer(|ui| {
+                let _ = ui.check(&mut preview, tl!("Preview"));
+            })
+            .show(ui, |ui| {
+                ui.set_width(380.0);
+                crate::theme::dialog_body(ui, "effects_dialog_body", 130.0, |ui| {
+                    effect_fields(ui, &mut state);
+                });
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-                ui.checkbox(&mut state.preview, tl!("Preview"));
-            });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        state.preview = preview;
+        match answer.accepted() {
             Some(true) => {
                 self.effects_dialog = None;
                 let effects = state.effects();
@@ -236,7 +231,7 @@ impl DiscCraftApp {
 /// Each effect: its box, then its values (greyed while it is off).
 fn effect_fields(ui: &mut Ui, state: &mut EffectsDialog) {
     let [stroke_on, outer_on, inner_on, bevel_on, overlay_on] = &mut state.on;
-    ui.checkbox(stroke_on, tl!("Stroke"));
+    ui.check(stroke_on, tl!("Stroke"));
     ui.add_enabled_ui(*stroke_on, |ui| {
         color_row(ui, tl!("Color:"), &mut state.stroke.color);
         number_row(
@@ -254,12 +249,12 @@ fn effect_fields(ui: &mut Ui, state: &mut EffectsDialog) {
             "%",
         );
     });
-    ui.separator();
+    ui.divider();
     for (on, glow, label) in [
         (outer_on, &mut state.outer_glow, tl!("Outer Glow")),
         (inner_on, &mut state.inner_glow, tl!("Inner Glow")),
     ] {
-        ui.checkbox(on, label);
+        ui.check(on, label);
         ui.add_enabled_ui(*on, |ui| {
             color_row(ui, tl!("Color:"), &mut glow.color);
             number_row(
@@ -272,9 +267,9 @@ fn effect_fields(ui: &mut Ui, state: &mut EffectsDialog) {
             number_row(ui, tl!("Spread:"), &mut glow.spread, (0, 100), "%");
             number_row(ui, tl!("Opacity:"), &mut glow.opacity, (0, 100), "%");
         });
-        ui.separator();
+        ui.divider();
     }
-    ui.checkbox(bevel_on, tl!("Bevel"));
+    ui.check(bevel_on, tl!("Bevel"));
     ui.add_enabled_ui(*bevel_on, |ui| {
         number_row(
             ui,
@@ -285,7 +280,7 @@ fn effect_fields(ui: &mut Ui, state: &mut EffectsDialog) {
         );
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Angle:"));
-            ui.add(egui::DragValue::new(&mut state.bevel.angle).range(0..=359));
+            ui.add(crate::widgets::Number::new(&mut state.bevel.angle).range(0..=359));
             ui.label(tl!("degrees"));
         });
         number_row(
@@ -297,8 +292,8 @@ fn effect_fields(ui: &mut Ui, state: &mut EffectsDialog) {
         );
         number_row(ui, tl!("Shadow:"), &mut state.bevel.shadow, (0, 100), "%");
     });
-    ui.separator();
-    ui.checkbox(overlay_on, tl!("Color Overlay"));
+    ui.divider();
+    ui.check(overlay_on, tl!("Color Overlay"));
     ui.add_enabled_ui(*overlay_on, |ui| {
         color_row(ui, tl!("Color:"), &mut state.overlay.color);
         number_row(
@@ -315,7 +310,7 @@ fn color_row(ui: &mut Ui, label: &str, color: &mut [u8; 3]) {
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, label);
         let mut rgb = rgb_to_f32(*color);
-        if ui.color_edit_button_rgb(&mut rgb).changed() {
+        if ui.color_well(label, &mut rgb).changed() {
             *color = rgb_from_f32(rgb);
         }
     });
@@ -325,7 +320,7 @@ fn color_row(ui: &mut Ui, label: &str, color: &mut [u8; 3]) {
 fn number_row(ui: &mut Ui, label: &str, value: &mut u8, range: (u8, u8), unit: &str) {
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, label);
-        let _ = ui.add(egui::DragValue::new(value).range(range.0..=range.1));
+        let _ = ui.add(crate::widgets::Number::new(value).range(range.0..=range.1));
         ui.label(unit);
     });
 }

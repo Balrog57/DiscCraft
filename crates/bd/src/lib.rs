@@ -540,9 +540,9 @@ fn write_title_clips(
     Ok(pending)
 }
 
-/// The menu a timeline title shows on the remote's Pop-up Menu key (Encore's timeline "Remote Menu"), as the indices
-/// of its pages among the project's menus: all of a pop-up whose pages pop up together (one of `groups`, from its
-/// first page), else the menu alone.
+/// The menu a timeline title shows on the remote's Pop-up Menu key (Encore's timeline "Set Pop-up Menu", else its
+/// remote menu when that is a pop-up: [`Project::timeline_popup`]), as the indices of its pages among the project's
+/// menus: all of a pop-up whose pages pop up together (one of `groups`, from its first page), else the menu alone.
 fn popup_pages_of(
     project: &Project,
     title: &TitleStreams,
@@ -552,15 +552,9 @@ fn popup_pages_of(
         return None;
     };
     let timeline = project.timelines.get(&TimelineId(id))?;
-    let Link::Menu { id: menu_id, .. } = timeline.menu_remote else {
-        return None;
-    };
-    let index = project.menus.keys().position(|key| *key == menu_id)?;
-    let menu = project.menus.get(&menu_id)?;
     // Encore's "Set as Blu-ray Pop-up Menu": only flagged menus pop up over the title.
-    if !menu.popup || menu.buttons.is_empty() {
-        return None;
-    }
+    let menu_id = project.timeline_popup(timeline)?;
+    let index = project.menus.keys().position(|key| *key == menu_id)?;
     Some(
         groups
             .iter()

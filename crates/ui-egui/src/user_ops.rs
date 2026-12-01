@@ -3,8 +3,11 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_project::{MenuId, TimelineId, UserOp};
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
 
 /// ユーザー操作を設定する相手。
@@ -92,14 +95,14 @@ impl DiscCraftApp {
     pub(crate) fn user_ops_row(&mut self, ui: &mut Ui, target: UserOpsTarget, current: &[UserOp]) {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("User Operations:"));
-            let _ = ui.label(summary(current)).on_hover_text(
+            let _ = ui.label(summary(current)).tip(
                 current
                     .iter()
                     .map(|op| op_label(*op))
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
-            if ui.button(tl!("Set…")).clicked() {
+            if ui.push_button(tl!("Set…")).clicked() {
                 self.user_ops_dialog = Some(UserOpsDialog {
                     target,
                     prohibited: current.to_vec(),
@@ -109,57 +112,44 @@ impl DiscCraftApp {
     }
 
     /// 「ユーザー操作」ダイアログ。チェックした操作を許可し、外した操作を禁止する。
-    pub(crate) fn user_ops_window(&mut self, ctx: &Context) {
+    pub(crate) fn user_ops_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.user_ops_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = Modal::new(Id::unique("user_ops_dialog")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.heading(tl!("User Operations"));
-            ui.label(tl!(
-                "Checked operations are allowed. Uncheck the ones the viewer may not use (DVD)."
-            ));
-            ui.add_space(6.0);
-            egui::Grid::new("user_ops_grid")
-                .num_columns(2)
-                .spacing([16.0, 4.0])
-                .show(ui, |ui| {
-                    for (index, op) in UserOp::ALL.into_iter().enumerate() {
-                        let mut allowed = !state.prohibited.contains(&op);
-                        if ui.checkbox(&mut allowed, op_label(op)).changed() {
-                            if allowed {
-                                state.prohibited.retain(|other| *other != op);
-                            } else {
-                                state.prohibited.push(op);
+        let mut allow_all = false;
+        let answer = crate::widgets::dialog("user_ops_dialog", tl!("User Operations"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .footer(|ui| allow_all |= ui.push_button(tl!("Allow All")).clicked())
+            .show(ui, |ui| {
+                ui.set_width(460.0);
+                ui.label(tl!(
+                    "Checked operations are allowed. Uncheck the ones the viewer may not use (DVD)."
+                ));
+                ui.add_space(crate::theme::GAP);
+                egui::Grid::new("user_ops_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for (index, op) in UserOp::ALL.into_iter().enumerate() {
+                            let mut allowed = !state.prohibited.contains(&op);
+                            if ui.check(&mut allowed, op_label(op)).changed() {
+                                if allowed {
+                                    state.prohibited.retain(|other| *other != op);
+                                } else {
+                                    state.prohibited.push(op);
+                                }
+                            }
+                            if index % 2 == 1 {
+                                ui.end_row();
                             }
                         }
-                        if index % 2 == 1 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add(crate::theme::dialog_button(tl!("Allow All")))
-                    .clicked()
-                {
-                    state.prohibited.clear();
-                }
-                ui.separator();
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
+                    });
             });
-        });
-        if response.should_close() {
-            done = Some(false);
+        if allow_all {
+            state.prohibited.clear();
         }
-        match done {
+        match answer.accepted() {
             Some(true) => {
                 self.user_ops_dialog = None;
                 let names: Vec<String> = disccraft_project::normalized_ops(&state.prohibited)

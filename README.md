@@ -220,14 +220,14 @@ Reused crates are listed in NOTICE.
 | filmcraft-project, filmcraft-format | reading a FilmCraft project (`.fcproj`): a sequence's markers become chapter points |
 
 FilmCraft's crates build on the craft-libs crates (https://github.com/storytold/craft-libs, MIT OR Apache-2.0) for things such as
-video and audio decoding. DiscCraft uses craft-libs' craft-audio (the AC-3 encoder that turns converted audio into Dolby Digital),
+video and audio decoding. DiscCraft uses craft-libs' craft-audio (the AC-3 encoder that turns converted audio into Dolby Digital, and the decoder that reads AIFF, AAC, MPEG audio, AC-3 and FLAC files a block at a time),
 craft-video (the H.264 encoder for Blu-ray video, which used to be FilmCraft's filmcraft-h264enc; in tests also its MPEG-2 decoder,
 verifying the MPEG-2 encoder's output), craft-media (reading MPEG-2 program and transport streams, Matroska, MP4 and MXF (its DV frames), to take out video and audio that fit the format
 without converting them), craft-ui (panel and workspace docking), craft-captions (subtitle files in ASS / SSA, SCC, MCC, EBU STL,
-TTML / DFXP and SAMI), craft-mcp-server (the MCP server of `disccraft-cli mcp`), craft-mcp (the folders its tools may read and write), craft-sniff (an imported file's kind from its first bytes),
-craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release), craft-control-protocol (the control channel of `disccraft --control` that `disccraft-cli mcp --bridge` drives the window through), craft-ipc (a second launch hands its project to the running DiscCraft), craft-platform (autosave and recovering unsaved work, the log file and the crash log), craft-gpu-yuv (pictures scaled and converted on the graphics card) and craft-fonts-build
+TTML / DFXP and SAMI), craft-mcp-server (the MCP server of `disccraft-cli mcp`), craft-mcp (the folders its tools may read and write), craft-theme-store (the interface theme shared with the other Craft apps), craft-sniff (an imported file's kind from its first bytes),
+craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release), craft-color-ui (the colour wells and their colour picker, as the other Craft apps have them), craft-automation (the control channel of `disccraft --control` the Craft apps share: the window driven by `disccraft-cli mcp --bridge`, scripts and tests, with clicks and keys), craft-ipc (a second launch hands its project to the running DiscCraft), craft-platform (autosave and recovering unsaved work, the log file and the crash log), craft-gpu-yuv (pictures scaled and converted on the graphics card) and craft-fonts-build
 (the build embeds craft-fonts' faces, which craft-ui's font stack puts under Encore's), and in tests also craft-psd (writing PSD files
-for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
+for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them), and in the build tools craft-design-lint (the Craft apps' design-system lint, `cargo xtask design`). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
 interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their licence.
 
 ## Trademarks

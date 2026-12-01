@@ -162,7 +162,7 @@ impl DiscCraftApp {
                     }
                 }
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .frame(egui::Frame::new().fill(crate::theme::PICTURE_BLACK))
                     .show(ui, |ui| {
                         let Some((texture, aspect, own_shape)) = &frame else {
                             return;
@@ -178,7 +178,7 @@ impl DiscCraftApp {
                                     egui::pos2(0.0, 0.0),
                                     egui::pos2(1.0, 1.0),
                                 ),
-                                egui::Color32::WHITE,
+                                crate::theme::NO_TINT,
                             );
                         }
                     });

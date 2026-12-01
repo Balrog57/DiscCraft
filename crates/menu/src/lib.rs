@@ -454,6 +454,14 @@ fn button_title(
 /// A button as a `(+)` set of its menu's PSD: its video thumbnail's placeholder, its text (an editable type layer,
 /// M6.398) and its highlight as hidden `(=1)` / `(=2)` / `(=3)` layers; the button's corners are marked faintly so
 /// the set covers the whole button.
+/// The PSD layer id the `index`th button's set is written with: its own, unless an earlier button has it too (a copy
+/// of a PSD button keeps the id to draw the same set, M6.579; a PSD's layer ids are each one layer's).
+fn own_psd_layer(menu: &Menu, index: usize) -> Option<u32> {
+    let id = menu.buttons.get(index)?.psd_layer?;
+    let earlier = menu.buttons.get(..index).unwrap_or(&[]);
+    (!earlier.iter().any(|button| button.psd_layer == Some(id))).then_some(id)
+}
+
 fn button_psd_set(
     menu: &Menu,
     (index, button): (usize, &disccraft_project::Button),
@@ -563,7 +571,7 @@ fn button_psd_set(
     PsdLayer::Group {
         name: format!("(+) {title}"),
         // M10.49: the set made from a PSD's keeps that layer's id, so the edited PSD finds this button again.
-        id: button.psd_layer,
+        id: own_psd_layer(menu, index),
         children: [
             children,
             vec![match typed {
@@ -840,7 +848,7 @@ fn menu_psd_additions(
         .iter()
         .enumerate()
         .map(|(index, button)| disccraft_photo::PsdButtonAddition {
-            id: button.psd_layer,
+            id: own_psd_layer(menu, index),
             name: button.name.clone(),
             into: label_psd_layer(menu, (index, button), (width, height), project.words)
                 .into_iter()

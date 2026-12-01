@@ -7,6 +7,8 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use egui::Ui;
 
@@ -37,7 +39,7 @@ impl DiscCraftApp {
         crate::theme::group_box(ui, "progress_transcode", tl!("Transcode"), |ui| {
             match &running {
                 None => {
-                    let _ = ui.add(egui::ProgressBar::new(0.0));
+                    let _ = ui.progress(Some(0.0));
                     ui.label(tl!("Nothing is being transcoded"));
                 }
                 Some((_, _, seconds)) => {
@@ -61,8 +63,8 @@ impl DiscCraftApp {
             });
             // Encore's Stop: the transcodes give up at their next picture.
             if ui
-                .add_enabled(running.is_some(), egui::Button::new(tl!("Stop")))
-                .on_hover_text(tl!(
+                .add_enabled(running.is_some(), crate::widgets::button(tl!("Stop")))
+                .tip(tl!(
                     "Stops the transcodes of the build or of Transcode Now; what is already transcoded is kept"
                 ))
                 .clicked()
@@ -71,7 +73,7 @@ impl DiscCraftApp {
                 self.status = tl!("Stopping…").to_owned();
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(crate::theme::GAP);
         // The media files being opened in the background (their length, size and first picture).
         let opening: Vec<String> = self
             .run_query_quiet("asset.pending", serde_json::json!({}))
@@ -92,11 +94,8 @@ impl DiscCraftApp {
             })
             .unwrap_or_default();
         crate::theme::group_box(ui, "progress_media", tl!("Media"), |ui| {
-            let mut bar = egui::ProgressBar::new(if opening.is_empty() { 0.0 } else { 1.0 });
-            if !opening.is_empty() {
-                bar = bar.animate(true);
-            }
-            let _ = ui.add(bar);
+            // Reading has no known extent: a moving bar.
+            let _ = ui.progress(opening.is_empty().then_some(0.0));
             if opening.is_empty() {
                 ui.label(tl!("No media is being read"));
             } else {

@@ -138,6 +138,13 @@ impl Project {
 
     fn check_timelines(&self, problems: &mut Vec<Problem>) {
         for timeline in self.timelines.values() {
+            // M6.579: an empty timeline (New Timeline with no video) has nothing to play until a video is put on it.
+            if timeline.is_empty() {
+                problems.push(error(
+                    "emptyTimeline",
+                    format!("timeline {} has no video", timeline.id.0),
+                ));
+            }
             for video in timeline.videos() {
                 if !self.assets.contains_key(&video) {
                     problems.push(error(
@@ -224,6 +231,7 @@ impl Project {
         for timeline in self.timelines.values() {
             self.check_link(&timeline.end_action, problems);
             self.check_link(&timeline.menu_remote, problems);
+            self.check_link(&timeline.popup_menu, problems);
             if let Some(link) = &timeline.override_link {
                 self.check_link(link, problems);
             }

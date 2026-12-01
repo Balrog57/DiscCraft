@@ -43,6 +43,7 @@ const NOT_NAMES: &[(&str, &str)] = &[
     ("Can't Undo", "Undo's name when there is nothing to undo"),
     ("Can't Redo", "Redo's name when there is nothing to redo"),
     ("Changed in Transcode Settings…", "a hint beside a field"),
+    ("The interface's theme changed", "a status message"),
     // Progress, shown while something runs.
     ("Cancelling…", "progress"),
     ("Preparing…", "progress"),

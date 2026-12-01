@@ -14,6 +14,7 @@ use std::process::Command;
 
 mod assets;
 mod cargo_json;
+mod design;
 mod icons;
 mod layers;
 mod manual;
@@ -40,6 +41,10 @@ fn main() {
         Some("test") => run_test(&root),
         Some("layers") => layers::run(&root),
         Some("assets") => assets::run(&root),
+        Some("design") => design::run(
+            &root,
+            args.get(1).is_some_and(|arg| arg == "--write-baseline"),
+        ),
         Some("icons") => icons::run(&root),
         Some("manual") => manual::run(&root, args.get(1..).unwrap_or_default()),
         Some("ci") => run_ci(&root),
@@ -54,7 +59,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|icons|manual [--lang ja] [--pdf] [--release <tag>]|ci|sweep [--dry-run]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>]|ci|sweep [--dry-run]>"
         .to_string()
 }
 
@@ -150,6 +155,10 @@ fn run_ci(root: &Path) -> Result<()> {
 
     println!("==> assets");
     assets::run(root)?;
+
+    // M9.91: the Craft apps' design system (craft-design-lint).
+    println!("==> design");
+    design::run(root, false)?;
 
     // M15.1: the user manual's links between chapters and its pictures.
     println!("==> manual");

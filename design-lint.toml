@@ -1,0 +1,11 @@
+# craft-design-lint's syntax half (M9.91): the Craft apps' design rules over DiscCraft's screens. `cargo xtask design`
+# runs it against design-lint.baseline.toml: a count may fall, never rise.
+[lint]
+paths = ["crates/ui-egui/src"]
+# A marker or an exemption that no longer covers anything is an error too.
+deny-unused = true
+
+[[exempt]]
+path = "crates/ui-egui/src/theme.rs"
+rules = ["style-mutation"]
+reason = "the theme: the one place DiscCraft sets egui's style (its colours, sizes and the room between items), as craft-ui installs its own from the tokens"

@@ -5,6 +5,13 @@
 use crate::DiscCraftApp;
 use crate::build_panel::{ProblemView, problem_label};
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+
+/// The window's size until it is resized: wide enough for the categories' three columns and Start beside them.
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(720.0, 400.0);
+/// The least it may be resized to.
+const WINDOW_MIN: egui::Vec2 = egui::vec2(700.0, 280.0);
 
 /// Kinds of problems the window can look for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,12 +126,12 @@ impl CheckCategory {
             | "badSlideDuration"
             | "emptyChapterPlaylist"
             | "tooManyEntries" => Self::Playlists,
-            "menuRemoteNotMenu" => Self::RemoteMenus,
+            "menuRemoteNotMenu" | "popupUnused" => Self::RemoteMenus,
             "buttonsOverlap" | "tooManyButtons" => Self::OverlappingButtons,
             "menuWithoutButtons" | "menuDuration" | "menuAspectMix" | "wideMenuButtons" => {
                 Self::MenuSize
             }
-            "chapterOrder" | "firstChapter" | "tooManyChapters" => Self::Chapters,
+            "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline" => Self::Chapters,
             "timelineBitrateTooHigh" => Self::TimelineBitrate,
             "subtitleTextOverflow" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
@@ -200,20 +207,19 @@ pub(crate) fn severity_label(severity: &str) -> &'static str {
 
 impl DiscCraftApp {
     /// Draw the window when open.
-    pub(crate) fn check_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.check_window.open;
-
-        let _ = egui::Window::new(tl!("Check Project"))
-            .id(egui::Id::unique("check_window"))
-            .open(&mut open)
-            .resizable(true)
-            .default_size([600.0, 380.0])
-            .default_pos([380.0, 140.0])
-            .show(ctx, |ui| {
-                self.draw_check_window(ui);
-            });
-
-        self.check_window.open = open;
+    pub(crate) fn check_window(&mut self, ui: &mut egui::Ui) {
+        if !self.check_window.open {
+            return;
+        }
+        // M9.90: Craft's modeless dialog (no backdrop: the project stays editable while it is open), sized by its edges.
+        let answer = crate::widgets::dialog("check_window", tl!("Check Project"))
+            .modeless()
+            // Wide enough for the categories' three columns and Start beside them.
+            .resizable(WINDOW_SIZE, WINDOW_MIN)
+            .show(ui, |ui| self.draw_check_window(ui));
+        if answer == crate::widgets::DialogAnswer::Closed {
+            self.check_window.open = false;
+        }
     }
 
     /// Draw the contents of the check window.
@@ -246,7 +252,7 @@ impl DiscCraftApp {
                     .zip(enabled.iter_mut())
                     .enumerate()
                 {
-                    let _ = ui.checkbox(enabled, category.label());
+                    let _ = ui.check(enabled, category.label());
 
                     if (index + 1) % 3 == 0 {
                         ui.end_row();
@@ -296,19 +302,22 @@ impl DiscCraftApp {
                     match row.problems.as_slice() {
                         [(severity, text)] => {
                             let _ = problem_label(ui, severity, text.as_str())
-                                .on_hover_text(severity_label(severity));
+                                .tip(severity_label(severity));
                         }
                         problems => {
                             let count = problems.len();
-                            let _ =
-                                egui::CollapsingHeader::new(tlf!("{count} errors", count = count))
-                                    .id_salt(("check_row", index))
-                                    .show(ui, |ui| {
-                                        for (severity, text) in problems {
-                                            let _ = problem_label(ui, severity, text.as_str())
-                                                .on_hover_text(severity_label(severity));
-                                        }
-                                    });
+                            let _ = crate::widgets::fold(
+                                ui,
+                                ("check_row", index),
+                                tlf!("{count} errors", count = count),
+                                (false, None),
+                                |ui| {
+                                    for (severity, text) in problems {
+                                        let _ = problem_label(ui, severity, text.as_str())
+                                            .tip(severity_label(severity));
+                                    }
+                                },
+                            );
                         }
                     }
                     ui.end_row();
@@ -399,6 +408,15 @@ fn problem_text(problem: &ProblemView) -> String {
             "More comes after the layer break than before it (layer 1 holds no more than layer 0)."
         )
         .to_owned(),
+        // M6.579: a pop-up menu no timeline chooses as its Pop-up Menu.
+        "popupUnused" => tl!(
+            "No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties."
+        )
+        .to_owned(),
+        // M6.579: a timeline made empty (New Timeline with no video) that has no video yet.
+        "emptyTimeline" => {
+            tl!("The timeline has no video: drag a video from the Project panel onto it.").to_owned()
+        }
         "unreachableTimeline" => tl!("Orphaned timeline").to_owned(),
         "unreachableMenu" => tl!("Orphaned menu").to_owned(),
         "firstPlayNotSet" => tl!("First Play is not set.").to_owned(),

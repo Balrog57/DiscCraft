@@ -1,10 +1,27 @@
 //! Start screen (docs/ui-parity.md §2.1). The New Project dialog it opens lives in [`crate::new_project`].
 
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
 use std::path::{Path, PathBuf};
 
 use crate::i18n::tl;
 use crate::new_project::{FormAction, NewProjectForm, draw_new_project};
-use egui::{Align, Align2, Context, FontId, Id, Layout, Modal, ScrollArea, Sense, Ui, vec2};
+use crate::widgets::DialogAnswer;
+use craft_ui::sections::DialogRole;
+use egui::{Align2, FontId, ScrollArea, Sense, Ui, vec2};
+
+/// The room inside the recent projects' list.
+const LIST_PADDING: f32 = 2.0;
+/// The rounding of a recent project's row under the pointer.
+const ROW_RADIUS: f32 = 3.0;
+/// The size of a recent project's name.
+const NAME_TEXT: f32 = 13.5;
+/// The size of the date it last changed.
+const DATE_TEXT: f32 = 11.5;
+/// The size of its folder.
+const FOLDER_TEXT: f32 = 11.0;
+/// The size of New Project and Open Project.
+const START_BUTTON: egui::Vec2 = vec2(160.0, 48.0);
 
 /// State of the start screen and the New Project dialog.
 #[derive(Clone, Debug, Default)]
@@ -61,68 +78,79 @@ impl Welcome {
     /// Draw whichever dialog is open and return the user's choice. The New Project dialog, when open, is drawn
     /// instead of the start dialog. Cancel or Esc in the New Project dialog goes back to the start dialog if it was
     /// open; choosing anything closes both dialogs.
-    pub(crate) fn show(&mut self, ctx: &Context, recent: &[PathBuf]) -> Option<WelcomeChoice> {
+    pub(crate) fn show(&mut self, ui: &mut Ui, recent: &[PathBuf]) -> Option<WelcomeChoice> {
         if self.new_project.is_some() {
-            return self.show_new_project(ctx);
+            return self.show_new_project(ui);
         }
 
         if self.open {
-            return self.show_start(ctx, recent);
+            return self.show_start(ui, recent);
         }
 
         None
     }
 
     /// Draw the start dialog.
-    fn show_start(&mut self, ctx: &Context, recent: &[PathBuf]) -> Option<WelcomeChoice> {
-        let response = Modal::new(Id::unique("welcome")).show(ctx, |ui| {
-            ui.set_width(DIALOG_WIDTH);
-            draw_start_header(ui);
-            ui.separator();
-            ui.label(tl!("Recent Projects"));
-
-            if let Some(choice) = draw_recent(ui, recent) {
-                return Some(choice);
+    fn show_start(&mut self, ui: &mut Ui, recent: &[PathBuf]) -> Option<WelcomeChoice> {
+        // M9.90: the product's name in the title band with its version after it, Exit in the footer.
+        let mut inner = None;
+        let answer = crate::widgets::dialog("welcome", "DiscCraft")
+            .title_note(env!("CARGO_PKG_VERSION"))
+            .button(tl!("Exit"), DialogRole::Other)
+            .show(ui, |ui| {
+                ui.set_width(DIALOG_WIDTH);
+                ui.label(tl!("Recent Projects"));
+                inner = draw_recent(ui, recent);
+                ui.add_space(crate::theme::WIDE_GAP);
+                if let Some(choice) = draw_start_actions(ui, self, recent) {
+                    inner = Some(choice);
+                }
+            });
+        match answer {
+            DialogAnswer::Picked(_) => inner = Some(WelcomeChoice::Exit),
+            DialogAnswer::Closed => {
+                self.open = false;
+                return None;
             }
-
-            ui.add_space(8.0);
-
-            if let Some(choice) = draw_start_actions(ui, self, recent) {
-                return Some(choice);
-            }
-
-            ui.separator();
-            draw_exit(ui)
-        });
-
-        if response.should_close() {
-            self.open = false;
-            return None;
+            DialogAnswer::Open => {}
         }
 
         // Taking a project off the list keeps the start dialog.
-        if matches!(response.inner, Some(WelcomeChoice::Forget(_))) {
-            return response.inner;
+        if matches!(inner, Some(WelcomeChoice::Forget(_))) {
+            return inner;
         }
 
-        if response.inner.is_some() {
+        if inner.is_some() {
             self.open = false;
             self.new_project = None;
         }
 
-        response.inner
+        inner
     }
 
     /// Draw the New Project dialog.
-    fn show_new_project(&mut self, ctx: &Context) -> Option<WelcomeChoice> {
-        let response = Modal::new(Id::unique("new_project")).show(ctx, |ui| {
-            ui.set_width(500.0);
-            self.new_project
-                .as_mut()
-                .and_then(|form| draw_new_project(ui, form))
-        });
+    fn show_new_project(&mut self, ui: &mut Ui) -> Option<WelcomeChoice> {
+        let (title, valid) = match &self.new_project {
+            Some(form) if form.settings => (tl!("Project Settings"), form.is_valid()),
+            Some(form) => (tl!("New Project"), form.is_valid()),
+            None => return None,
+        };
+        let answer = crate::widgets::dialog("new_project", title)
+            .button_if(tl!("OK"), DialogRole::Accept, valid)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(500.0);
+                if let Some(form) = self.new_project.as_mut() {
+                    draw_new_project(ui, form);
+                }
+            });
+        let action = match answer.accepted() {
+            Some(true) => Some(FormAction::Ok),
+            Some(false) => Some(FormAction::Cancel),
+            None => None,
+        };
 
-        match response.inner {
+        match action {
             Some(FormAction::Ok) => {
                 let form = self.new_project.take()?;
                 if form.settings {
@@ -135,22 +163,9 @@ impl Welcome {
                 self.new_project = None;
                 None
             }
-            None => {
-                if response.should_close() {
-                    self.new_project = None;
-                }
-                None
-            }
+            None => None,
         }
     }
-}
-
-/// Draw the product name and version header.
-fn draw_start_header(ui: &mut Ui) {
-    ui.horizontal(|ui| {
-        ui.heading("DiscCraft");
-        ui.small(env!("CARGO_PKG_VERSION"));
-    });
 }
 
 /// Width of the start dialog.
@@ -238,14 +253,14 @@ fn draw_recent(ui: &mut Ui, recent: &[PathBuf]) -> Option<WelcomeChoice> {
 
     egui::Frame::new()
         .fill(ui.visuals().extreme_bg_color)
-        .inner_margin(2)
+        .inner_margin(LIST_PADDING)
         .show(ui, |ui| {
             ScrollArea::vertical()
                 .max_height(height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     // Rows touch, so the list shows whole rows until it scrolls.
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                    crate::theme::item_gap_y(ui, 0.0);
                     for path in recent {
                         if let Some(picked) = recent_row(ui, path) {
                             choice = Some(picked);
@@ -264,12 +279,12 @@ fn recent_row(ui: &mut Ui, path: &Path) -> Option<WelcomeChoice> {
     let exists = entry.modified.is_some();
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    let response = response.on_hover_text(path.display().to_string());
+    let response = response.tip(path.display().to_string());
 
     let visuals = ui.visuals();
     if response.hovered() && exists {
         ui.painter()
-            .rect_filled(rect, 3.0, visuals.widgets.hovered.weak_bg_fill);
+            .rect_filled(rect, ROW_RADIUS, visuals.widgets.hovered.weak_bg_fill);
     }
     let strong = if exists {
         visuals.strong_text_color()
@@ -286,7 +301,7 @@ fn recent_row(ui: &mut Ui, path: &Path) -> Option<WelcomeChoice> {
         egui::pos2(left, first),
         Align2::LEFT_CENTER,
         &entry.name,
-        FontId::proportional(13.5),
+        FontId::proportional(NAME_TEXT),
         strong,
     );
     let when = entry
@@ -297,22 +312,21 @@ fn recent_row(ui: &mut Ui, path: &Path) -> Option<WelcomeChoice> {
         egui::pos2(right, first),
         Align2::RIGHT_CENTER,
         when,
-        FontId::proportional(11.5),
+        FontId::proportional(DATE_TEXT),
         weak,
     );
     painter.text(
         egui::pos2(left, second),
         Align2::LEFT_CENTER,
         &entry.folder,
-        FontId::proportional(11.0),
+        FontId::proportional(FOLDER_TEXT),
         weak,
     );
 
     let mut choice = None;
-    response.context_menu(|ui| {
-        if ui.button(tl!("Remove from List")).clicked() {
+    crate::widgets::context_menu(ui, &response, &entry.name, |ui| {
+        if ui.menu_item(tl!("Remove from List")).clicked() {
             choice = Some(WelcomeChoice::Forget(path.to_path_buf()));
-            ui.close();
         }
     });
     if response.clicked() && exists {
@@ -332,7 +346,7 @@ fn draw_start_actions(
     ui.horizontal(|ui| {
         if ui
             .add_sized(
-                vec2(160.0, 48.0),
+                START_BUTTON,
                 crate::theme::dialog_button(tl!("New Project")),
             )
             .clicked()
@@ -342,25 +356,12 @@ fn draw_start_actions(
 
         if ui
             .add_sized(
-                vec2(160.0, 48.0),
+                START_BUTTON,
                 crate::theme::dialog_button(tl!("Open Project…")),
             )
             .clicked()
         {
             choice = Some(WelcomeChoice::Open);
-        }
-    });
-
-    choice
-}
-
-/// Draw the Exit button and return a choice when it is clicked.
-fn draw_exit(ui: &mut Ui) -> Option<WelcomeChoice> {
-    let mut choice = None;
-
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.add(crate::theme::dialog_button(tl!("Exit"))).clicked() {
-            choice = Some(WelcomeChoice::Exit);
         }
     });
 

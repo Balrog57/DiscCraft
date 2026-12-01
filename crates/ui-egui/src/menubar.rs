@@ -18,6 +18,9 @@ use disccraft_build::OutputKind;
 use disccraft_project::{Align, Arrange, Axis};
 use egui::Ui;
 
+/// The room around each menu's name in the bar.
+const MENU_NAME_PADDING: egui::Vec2 = egui::vec2(9.0, 3.0);
+
 /// 状態を持つビュー（タイムラインのズームと再生ヘッド）への依頼。次にそのビューを描くときに取り出す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewRequest {
@@ -64,7 +67,13 @@ impl DiscCraftApp {
         let model = self.menu_model(&mut commands);
         let options = LayoutOptions::new("DiscCraft").label(&layout_label);
         let gate = Gate::default()
-            .modal(ctx.memory(|memory| memory.top_modal_layer().is_some()))
+            .modal(
+                ctx.memory(|memory| memory.top_modal_layer().is_some())
+                    || craft_ui::runtime::overlay::any_open(
+                        &ctx,
+                        craft_ui::runtime::overlay::OpenFilter::Modal,
+                    ),
+            )
             .text_editing(ctx.text_edit_focused());
         if let Some(native) = self.native_menu.as_mut() {
             // macOS: the system's menu bar, kept up to date with what the menus show.
@@ -83,7 +92,7 @@ impl DiscCraftApp {
                 self.menu_bar_model.edit(|bar| *bar = laid_out);
             }
             // Room around the menus' names, as before (the names were packed together).
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 3.0);
+            crate::theme::button_padding(ui, MENU_NAME_PADDING);
             let _ = MenuBarUi::new(&self.menu_bar_model)
                 .keyboard(!gate.modal)
                 .show(ui);
@@ -184,10 +193,10 @@ impl DiscCraftApp {
 
     fn file_menu(&self, m: &mut dyn MenuSink) {
         m.submenu(tl!("New"), true, &mut |m| {
-            let asset = matches!(self.selection, Selection::Asset(_));
             m.action(Action::NewProject, true);
             m.action(Action::NewMenu, true);
-            m.action(Action::NewTimeline, asset);
+            // M6.579: with no video selected, an empty timeline (Encore).
+            m.action(Action::NewTimeline, true);
             m.action(Action::NewSlideshow, true);
             m.action(Action::NewPlaylist, true);
             let timeline = matches!(self.selection, Selection::Timeline(_));
@@ -1124,9 +1133,7 @@ impl DiscCraftApp {
         match (action, self.selection) {
             (Action::NewMenu, _) => self.create_menu(),
             (Action::NewTimeline, Selection::Asset(asset)) => self.create_timeline(asset),
-            (Action::NewTimeline, _) => {
-                self.status = tl!("Select a video asset in the Project panel first").to_string();
-            }
+            (Action::NewTimeline, _) => self.create_empty_timeline(),
             (Action::NewSlideshow, _) => self.create_slideshow(),
             (Action::NewPlaylist, _) => self.create_playlist(),
             (Action::NewChapterPlaylist, Selection::Timeline(timeline)) => {

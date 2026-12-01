@@ -4,7 +4,10 @@
 //! width as the shared icons ([`crate::icons`]), so they sit beside them on the toolbar; original drawings
 //! following common conventions (a hollow arrow, an arrow with a four-way cross, a turning arrow, a T with a
 //! downward arrow), no third-party or Adobe artwork.
+//!
+//! design: allow(the drawings' numbers are places on the icons' own 16-unit grid, as the shared icons', not sizes of the interface)
 
+use crate::widgets::CraftTips as _;
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
 
@@ -319,7 +322,7 @@ pub(crate) fn bar_button_with(
         egui::Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(BAR_BUTTON, sense);
-    let response = response.on_hover_text(tip);
+    let response = response.tip(tip);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         if on {
@@ -347,7 +350,7 @@ pub(crate) fn bar_button_with(
 /// the pointer.
 pub(crate) fn bar_mark(ui: &mut egui::Ui, glyph: Glyph, tip: &str) {
     let (rect, response) = ui.allocate_exact_size(BAR_BUTTON, egui::Sense::hover());
-    let _ = response.on_hover_text(tip);
+    let _ = response.tip(tip);
     if ui.is_rect_visible(rect) {
         paint(
             ui.painter(),

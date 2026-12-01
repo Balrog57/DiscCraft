@@ -2,9 +2,44 @@ use crate::app::DiscCraftApp;
 use crate::craft_timeline;
 use crate::i18n::{tl, tlf};
 use crate::menubar::ViewRequest;
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_theme::ColorToken;
 use disccraft_project::{FrameRate, TimelineId, VideoStandard, format_frames};
 use egui::{Color32, Id, Rect, Response, Stroke, Ui};
 use serde_json::{Value, json};
+
+/// The rounding of a drop target's outline over the timeline.
+const DROP_RADIUS: f32 = 4.0;
+/// The width of the line where a dragged clip would land.
+const DROP_LINE: f32 = 3.0;
+/// The room above and below the timeline's toolbar.
+const TOOLBAR_MARGIN: egui::Margin = egui::Margin::symmetric(0, 3);
+/// The size of the timecodes in the header and the ruler.
+const TIME_TEXT: f32 = 12.0;
+/// The size of a track's and a clip's words.
+const LABEL_TEXT: f32 = 11.0;
+/// The size of a chapter's name on the ruler.
+const CHAPTER_TEXT: f32 = 10.0;
+/// The size of a chapter flag's number.
+const FLAG_TEXT: f32 = 9.0;
+/// The height of a chapter flag's face.
+const FLAG_HEIGHT: f32 = 10.0;
+/// The size of a track's language list in its header.
+const LANGUAGE_LIST: egui::Vec2 = egui::vec2(60.0, 20.0);
+/// The width of an audio clip's wave line.
+const WAVE_LINE: f32 = 1.2;
+/// The rounding of a clip's and a flag's corners.
+const CLIP_RADIUS: f32 = 2.0;
+/// The rounding of a subtitle cue's block.
+const CUE_RADIUS: f32 = 3.0;
+/// The size of the icon inside a track's mark box.
+const MARK_ICON: egui::Vec2 = egui::vec2(14.0, 14.0);
+/// The size of a header's ◂ ▸ (the previous and next clip).
+const STEP_ARROW_SIZE: egui::Vec2 = egui::vec2(11.0, 16.0);
+/// The size of a poster frame's mark on the ruler.
+const POSTER_MARK: egui::Vec2 = egui::vec2(8.0, 6.0);
 
 /// Pixels per second at zoom 1.0.
 const BASE_SCALE: f32 = 8.0;
@@ -165,6 +200,16 @@ struct DurationProbe {
     spans: Vec<(f64, f64)>,
     /// Where each of those clips starts in its file, in seconds (its trimmed in point).
     sources: Vec<f64>,
+}
+
+/// A chapter marker dragged out of the Timeline panel (M6.579; Encore): dropped on a menu's button in the menu
+/// viewer, it links the button to the chapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChapterLink {
+    /// The marker's timeline.
+    pub(crate) timeline: TimelineId,
+    /// The chapter's index (0 for the first).
+    pub(crate) chapter: u32,
 }
 
 /// Drag state for a chapter marker.
@@ -474,16 +519,18 @@ impl DiscCraftApp {
         }
         let _ = ui.painter().rect_stroke(
             area.shrink(2.0),
-            4.0,
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(0x4a, 0x90, 0xff)),
+            DROP_RADIUS,
+            egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::DROP_ACCENT.get()),
             egui::StrokeKind::Inside,
         );
         if !ui.input(|i| i.pointer.any_released()) {
             return;
         }
         let _ = egui::DragAndDrop::take_payload::<crate::project_panel::DragRow>(ui.ctx());
-        // A sound file dropped on an audio track's row becomes another clip of that track at the time under the
-        // pointer (Encore); anywhere else the item is added as a track, as before.
+        // A sound file dropped on an audio track's row becomes another clip of that track, butted on to the end of
+        // its last clip wherever on the row it is dropped (M6.579: Encore, checked on the tester's project; the
+        // time under the pointer left the clip a frame off the picture's join); anywhere else the item is added as
+        // a track, as before.
         let target = ui.data_mut(|data| data.remove_temp::<(usize, f64)>(drop_target_key(id.0)));
         let sound = self
             .session
@@ -491,7 +538,7 @@ impl DiscCraftApp {
             .assets
             .get(&disccraft_project::AssetId(payload.0))
             .is_some_and(|asset| asset.kind == disccraft_project::AssetKind::Audio);
-        if let (Some((track, time)), true) = (target, sound) {
+        if let (Some((track, _)), true) = (target, sound) {
             if self
                 .run_command(
                     "timeline.addAudioClip",
@@ -499,7 +546,6 @@ impl DiscCraftApp {
                         "timeline": id.0,
                         "track": track,
                         "asset": payload.0,
-                        "time": seconds_to_ticks(time),
                     }),
                 )
                 .is_some()
@@ -554,7 +600,7 @@ impl DiscCraftApp {
         let _ = egui::Panel::bottom(Id::unique("timeline_bar").with(id.0))
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)))
+            .frame(egui::Frame::NONE.inner_margin(TOOLBAR_MARGIN))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // （タイムラインの切り替えは、Encore と同じくタブの ▼。）
@@ -592,7 +638,7 @@ impl DiscCraftApp {
                 rows.show(ui, |ui| {
                     let height = canvas_height(&snapshot.tracks);
                     let _ = ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                        crate::theme::item_gap_x(ui, 0.0);
                         self.track_headers(ui, &snapshot, id, height, &mut interaction, duration);
                         self.timeline_scroll(
                             ui,
@@ -794,7 +840,7 @@ impl DiscCraftApp {
                     let _ = ui.painter().vline(
                         *x,
                         frame.canvas.y_range(),
-                        Stroke::new(3.0, crate::flowchart::DROP_EDGE),
+                        Stroke::new(DROP_LINE, crate::flowchart::DROP_EDGE),
                     );
                 }
                 None => crate::pickwhip::mark_target(ui.painter(), frame.canvas),
@@ -950,8 +996,9 @@ impl DiscCraftApp {
         Some((track, cue, start, end))
     }
 
-    /// A Project panel row dragged over an audio track's row: where it would go (the track and the time under the
-    /// pointer), marked on the row and kept for the drop ([`DiscCraftApp::accept_timeline_drop`]).
+    /// A Project panel row dragged over an audio track's row: where it would go (the track, and the end of its last
+    /// clip, where Encore butts a sound dropped on the track, M6.579), marked on the row and kept for the drop
+    /// ([`DiscCraftApp::accept_timeline_drop`]).
     fn note_drop_target(&self, ui: &Ui, frame: &TimelineFrame<'_>, id: TimelineId) {
         let key = drop_target_key(id.0);
         let dragging =
@@ -961,13 +1008,27 @@ impl DiscCraftApp {
             .filter(|point| dragging && point.x >= frame.origin_x && frame.canvas.contains(*point))
             .and_then(|point| {
                 let row = audio_row_at(frame, point)?;
-                let time =
-                    x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
+                let track = frame
+                    .snapshot
+                    .tracks
+                    .iter()
+                    .find(|track| !track.subtitle && track.index == row)?;
+                // The end of its last clip (a clip not read yet runs to the end of the timeline).
+                let end = |start: f64, length: Option<f64>| {
+                    length.map_or(frame.duration, |length| start + length)
+                };
+                let time = track
+                    .more
+                    .last()
+                    .map_or(end(track.start, track.length), |clip| {
+                        end(clip.start, clip.length)
+                    })
+                    .clamp(0.0, frame.duration);
                 Some((row, time))
             });
         match target {
             Some((row, time)) => {
-                // Where the clip would start, across the row under the pointer.
+                // Where the clip will start, across the row under the pointer.
                 let top = frame
                     .snapshot
                     .tracks
@@ -979,7 +1040,10 @@ impl DiscCraftApp {
                     let x = time_to_x(time, frame.origin_x, frame.zoom);
                     let _ = ui.painter().line_segment(
                         [egui::pos2(x, y), egui::pos2(x, y + height)],
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(0x4a, 0x90, 0xff)),
+                        egui::Stroke::new(
+                            crate::theme::THICK_LINE,
+                            crate::theme::DROP_ACCENT.get(),
+                        ),
                     );
                 }
                 ui.data_mut(|data| data.insert_temp(key, (row, time)));
@@ -1277,7 +1341,9 @@ impl DiscCraftApp {
 
         if !probe.done {
             probe.done = true;
-            if snapshot.more_video.is_empty()
+            // M6.579: an empty timeline has no length until a video is put on it.
+            if snapshot.video == disccraft_project::NO_VIDEO.0 {
+            } else if snapshot.more_video.is_empty()
                 && snapshot.trims.is_empty()
                 && snapshot.gaps.iter().all(|gap| *gap == 0)
             {
@@ -1409,7 +1475,7 @@ impl DiscCraftApp {
     ) {
         let painter = ui.painter().clone();
         let at = |x: f32, y: f32| egui::pos2(rect.min.x + x, rect.min.y + y);
-        let time_font = egui::FontId::proportional(12.0);
+        let time_font = egui::FontId::proportional(TIME_TEXT);
         let fps = frames_per_second(snapshot.fps_num, snapshot.fps_den).max(1.0);
         let frame_seconds = 1.0 / fps;
         let playhead = interaction.playhead;
@@ -1515,7 +1581,7 @@ impl DiscCraftApp {
             0.0,
             craft_timeline::style::TL_BG,
         );
-        let label_font = egui::FontId::proportional(11.0);
+        let label_font = egui::FontId::proportional(LABEL_TEXT);
         for (x, label) in [
             (HEADER_TIME_X, tl!("Timeline:")),
             (HEADER_SOURCE_X, tl!("Source timecode:")),
@@ -1555,7 +1621,7 @@ impl DiscCraftApp {
                     Id::unique(("timeline_tool", key)).with(id.0),
                     egui::Sense::click(),
                 )
-                .on_hover_text(tip);
+                .tip(tip);
             if response.hovered() {
                 crate::theme::hover_box(&painter, button);
             }
@@ -1573,12 +1639,12 @@ impl DiscCraftApp {
                 self.add_chapter_at_playhead(id, interaction.playhead, duration);
             }
             if key == "settings" {
-                let _ = egui::Popup::menu(&response)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        let _ =
-                            ui.checkbox(&mut self.show_chapter_names, tl!("Show Chapter Names"));
-                    });
+                crate::widgets::popup_menu(ui, &response, tl!("Timeline"), |ui| {
+                    let shown = self.show_chapter_names;
+                    if ui.menu_check(shown, tl!("Show Chapter Names")).clicked() {
+                        self.show_chapter_names = !shown;
+                    }
+                });
             }
             x += HEADER_TOOL + 2.0;
         }
@@ -1600,7 +1666,9 @@ impl DiscCraftApp {
             craft_timeline::style::ICON_ACTIVE.get(),
         );
         // Encore's ◂ ▸ (Previous Clip / Next Clip) at the right of every track header.
-        let spans: Vec<(f64, f64)> = if snapshot.spans.is_empty() {
+        let spans: Vec<(f64, f64)> = if snapshot.video == disccraft_project::NO_VIDEO.0 {
+            Vec::new()
+        } else if snapshot.spans.is_empty() {
             vec![(0.0, duration)]
         } else {
             snapshot.spans.clone()
@@ -1633,7 +1701,7 @@ impl DiscCraftApp {
                         Id::unique("audio_heard").with((id.0, track.index)),
                         egui::Sense::click(),
                     )
-                    .on_hover_text(tl!("Hear This Track in Monitor"));
+                    .tip(tl!("Hear This Track in Monitor"));
                 let heard = self.heard_audio(id) == Some(track.index);
                 paint_mark_box(&painter, mark, response.hovered());
                 paint_speaker(
@@ -1658,7 +1726,7 @@ impl DiscCraftApp {
                         Id::unique("subtitle_shown").with((id.0, track.index)),
                         egui::Sense::click(),
                     )
-                    .on_hover_text(tl!("Show Subtitles in Monitor"));
+                    .tip(tl!("Show Subtitles in Monitor"));
                 let shown = self.shown_subtitle(id) == Some(track.index);
                 paint_mark_box(&painter, mark, response.hovered());
                 crate::icons::paint(
@@ -1692,7 +1760,7 @@ impl DiscCraftApp {
             // The language list, left of the ◂ ▸ (Encore's place).
             let combo = Rect::from_min_size(
                 egui::pos2(row.max.x - 66.0 - STEP_ARROWS_WIDTH, row.center().y - 10.0),
-                egui::vec2(60.0, 20.0),
+                LANGUAGE_LIST,
             );
             // An audio track without a language of its own gets the disc's, else the display language.
             let fallback = if track.subtitle {
@@ -1719,7 +1787,7 @@ impl DiscCraftApp {
     /// under the pointer, or add chapter points at an interval.
     fn timeline_context_menu(
         &mut self,
-        ui: &Ui,
+        ui: &mut Ui,
         frame: &TimelineFrame<'_>,
         response: &Response,
         id: TimelineId,
@@ -1759,7 +1827,7 @@ impl DiscCraftApp {
         let (audio_row, audio_clip) = ui
             .data(|data| data.get_temp::<(Option<usize>, Option<usize>)>(audio_context_key(id.0)))
             .unwrap_or((None, None));
-        let _ = response.context_menu(|ui| {
+        crate::widgets::context_menu(ui, response, tl!("Timeline"), |ui| {
             // On an audio track's row (M6.269): another clip of a sound file at this time, and Clear on a clip
             // of a track that has several.
             if let Some(track) = audio_row {
@@ -1771,12 +1839,12 @@ impl DiscCraftApp {
                     .filter(|asset| asset.kind == disccraft_project::AssetKind::Audio)
                     .map(|asset| (asset.id.0, asset.name.clone()))
                     .collect();
-                ui.menu_button(tl!("Add Audio Clip Here"), |ui| {
+                crate::widgets::submenu(ui, tl!("Add Audio Clip Here"), |ui| {
                     if sounds.is_empty() {
-                        let _ = ui.add_enabled(false, egui::Button::new(tl!("(no audio assets)")));
+                        let _ = ui.menu_item_enabled(false, tl!("(no audio assets)"));
                     }
                     for (asset, name) in &sounds {
-                        if ui.button(name).clicked() {
+                        if ui.menu_item(name).clicked() {
                             let _ = self.run_command(
                                 "timeline.addAudioClip",
                                 json!({
@@ -1786,7 +1854,6 @@ impl DiscCraftApp {
                                     "time": seconds_to_ticks(time),
                                 }),
                             );
-                            ui.close();
                         }
                     }
                 });
@@ -1796,13 +1863,12 @@ impl DiscCraftApp {
                     .iter()
                     .any(|row| !row.subtitle && row.index == track && !row.more.is_empty());
                 if let Some(clip) = audio_clip.filter(|_| several)
-                    && ui.button(tl!("Clear Audio Clip")).clicked()
+                    && ui.menu_item(tl!("Clear Audio Clip")).clicked()
                 {
                     let _ = self.run_command(
                         "timeline.removeAudioClip",
                         json!({"timeline": id.0, "track": track, "clip": clip}),
                     );
-                    ui.close();
                 }
                 // Which sound stream of its file the track plays (M6.418), when the file has several (an MKV's
                 // languages, a camcorder's second stereo pair).
@@ -1816,34 +1882,32 @@ impl DiscCraftApp {
                     let streams =
                         disccraft_engine::audio_stream_count(&self.session.project, asset);
                     if streams > 1 {
-                        ui.menu_button(tl!("Sound Stream"), |ui| {
+                        crate::widgets::submenu(ui, tl!("Sound Stream"), |ui| {
                             for stream in 0..streams {
                                 let label = tlf!("Stream {n}", n = stream + 1);
-                                if ui.selectable_label(stream == current, label).clicked() {
+                                if ui.menu_check(stream == current, label).clicked() {
                                     let _ = self.run_command(
                                         "timeline.setAudioStream",
                                         json!({"timeline": id.0, "track": track, "stream": stream}),
                                     );
-                                    ui.close();
                                 }
                             }
                         });
                     }
                 }
-                let _ = ui.separator();
+                let _ = ui.divider();
             }
             if clips > 1 {
                 // Encore: Clear leaves the clip's place empty; Ripple Delete closes it up.
-                if ui.button(tl!("Clear Video Clip")).clicked() {
+                if ui.menu_item(tl!("Clear Video Clip")).clicked() {
                     let _ = self.run_command(
                         "timeline.removeVideo",
                         json!({"timeline": id.0, "clip": clip, "ripple": false}),
                     );
-                    ui.close();
                 }
                 if ui
-                    .button(tl!("Ripple Delete"))
-                    .on_hover_text(tl!(
+                    .menu_item(tl!("Ripple Delete"))
+                    .tip(tl!(
                         "Removes the clip and moves the clips after it up into its place"
                     ))
                     .clicked()
@@ -1852,33 +1916,26 @@ impl DiscCraftApp {
                         "timeline.removeVideo",
                         json!({"timeline": id.0, "clip": clip, "ripple": true}),
                     );
-                    ui.close();
                 }
-                let _ = ui.separator();
+                let _ = ui.divider();
             }
-            if ui.button(tl!("Add Chapter Point Here")).clicked() {
+            if ui.menu_item(tl!("Add Chapter Point Here")).clicked() {
                 let _ = self.run_command(
                     "timeline.addChapter",
                     json!({"timeline": id.0, "time": seconds_to_ticks(time)}),
                 );
-                ui.close();
             }
             // The first chapter point cannot be removed.
             let removable = hit.filter(|index| *index > 0);
             if ui
-                .add_enabled(
-                    removable.is_some(),
-                    egui::Button::new(tl!("Delete Chapter Point")),
-                )
+                .menu_item_enabled(removable.is_some(), tl!("Delete Chapter Point"))
                 .clicked()
+                && let Some(index) = removable
             {
-                if let Some(index) = removable {
-                    let _ = self.run_command(
-                        "timeline.removeChapter",
-                        json!({"timeline": id.0, "chapter": index}),
-                    );
-                }
-                ui.close();
+                let _ = self.run_command(
+                    "timeline.removeChapter",
+                    json!({"timeline": id.0, "chapter": index}),
+                );
             }
             // Encore: その時刻を含むチャプターのポスターフレームにする。
             let containing = frame
@@ -1887,46 +1944,41 @@ impl DiscCraftApp {
                 .iter()
                 .rposition(|chapter| chapter.time <= time);
             if ui
-                .add_enabled(
-                    containing.is_some(),
-                    egui::Button::new(tl!("Set Poster Frame")),
-                )
+                .menu_item_enabled(containing.is_some(), tl!("Set Poster Frame"))
+                .clicked()
+                && let Some(index) = containing
+            {
+                let _ = self.run_command(
+                    "timeline.setPosterFrame",
+                    json!({"timeline": id.0, "chapter": index, "time": seconds_to_ticks(time)}),
+                );
+            }
+            if ui
+                .menu_item(tl!("Add Chapter Points at Interval…"))
                 .clicked()
             {
-                if let Some(index) = containing {
-                    let _ = self.run_command(
-                        "timeline.setPosterFrame",
-                        json!({"timeline": id.0, "chapter": index, "time": seconds_to_ticks(time)}),
-                    );
-                }
-                ui.close();
-            }
-            if ui.button(tl!("Add Chapter Points at Interval…")).clicked() {
                 self.chapter_interval = Some(crate::context_menus::ChapterInterval {
                     timeline: id,
                     minutes: 5.0,
                     duration,
                 });
-                ui.close();
             }
-            ui.separator();
+            ui.divider();
             if crate::actions::menu_check(
                 ui,
                 crate::actions::Action::ShowChapterNames,
                 self.show_chapter_names,
             ) {
                 self.show_chapter_names = !self.show_chapter_names;
-                ui.close();
             }
-            ui.separator();
-            if ui.button(tl!("Preview from Here")).clicked() {
+            ui.divider();
+            if ui.menu_item(tl!("Preview from Here")).clicked() {
                 // 再生ヘッドはこのフレームの終わりに `interaction` から書き戻されるので、そちらも動かす。
                 interaction.playhead = time;
                 set_playhead_seconds(ui.ctx(), id, time);
                 if !self.is_playing() {
                     self.toggle_playback(ui.ctx());
                 }
-                ui.close();
             }
         });
     }
@@ -2215,19 +2267,7 @@ impl DiscCraftApp {
         }
 
         if let Some(drag) = interaction.drag {
-            if ui.input(|input| input.pointer.any_released()) {
-                self.finish_marker_drag(frame, interaction, drag);
-                return;
-            }
-
-            if let Some(point) = pointer {
-                let time =
-                    x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
-                interaction.drag = Some(MarkerDrag {
-                    marker: drag.marker,
-                    time,
-                });
-            }
+            self.continue_marker_drag(ui, frame, interaction, drag, pointer);
             return;
         }
 
@@ -2266,10 +2306,8 @@ impl DiscCraftApp {
                 interaction.selected = Some(index);
                 // A press and release in the same frame is a click, not the start of a drag.
                 let released = ui.input(|input| input.pointer.any_released());
-                if index != 0
-                    && !released
-                    && let Some(chapter) = frame.snapshot.chapters.get(index)
-                {
+                // Every marker drags (the first only out of the timeline, to link it, M6.579).
+                if !released && let Some(chapter) = frame.snapshot.chapters.get(index) {
                     interaction.drag = Some(MarkerDrag {
                         marker: index,
                         time: chapter.time,
@@ -2282,6 +2320,58 @@ impl DiscCraftApp {
                 x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration);
             interaction.selected = None;
         }
+    }
+
+    /// A marker being dragged, each frame until the button is let go: in the timeline it moves (not the first),
+    /// out of it it carries a link to its chapter instead (M6.579).
+    fn continue_marker_drag(
+        &mut self,
+        ui: &Ui,
+        frame: &TimelineFrame<'_>,
+        interaction: &mut TimelineInteraction,
+        drag: MarkerDrag,
+        pointer: Option<egui::Pos2>,
+    ) {
+        // M6.579: out of the timeline the marker carries a link to its chapter (Encore: dropped on a menu's
+        // button it links the button there) and stays where it is.
+        let out = pointer.is_none_or(|point| !frame.canvas.contains(point));
+        let carried = ChapterLink {
+            timeline: TimelineId(frame.snapshot.id),
+            chapter: u32::try_from(drag.marker).unwrap_or(u32::MAX),
+        };
+        if out {
+            egui::DragAndDrop::set_payload(ui.ctx(), carried);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if egui::DragAndDrop::payload::<ChapterLink>(ui.ctx())
+            .is_some_and(|payload| *payload == carried)
+        {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+        }
+        if ui.input(|input| input.pointer.any_released()) {
+            if out {
+                interaction.drag = None;
+            } else {
+                self.finish_marker_drag(frame, interaction, drag);
+            }
+            return;
+        }
+
+        let original = frame
+            .snapshot
+            .chapters
+            .get(drag.marker)
+            .map_or(drag.time, |chapter| chapter.time);
+        // The first chapter stays at the start; it is dragged only to link it.
+        let time = match pointer {
+            Some(point) if !out && drag.marker != 0 => {
+                x_to_time(point.x, frame.origin_x, frame.zoom).clamp(0.0, frame.duration)
+            }
+            _ => original,
+        };
+        interaction.drag = Some(MarkerDrag {
+            marker: drag.marker,
+            time,
+        });
     }
 
     /// Completes a marker drag and runs the move command when needed.
@@ -2420,7 +2510,7 @@ fn draw_rows(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         painter.hline(
             rect.x_range(),
             rect.max.y - 0.5,
-            Stroke::new(1.0, craft_timeline::style::SEPARATOR),
+            Stroke::new(crate::theme::HAIRLINE, craft_timeline::style::SEPARATOR),
         );
     };
     separator(band(VIDEO_TOP, VIDEO_TOP + VIDEO_HEIGHT));
@@ -2456,11 +2546,15 @@ fn draw_ruler(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
     painter.rect_filled(band, 0.0, FLAG_BAND_FILL);
     // The light line the ticks hang from, and a dimmer one under it (Encore: 179 and 148).
     let line = band.min.y - 2.0;
-    painter.hline(ruler.x_range(), line + 0.5, Stroke::new(1.0, RULER_LINE));
+    painter.hline(
+        ruler.x_range(),
+        line + 0.5,
+        Stroke::new(crate::theme::HAIRLINE, RULER_LINE),
+    );
     painter.hline(
         ruler.x_range(),
         line + 1.5,
-        Stroke::new(1.0, RULER_LINE_DIM),
+        Stroke::new(crate::theme::HAIRLINE, RULER_LINE_DIM),
     );
     let pps = f64::from(BASE_SCALE) * f64::from(frame.zoom);
     let (minor, per_label) = encore_ruler_steps(pps / fps);
@@ -2478,18 +2572,18 @@ fn draw_ruler(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         let h = tick_height(tick);
         painter.line_segment(
             [egui::pos2(x, line - h), egui::pos2(x, line)],
-            Stroke::new(1.0, craft_timeline::style::RULER_TICK),
+            Stroke::new(crate::theme::HAIRLINE, craft_timeline::style::RULER_TICK),
         );
         painter.line_segment(
             [egui::pos2(x, band.min.y), egui::pos2(x, band.min.y + h)],
-            Stroke::new(1.0, RULER_TICK_IN_BAND),
+            Stroke::new(crate::theme::HAIRLINE, RULER_TICK_IN_BAND),
         );
         if major {
             painter.text(
                 egui::pos2(x + 1.0, label_y),
                 egui::Align2::CENTER_CENTER,
                 format_frames(f, rate),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(LABEL_TEXT),
                 craft_timeline::style::RULER_TEXT.get(),
             );
         }
@@ -2562,7 +2656,7 @@ fn paint_speaker(painter: &egui::Painter, rect: Rect, color: egui::Color32, on: 
         egui::Stroke::NONE,
     ));
     if on {
-        let stroke = egui::Stroke::new(1.2, color);
+        let stroke = egui::Stroke::new(WAVE_LINE, color);
         let _ = painter.line_segment([at(0.7, 0.35), at(0.7, 0.65)], stroke);
         let _ = painter.line_segment([at(0.9, 0.2), at(0.9, 0.8)], stroke);
     }
@@ -2571,7 +2665,10 @@ fn paint_speaker(painter: &egui::Painter, rect: Rect, color: egui::Color32, on: 
 /// Where every video clip plays, as (start, end) in seconds: the measured spans, or one clip over the whole
 /// duration.
 fn clip_spans_of(frame: &TimelineFrame<'_>) -> Vec<(f64, f64)> {
-    if frame.snapshot.spans.is_empty() {
+    // M6.579: an empty timeline has no clip.
+    if frame.snapshot.video == disccraft_project::NO_VIDEO.0 {
+        Vec::new()
+    } else if frame.snapshot.spans.is_empty() {
         vec![(0.0, frame.duration)]
     } else {
         frame.snapshot.spans.clone()
@@ -2618,10 +2715,10 @@ fn clip_edge_at(frame: &TimelineFrame<'_>, point: egui::Pos2) -> Option<(usize, 
 
 /// A video clip's ground and the name on it, its lower edge, and the line between its pictures (Encore, measured:
 /// (161,179,192), black, (135,144,153) and 206; the same in both looks).
-const VIDEO_CLIP: Color32 = Color32::from_rgb(161, 179, 192);
-const VIDEO_CLIP_NAME: Color32 = Color32::BLACK;
-const VIDEO_CLIP_EDGE: Color32 = Color32::from_rgb(135, 144, 153);
-const PICTURE_LINE: Color32 = Color32::from_gray(206);
+const VIDEO_CLIP: Color32 = crate::theme::rgb(161, 179, 192);
+const VIDEO_CLIP_NAME: Color32 = crate::theme::gray(0);
+const VIDEO_CLIP_EDGE: Color32 = crate::theme::rgb(135, 144, 153);
+const PICTURE_LINE: Color32 = crate::theme::gray(206);
 
 /// Draws the video clips as Encore does (M6.483): a light blue-grey clip with its file's name in black, and under
 /// the name the frame at the clip's head and at each chapter point, each from its place to the next (cut off where
@@ -2653,7 +2750,7 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         painter.hline(
             body.x_range(),
             body.max.y - 0.5,
-            Stroke::new(1.0, VIDEO_CLIP_EDGE),
+            Stroke::new(crate::theme::HAIRLINE, VIDEO_CLIP_EDGE),
         );
         let strip = Rect::from_min_max(
             egui::pos2(body.min.x + 1.0, body.min.y + craft_timeline::NAME_BAND),
@@ -2672,7 +2769,11 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                 continue;
             }
             if n > 0 {
-                painter.vline(x - 0.5, strip.y_range(), Stroke::new(1.0, PICTURE_LINE));
+                painter.vline(
+                    x - 0.5,
+                    strip.y_range(),
+                    Stroke::new(crate::theme::HAIRLINE, PICTURE_LINE),
+                );
             }
             if let Some(texture) = texture {
                 let size = texture.size_vec2();
@@ -2691,7 +2792,7 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                         texture.id(),
                         place,
                         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
+                        crate::theme::NO_TINT,
                     );
                 covered = covered.max(place.max.x.min(room.max.x));
             }
@@ -2716,8 +2817,8 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         if frame.picked == Some(ClipPick::Video(index)) {
             let _ = painter.rect_stroke(
                 body,
-                2.0,
-                egui::Stroke::new(2.0, Color32::WHITE),
+                CLIP_RADIUS,
+                egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::ON_CONTENT),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2738,8 +2839,8 @@ fn draw_video_bar(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         );
         let _ = painter.rect_stroke(
             ghost,
-            2.0,
-            egui::Stroke::new(1.5, craft_timeline::style::RULER_TEXT),
+            CLIP_RADIUS,
+            egui::Stroke::new(crate::theme::MID_LINE, craft_timeline::style::RULER_TEXT),
             egui::StrokeKind::Inside,
         );
     }
@@ -2784,48 +2885,58 @@ fn header_row(painter: &egui::Painter, row: Rect, name: &str) {
     painter.hline(
         row.x_range(),
         row.min.y + 0.5,
-        Stroke::new(1.0, HEADER_ROW_EDGE),
+        Stroke::new(crate::theme::HAIRLINE, HEADER_ROW_EDGE),
     );
     painter.hline(
         row.x_range(),
         row.min.y + 1.5,
-        Stroke::new(1.0, HEADER_ROW_TOP),
+        Stroke::new(crate::theme::HAIRLINE, HEADER_ROW_TOP),
     );
     painter.hline(
         row.x_range(),
         row.max.y - 0.5,
-        Stroke::new(1.0, HEADER_ROW_EDGE),
+        Stroke::new(crate::theme::HAIRLINE, HEADER_ROW_EDGE),
     );
     painter.with_clip_rect(row.shrink(1.0)).text(
         egui::pos2(row.min.x + MARK_NAME_X, row.center().y),
         egui::Align2::LEFT_CENTER,
         name,
-        egui::FontId::proportional(11.0),
+        egui::FontId::proportional(LABEL_TEXT),
         HEADER_ROW_TEXT.get(),
     );
 }
 
 /// A track header row's ground, its dark top and bottom lines, the blue-grey line under the top, and the name
 /// (Encore: 102, 54, (85,110,110) and 217).
-const HEADER_ROW: crate::theme::Shade = crate::theme::Shade::gray(102, 209);
-const HEADER_ROW_EDGE: crate::theme::Shade = crate::theme::Shade::gray(54, 179);
+const HEADER_ROW: crate::theme::Shade =
+    crate::theme::Shade::gray(102, 209).role(ColorToken::SurfaceChrome);
+const HEADER_ROW_EDGE: crate::theme::Shade =
+    crate::theme::Shade::gray(54, 179).role(ColorToken::LineBorder);
 const HEADER_ROW_TOP: crate::theme::Shade = crate::theme::Shade::new(
-    Color32::from_rgb(85, 110, 110),
-    Color32::from_rgb(174, 199, 199),
-);
-const HEADER_ROW_TEXT: crate::theme::Shade = crate::theme::Shade::gray(217, 40);
+    crate::theme::rgb(85, 110, 110),
+    crate::theme::rgb(174, 199, 199),
+)
+.role(ColorToken::AccentSoft);
+const HEADER_ROW_TEXT: crate::theme::Shade =
+    crate::theme::Shade::gray(217, 40).role(ColorToken::TextNormal);
 
 /// Centre of the mark box from a header's left edge, the box's size, and where the track's name starts (Encore:
 /// the box at 15–30, the name from 37).
 const MARK_CENTER_X: f32 = 22.0;
+/// The size of a track's mark box.
 const MARK_SIZE: egui::Vec2 = egui::vec2(18.0, 16.0);
+/// Where a track's name starts.
 const MARK_NAME_X: f32 = 36.0;
 /// The mark box, etched into the header (Encore: a light edge outside, a dark one inside, the ground a little
 /// darker than the header; M6.478). Lighter under the pointer when the box does something.
-const MARK_FILL: crate::theme::Shade = crate::theme::Shade::gray(99, 205);
-const MARK_FILL_HOVER: crate::theme::Shade = crate::theme::Shade::gray(116, 222);
-const MARK_OUTER: crate::theme::Shade = crate::theme::Shade::gray(122, 240);
-const MARK_INNER: crate::theme::Shade = crate::theme::Shade::gray(84, 165);
+const MARK_FILL: crate::theme::Shade =
+    crate::theme::Shade::gray(99, 205).role(ColorToken::SurfaceControl);
+const MARK_FILL_HOVER: crate::theme::Shade =
+    crate::theme::Shade::gray(116, 222).role(ColorToken::StateHover);
+const MARK_OUTER: crate::theme::Shade =
+    crate::theme::Shade::gray(122, 240).role(ColorToken::LineControlEdge);
+const MARK_INNER: crate::theme::Shade =
+    crate::theme::Shade::gray(84, 165).role(ColorToken::LineDivider);
 
 /// The box at the left of a track header that holds its mark, centred on the row.
 fn mark_box(row: Rect) -> Rect {
@@ -2837,14 +2948,16 @@ fn mark_box(row: Rect) -> Rect {
 
 /// Where the mark is drawn inside its box (an icon of the Craft set is drawn on a square).
 fn mark_icon(mark: Rect) -> Rect {
-    Rect::from_center_size(mark.center(), egui::vec2(14.0, 14.0))
+    Rect::from_center_size(mark.center(), MARK_ICON)
 }
 
 /// Width the ◂ ▸ take at the right of a track header.
 const STEP_ARROWS_WIDTH: f32 = 26.0;
 /// The ◂ ▸ when they go somewhere and when there is nowhere to go (Encore: 202 and 132; M6.478).
-const STEP_ARROW: crate::theme::Shade = crate::theme::Shade::gray(202, 70);
-const STEP_ARROW_DIM: crate::theme::Shade = crate::theme::Shade::gray(132, 168);
+const STEP_ARROW: crate::theme::Shade =
+    crate::theme::Shade::gray(202, 70).role(ColorToken::TextMuted);
+const STEP_ARROW_DIM: crate::theme::Shade =
+    crate::theme::Shade::gray(132, 168).role(ColorToken::TextDisabled);
 
 /// Encore's ◂ ▸ at the right of a track header (Previous Clip, Next Clip): `Some(false)` when ◂ was clicked,
 /// `Some(true)` for ▸. `can` says whether each (◂, ▸) has somewhere to go; one that has not is dim and does
@@ -2864,7 +2977,7 @@ fn step_arrows(
     ] {
         let hit = Rect::from_center_size(
             egui::pos2(row.max.x - from_right, row.center().y),
-            egui::vec2(11.0, 16.0),
+            STEP_ARROW_SIZE,
         );
         let response = ui
             .interact(
@@ -2876,7 +2989,7 @@ fn step_arrows(
                     egui::Sense::hover()
                 },
             )
-            .on_hover_text(tip);
+            .tip(tip);
         let hovered = enabled && response.hovered();
         if hovered {
             crate::theme::hover_box(painter, hit);
@@ -2979,13 +3092,13 @@ fn paint_mark_box(painter: &egui::Painter, mark: Rect, hovered: bool) {
     painter.rect_stroke(
         mark,
         0.0,
-        Stroke::new(1.0, MARK_OUTER),
+        Stroke::new(crate::theme::HAIRLINE, MARK_OUTER),
         egui::StrokeKind::Inside,
     );
     painter.rect_stroke(
         mark.shrink(1.0),
         0.0,
-        Stroke::new(1.0, MARK_INNER),
+        Stroke::new(crate::theme::HAIRLINE, MARK_INNER),
         egui::StrokeKind::Inside,
     );
 }
@@ -2994,7 +3107,9 @@ const HEADER_WIDTH: f32 = 200.0;
 /// Where the timeline's and the source's times start in the header (Encore: 18 and 96 of its 216), and the size of
 /// the tools at its bottom right.
 const HEADER_TIME_X: f32 = 10.0;
+/// Where the source's time starts in the header.
 const HEADER_SOURCE_X: f32 = 92.0;
+/// The size of the tools at the header's bottom right.
 const HEADER_TOOL: f32 = 22.0;
 /// The languages offered in a track header (ISO 639-1), like the list in Encore. A track's own language is kept
 /// in the list even when it is not one of these.
@@ -3020,7 +3135,6 @@ fn language_list(
     track: &TrackRow,
     fallback: &str,
 ) -> Option<String> {
-    let mut chosen = None;
     let salt = (id.0, track.subtitle, track.index);
     // Without a language of its own the track shows the one it gets (`fallback`), or "--".
     let shown = match (track.language.is_empty(), fallback.is_empty()) {
@@ -3030,21 +3144,19 @@ fn language_list(
     };
     // 親の行の並びを動かさない子の Ui に置く（行のカーソルが戻って、キャンバスが見出しに重なるのを防ぐ）。
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    let _ = egui::ComboBox::from_id_salt(("track_language", salt))
+    let own = (!track.language.is_empty() && !LANGUAGES.contains(&track.language.as_str()))
+        .then_some(track.language.as_str());
+    crate::select::Choice::new(tl!("Language:"), track.language.clone())
+        .salt(("track_language", salt))
+        .options(
+            own.into_iter()
+                .chain(LANGUAGES.iter().copied())
+                .map(|code| (code.to_owned(), code)),
+        )
+        .unlisted(shown)
         .width(rect.width() - 8.0)
-        .selected_text(shown)
-        .show_ui(&mut child, |ui| {
-            let own = (!track.language.is_empty() && !LANGUAGES.contains(&track.language.as_str()))
-                .then_some(track.language.as_str());
-            for code in own.into_iter().chain(LANGUAGES.iter().copied()) {
-                if ui.selectable_label(track.language == code, code).clicked()
-                    && track.language != code
-                {
-                    chosen = Some(code.to_owned());
-                }
-            }
-        });
-    chosen
+        .show(&mut child)
+        .picked
 }
 
 /// How long an audio clip is, seconds: its file's length (`None` while unknown) less what its in point leaves
@@ -3194,8 +3306,8 @@ fn draw_track_bars(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                 );
                 let _ = painter.rect_stroke(
                     block,
-                    3.0,
-                    egui::Stroke::new(1.5, craft_timeline::style::RULER_TEXT),
+                    CUE_RADIUS,
+                    egui::Stroke::new(crate::theme::MID_LINE, craft_timeline::style::RULER_TEXT),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -3238,8 +3350,8 @@ fn draw_track_bars(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
             if frame.picked == Some(ClipPick::Audio(track.index, clip.number)) {
                 let _ = painter.rect_stroke(
                     lane,
-                    2.0,
-                    egui::Stroke::new(2.0, Color32::WHITE),
+                    CLIP_RADIUS,
+                    egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::ON_CONTENT),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -3252,8 +3364,8 @@ fn draw_track_bars(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
                     time_to_x((clip.start + shift).max(0.0), origin_x, frame.zoom) - lane.min.x;
                 let _ = painter.rect_stroke(
                     lane.translate(egui::vec2(by, 0.0)),
-                    2.0,
-                    egui::Stroke::new(1.5, craft_timeline::style::RULER_TEXT),
+                    CLIP_RADIUS,
+                    egui::Stroke::new(crate::theme::MID_LINE, craft_timeline::style::RULER_TEXT),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -3343,17 +3455,17 @@ fn draw_cues(
             egui::pos2(left, lane.min.y + 1.0),
             egui::pos2(right, lane.max.y - 1.0),
         );
-        painter.rect_filled(block, 3.0, craft_timeline::style::CAPTION);
+        painter.rect_filled(block, CUE_RADIUS, craft_timeline::style::CAPTION);
         if block.width() > 14.0 {
             let text = crate::subtitles::cue_label(cue);
             painter
-                .with_clip_rect(block.shrink2(egui::vec2(4.0, 0.0)))
+                .with_clip_rect(block.shrink2(egui::vec2(crate::theme::TIGHT_GAP, 0.0)))
                 .text(
                     egui::pos2(block.min.x + 5.0, block.center().y),
                     egui::Align2::LEFT_CENTER,
                     text,
-                    egui::FontId::proportional(11.0),
-                    Color32::WHITE,
+                    egui::FontId::proportional(LABEL_TEXT),
+                    crate::theme::ON_CONTENT,
                 );
         }
     }
@@ -3385,7 +3497,7 @@ fn draw_markers(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         };
 
         let color = if index == 0 {
-            Color32::GRAY
+            crate::theme::TEXT_WEAK.get()
         } else if selected {
             craft_timeline::style::SELECTED_BORDER.get()
         } else {
@@ -3397,7 +3509,7 @@ fn draw_markers(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         if dragging {
             painter.line_segment(
                 [egui::pos2(x, top), egui::pos2(x, bottom)],
-                Stroke::new(1.5, color.gamma_multiply(0.9)),
+                Stroke::new(crate::theme::MID_LINE, color.gamma_multiply(0.9)),
             );
         }
         chapter_flag(painter, band, x, index, selected);
@@ -3406,14 +3518,12 @@ fn draw_markers(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
         if let Some(poster) = chapter.poster {
             let px = time_to_x(poster, origin_x, frame.zoom);
             if px >= frame.canvas.min.x - 20.0 && px <= frame.canvas.max.x + 20.0 {
-                let picture = egui::Rect::from_center_size(
-                    egui::pos2(px, ruler.min.y + 6.0),
-                    egui::vec2(8.0, 6.0),
-                );
+                let picture =
+                    egui::Rect::from_center_size(egui::pos2(px, ruler.min.y + 6.0), POSTER_MARK);
                 let _ = painter.rect_stroke(
                     picture,
                     0.0,
-                    Stroke::new(1.0, color),
+                    Stroke::new(crate::theme::HAIRLINE, color),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -3431,8 +3541,8 @@ fn draw_markers(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
             egui::pos2(x + 4.0, bottom + 2.0),
             egui::Align2::LEFT_TOP,
             label,
-            egui::FontId::proportional(10.0),
-            Color32::LIGHT_GRAY,
+            egui::FontId::proportional(CHAPTER_TEXT),
+            crate::theme::TEXT_WEAK.get(),
         );
     }
 }
@@ -3456,17 +3566,23 @@ fn draw_playhead(painter: &egui::Painter, frame: &TimelineFrame<'_>) {
 const FLAG_BAND: f32 = 16.0;
 /// The band's fill, the light line over it and the dimmer line under that, the ticks reaching into the band
 /// (Encore's greys 41, 179, 148 and 148, set against DiscCraft's darker timeline).
-const FLAG_BAND_FILL: crate::theme::Shade = crate::theme::Shade::gray(34, 153);
-const RULER_LINE: crate::theme::Shade = crate::theme::Shade::gray(170, 250);
-const RULER_LINE_DIM: crate::theme::Shade = crate::theme::Shade::gray(120, 76);
-const RULER_TICK_IN_BAND: crate::theme::Shade = crate::theme::Shade::gray(105, 110);
+const FLAG_BAND_FILL: crate::theme::Shade =
+    crate::theme::Shade::gray(34, 153).role(ColorToken::SurfaceSunken);
+const RULER_LINE: crate::theme::Shade =
+    crate::theme::Shade::gray(170, 250).role(ColorToken::LineMark);
+const RULER_LINE_DIM: crate::theme::Shade =
+    crate::theme::Shade::gray(120, 76).role(ColorToken::LineDivider);
+const RULER_TICK_IN_BAND: crate::theme::Shade =
+    crate::theme::Shade::gray(105, 110).role(ColorToken::LineDivider);
 /// A chapter flag: its face and edge, a chosen flag's face, and the number on it.
-const FLAG_FACE: Color32 = Color32::from_gray(232);
-const FLAG_EDGE: Color32 = Color32::from_gray(120);
-const FLAG_CHOSEN: Color32 = Color32::from_rgb(0, 114, 178);
+const FLAG_FACE: crate::theme::Shade =
+    crate::theme::Shade::gray(232, 250).role(ColorToken::SurfaceRaised);
+const FLAG_EDGE: crate::theme::Shade =
+    crate::theme::Shade::gray(120, 150).role(ColorToken::LineBorder);
+const FLAG_CHOSEN: Color32 = crate::theme::rgb(0, 114, 178);
 /// The number on a chosen flag.
-const FLAG_CHOSEN_NUMBER: Color32 = Color32::WHITE;
-const FLAG_NUMBER: Color32 = Color32::from_gray(40);
+const FLAG_CHOSEN_NUMBER: Color32 = crate::theme::gray(255);
+const FLAG_NUMBER: Color32 = crate::theme::gray(40);
 
 /// The ruler's bottom band, where the chapter flags hang.
 fn flag_band(ruler: Rect) -> Rect {
@@ -3488,13 +3604,13 @@ fn chapter_flag(painter: &egui::Painter, band: Rect, x: f32, index: usize, chose
     } else {
         FLAG_NUMBER
     };
-    let galley = painter.layout_no_wrap(number, egui::FontId::proportional(9.0), ink);
+    let galley = painter.layout_no_wrap(number, egui::FontId::proportional(FLAG_TEXT), ink);
     let width = (galley.size().x + 4.0).max(9.0).round();
     let face = Rect::from_min_size(
         egui::pos2((x - width / 2.0).round(), band.min.y + 4.0),
-        egui::vec2(width, 10.0),
+        egui::vec2(width, FLAG_HEIGHT),
     );
-    let fill = if chosen { FLAG_CHOSEN } else { FLAG_FACE };
+    let fill = if chosen { FLAG_CHOSEN } else { FLAG_FACE.get() };
     painter.add(egui::Shape::convex_polygon(
         vec![
             egui::pos2(x - 2.5, face.min.y + 0.5),
@@ -3506,9 +3622,9 @@ fn chapter_flag(painter: &egui::Painter, band: Rect, x: f32, index: usize, chose
     ));
     painter.rect(
         face,
-        2.0,
+        CLIP_RADIUS,
         fill,
-        Stroke::new(1.0, FLAG_EDGE),
+        Stroke::new(crate::theme::HAIRLINE, FLAG_EDGE.get()),
         egui::StrokeKind::Inside,
     );
     painter.galley(face.center() - galley.size() / 2.0, galley, ink);

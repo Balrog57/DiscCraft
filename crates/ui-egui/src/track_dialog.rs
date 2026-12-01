@@ -9,8 +9,8 @@ use crate::app::{DiscCraftApp, Selection};
 use crate::gui_params;
 use crate::i18n::{tl, tlf};
 
+use craft_ui::sections::DialogRole;
 use disccraft_project::{AssetId, AssetKind, TimelineId};
-use egui::{Context, Id, Modal};
 use serde_json::Value;
 
 /// トラックの種類。
@@ -125,7 +125,8 @@ impl DiscCraftApp {
     }
 
     /// プロジェクトパネルからタイムラインビューアへドロップされた項目（Encore と同じく、素材をタイムラインへ
-    /// ドラッグして足す）: 音声と音つきの映像は音声トラック、字幕は字幕トラックとして、その場で足す（取り消せる）。
+    /// ドラッグして足す）: 映像はビデオトラックの最後へ（音はそれに付いて。空のタイムラインでは最初のクリップに）、
+    /// 音声は音声トラック、字幕は字幕トラックとして、その場で足す（取り消せる）。
     pub(crate) fn drop_on_timeline(&mut self, timeline: TimelineId, item: u64) {
         let asset = AssetId(item);
         let Some(kind) = self
@@ -139,9 +140,10 @@ impl DiscCraftApp {
                 tl!("Drop audio, a video with sound or subtitles onto a timeline").to_string();
             return;
         };
-        // Encore: a video dropped on the video track is butted on to the end of the clips, with a chapter at the
-        // join. A video with sound adds its sound as an audio track, as before.
-        if kind == disccraft_project::AssetKind::Video && !self.asset_probe(asset).audio {
+        // Encore: a video dropped on the timeline is butted on to the end of the clips, with a chapter at the join,
+        // and its sound goes with it (M6.579: a video with sound added only its sound as a track before, so an empty
+        // timeline got no picture); on an empty timeline it becomes the first clip.
+        if kind == disccraft_project::AssetKind::Video {
             if self
                 .run_command(
                     "timeline.appendVideo",
@@ -155,9 +157,6 @@ impl DiscCraftApp {
         }
         let track = match kind {
             disccraft_project::AssetKind::Audio => Some(TrackKind::Audio),
-            disccraft_project::AssetKind::Video if self.asset_probe(asset).audio => {
-                Some(TrackKind::Audio)
-            }
             disccraft_project::AssetKind::Subtitle => Some(TrackKind::Subtitle),
             _ => None,
         };
@@ -233,72 +232,56 @@ impl DiscCraftApp {
     }
 
     /// 「トラックを追加」ダイアログ（開いているときだけ描く）。
-    pub(crate) fn track_dialog_window(&mut self, ctx: &Context) {
+    pub(crate) fn track_dialog_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut state) = self.track_dialog.clone() else {
             return;
         };
         let assets = self.track_assets(state.kind);
 
-        let mut done = None;
-        let response = Modal::new(Id::unique("track_dialog")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading(state.kind.title());
-            ui.add_space(6.0);
-            egui::Grid::new("track_dialog_grid")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(tl!("Asset:"));
-                    let current = assets
-                        .iter()
-                        .find(|(id, _)| Some(*id) == state.asset)
-                        .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
-                    egui::ComboBox::from_id_salt("track_dialog_asset")
-                        .width(220.0)
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            for (id, name) in &assets {
-                                if ui
-                                    .selectable_label(state.asset == Some(*id), name)
-                                    .clicked()
-                                {
-                                    state.asset = Some(*id);
-                                }
-                            }
-                        });
-                    ui.end_row();
+        let has_asset = state.asset.is_some();
+        let answer = crate::widgets::dialog("track_dialog", state.kind.title())
+            .button_if(tl!("OK"), DialogRole::Accept, has_asset)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(340.0);
+                egui::Grid::new("track_dialog_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(tl!("Asset:"));
+                        let current = assets
+                            .iter()
+                            .find(|(id, _)| Some(*id) == state.asset)
+                            .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
+                        if let Some(asset) = crate::select::Choice::new(tl!("Asset:"), state.asset)
+                            .options(assets.iter().map(|(id, name)| (Some(*id), name.clone())))
+                            .unlisted(current)
+                            .width(220.0)
+                            .show(ui)
+                            .picked
+                        {
+                            state.asset = asset;
+                        }
+                        ui.end_row();
 
-                    ui.label(tl!("Language:"));
-                    ui.add(egui::TextEdit::singleline(&mut state.language).desired_width(80.0));
-                    ui.end_row();
-                });
-            if assets.is_empty() {
-                ui.small(match state.kind {
-                    TrackKind::Audio => tl!("Import an audio file or a video with sound first."),
-                    TrackKind::Subtitle => tl!("Import a subtitle file (.srt) first."),
-                });
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        state.asset.is_some(),
-                        crate::theme::default_button(tl!("OK")),
-                    )
-                    .clicked()
-                {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
+                        ui.label(tl!("Language:"));
+                        ui.add(
+                            crate::widgets::Text::singleline(&mut state.language)
+                                .desired_width(80.0),
+                        );
+                        ui.end_row();
+                    });
+                if assets.is_empty() {
+                    ui.small(match state.kind {
+                        TrackKind::Audio => {
+                            tl!("Import an audio file or a video with sound first.")
+                        }
+                        TrackKind::Subtitle => tl!("Import a subtitle file (.srt) first."),
+                    });
                 }
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
 
-        match done {
+        match answer.accepted() {
             Some(true) => {
                 self.track_dialog = None;
                 if let Some(asset) = state.asset {

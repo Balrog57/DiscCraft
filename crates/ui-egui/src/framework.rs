@@ -216,8 +216,19 @@ pub(crate) fn before_input(ctx: &Context, language: Language) -> Vec<craft_keyma
         .scale(Scale::new(ctx.zoom_factor()))
         .ctrl_wheel_pinch(false);
     root.sizes = Arc::clone(&SIZES);
-    if let Some(theme) = THEME.as_ref() {
-        root = root.library_theme(Arc::clone(theme));
+    // M9.81: the theme on screen; DiscCraft's palette is its own theme file.
+    match crate::theme_choice::shown() {
+        Some((id, def)) => {
+            root = root.theme(id);
+            if let Some(def) = def {
+                root = root.library_theme(def);
+            }
+        }
+        None => {
+            if let Some(theme) = THEME.as_ref() {
+                root = root.library_theme(Arc::clone(theme));
+            }
+        }
     }
     let mut fired = Vec::new();
     embed::before_input(ctx, |output| {
@@ -410,9 +421,11 @@ fn escape_arrived(ctx: &Context) -> bool {
 pub(crate) fn give_back_escape(ctx: &Context) {
     // While a menu of the bar is open or the keyboard is on the bar, its Escape is the bar's: it reads the window's
     // cancel later in the pass, when it draws.
+    // M9.89: so is a Craft popup's or modal's (a context menu, a ▶ menu, a list): the top layer takes it.
     if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || craft_menu::bar::is_open(ctx)
         || craft_menu::bar::is_focused(ctx)
+        || craft_ui::runtime::overlay::any_open(ctx, craft_ui::runtime::overlay::OpenFilter::Keys)
     {
         return;
     }

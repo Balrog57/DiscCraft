@@ -42,6 +42,8 @@ pub struct DiscCraftApp {
     pub(crate) project_clipboard: Selection,
     pub(crate) status: String,
     pub(crate) language: Language,
+    /// The interface's theme, shared with the other Craft apps (M9.81).
+    pub(crate) themes: crate::theme_choice::Themes,
     /// 使っているワークスペース。
     pub(crate) workspace: WorkspaceId,
     /// 今のパネルの並び（craft-ui のドッキング。ワークスペースから始まり、ドラッグやウィンドウメニューで変わる）。
@@ -407,10 +409,9 @@ pub struct DiscCraftApp {
     pub(crate) system_report_open: bool,
     /// Help ▸ Check for Updates… and the check at start (M9.65, [`crate::updates`]).
     pub(crate) updates: crate::updates::Updates,
-    /// The control channel of `disccraft --control` (M9.74, [`crate::control`]): `None` unless it was asked for.
-    pub(crate) control: Option<crate::control::ControlServer>,
-    /// The screenshots asked for on the control channel, waiting for the window's picture.
-    pub(crate) control_shots: Vec<crate::control::PendingShot>,
+    /// The control channel of `disccraft --control` (M9.74, M9.82: craft-automation's, [`crate::control`]): `None`
+    /// unless it was asked for.
+    pub(crate) control: Option<crate::control::Control>,
     /// The autosave and the copies an earlier run left (M9.71, [`crate::recovery`]).
     pub(crate) recovery: crate::recovery::Recovery,
     /// M9.72: the requests of later launches (a project double-clicked while DiscCraft runs); `None` until the desktop
@@ -505,6 +506,7 @@ impl DiscCraftApp {
             project_clipboard: Selection::None,
             status: tl!("DiscCraft started").to_string(),
             language,
+            themes: crate::theme_choice::Themes::open(ctx, crate::workspace::load_theme_choice()),
             workspace,
             dock,
             dock_dirty: false,
@@ -689,7 +691,6 @@ impl DiscCraftApp {
             about_open: false,
             system_report_open: false,
             control: None,
-            control_shots: Vec::new(),
             // Not while the manual's screenshots are taken: their pictures must not depend on GitHub.
             #[cfg(not(target_arch = "wasm32"))]
             instance: None,
@@ -751,6 +752,13 @@ impl DiscCraftApp {
     /// Before each frame, from eframe's `raw_input_hook` (M9.54): the UI runtime's input for the frame, in the
     /// interface's language and appearance.
     pub fn framework_input(&mut self, ctx: &egui::Context) {
+        // M9.81: the theme the suite's selection and Preferences agree on, its colours set before the frame draws.
+        if self.themes.sync()
+            && let Err(error) = crate::workspace::save_theme_choice(self.themes.choice())
+        {
+            crate::help::log(&format!("the theme could not be saved: {error}"));
+        }
+        self.themes.apply(ctx);
         let fired = crate::framework::before_input(ctx, self.language);
         self.fired_menu.extend(fired);
     }
@@ -775,7 +783,7 @@ impl DiscCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.answer_later_launches(ui.ctx());
         // M9.74: the control channel's requests run on this pass, against the project the window shows.
-        self.serve_control(ui.ctx());
+        self.serve_control(ui);
         // M15.1: the user manual's screenshot script, when one runs.
         self.play_capture(ui);
 
@@ -831,46 +839,53 @@ impl DiscCraftApp {
         }
         // パネルが矢印キーを使わなかったときだけ（メニュービューアのボタンを動かすのが先）。
         self.step_frames_by_keys(ui.ctx());
-        self.check_window(ui.ctx());
-        self.prefs_window(ui.ctx());
-        self.chapter_interval_dialog(ui.ctx());
-        self.disc_label_window(ui.ctx());
-        self.new_workspace_dialog(ui.ctx());
+        self.check_window(ui);
+        self.prefs_window(ui);
+        self.chapter_interval_dialog(ui);
+        self.disc_label_window(ui);
+        self.new_workspace_dialog(ui);
         self.project_preview_window(ui.ctx());
-        self.track_dialog_window(ui.ctx());
-        self.guide_dialog_window(ui.ctx());
-        self.user_ops_window(ui.ctx());
-        self.playlist_name_window(ui.ctx());
-        self.transcode_settings_window(ui.ctx());
-        self.quality_presets_window(ui.ctx());
-        self.library_set_window(ui.ctx());
-        self.timeline_color_set_window(ui.ctx());
-        self.image_script_window(ui.ctx());
+        self.track_dialog_window(ui);
+        self.guide_dialog_window(ui);
+        self.user_ops_window(ui);
+        self.playlist_name_window(ui);
+        self.transcode_settings_window(ui);
+        self.quality_presets_window(ui);
+        self.library_set_window(ui);
+        self.timeline_color_set_window(ui);
+        self.image_script_window(ui);
         self.video_output_window(ui.ctx());
         // The next frame's picture is whatever the Monitor shows then.
         self.video_out_frame = None;
-        self.interpret_footage_window(ui.ctx());
-        self.bluray_import_window(ui.ctx());
-        self.link_window(ui.ctx());
-        self.shadow_window(ui.ctx());
-        self.effects_window(ui.ctx());
-        self.color_set_window(ui.ctx());
-        self.about_window(ui.ctx());
-        self.system_report_window(ui.ctx());
+        self.interpret_footage_window(ui);
+        self.bluray_import_window(ui);
+        self.link_window(ui);
+        self.shadow_window(ui);
+        self.effects_window(ui);
+        self.color_set_window(ui);
+        self.about_window(ui);
+        self.system_report_window(ui);
         self.updates_ui(ui);
         self.recovery_ui(ui);
         self.show_welcome(ui);
-        self.show_confirm(ui.ctx());
-        self.show_build_prompt(ui.ctx());
-        self.show_build_failure(ui.ctx());
-        self.show_writer_prompt(ui.ctx());
-        self.show_build_progress(ui.ctx());
-        self.show_film_marker_dialog(ui.ctx());
+        self.show_confirm(ui);
+        self.show_build_prompt(ui);
+        self.show_build_failure(ui);
+        self.show_writer_prompt(ui);
+        self.show_build_progress(ui);
+        self.show_film_marker_dialog(ui);
         self.poll_film_export(ui.ctx());
-        // M9.55: the panels in their own OS windows take no input while a modal dialog is open here.
-        self.modal_open = ui.ctx().memory(|memory| memory.top_modal_layer().is_some());
+        // M9.55: the panels in their own OS windows take no input while a modal dialog is open here (egui's or, M9.90,
+        // a Craft dialog).
+        self.modal_open = ui.ctx().memory(|memory| memory.top_modal_layer().is_some())
+            || craft_ui::runtime::overlay::any_open(
+                ui.ctx(),
+                craft_ui::runtime::overlay::OpenFilter::Modal,
+            );
         // M6.518: the pick whip's tether goes over every panel and window, so it is drawn last.
         let _ = crate::pickwhip::draw_tether(ui.ctx());
+        // M9.82: the control channel's input this pass carried has run; its replies, and the screenshots', go out.
+        self.finish_control(ui.ctx());
         // What the status bar said, for the session log (Help ▸ Reveal Log Files…).
         if self.status != self.logged_status {
             crate::help::log(&format!("status: {}", self.status));
@@ -879,8 +894,8 @@ impl DiscCraftApp {
     }
 
     /// ようこそ画面と新規プロジェクトダイアログを描き、選ばれたことを実行する。
-    fn show_welcome(&mut self, ui: &Ui) {
-        let Some(choice) = self.welcome.show(ui.ctx(), &self.recent) else {
+    fn show_welcome(&mut self, ui: &mut Ui) {
+        let Some(choice) = self.welcome.show(ui, &self.recent) else {
             return;
         };
 
@@ -1086,47 +1101,33 @@ impl DiscCraftApp {
     }
 
     /// 「新規ワークスペース…」ダイアログ（開いているときだけ描く）。
-    fn new_workspace_dialog(&mut self, ctx: &Context) {
+    fn new_workspace_dialog(&mut self, ui: &mut egui::Ui) {
         let Some(mut name) = self.new_workspace.take() else {
             return;
         };
-        let mut done = None;
-        let response = egui::Modal::new(egui::Id::unique("new_workspace")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(tl!("New Workspace"));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(tl!("Name:"));
-                let field = ui.text_edit_singleline(&mut name);
-                if !field.has_focus() && !field.lost_focus() {
-                    field.request_focus();
-                }
-                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    done = Some(true);
-                }
-            });
-            if self.user_workspaces.contains(&name.trim().to_owned()) {
-                ui.small(tl!("A workspace with this name is replaced."));
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !name.trim().is_empty(),
-                        crate::theme::default_button(tl!("OK")),
-                    )
-                    .clicked()
-                {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
+        let named = !name.trim().is_empty();
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("new_workspace", tl!("New Workspace"))
+            .button_if(tl!("OK"), craft_ui::sections::DialogRole::Accept, named)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Name:"));
+                    submitted |= crate::widgets::Text::singleline(&mut name)
+                        .label(tl!("Name:"))
+                        .focus_when_none()
+                        .show(ui)
+                        .submitted();
+                });
+                if self.user_workspaces.contains(&name.trim().to_owned()) {
+                    ui.small(tl!("A workspace with this name is replaced."));
                 }
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
+        // Enter in the field is the OK, once there is a name.
+        let done = answer
+            .accepted()
+            .or((submitted && !name.trim().is_empty()).then_some(true));
         match done {
             Some(true) => self.save_new_workspace(&name),
             Some(false) => {}
@@ -1799,6 +1800,19 @@ impl DiscCraftApp {
                 chapter: 0,
             });
         }
+    }
+
+    /// M6.579: Encore's New Timeline with no video selected: an empty timeline, shown in the Timeline panel, onto
+    /// which videos and sounds are dragged from the Project panel.
+    pub(crate) fn create_empty_timeline(&mut self) {
+        let created = self.run_command("timeline.create", json!({}));
+        let Some(id) = created.and_then(|value| value.get("timeline").and_then(Value::as_u64))
+        else {
+            return;
+        };
+        self.place_new_item(id);
+        self.select(Selection::Timeline(TimelineId(id)));
+        self.status = tl!("Drag a video from the Project panel onto the timeline").to_string();
     }
 
     pub(crate) fn create_menu(&mut self) {

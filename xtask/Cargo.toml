@@ -18,3 +18,5 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Whether the tests find ffmpeg, looked for as they look for it (M9.67).
 disccraft-test-support.workspace = true
+# `cargo xtask design`: the Craft apps' design-system lint (M9.91).
+craft-design-lint.workspace = true

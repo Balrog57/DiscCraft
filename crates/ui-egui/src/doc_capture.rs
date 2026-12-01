@@ -28,12 +28,15 @@
 //! - `{"key": "Escape"}`: a key press, by egui's name for the key, with modifiers before it (`Alt+F` opens the
 //!   File menu, `ArrowDown`, `Enter`).
 //! - `{"press": "Escape"}`: a key press as `key`, but given to the next frame's input as a real key is (so that egui
-//!   itself sees it: a pick whip taken back with Escape, arrow keys moving through an open list).
+//!   itself sees it: a pick whip taken back with Escape, arrow keys moving through an open list, and a Craft dialog,
+//!   which reads its keys at the start of a pass, closed with Escape, M9.90).
 //! - `{"text": "abc"}`: typed text, in the next frame's input (a field with the keyboard takes it).
 //! - `{"pointer": [x, y]}`: the mouse pointer moves there (points), `"button": "press"` / `"release"` also presses or
 //!   lets go of the left button there; moves in between a press and a release drag (the pick whip, M6.518).
 //!   `"rightPress"` / `"rightRelease"` do the same with the right button (a tab's menu, M9.54).
-//!   `{"pointer": null}` takes the pointer off the window (no hover in the pictures that follow).
+//!   `{"pointer": null}` takes the pointer off the window (no hover in the pictures that follow). The moves and buttons
+//!   go in as the UI runtime's injected input, as craft-automation's do (M9.94): the runtime lets go of a button the
+//!   system reports up unless injected input holds it, so a press put straight into the window's input ended at once.
 //! - `{"wait": 30}`: frames to wait; `{"sleep": 1500}`: milliseconds to wait (media loading, playback);
 //!   `{"built": 600000}`: wait until the build a `build` step started has ended, at most that many milliseconds
 //!   (M6.560; a build still going then is a failure in the log).
@@ -64,11 +67,17 @@
 //! What was done and what failed goes to `capture.log` beside the pictures.
 
 use crate::app::{DiscCraftApp, Selection};
+use craft_behavior::PointerButton;
+use craft_keymap::Mods;
+use craft_ui::runtime::windows::{Released, WindowHost};
 use egui::{Context, Ui};
 use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// The size of a numbered mark's number.
+const MARK_TEXT: f32 = 15.0;
 
 /// The longest script read.
 const MAX_SCRIPT_BYTES: u64 = 4 << 20;
@@ -177,8 +186,8 @@ fn parse(text: &str) -> Result<Vec<Value>, String> {
         .collect()
 }
 
-/// A project item named by a script: its kind and id.
-fn selection(kind: &str, id: u64) -> Option<Selection> {
+/// A project item named by a script (or the control channel's `ui.select`): its kind and id.
+pub(crate) fn selection(kind: &str, id: u64) -> Option<Selection> {
     Some(match kind {
         "none" => Selection::None,
         "asset" => Selection::Asset(disccraft_project::AssetId(id)),
@@ -191,8 +200,8 @@ fn selection(kind: &str, id: u64) -> Option<Selection> {
     })
 }
 
-/// The Project Preview's remote key a script names.
-fn remote_key(name: &str) -> Option<crate::monitor::RemoteKey> {
+/// The Project Preview's remote key a script (or the control channel's `ui.remote`) names.
+pub(crate) fn remote_key(name: &str) -> Option<crate::monitor::RemoteKey> {
     use crate::monitor::RemoteKey;
     Some(match name {
         "Up" => RemoteKey::Up,
@@ -318,15 +327,15 @@ fn draw_marks(ctx: &Context, marks: &[(egui::Pos2, String)]) {
         painter.circle(
             *at,
             13.0,
-            egui::Color32::from_rgb(55, 142, 240),
-            egui::Stroke::new(2.0, egui::Color32::WHITE),
+            crate::theme::rgb(55, 142, 240),
+            egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::ON_CONTENT),
         );
         painter.text(
             *at,
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(15.0),
-            egui::Color32::WHITE,
+            egui::FontId::proportional(MARK_TEXT),
+            crate::theme::ON_CONTENT,
         );
     }
 }
@@ -562,7 +571,7 @@ impl DiscCraftApp {
             capture.input = vec![egui::Event::Text(typed.to_owned())];
             capture.wait_frames = 2;
         } else if let Some(at) = step.get("pointer") {
-            capture.input = pointer_events(at, text("button"))?;
+            capture.input = play_pointer(ui.ctx(), pointer_step(at, text("button"))?);
             capture.wait_frames = 2;
         } else if let Some(frames) = step.get("wait").and_then(Value::as_u64) {
             capture.wait_frames = frames.min(MAX_WAIT_FRAMES);
@@ -641,7 +650,7 @@ impl DiscCraftApp {
     }
 
     /// M6.558: the Project Preview's chapter button, Next (`next`) or Previous, as its window's button presses it.
-    fn capture_chapter_key(&mut self, next: bool) {
+    pub(crate) fn capture_chapter_key(&mut self, next: bool) {
         self.preview_paused = false;
         let key = if next { "next" } else { "previous" };
         if let Some(state) = self.run_query("preview.key", serde_json::json!({ "key": key })) {
@@ -728,8 +737,10 @@ impl DiscCraftApp {
             Some(found)
         } else if let Some(area) = step.get("area").and_then(Value::as_str) {
             let id = egui::Id::unique(area);
+            // A Craft dialog leaves its rect under its area's name (M9.90); egui's areas are in egui's memory.
             let found = ctx
-                .memory(|memory| memory.area_rect(id))
+                .data(|data| data.get_temp::<egui::Rect>(crate::widgets::dialog_rect_id(area)))
+                .or_else(|| ctx.memory(|memory| memory.area_rect(id)))
                 .ok_or_else(|| format!("no area {area}"))?;
             Some(found)
         } else if let Some(rect) = step.get("rect").and_then(Value::as_array) {
@@ -773,7 +784,6 @@ impl DiscCraftApp {
     }
 }
 
-/// A pointer step's events: a move to `at` (`[x, y]` in points), then a press or a release of the left button there.
 /// The value at `place` in `root`: `/`-separated keys of objects and indices of arrays (`/menus/14/buttons/0/link`);
 /// `None` when it is not there.
 fn value_at<'a>(root: &'a Value, place: &str) -> Option<&'a Value> {
@@ -787,9 +797,23 @@ fn value_at<'a>(root: &'a Value, place: &str) -> Option<&'a Value> {
         })
 }
 
-fn pointer_events(at: &Value, button: Option<&str>) -> Result<Vec<egui::Event>, String> {
+/// What a `pointer` step does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PointerStep {
+    /// The pointer leaves the window.
+    Gone,
+    /// The pointer moves to a point.
+    Move(egui::Pos2),
+    /// The pointer moves to a point and presses a button there, which stays down.
+    Press(egui::Pos2, PointerButton),
+    /// The pointer moves to a point and lets go of a button there.
+    Release(egui::Pos2, PointerButton),
+}
+
+/// A pointer step: a move to `at` (`[x, y]` in points), with a press or a release of `button` there.
+fn pointer_step(at: &Value, button: Option<&str>) -> Result<PointerStep, String> {
     if at.is_null() {
-        return Ok(vec![egui::Event::PointerGone]);
+        return Ok(PointerStep::Gone);
     }
     let point = at
         .as_array()
@@ -797,22 +821,31 @@ fn pointer_events(at: &Value, button: Option<&str>) -> Result<Vec<egui::Event>, 
         .filter(|(x, y)| x.is_finite() && y.is_finite())
         .ok_or_else(|| format!("pointer {at}: not [x, y]"))?;
     let pos = egui::pos2(point.0 as f32, point.1 as f32);
-    let mut events = vec![egui::Event::PointerMoved(pos)];
-    let (button, pressed) = match button {
-        None => return Ok(events),
-        Some("press") => (egui::PointerButton::Primary, true),
-        Some("release") => (egui::PointerButton::Primary, false),
-        Some("rightPress") => (egui::PointerButton::Secondary, true),
-        Some("rightRelease") => (egui::PointerButton::Secondary, false),
-        Some(other) => return Err(format!("no button {other}")),
-    };
-    events.push(egui::Event::PointerButton {
-        pos,
-        button,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    });
-    Ok(events)
+    match button {
+        None => Ok(PointerStep::Move(pos)),
+        Some("press") => Ok(PointerStep::Press(pos, PointerButton::Primary)),
+        Some("release") => Ok(PointerStep::Release(pos, PointerButton::Primary)),
+        Some("rightPress") => Ok(PointerStep::Press(pos, PointerButton::Secondary)),
+        Some("rightRelease") => Ok(PointerStep::Release(pos, PointerButton::Secondary)),
+        Some(other) => Err(format!("no button {other}")),
+    }
+}
+
+/// Queues `step` as the UI runtime's injected input of the main window, one pass for each event; returns the events
+/// that go straight into the next frame's input instead (the pointer leaving the window).
+fn play_pointer(ctx: &Context, step: PointerStep) -> Vec<egui::Event> {
+    let host = WindowHost::of(ctx);
+    let root = egui::ViewportId::ROOT;
+    match step {
+        PointerStep::Gone => return vec![egui::Event::PointerGone],
+        PointerStep::Move(at) => host.inject_move(root, at, Mods::NONE, 0.0),
+        PointerStep::Press(at, button) => host.inject_click(root, at, button, 1, Mods::NONE, true),
+        PointerStep::Release(at, button) => {
+            host.inject_move(root, at, Mods::NONE, 0.0);
+            host.inject_release(root, Some(at), Released::Button(button));
+        }
+    }
+    Vec::new()
 }
 
 /// A key step's key and modifiers: `Escape`, `Alt+F`, `Ctrl+Shift+S` (egui's key names).
@@ -836,7 +869,10 @@ fn key_press(name: &str) -> Option<(egui::Key, egui::Modifiers)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Value, crop_pixels, parse, pointer_events, selection, selection_value, value_at};
+    use super::{
+        PointerButton, PointerStep, Value, crop_pixels, parse, pointer_step, selection,
+        selection_value, value_at,
+    };
 
     #[test]
     fn scripts_are_json_lines_with_comments() {
@@ -882,25 +918,27 @@ mod tests {
     #[test]
     fn pointer_steps_move_press_and_release() {
         let at = serde_json::json!([120, 48.5]);
-        let moved = egui::Event::PointerMoved(egui::pos2(120.0, 48.5));
-        assert_eq!(pointer_events(&at, None), Ok(vec![moved.clone()]));
-        let pressed = pointer_events(&at, Some("press")).unwrap_or_default();
-        assert!(matches!(
-            pressed.as_slice(),
-            [_, egui::Event::PointerButton { pressed: true, .. }]
-        ));
-        let released = pointer_events(&at, Some("release")).unwrap_or_default();
-        assert!(matches!(
-            released.as_slice(),
-            [_, egui::Event::PointerButton { pressed: false, .. }]
-        ));
-        assert!(pointer_events(&at, Some("double")).is_err());
-        assert!(pointer_events(&serde_json::json!([1]), None).is_err());
+        let pos = egui::pos2(120.0, 48.5);
+        assert_eq!(pointer_step(&at, None), Ok(PointerStep::Move(pos)));
         assert_eq!(
-            pointer_events(&serde_json::Value::Null, None),
-            Ok(vec![egui::Event::PointerGone])
+            pointer_step(&at, Some("press")),
+            Ok(PointerStep::Press(pos, PointerButton::Primary))
         );
-        assert!(pointer_events(&serde_json::json!("1, 2"), None).is_err());
+        assert_eq!(
+            pointer_step(&at, Some("release")),
+            Ok(PointerStep::Release(pos, PointerButton::Primary))
+        );
+        assert_eq!(
+            pointer_step(&at, Some("rightPress")),
+            Ok(PointerStep::Press(pos, PointerButton::Secondary))
+        );
+        assert!(pointer_step(&at, Some("double")).is_err());
+        assert!(pointer_step(&serde_json::json!([1]), None).is_err());
+        assert_eq!(
+            pointer_step(&serde_json::Value::Null, None),
+            Ok(PointerStep::Gone)
+        );
+        assert!(pointer_step(&serde_json::json!("1, 2"), None).is_err());
     }
 
     #[test]

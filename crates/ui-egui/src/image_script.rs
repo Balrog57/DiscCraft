@@ -3,6 +3,7 @@
 //! （Encore の「カラーをマップ」）、タイムコードを 絶対 / 相対 から選んで、字幕トラックの追加ダイアログへ進む。
 //! 読み込みは engine の `subtitle.readImageScript` / `subtitle.importImageScript`。
 
+use crate::widgets::CraftWidgets as _;
 use std::path::{Path, PathBuf};
 
 use crate::DiscCraftApp;
@@ -225,7 +226,8 @@ impl DiscCraftApp {
     }
 
     /// カラーをマップのダイアログ（画像スクリプトの読み込み中だけ）。OK で読み込み、字幕トラックの追加へ進む。
-    pub(crate) fn image_script_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn image_script_window(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         let Some(mut dialog) = self.image_script_import.take() else {
             return;
         };
@@ -261,15 +263,12 @@ impl DiscCraftApp {
             dialog.preview = Some((dialog.colors, texture));
         }
         let offset = parse_offset(&dialog.offset, &self.session.project.settings);
-        let mut open = true;
-        let mut finish = None;
-        egui::Window::new(tl!("Map Colors"))
-            .id(egui::Id::unique("image_script_map_colors"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
+        let ready =
+            dialog.missing_count == 0 && dialog.cues > 0 && (!dialog.relative || offset.is_some());
+        let answer = crate::widgets::dialog("image_script_map_colors", tl!("Map Colors"))
+            .button_if(tl!("OK"), craft_ui::sections::DialogRole::Accept, ready)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
                 let name = dialog
                     .path
                     .file_name()
@@ -306,7 +305,7 @@ impl DiscCraftApp {
                                 picture.texture.id(),
                                 rect,
                                 full,
-                                egui::Color32::WHITE,
+                                crate::theme::NO_TINT,
                             );
                             let picked = response
                                 .clicked()
@@ -321,11 +320,14 @@ impl DiscCraftApp {
                             let _ = response.on_hover_cursor(egui::CursorIcon::Crosshair);
                             // As the subtitle will be drawn, over a grey ground.
                             let (shown, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(shown, 0.0, egui::Color32::from_gray(90));
+                            ui.painter().rect_filled(shown, 0.0, crate::theme::gray(90));
                             if let Some((_, preview)) = &dialog.preview {
-                                ui.painter()
-                                    .image(preview.id(), shown, full, egui::Color32::WHITE);
+                                ui.painter().image(
+                                    preview.id(),
+                                    shown,
+                                    full,
+                                    crate::theme::NO_TINT,
+                                );
                             }
                             picked
                         })
@@ -335,8 +337,9 @@ impl DiscCraftApp {
                     let pick = dialog.pick;
                     *dialog.color_mut(pick) = color;
                 }
-                ui.add_space(4.0);
-                for (pick, label, meaning) in [
+                ui.add_space(crate::theme::TIGHT_GAP);
+                // The radios first (the group), then each colour beside its radio is edited in a row of its own pass.
+                let picks = [
                     (Pick::Background, tl!("Background"), tl!("Transparent")),
                     (Pick::Fill, tl!("Fill / Color 1"), tl!("The group's fill")),
                     (
@@ -344,24 +347,42 @@ impl DiscCraftApp {
                         tl!("Outline / Color 2"),
                         tl!("The group's stroke"),
                     ),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut dialog.pick, pick, label);
-                        let color = dialog.color_mut(pick);
-                        ui.color_edit_button_srgb(color);
-                        ui.monospace(hex(*color));
-                        ui.weak(meaning);
-                    });
+                ];
+                let mut colors = picks.map(|(pick, _, _)| *dialog.color_mut(pick));
+                if let Some(pick) =
+                    crate::widgets::radio_group(ui, tl!("Colour"), dialog.pick, |ui| {
+                        for ((pick, label, meaning), color) in picks.iter().zip(colors.iter_mut()) {
+                            ui.horizontal(|ui| {
+                                let _ = crate::widgets::radio(ui, *pick, *label);
+                                ui.color_well_u8(tl!("Color:"), color);
+                                ui.monospace(hex(*color));
+                                ui.weak(*meaning);
+                            });
+                        }
+                    })
+                {
+                    dialog.pick = pick;
+                }
+                for ((pick, _, _), color) in picks.iter().zip(colors) {
+                    *dialog.color_mut(*pick) = color;
                 }
                 ui.weak(tl!("Any other colour in the pictures is transparent."));
-                ui.separator();
+                ui.divider();
                 ui.horizontal(|ui| {
                     ui.label(tl!("Timecode:"));
-                    ui.radio_value(&mut dialog.relative, false, tl!("Absolute"));
-                    ui.radio_value(&mut dialog.relative, true, tl!("Relative"));
+                    if let Some(relative) =
+                        crate::widgets::radio_group(ui, tl!("Timecode:"), dialog.relative, |ui| {
+                            ui.horizontal(|ui| {
+                                let _ = crate::widgets::radio(ui, false, tl!("Absolute"));
+                                let _ = crate::widgets::radio(ui, true, tl!("Relative"));
+                            });
+                        })
+                    {
+                        dialog.relative = relative;
+                    }
                     ui.add_enabled(
                         dialog.relative,
-                        egui::TextEdit::singleline(&mut dialog.offset).desired_width(110.0),
+                        crate::widgets::Text::singleline(&mut dialog.offset).desired_width(110.0),
                     );
                 });
                 if dialog.relative && offset.is_none() {
@@ -371,23 +392,8 @@ impl DiscCraftApp {
                         tl!("The offset is not a timecode."),
                     );
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let ready = dialog.missing_count == 0
-                        && dialog.cues > 0
-                        && (!dialog.relative || offset.is_some());
-                    if ui
-                        .add_enabled(ready, crate::theme::default_button(tl!("OK")))
-                        .clicked()
-                    {
-                        finish = Some(true);
-                    }
-                    if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                        finish = Some(false);
-                    }
-                });
             });
-        match finish {
+        match answer.accepted() {
             Some(true) => {
                 let offset = if dialog.relative {
                     offset.unwrap_or(0)
@@ -397,8 +403,7 @@ impl DiscCraftApp {
                 self.finish_image_script(&dialog, offset);
             }
             Some(false) => {}
-            None if open => self.image_script_import = Some(dialog),
-            None => {}
+            None => self.image_script_import = Some(dialog),
         }
     }
 

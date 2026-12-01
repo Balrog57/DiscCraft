@@ -3,8 +3,12 @@
 //! leaves it). Used by the Timeline viewer's timeline and source times and the Monitor's current time.
 
 use crate::theme::Shade;
+use craft_theme::ColorToken;
 use egui::{Align2, Color32, FontId, Galley, Id, Pos2, Rect, Sense, Ui};
 use std::sync::Arc;
+
+/// How much wider and taller the field is than the time it replaces.
+const FIELD_ROOM: egui::Vec2 = egui::vec2(4.0, 2.0);
 
 /// `text` laid out with tabular figures (after FilmCraft's `widgets::tabular_text`, NOTICE): each digit centred in a
 /// cell as wide as the font's widest digit, the runs between digits laid out whole. The interface's face (Inter since
@@ -39,14 +43,15 @@ pub(crate) fn tabular_text(
 
 /// The width of `text` laid out by [`tabular_text`]: the same for every time of the same form.
 pub(crate) fn tabular_width(painter: &egui::Painter, text: &str, font: &FontId) -> f32 {
-    tabular_text(painter, text, font, Color32::WHITE).1
+    tabular_text(painter, text, font, crate::theme::MASK).1
 }
 
 /// The time's colour (Encore: (198,145,0); darker on the light look's ground).
 pub(crate) const HOT_TIME: Shade = Shade::new(
-    Color32::from_rgb(198, 145, 0),
-    Color32::from_rgb(170, 100, 0),
-);
+    crate::theme::rgb(198, 145, 0),
+    crate::theme::rgb(170, 100, 0),
+)
+.role(ColorToken::AccentText);
 
 /// What happened to a hot timecode this frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +65,8 @@ pub(crate) enum HotChange {
 }
 
 /// Draws `text` as a hot timecode placed at `at` by `align`, in `font`, and reports a drag or a typed time.
+// egui's text field in the time's place, in the drawn time's font, its text chosen as it opens (Encore's hot text).
+#[allow(clippy::disallowed_types)]
 pub(crate) fn hot_timecode(
     ui: &mut Ui,
     id: Id,
@@ -82,7 +89,7 @@ pub(crate) fn hot_timecode(
     if let Some((mut typed, fresh)) = editing {
         // Typing: a field in the time's place, on a child that leaves the parent's layout as it is.
         let field_id = id.with("field");
-        let field_rect = rect.expand2(egui::vec2(4.0, 2.0));
+        let field_rect = rect.expand2(FIELD_ROOM);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field_rect));
         let mut output = egui::TextEdit::singleline(&mut typed)
             .id(field_id)

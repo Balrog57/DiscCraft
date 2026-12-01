@@ -4,6 +4,8 @@
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{DragKind, HANDLE, clamp_rect, to_canvas, to_frame_point};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
     AssetId, AssetKind, GraphicKind, Link, Menu, MenuGraphic, MenuId, Rect, ShapeKind, TimelineId,
 };
@@ -148,12 +150,12 @@ impl DiscCraftApp {
             return;
         };
         let outline = to_canvas(rect, frame, canvas);
-        let color = egui::Color32::from_rgb(120, 200, 255);
+        let color = crate::theme::GUIDE_ACCENT.get();
         let painter = ui.painter();
         painter.rect_stroke(
             outline,
             0.0,
-            egui::Stroke::new(1.0, color),
+            egui::Stroke::new(crate::theme::HAIRLINE, color),
             egui::StrokeKind::Outside,
         );
         let handle = egui::Rect::from_min_size(
@@ -448,6 +450,34 @@ impl DiscCraftApp {
         {
             self.apply_link(command, base, &link);
         }
+        // M6.579: a chapter marker dragged from the Timeline panel onto a button links the button to that chapter
+        // (Encore); the button is outlined while it hovers.
+        use crate::timeline_view::ChapterLink;
+        if let Some(index) = button {
+            if response.dnd_hover_payload::<ChapterLink>().is_some()
+                && let Some(found) = menu.buttons.get(index)
+            {
+                crate::pickwhip::mark_target(
+                    ui.painter(),
+                    to_canvas(found.rect, frame, response.rect),
+                );
+            }
+            if let Some(payload) = released::<ChapterLink>(response) {
+                let link = disccraft_project::Link::Timeline {
+                    id: payload.timeline,
+                    chapter: payload.chapter,
+                };
+                if self.run_link_command_pub(
+                    "button.setLink",
+                    json!({ "menu": menu.id.0, "button": index }),
+                    &link,
+                ) {
+                    self.select_only_button(menu.id, index);
+                }
+            }
+        } else if released::<ChapterLink>(response).is_some() {
+            self.status = tl!("Drop the chapter marker on a button to link it").to_string();
+        }
     }
 
     pub(crate) fn accept_canvas_drop(
@@ -642,18 +672,10 @@ impl DiscCraftApp {
                 let mut chosen = None;
                 ui.horizontal(|ui| {
                     crate::properties::prop_label(ui, tl!("Shape:"));
-                    egui::ComboBox::from_id_salt(("graphic_shape", menu.0, index))
-                        .selected_text(shape_label(shape))
-                        .show_ui(ui, |ui| {
-                            for kind in ShapeKind::ALL {
-                                if ui
-                                    .selectable_label(kind == shape, shape_label(kind))
-                                    .clicked()
-                                {
-                                    chosen = Some(kind);
-                                }
-                            }
-                        });
+                    chosen = crate::select::Choice::new(tl!("Shape:"), shape)
+                        .options(ShapeKind::ALL.map(|kind| (kind, shape_label(kind))))
+                        .show(ui)
+                        .picked;
                 });
                 if let Some(kind) = chosen
                     && kind != shape
@@ -664,7 +686,7 @@ impl DiscCraftApp {
                 let mut changed = false;
                 ui.horizontal(|ui| {
                     crate::properties::prop_label(ui, tl!("Color:"));
-                    changed = ui.color_edit_button_rgb(&mut rgb).changed();
+                    changed = ui.color_well(tl!("Color:"), &mut rgb).changed();
                 });
                 if changed {
                     let [r, g, b] = crate::app::rgb_from_f32(rgb);
@@ -682,7 +704,12 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Opacity:"));
             opacity_changed = ui
-                .add(egui::Slider::new(&mut opacity, 1..=100).suffix("%"))
+                .add(
+                    crate::widgets::Number::new(&mut opacity)
+                        .label(tl!("Opacity:"))
+                        .range(1..=100)
+                        .suffix("%"),
+                )
                 .drag_stopped();
         });
         if opacity_changed && opacity != graphic.opacity {
@@ -693,15 +720,15 @@ impl DiscCraftApp {
             crate::properties::prop_label(ui, tl!("Effects:"));
             let named = effects_summary(&graphic.effects);
             if ui
-                .button(tl!("Layer Effects…"))
-                .on_hover_text(named.clone())
+                .push_button(tl!("Layer Effects…"))
+                .tip(named.clone())
                 .clicked()
             {
                 self.open_effects_dialog(menu, index);
             }
             ui.label(egui::RichText::new(named).weak());
         });
-        ui.separator();
+        ui.divider();
 
         let (frame_w, frame_h) = disccraft_project::frame_size(&project.settings);
         let mut rect = graphic.rect;
@@ -714,7 +741,7 @@ impl DiscCraftApp {
         ] {
             ui.horizontal(|ui| {
                 crate::properties::prop_label(ui, label);
-                let response = ui.add(egui::DragValue::new(value).range(1.min(max)..=max));
+                let response = ui.add(crate::widgets::Number::new(value).range(1.min(max)..=max));
                 if response.drag_stopped() || (response.changed() && !response.dragged()) {
                     rect_changed = true;
                 }
@@ -728,14 +755,14 @@ impl DiscCraftApp {
                 json!({ "x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h }),
             );
         }
-        ui.separator();
+        ui.divider();
 
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Order:"));
             if ui
                 .add_enabled(
                     index.saturating_add(1) < count,
-                    egui::Button::new(tl!("Bring Forward")),
+                    crate::widgets::button(tl!("Bring Forward")),
                 )
                 .clicked()
             {
@@ -746,7 +773,7 @@ impl DiscCraftApp {
                 self.selected_graphic = Some(index.saturating_add(1));
             }
             if ui
-                .add_enabled(index > 0, egui::Button::new(tl!("Send Backward")))
+                .add_enabled(index > 0, crate::widgets::button(tl!("Send Backward")))
                 .clicked()
             {
                 let _ = self.run_command(
@@ -758,7 +785,7 @@ impl DiscCraftApp {
         });
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, "");
-            if ui.button(tl!("Delete")).clicked() {
+            if ui.push_button(tl!("Delete")).clicked() {
                 let _ = self.remove_selected_graphic();
             }
         });

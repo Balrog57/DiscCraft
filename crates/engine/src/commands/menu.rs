@@ -1122,9 +1122,20 @@ fn run_set_popup(session: &mut Session, params: &Value) -> CommandResult {
     if session.project.menu(menu_id).is_none() {
         return Err(format!("menu {} does not exist", menu_id.0));
     }
-    for page in session.project.menu_pages(menu_id) {
-        if let Some(menu) = session.project.menu_mut(page) {
+    let pages = session.project.menu_pages(menu_id);
+    for page in &pages {
+        if let Some(menu) = session.project.menu_mut(*page) {
             menu.popup = on;
+        }
+    }
+    // M6.579: a menu that is no pop-up any more is no timeline's pop-up menu either (Encore lists only pop-ups there).
+    if !on {
+        for timeline in session.project.timelines.values_mut() {
+            if let Link::Menu { id, .. } = timeline.popup_menu
+                && pages.contains(&id)
+            {
+                timeline.popup_menu = Link::NotSet;
+            }
         }
     }
     Ok(empty_object())
@@ -1154,15 +1165,21 @@ fn run_set_popup_background(session: &mut Session, params: &Value) -> CommandRes
     if time.is_some_and(|time| time.0 < 0) {
         return Err("\"timecode\" must not be negative".to_string());
     }
-    let Some(menu) = session.project.menu_mut(menu_id) else {
+    let Some(menu) = session.project.menu(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
-    menu.popup_background = timeline.map(|timeline| disccraft_project::PopupBackground {
+    let background = timeline.map(|timeline| disccraft_project::PopupBackground {
         timeline,
         time: time
             .or_else(|| menu.popup_background.map(|background| background.time))
             .unwrap_or_default(),
     });
+    // M6.579: Encore's pages are one menu with one Pop-up tab: every page shows over the same frame.
+    for page in session.project.menu_pages(menu_id) {
+        if let Some(menu) = session.project.menu_mut(page) {
+            menu.popup_background = background;
+        }
+    }
     Ok(empty_object())
 }
 
@@ -2896,6 +2913,80 @@ mod tests {
         )?;
         let popup = |id| session.project.menu(id).is_some_and(|menu| menu.popup);
         assert!(!popup(menu) && !popup(page));
+        Ok(())
+    }
+
+    /// M6.579: Encore's timeline "Set Pop-up Menu" takes only a pop-up menu (its first page, whichever page is
+    /// named), opens it over the title (also with the remote menu left at Return to Last Menu), and goes when the
+    /// menu stops being a pop-up; the pop-up's background frame is every page's.
+    #[test]
+    fn a_timelines_popup_menu_is_a_popup() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let asset = session
+            .project
+            .add_asset(std::path::Path::new("movie.m2v"))?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        let menu = session.project.add_menu(Some("Pop".to_owned()))?;
+        let page = session.project.add_menu_page(menu)?;
+        let set = |session: &mut Session, menu: Value| {
+            session.execute(
+                "timeline.setPopupMenu",
+                &serde_json::json!({ "timeline": timeline.0, "menu": menu }),
+            )
+        };
+        assert!(
+            set(&mut session, Value::from(menu.0)).is_err(),
+            "not a pop-up yet"
+        );
+        session.execute(
+            "menu.setPopup",
+            &serde_json::json!({ "menu": menu.0, "on": true }),
+        )?;
+        set(&mut session, Value::from(page.0))?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(
+            found.popup_menu,
+            Link::Menu {
+                id: menu,
+                button: None
+            }
+        );
+        assert_eq!(found.menu_remote, Link::LastMenu);
+        assert_eq!(
+            session.project.timeline_popup(found),
+            None,
+            "no buttons yet"
+        );
+        session
+            .project
+            .add_button(menu, "Play".to_owned(), None, Link::Stop)?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(session.project.timeline_popup(found), Some(menu));
+
+        session.execute(
+            "menu.setPopupBackground",
+            &serde_json::json!({ "menu": page.0, "timeline": timeline.0 }),
+        )?;
+        let background = |id| {
+            session
+                .project
+                .menu(id)
+                .and_then(|menu| menu.popup_background)
+                .map(|background| background.timeline)
+        };
+        assert_eq!(background(menu), Some(timeline));
+        assert_eq!(background(page), Some(timeline));
+
+        session.execute(
+            "menu.setPopup",
+            &serde_json::json!({ "menu": page.0, "on": false }),
+        )?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(found.popup_menu, Link::NotSet);
+        session.undo()?;
+        set(&mut session, Value::Null)?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        assert_eq!(found.popup_menu, Link::NotSet);
         Ok(())
     }
 
@@ -4638,6 +4729,35 @@ mod tests {
             grey(at(&session, cx, cy)?),
             "the scaled frame reaches its new corner"
         );
+        Ok(())
+    }
+
+    /// M6.579: a PSD button copied and pasted draws its set at its own place too, and the button it was copied
+    /// from keeps its own.
+    #[test]
+    fn a_pasted_psd_button_draws_its_set() -> Result<(), Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!("disccraft-set-pasted-{}", std::process::id()));
+        let (mut session, menu) = menu_of_one_psd_set(&dir)?;
+        let at = |session: &Session, x: usize, y: usize| drawn_pixel(session, menu, x, y);
+        let grey = |c: [u8; 3]| c.iter().all(|v| (100..=160).contains(v));
+        let white = |c: [u8; 3]| c.iter().all(|v| *v > 200);
+        let background = |c: [u8; 3]| c[2] > c[0] + 20 && c[0] < 60;
+        assert!(background(at(&session, 500, 140)?), "nothing there yet");
+        let original = session.project.menu(menu).ok_or("menu")?.buttons[0].clone();
+        assert!(original.psd_layer.is_some(), "the PSD's set has an id");
+        let rect = original.rect;
+        session.execute(
+            "menu.pasteButtons",
+            &serde_json::json!({"menu": menu.0, "buttons": [{
+                "label": original.label,
+                "rect": {"x": rect.x + 300, "y": rect.y, "w": rect.w, "h": rect.h},
+                "button": serde_json::to_value(&original)?,
+            }]}),
+        )?;
+        assert!(grey(at(&session, 500, 140)?), "the copy's frame");
+        assert!(white(at(&session, 500, 225)?), "the copy's text");
+        assert!(grey(at(&session, 200, 140)?), "the original's frame stays");
+        assert!(white(at(&session, 200, 225)?), "the original's text stays");
         Ok(())
     }
 

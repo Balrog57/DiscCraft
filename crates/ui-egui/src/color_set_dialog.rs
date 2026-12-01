@@ -3,8 +3,10 @@
 
 use crate::app::{DiscCraftApp, rgb_from_f32, rgb_to_f32};
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_project::{ColorSet, DEFAULT_NORMAL_MORE, Menu, MenuId};
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
 
 /// The open dialog.
@@ -55,7 +57,7 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn color_set_window(&mut self, ctx: &Context) {
+    pub(crate) fn color_set_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.color_set_dialog.clone() else {
             return;
         };
@@ -63,28 +65,50 @@ impl DiscCraftApp {
             self.color_set_dialog = None;
             return;
         };
-        let mut done = None;
-        let response = Modal::new(Id::unique("color_set_dialog")).show(ctx, |ui| {
-            ui.heading(tl!("Menu Color Set"));
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_max_width(440.0);
-                    ui.horizontal(|ui| {
-                        crate::properties::prop_label(ui, tl!("Menu:"));
-                        ui.label(&menu.name);
-                    });
-                    ui.horizontal(|ui| {
-                        crate::properties::prop_label(ui, tl!("Color Set:"));
-                        let shown = match (&state.named, state.own) {
-                            (Some(name), true) => name.clone(),
-                            (_, true) => tl!("Menu Default").to_owned(),
-                            (_, false) => tl!("Automatic").to_owned(),
-                        };
-                        egui::ComboBox::from_id_salt("color_set_kind")
+        // As Encore's: OK, Cancel and Preview in a column beside the fields.
+        let mut preview = state.preview;
+        let answer = crate::widgets::dialog("color_set_dialog", tl!("Menu Color Set"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .side_buttons()
+            .footer(|ui| {
+                let _ = ui.check(&mut preview, tl!("Preview"));
+            })
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(440.0);
+                        ui.horizontal(|ui| {
+                            crate::properties::prop_label(ui, tl!("Menu:"));
+                            ui.label(&menu.name);
+                        });
+                        ui.horizontal(|ui| {
+                            crate::properties::prop_label(ui, tl!("Color Set:"));
+                            let shown = match (&state.named, state.own) {
+                                (Some(name), true) => name.clone(),
+                                (_, true) => tl!("Menu Default").to_owned(),
+                                (_, false) => tl!("Automatic").to_owned(),
+                            };
+                            // (own, named): Automatic, Menu Default, or a named set of the project.
+                            let picked = crate::select::Choice::new(
+                                tl!("Color Set:"),
+                                (state.own, state.named.clone()),
+                            )
+                            .option((false, None), tl!("Automatic"))
+                            .option((true, None), tl!("Menu Default"))
+                            .options(
+                                self.session
+                                    .project
+                                    .menu_color_sets
+                                    .keys()
+                                    .map(|name| ((true, Some(name.clone())), name.clone())),
+                            )
+                            .unlisted(shown)
                             .width(200.0)
-                            .selected_text(shown)
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(!state.own, tl!("Automatic")).clicked() {
+                            .show(ui)
+                            .picked;
+                            match picked {
+                                Some((false, _)) => {
                                     state.own = false;
                                     state.named = None;
                                     // The automatic set is made from the highlight colour.
@@ -92,106 +116,78 @@ impl DiscCraftApp {
                                     automatic.color_set = None;
                                     state.draft = automatic.color_set_or_default();
                                 }
-                                if ui
-                                    .selectable_label(
-                                        state.own && state.named.is_none(),
-                                        tl!("Menu Default"),
-                                    )
-                                    .clicked()
-                                {
+                                Some((true, None)) => {
                                     state.own = true;
                                     state.named = None;
                                 }
-                                // The project's named sets (New): the menu takes a copy of the one chosen.
-                                for (name, set) in &self.session.project.menu_color_sets {
-                                    if ui
-                                        .selectable_label(
-                                            state.named.as_ref() == Some(name),
-                                            name.as_str(),
-                                        )
-                                        .clicked()
+                                Some((true, Some(name))) => {
+                                    // The project's named sets (New): the menu takes a copy of the one chosen.
+                                    if let Some(set) =
+                                        self.session.project.menu_color_sets.get(&name)
                                     {
                                         state.own = true;
                                         state.draft = *set;
-                                        state.named = Some(name.clone());
+                                        state.named = Some(name);
                                     }
                                 }
+                                None => {}
+                            }
+                        });
+                        // Encore's New / Delete (the colour sets kept in the project) and Import / Export (files).
+                        let mut action = None;
+                        ui.horizontal(|ui| {
+                            crate::properties::prop_label(ui, tl!("Name:"));
+                            let _ = ui.add(
+                                crate::widgets::Text::singleline(&mut state.new_name)
+                                    .desired_width(140.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !state.new_name.trim().is_empty(),
+                                    crate::theme::dialog_button(tl!("New")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(SetAction::New);
+                            }
+                            if ui
+                                .add_enabled(
+                                    state.named.is_some(),
+                                    crate::theme::dialog_button(tl!("Delete")),
+                                )
+                                .clicked()
+                            {
+                                action = Some(SetAction::Delete);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            crate::properties::prop_label(ui, "");
+                            if ui
+                                .add(crate::theme::dialog_button(tl!("Import…")))
+                                .clicked()
+                            {
+                                action = Some(SetAction::Import);
+                            }
+                            if ui
+                                .add(crate::theme::dialog_button(tl!("Export…")))
+                                .clicked()
+                            {
+                                action = Some(SetAction::Export);
+                            }
+                        });
+                        if let Some(action) = action {
+                            self.color_set_action(&mut state, action);
+                        }
+                        crate::theme::dialog_body(ui, "color_set_dialog_body", 230.0, |ui| {
+                            ui.add_enabled_ui(state.own, |ui| {
+                                color_set_fields(ui, &mut state.draft)
                             });
+                        });
                     });
-                    // Encore's New / Delete (the colour sets kept in the project) and Import / Export (files).
-                    let mut action = None;
-                    ui.horizontal(|ui| {
-                        crate::properties::prop_label(ui, tl!("Name:"));
-                        let _ = ui.add(
-                            egui::TextEdit::singleline(&mut state.new_name).desired_width(140.0),
-                        );
-                        if ui
-                            .add_enabled(
-                                !state.new_name.trim().is_empty(),
-                                crate::theme::dialog_button(tl!("New")),
-                            )
-                            .clicked()
-                        {
-                            action = Some(SetAction::New);
-                        }
-                        if ui
-                            .add_enabled(
-                                state.named.is_some(),
-                                crate::theme::dialog_button(tl!("Delete")),
-                            )
-                            .clicked()
-                        {
-                            action = Some(SetAction::Delete);
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        crate::properties::prop_label(ui, "");
-                        if ui
-                            .add(crate::theme::dialog_button(tl!("Import…")))
-                            .clicked()
-                        {
-                            action = Some(SetAction::Import);
-                        }
-                        if ui
-                            .add(crate::theme::dialog_button(tl!("Export…")))
-                            .clicked()
-                        {
-                            action = Some(SetAction::Export);
-                        }
-                    });
-                    if let Some(action) = action {
-                        self.color_set_action(&mut state, action);
-                    }
-                    crate::theme::dialog_body(ui, "color_set_dialog_body", 230.0, |ui| {
-                        ui.add_enabled_ui(state.own, |ui| color_set_fields(ui, &mut state.draft));
-                    });
-                });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    // Encore と同じく右の列に OK / キャンセル / プレビュー（折り返さない）。
-                    ui.set_min_width(110.0);
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    let size = egui::vec2(100.0, 0.0);
-                    if ui
-                        .add(crate::theme::default_button(tl!("OK")).min_size(size))
-                        .clicked()
-                    {
-                        done = Some(true);
-                    }
-                    if ui
-                        .add(crate::theme::dialog_button(tl!("Cancel")).min_size(size))
-                        .clicked()
-                    {
-                        done = Some(false);
-                    }
-                    ui.checkbox(&mut state.preview, tl!("Preview"));
                 });
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        state.preview = preview;
+        match answer.accepted() {
             Some(true) => {
                 self.color_set_dialog = None;
                 let set = if state.own {
@@ -356,7 +352,7 @@ fn color_set_fields(ui: &mut Ui, set: &mut ColorSet) {
                         group.more = Some(more);
                     }
                 });
-            ui.checkbox(
+            ui.check(
                 &mut group.same_activated,
                 tl!("Use Selected Colors as Activated Colors"),
             );
@@ -366,13 +362,17 @@ fn color_set_fields(ui: &mut Ui, set: &mut ColorSet) {
 
 fn color_button(ui: &mut Ui, color: &mut [u8; 3]) {
     let mut rgb = rgb_to_f32(*color);
-    if ui.color_edit_button_rgb(&mut rgb).changed() {
+    if ui.color_well(tl!("Color:"), &mut rgb).changed() {
         *color = rgb_from_f32(rgb);
     }
 }
 
 fn opacity_value(ui: &mut Ui, opacity: &mut u8) {
     let mut value = u16::from(*opacity);
-    ui.add(egui::DragValue::new(&mut value).range(0..=100).suffix(" %"));
+    ui.add(
+        crate::widgets::Number::new(&mut value)
+            .range(0..=100)
+            .suffix(" %"),
+    );
     *opacity = u8::try_from(value).unwrap_or(100);
 }

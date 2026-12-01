@@ -13,6 +13,10 @@ Choose **File ▸ Preview** (Alt+Ctrl+Space), or click the play button in the to
 current project using the built-in VM, without building it. Playback starts from First Play. If you choose **Preview
 from Here** from the right-click menu on a menu or timeline, playback starts from there. You can also test menus with
 overlapping buttons (the build process refuses to proceed until overlaps are fixed).
+The window's size follows the disc's picture and the magnification; it cannot be resized or maximized by hand. At 100%
+the picture is 480 lines high for a DVD (576 for PAL) in its 4:3 or 16:9 shape, and 1920 × 1080 for an HD Blu-ray; the
+window holds it exactly. When that does not
+fit the display, it shrinks until it does.
 
 ![Project Preview showing a menu](../images/en/preview/preview-menu.png)
 
@@ -21,7 +25,7 @@ The control bar at the bottom contains the following items, from left to right.
 | Part | Content |
 |---|---|
 | Where it is shown | Click the screen icon to choose **In This Window** or **Full Screen on Display n**. Full screen, the disc's picture fills the chosen display (keeping its shape), and this window shrinks to the control bar and stays above it. On the full-screen side the arrow keys and Enter are the directional pad and Enter too, and Esc brings the picture back into this window |
-| Magnification | Below the screen icons. It starts at **100%** (actual size, centered). Use **Fit** to match the window size |
+| Magnification | Below the screen icons. **100%** (to start with) or **50%**. Choosing one resizes the window |
 | Audio / Subtitles | Next to the speaker and subtitle icons, select the track to play (only while playing a title) |
 | Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion. For a title: Title Name / Chapter / Playback Time |
 | Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it; [16.1](16-bluray.md#161-pop-up-menus)) |

@@ -14,9 +14,16 @@ craft-mcp-server.workspace = true
 # M9.79: the read and write roots of `disccraft-cli mcp`.
 craft-mcp.workspace = true
 disccraft-project.workspace = true
-# M9.74: `disccraft-cli mcp --bridge` speaks the running application's control protocol.
-craft-control-protocol.workspace = true
+# M9.74, M9.82: `disccraft-cli mcp --bridge` is a client of the running application's control channel (the Craft
+# apps' control client, without its egui parts).
+craft-automation.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# The bridge test's stand-in window serves the same control channel the application does.
+craft-automation = { workspace = true, features = ["ui"] }
+craft-ui.workspace = true
+egui.workspace = true
 
 [lints]
 workspace = true

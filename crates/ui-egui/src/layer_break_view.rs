@@ -4,6 +4,8 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use disccraft_build::{LayerBreak, OutputKind, frame_90k, millis};
 use disccraft_project::{Capacity, DiscKind, DiscSettings, Tick, TimelineId, VideoStandard};
 use egui::Ui;
@@ -72,10 +74,17 @@ impl DiscCraftApp {
     fn layer_break_controls(&mut self, ui: &mut Ui) {
         let current = self.session.project.settings.layer_break;
         ui.horizontal(|ui| {
-            if ui.radio(current.is_none(), tl!("Automatic")).clicked() && current.is_some() {
+            let manual =
+                crate::widgets::radio_group(ui, tl!("Layer Break"), current.is_some(), |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = crate::widgets::radio(ui, false, tl!("Automatic"));
+                        let _ = crate::widgets::radio(ui, true, tl!("Manual"));
+                    });
+                });
+            if manual == Some(false) {
                 let _ = self.run_command("disc.setLayerBreak", json!({ "timeline": null }));
             }
-            if ui.radio(current.is_some(), tl!("Manual")).clicked() && current.is_none() {
+            if manual == Some(true) {
                 // The timeline in the viewer (or the first) at its playhead.
                 let timeline = self
                     .viewer_timeline()
@@ -105,18 +114,17 @@ impl DiscCraftApp {
                     .project
                     .timeline(point.timeline)
                     .map_or_else(|| tl!("(missing)").to_string(), |t| t.name.clone());
-                egui::ComboBox::from_id_salt("build_layer_break_timeline")
-                    .selected_text(name)
-                    .show_ui(ui, |ui| {
-                        for (id, timeline) in &self.session.project.timelines {
-                            if ui
-                                .selectable_label(*id == point.timeline, &timeline.name)
-                                .clicked()
-                            {
-                                chosen = Some(*id);
-                            }
-                        }
-                    });
+                chosen = crate::select::Choice::new(tl!("Timeline:"), point.timeline)
+                    .options(
+                        self.session
+                            .project
+                            .timelines
+                            .iter()
+                            .map(|(id, timeline)| (*id, timeline.name.clone())),
+                    )
+                    .unlisted(name)
+                    .show(ui)
+                    .picked;
                 ui.end_row();
 
                 ui.label(tl!("Time:"));
@@ -131,15 +139,15 @@ impl DiscCraftApp {
                             &shown,
                             false,
                         );
-                        response.on_hover_text(tl!(
+                        response.tip(tl!(
                             "A timecode, a frame number (45f) or milliseconds (1501.5ms)"
                         ));
                         typed = committed;
                     });
                     ui.label(frame_text(point.time, settings.standard));
                     playhead = ui
-                        .button(tl!("Playhead"))
-                        .on_hover_text(tl!("Set the break at the timeline's playhead"))
+                        .push_button(tl!("Playhead"))
+                        .tip(tl!("Set the break at the timeline's playhead"))
                         .clicked();
                 });
                 ui.end_row();
@@ -195,13 +203,13 @@ impl DiscCraftApp {
                     .built_image_layer_break(image)
                     .is_some()
                 {
-                    ui.separator();
+                    ui.divider();
                     let name = image.file_name().map_or_else(
                         || kept.image.clone(),
                         |name| name.to_string_lossy().into_owned(),
                     );
                     ui.label(tlf!("Last built image: {name}", name = name))
-                        .on_hover_text(kept.image.clone());
+                        .tip(kept.image.clone());
                     self.layer_break_lines(ui, &kept.found);
                 }
             }
@@ -217,7 +225,7 @@ impl DiscCraftApp {
             }
             return;
         };
-        ui.separator();
+        ui.divider();
         self.layer_break_lines(ui, found);
     }
 

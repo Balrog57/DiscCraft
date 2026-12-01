@@ -9,17 +9,74 @@
 //! 明るさのスライダーをいちばん明るくした画面で測った値（パネル 242、タブの帯 211、パネルの間の溝 102 など）で、文字は
 //! Encore（明るい地に 166 の灰色）より濃くして読みやすくした。
 
+use crate::widgets::CraftTips as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use craft_theme::{ColorToken, ColorTokens};
 use egui::theme::{DefaultStyle, StyleProvider};
-use egui::widget_style::{ButtonStyle, StyleArgs, TextEditStyle, WidgetState};
+use egui::widget_style::{StyleArgs, TextEditStyle, WidgetState};
 use egui::{
     Color32, Context, CornerRadius, FontFamily, FontId, Frame, Margin, Sense, Stroke, TextStyle,
     Theme, Visuals,
 };
 use serde::{Deserialize, Serialize};
 
-/// 画面の明るさ（環境設定 ▸ 表示方法。Encore の「明るさ」）。
+/// The rounding of a small frame: a thumbnail's, a cell's, a clip's.
+pub(crate) const FRAME_RADIUS: f32 = 2.0;
+/// The room between egui's items (a row's parts, a column's rows).
+const ITEM_SPACING: egui::Vec2 = egui::vec2(7.0, 3.0);
+/// The room inside egui's buttons around their text.
+const BUTTON_PADDING: egui::Vec2 = egui::vec2(7.0, 2.0);
+/// The rounding of a window's and a dialog's corners.
+const WINDOW_RADIUS: u8 = 4;
+/// The rounding of a menu's corners.
+const MENU_RADIUS: u8 = 3;
+/// The rounding of egui's widgets.
+const WIDGET_RADIUS: u8 = 2;
+/// The room above and below a panel's content.
+const GROUP_MARGIN_Y: i8 = 3;
+/// The size of the sorted column's ▲ / ▼.
+const SORT_MARK_SIZE: egui::Vec2 = egui::vec2(9.0, 5.0);
+/// The box of a group's ▸ / ▼ (Encore's build panel groups).
+const GROUP_MARK_BOX: egui::Vec2 = egui::vec2(9.0, 9.0);
+/// The ▼ of an open group.
+const GROUP_MARK_OPEN: egui::Vec2 = egui::vec2(8.0, 5.0);
+/// The ▸ of a folded group.
+const GROUP_MARK_SHUT: egui::Vec2 = egui::vec2(5.0, 8.0);
+/// The room inside a group's etched frame.
+const GROUP_PADDING: Margin = Margin {
+    left: 10,
+    right: 10,
+    top: 6,
+    bottom: 6,
+};
+/// The size an icon of the 16-unit grid is drawn at in a bar.
+pub(crate) const BAR_ICON_SIZE: egui::Vec2 = egui::vec2(16.0, 16.0);
+/// The size of a square button of a bar (the monitor's safe areas, the subtitle tools).
+pub(crate) const BAR_SQUARE: egui::Vec2 = egui::vec2(24.0, 24.0);
+/// The height of a control in a bar (a list, a button).
+pub(crate) const BAR_CONTROL_HEIGHT: f32 = 22.0;
+/// The room above and below a bar button's box inside its row.
+pub(crate) const BAR_BOX_INSET: egui::Vec2 = egui::vec2(0.0, 3.0);
+/// The least room between two parts that belong together (a value and its arrows).
+pub(crate) const HAIR_GAP: f32 = 2.0;
+/// The small room between the parts of a compact row or column (a mark and its words, a field and its unit).
+pub(crate) const TIGHT_GAP: f32 = 4.0;
+/// The room between the rows or parts of a panel or a dialog.
+pub(crate) const GAP: f32 = 6.0;
+/// The room before a part that stands a little apart (a dialog's note, the next control group).
+pub(crate) const WIDE_GAP: f32 = 8.0;
+/// The room between groups.
+pub(crate) const GROUP_GAP: f32 = 12.0;
+/// A 1-point line: an edge, a rule, a mark's outline.
+pub(crate) const HAIRLINE: f32 = 1.0;
+/// A line a little firmer than a hairline: a ruler's ticks, an active icon's strokes.
+pub(crate) const MID_LINE: f32 = 1.5;
+/// A 2-point line: a chosen item's outline, a drop target's edge, a handle.
+pub(crate) const THICK_LINE: f32 = 2.0;
+
+/// 画面の明るさ（M6.480 から M9.80 までの環境設定 ▸ 表示方法。M9.81 からは [`crate::theme_choice`] の外観）。
+/// それより前の `config.toml` を読むためだけに残す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Appearance {
@@ -28,19 +85,6 @@ pub(crate) enum Appearance {
     Dark,
     /// 明るい表示。
     Light,
-}
-
-impl Appearance {
-    /// 選べる明るさ（環境設定に並べる順）。
-    pub(crate) const ALL: [Appearance; 2] = [Appearance::Dark, Appearance::Light];
-
-    /// 表示名。
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Appearance::Dark => crate::i18n::tl!("Dark"),
-            Appearance::Light => crate::i18n::tl!("Light"),
-        }
-    }
 }
 
 /// 明るい表示か（描くときに [`Shade`] がどちらの色になるか）。
@@ -52,11 +96,31 @@ pub(crate) fn is_light() -> bool {
 }
 
 /// 画面の明るさを切り替える（egui の部品の配色と、DiscCraft が描く色の両方。次のフレームから）。
-pub(crate) fn set_appearance(ctx: &Context, appearance: Appearance) {
-    let light = appearance == Appearance::Light;
+pub(crate) fn set_light(ctx: &Context, light: bool) {
     LIGHT.store(light, Ordering::Relaxed);
     ctx.set_theme(if light { Theme::Light } else { Theme::Dark });
     ctx.request_repaint();
+}
+
+thread_local! {
+    /// M9.81: the colours of the suite theme on screen, by their tokens; `None` while DiscCraft's own palette
+    /// (Encore's) shows. Per thread: the UI draws on one, and tests that set a theme do not reach one another.
+    static THEMED: std::cell::RefCell<Option<std::rc::Rc<ColorTokens>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The suite theme's colours from now on (`None`: DiscCraft's palette); [`restyle`] gives egui's parts them too.
+pub(crate) fn set_themed(colors: Option<ColorTokens>) {
+    THEMED.with(|themed| *themed.borrow_mut() = colors.map(std::rc::Rc::new));
+}
+
+/// The suite theme's colour of `token`, when a suite theme shows.
+fn themed(token: ColorToken) -> Option<Color32> {
+    THEMED.with(|themed| {
+        themed.borrow().as_ref().map(|colors| {
+            let craft_theme::Rgba([r, g, b, a]) = colors.get(token);
+            rgba_unmultiplied(r, g, b, a)
+        })
+    })
 }
 
 /// 画面の色: 暗い表示の色と明るい表示の色の組。`Color32` が要るところでは [`Shade::get`] か `into()` で今の表示の
@@ -67,17 +131,32 @@ pub(crate) struct Shade {
     pub(crate) dark: Color32,
     /// 明るい表示の色。
     pub(crate) light: Color32,
+    /// M9.81: what the colour is for, as a Craft colour token: under a suite theme it takes that token's colour.
+    /// `None`: the same colour under every theme (a clip's colour, the video's black).
+    pub(crate) token: Option<ColorToken>,
 }
 
 impl Shade {
     /// 暗い表示と明るい表示の色。
     pub(crate) const fn new(dark: Color32, light: Color32) -> Self {
-        Self { dark, light }
+        Self {
+            dark,
+            light,
+            token: None,
+        }
+    }
+
+    /// The same colours, taking `token`'s colour under a suite theme.
+    pub(crate) const fn role(self, token: ColorToken) -> Self {
+        Self {
+            token: Some(token),
+            ..self
+        }
     }
 
     /// 灰色の組。
     pub(crate) const fn gray(dark: u8, light: u8) -> Self {
-        Self::new(Color32::from_gray(dark), Color32::from_gray(light))
+        Self::new(gray(dark), gray(light))
     }
 
     /// どちらの表示でも同じ色（映像の黒や、選んだ印の色など）。
@@ -92,7 +171,15 @@ impl Shade {
 
     /// 今の表示の色。
     pub(crate) fn get(self) -> Color32 {
-        self.pick(is_light())
+        self.at(is_light())
+    }
+
+    /// The colour in the `light` look: the suite theme's for its token when one shows (its look is the one on
+    /// screen), else DiscCraft's palette's.
+    pub(crate) fn at(self, light: bool) -> Color32 {
+        self.token
+            .and_then(themed)
+            .unwrap_or_else(|| self.pick(light))
     }
 }
 
@@ -103,22 +190,16 @@ impl From<Shade> for Color32 {
 }
 
 /// 窓の地（メニューバーの裏。暗い表示は今までどおりほぼ黒）。
-pub(crate) const APP_BG: Shade = Shade::gray(8, 236);
+pub(crate) const APP_BG: Shade = Shade::gray(8, 236).role(ColorToken::SurfaceChrome);
 /// 問題・注意・よい結果の文字（M6.481。色覚の違いでも見分けられる色: 1 型・2 型・3 型色覚のシミュレーション
 /// （Machado ほか 2009）で、問題と注意、問題とよい結果の色の差がどれも ΔE 35 以上。暗い表示はばら色・黄・空色、
 /// 明るい表示は濃い紅・濃い黄土・青）。色だけに頼らず、[`status_label`] が形の違う印も付ける。
-pub(crate) const ERROR_TEXT: Shade = Shade::new(
-    Color32::from_rgb(255, 110, 140),
-    Color32::from_rgb(200, 30, 90),
-);
-pub(crate) const WARNING_TEXT: Shade = Shade::new(
-    Color32::from_rgb(240, 228, 66),
-    Color32::from_rgb(140, 110, 0),
-);
-pub(crate) const GOOD_TEXT: Shade = Shade::new(
-    Color32::from_rgb(120, 190, 255),
-    Color32::from_rgb(0, 90, 200),
-);
+pub(crate) const ERROR_TEXT: Shade =
+    Shade::new(rgb(255, 110, 140), rgb(200, 30, 90)).role(ColorToken::StatusBadFg);
+pub(crate) const WARNING_TEXT: Shade =
+    Shade::new(rgb(240, 228, 66), rgb(140, 110, 0)).role(ColorToken::StatusWarnFg);
+pub(crate) const GOOD_TEXT: Shade =
+    Shade::new(rgb(120, 190, 255), rgb(0, 90, 200)).role(ColorToken::StatusGoodFg);
 
 /// 行が言っていること（M6.481）: 問題、注意、よい結果。色と、形の違う印で示す。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,12 +242,8 @@ pub(crate) fn paint_status_mark(painter: &egui::Painter, rect: egui::Rect, statu
     let luma = 0.2126 * f32::from(color.r())
         + 0.7152 * f32::from(color.g())
         + 0.0722 * f32::from(color.b());
-    let ink = if luma > 140.0 {
-        Color32::from_gray(30)
-    } else {
-        Color32::WHITE
-    };
-    let ink_stroke = Stroke::new(1.5, ink);
+    let ink = if luma > 140.0 { gray(30) } else { gray(255) };
+    let ink_stroke = Stroke::new(MID_LINE, ink);
     let c = rect.center();
     let r = rect.width().min(rect.height()) / 2.0;
     match status {
@@ -216,7 +293,7 @@ pub(crate) fn status_label(
     text: impl Into<egui::RichText>,
 ) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        item_gap_x(ui, TIGHT_GAP);
         let side = ui.text_style_height(&TextStyle::Body).clamp(10.0, 16.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
         paint_status_mark(ui.painter(), rect, status);
@@ -225,67 +302,69 @@ pub(crate) fn status_label(
     .inner
 }
 /// パネルの間の溝（Encore の明るい表示: 102）。
-pub(crate) const GUTTER: Shade = Shade::gray(16, 102);
+pub(crate) const GUTTER: Shade = Shade::gray(16, 102).role(ColorToken::SurfaceCanvas);
 /// パネルの地（Encore: 64 / 242）。
-pub(crate) const PANEL: Shade = Shade::gray(60, 242);
+pub(crate) const PANEL: Shade = Shade::gray(60, 242).role(ColorToken::SurfacePanel);
 /// タブの帯（Encore: 49 / 211）。
-pub(crate) const TAB_STRIP: Shade = Shade::gray(43, 211);
+pub(crate) const TAB_STRIP: Shade = Shade::gray(43, 211).role(ColorToken::SurfaceBackground);
 /// 表の列見出しの帯（一覧の見出しのグラデーションの描けない表で）。
-pub(crate) const HEADER: Shade = Shade::gray(76, 226);
+pub(crate) const HEADER: Shade = Shade::gray(76, 226).role(ColorToken::SurfaceRaised);
 /// 一覧の見出し（Encore のプロジェクトパネル、M6.468）：上から下へ 98 から 64、上の線 35、下の線 20。
-const HEADER_TOP: Shade = Shade::gray(98, 250);
-const HEADER_BOTTOM: Shade = Shade::gray(64, 226);
-const HEADER_LINE_TOP: Shade = Shade::gray(35, 190);
-const HEADER_LINE_BOTTOM: Shade = Shade::gray(20, 160);
+const HEADER_TOP: Shade = Shade::gray(98, 250).role(ColorToken::SurfaceRaised);
+const HEADER_BOTTOM: Shade = Shade::gray(64, 226).role(ColorToken::SurfaceRaised);
+const HEADER_LINE_TOP: Shade = Shade::gray(35, 190).role(ColorToken::LineDivider);
+const HEADER_LINE_BOTTOM: Shade = Shade::gray(20, 160).role(ColorToken::LineBorder);
 /// 見出しの列の境目の溝（Encore: 明 87・暗 33・明 87）。
-const GROOVE_LIGHT: Shade = Shade::gray(87, 251);
-const GROOVE_DARK: Shade = Shade::gray(33, 170);
+const GROOVE_LIGHT: Shade = Shade::gray(87, 251).role(ColorToken::LineDivider);
+const GROOVE_DARK: Shade = Shade::gray(33, 170).role(ColorToken::LineBorder);
 /// 表の行の下の区切り線（Encore: 64 の地に 59。1 行おきの縞はない）。
-const ROW_LINE: Shade = Shade::gray(59, 222);
+const ROW_LINE: Shade = Shade::gray(59, 222).role(ColorToken::LineDivider);
 /// ライブラリの一覧の箱の線（Encore: パネルの地に 6 の線。M6.485）。
-pub(crate) const LIST_EDGE: Shade = Shade::gray(6, 150);
+pub(crate) const LIST_EDGE: Shade = Shade::gray(6, 150).role(ColorToken::LineFrame);
 /// ライブラリの一覧の行の間の線（Encore: 64 の地に 54）。
-pub(crate) const LIST_ROW_LINE: Shade = Shade::gray(50, 222);
+pub(crate) const LIST_ROW_LINE: Shade = Shade::gray(50, 222).role(ColorToken::LineDivider);
 /// 並べ替えの印（▲ / ▼）。
-const SORT_MARK: Shade = Shade::gray(200, 70);
+const SORT_MARK: Shade = Shade::gray(200, 70).role(ColorToken::TextMuted);
 /// 表の行の間（Encore: 行は 19 おき。18 のセルと 1 の間）。
 const ROW_GAP: f32 = 1.0;
 /// 入力欄やキャンバスの外側。
-const FIELD: Shade = Shade::gray(38, 255);
+const FIELD: Shade = Shade::gray(38, 255).role(ColorToken::SurfaceSunken);
 /// ダイアログとポップアップの地。
-const WINDOW: Shade = Shade::gray(66, 236);
+const WINDOW: Shade = Shade::gray(66, 236).role(ColorToken::SurfaceRaised);
 /// 枠線。
-pub(crate) const BORDER: Shade = Shade::gray(28, 165);
+pub(crate) const BORDER: Shade = Shade::gray(28, 165).role(ColorToken::LineBorder);
 /// 操作中のパネルを囲む線（Encore で測った色。M6.474）。
-pub(crate) const FOCUS_OUTLINE: Shade = Shade::same(Color32::from_rgb(210, 154, 0));
+pub(crate) const FOCUS_OUTLINE: Shade = Shade::same(rgb(210, 154, 0)).role(ColorToken::LineFocus);
 /// マウスが乗った道具やモニターの操作バーのボタンのアイコン（Encore で測った金色。M6.476。明るい地では濃く）。
-pub(crate) const HOVER_ICON: Shade = Shade::new(
-    Color32::from_rgb(188, 145, 36),
-    Color32::from_rgb(156, 104, 0),
-);
+pub(crate) const HOVER_ICON: Shade =
+    Shade::new(rgb(188, 145, 36), rgb(156, 104, 0)).role(ColorToken::AccentText);
 /// モニターの操作バーのアイコン（Encore: 187）。
-pub(crate) const BAR_ICON: Shade = Shade::gray(187, 70);
+pub(crate) const BAR_ICON: Shade = Shade::gray(187, 70).role(ColorToken::TextMuted);
 /// マウスが乗ったボタンの箱（Encore: 縁 19、内側の上の明るい線 111、地は上 90 から下 67）。
-const HOVER_EDGE: Shade = Shade::gray(19, 130);
-const HOVER_SHINE: Shade = Shade::gray(111, 255);
-const HOVER_TOP: Shade = Shade::gray(90, 252);
-const HOVER_BOTTOM: Shade = Shade::gray(67, 222);
+const HOVER_EDGE: Shade = Shade::gray(19, 130).role(ColorToken::LineControlEdge);
+const HOVER_SHINE: Shade = Shade::gray(111, 255).role(ColorToken::LineDivider);
+const HOVER_TOP: Shade = Shade::gray(90, 252).role(ColorToken::StateHover);
+const HOVER_BOTTOM: Shade = Shade::gray(67, 222).role(ColorToken::StateHover);
 /// 選んでいる道具の、くぼんだ箱（Encore: 地 46、縁 6、下に明るい線 78）。
-const SUNKEN: Shade = Shade::gray(46, 205);
-const SUNKEN_EDGE: Shade = Shade::gray(6, 120);
+const SUNKEN: Shade = Shade::gray(46, 205).role(ColorToken::SurfaceSunken);
+const SUNKEN_EDGE: Shade = Shade::gray(6, 120).role(ColorToken::LineFrame);
 /// 文字。
-pub(crate) const TEXT: Shade = Shade::gray(216, 34);
+pub(crate) const TEXT: Shade = Shade::gray(216, 34).role(ColorToken::TextNormal);
 /// 見出しや選択中のタブの文字。
-pub(crate) const TEXT_STRONG: Shade = Shade::gray(242, 0);
+pub(crate) const TEXT_STRONG: Shade = Shade::gray(242, 0).role(ColorToken::TextNormal);
 /// 選ばれていないタブなど、控えめな文字。
-pub(crate) const TEXT_WEAK: Shade = Shade::gray(156, 105);
+pub(crate) const TEXT_WEAK: Shade = Shade::gray(156, 105).role(ColorToken::TextMuted);
+/// Where a drop lands (files over the window, a clip over a track), and a part picked on the menu's canvas: the
+/// theme's accent (M9.88).
+pub(crate) const DROP_ACCENT: Shade =
+    Shade::same(rgb(0x4a, 0x90, 0xff)).role(ColorToken::AccentSolid);
+/// The menu canvas's guides and handles (a text box's edges, a graphic's handles): the theme's accent text (M9.88).
+pub(crate) const GUIDE_ACCENT: Shade = Shade::same(rgb(120, 200, 255)).role(ColorToken::AccentText);
 /// 選択の地。
-const SELECTION: Shade = Shade::new(
-    Color32::from_rgb(50, 96, 148),
-    Color32::from_rgb(164, 200, 240),
-);
+const SELECTION: Shade =
+    Shade::new(rgb(50, 96, 148), rgb(164, 200, 240)).role(ColorToken::StateTextSelection);
 /// 表の選択中の行の地（Encore: 青ではなく 79 の灰色。M6.468。明るい表示は 217）。
-pub(crate) const SELECTION_ROW: Shade = Shade::gray(79, 214);
+pub(crate) const SELECTION_ROW: Shade = Shade::gray(79, 214).role(ColorToken::StateSelected);
 
 /// タブの帯の高さ。
 pub(crate) const TAB_HEIGHT: f32 = 24.0;
@@ -294,15 +373,22 @@ pub(crate) const GROUP_MARGIN: i8 = 6;
 /// 隣のパネルとの間の溝の半分の幅。
 const GUTTER_HALF: i8 = 1;
 
-/// 配色と文字の大きさを設定する（暗い表示と明るい表示の両方）。OS の明るさには従わず、環境設定に保存した明るさ
-/// （初めは暗い表示）にする。
+/// 配色と文字の大きさを設定する（暗い表示と明るい表示の両方）。初めは環境設定に保存した外観の暗い / 明るい表示
+/// （システムに合わせるときは、最初のフレームで [`crate::theme_choice`] が決め直す）。
 pub fn apply_theme(ctx: &Context) {
-    set_appearance(ctx, crate::workspace::load_appearance());
+    set_light(
+        ctx,
+        crate::workspace::load_theme_choice().mode == crate::theme_choice::ModeSetting::Light,
+    );
+    restyle(ctx);
+    ctx.replace_widget_theme::<TextEditStyle>(EncoreFields);
+}
+
+/// egui's colours and text sizes again, from the colours of now (M9.81: after the theme changed).
+pub(crate) fn restyle(ctx: &Context) {
     for theme in [Theme::Dark, Theme::Light] {
         apply_style(ctx, theme);
     }
-    ctx.replace_widget_theme::<TextEditStyle>(EncoreFields);
-    ctx.replace_widget_theme::<ButtonStyle>(EncoreButtons);
 }
 
 /// `theme` の表示の配色と文字の大きさ。
@@ -331,120 +417,20 @@ fn apply_style(ctx: &Context, theme: Theme) {
             ),
         ]
         .into();
-        style.spacing.item_spacing = egui::vec2(7.0, 3.0);
-        style.spacing.button_padding = egui::vec2(7.0, 2.0);
+        style.spacing.item_spacing = ITEM_SPACING;
+        style.spacing.button_padding = BUTTON_PADDING;
         style.spacing.interact_size.y = 18.0;
     });
 }
 
-/// The class of a combo box that is a link field (End Action, First Play…): Encore shows those as light fields like
-/// its text fields (M6.466).
-pub(crate) const LINK_FIELD: egui::class::ClassName =
-    egui::class::ClassName::from_static("disccraft::link_field");
-
-/// The class of the button that answers a dialog by default (Yes, OK…): drawn as the other Craft apps draw it
-/// (M6.510, PhotoCraft's Unsaved Changes): round ends, filled with the Craft apps' blue, white text.
-pub(crate) const DIALOG_DEFAULT: egui::class::ClassName =
-    egui::class::ClassName::from_static("disccraft::dialog_default");
-/// The class of a dialog's other answers (No, Cancel…): round ends, an outline (M6.510).
-pub(crate) const DIALOG_BUTTON: egui::class::ClassName =
-    egui::class::ClassName::from_static("disccraft::dialog_button");
-
-/// The Craft apps' blue of a default button (measured on PhotoCraft's Unsaved Changes: 55, 142, 240), lighter
-/// under the pointer and darker pressed.
-const CRAFT_BLUE: [Color32; 3] = [
-    Color32::from_rgb(55, 142, 240),
-    Color32::from_rgb(84, 160, 244),
-    Color32::from_rgb(38, 118, 214),
-];
-/// The outline of a dialog's other buttons (light on the dark look, as PhotoCraft's; mid grey on the light one).
-const DIALOG_OUTLINE: Shade = Shade::gray(205, 128);
-/// What a dialog's other button is filled with under the pointer and pressed (a veil over the dialog's ground).
-/// (Premultiplied: white at 20 and 36 of 255, black at 14 and 28.)
-const DIALOG_VEIL: [Shade; 2] = [
-    Shade::new(
-        Color32::from_rgba_premultiplied(20, 20, 20, 20),
-        Color32::from_rgba_premultiplied(0, 0, 0, 14),
-    ),
-    Shade::new(
-        Color32::from_rgba_premultiplied(36, 36, 36, 36),
-        Color32::from_rgba_premultiplied(0, 0, 0, 28),
-    ),
-];
-
-/// A dialog's default answer (OK, Yes, Create, Close…): round ends, filled with the Craft apps' blue (M6.510).
-pub(crate) fn default_button<'a>(text: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
-    use egui::class::HasClasses as _;
-    egui::Button::new(text).with_class(DIALOG_DEFAULT)
+/// A dialog's default answer (OK, Yes, Create, Close…): the Craft apps' primary button (M6.510, M9.84 craft-ui's).
+pub(crate) fn default_button(text: impl Into<String>) -> crate::widgets::CraftButton {
+    crate::widgets::button(text).primary()
 }
 
-/// A dialog's other buttons (Cancel, No, Browse…): round ends, an outline (M6.510, M6.511 every dialog).
-pub(crate) fn dialog_button<'a>(text: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
-    use egui::class::HasClasses as _;
-    egui::Button::new(text).with_class(DIALOG_BUTTON)
-}
-
-/// Draws a dialog's button ([`DIALOG_DEFAULT`] or [`DIALOG_BUTTON`], `default`) in `style`; `small` for one as high
-/// as the text (`Button::small`, a row's Delete).
-fn dialog_button_style(style: &mut ButtonStyle, state: WidgetState, default: bool, small: bool) {
-    let frame = &mut style.atom_layout.frame;
-    // As round as the button is high; wider and a little taller than the panels' buttons (the 1-pixel outline is
-    // within the margin, as egui's own buttons have it).
-    frame.corner_radius = CornerRadius::same(u8::MAX);
-    frame.inner_margin = if small {
-        Margin::symmetric(8, 0)
-    } else {
-        Margin::symmetric(13, 3)
-    };
-    let pick = |index: usize| match state {
-        WidgetState::Hovered => index.min(1),
-        WidgetState::Active => index.min(2),
-        WidgetState::Inactive | WidgetState::Noninteractive => 0,
-    };
-    if default {
-        let blue = CRAFT_BLUE.get(pick(2)).copied().unwrap_or(CRAFT_BLUE[0]);
-        frame.fill = blue;
-        frame.stroke = Stroke::new(1.0, blue);
-        style.atom_layout.text_style.color = Color32::WHITE;
-    } else {
-        frame.fill = match pick(2) {
-            0 => Color32::TRANSPARENT,
-            step => DIALOG_VEIL
-                .get(step.saturating_sub(1))
-                .map_or(Color32::TRANSPARENT, |veil| veil.get()),
-        };
-        frame.stroke = Stroke::new(1.0, DIALOG_OUTLINE.get());
-    }
-}
-
-/// Buttons as egui draws them, but a [`LINK_FIELD`] combo box as Encore's light field (a little lighter under the
-/// pointer), and a dialog's answers as the other Craft apps draw them ([`DIALOG_DEFAULT`], [`DIALOG_BUTTON`]).
-struct EncoreButtons;
-
-/// A link field under the pointer.
-const FIELD_HOVER: Shade = Shade::gray(172, 246);
-
-impl StyleProvider<ButtonStyle> for EncoreButtons {
-    fn style(&mut self, args: &StyleArgs<'_>) -> ButtonStyle {
-        use egui::class::HasClasses as _;
-        let mut style = StyleProvider::<ButtonStyle>::style(&mut DefaultStyle, args);
-        let small = args.classes.has_class(&egui::Button::CLASS_SMALL);
-        if args.classes.has_class(&DIALOG_DEFAULT) {
-            dialog_button_style(&mut style, args.state, true, small);
-        } else if args.classes.has_class(&DIALOG_BUTTON) {
-            dialog_button_style(&mut style, args.state, false, small);
-        }
-        if args.classes.has_class(&LINK_FIELD) {
-            style.atom_layout.frame.fill = if args.state == WidgetState::Hovered {
-                FIELD_HOVER.get()
-            } else {
-                FIELD_LIGHT.get()
-            };
-            style.atom_layout.frame.stroke = Stroke::new(1.0, FIELD_EDGE);
-            style.atom_layout.text_style.color = FIELD_TEXT;
-        }
-        style
-    }
+/// A dialog's other buttons (Cancel, No, Browse…): the Craft apps' outline button (M6.510, M6.511, M9.84).
+pub(crate) fn dialog_button(text: impl Into<String>) -> crate::widgets::CraftButton {
+    crate::widgets::button(text).secondary()
 }
 
 /// Encore's text fields (M6.465, measured on its Properties and Build panels): light grey (159) in a dark edge (6),
@@ -452,11 +438,13 @@ impl StyleProvider<ButtonStyle> for EncoreButtons {
 struct EncoreFields;
 
 /// A text field's ground, edge, text and hint (Encore: 159, 6 and black; white in a grey edge in the light look).
-const FIELD_LIGHT: Shade = Shade::gray(159, 255);
-const FIELD_EDGE: Shade = Shade::gray(6, 150);
-const FIELD_TEXT: Color32 = Color32::BLACK;
-const FIELD_HINT: Shade = Shade::gray(96, 140);
+const FIELD_LIGHT: Shade = Shade::gray(159, 255).role(ColorToken::SurfaceControl);
+const FIELD_EDGE: Shade = Shade::gray(6, 150).role(ColorToken::LineControlEdge);
+const FIELD_TEXT: Color32 = gray(0);
+const FIELD_HINT: Shade = Shade::gray(96, 140).role(ColorToken::TextFaint);
 
+// The look of the egui text fields left (the hot text, the subtitle box, the menu text's field).
+#[allow(clippy::disallowed_types)]
 impl StyleProvider<TextEditStyle> for EncoreFields {
     fn style(&mut self, args: &StyleArgs<'_>) -> TextEditStyle {
         use egui::class::HasClasses as _;
@@ -467,7 +455,7 @@ impl StyleProvider<TextEditStyle> for EncoreFields {
         style.atom_layout.frame.fill = FIELD_LIGHT.get();
         // While typing, the edge stays egui's (the selection colour) so the focus shows.
         if args.state != WidgetState::Active {
-            style.atom_layout.frame.stroke = Stroke::new(1.0, FIELD_EDGE);
+            style.atom_layout.frame.stroke = Stroke::new(HAIRLINE, FIELD_EDGE);
         }
         style.atom_layout.text_style.color = FIELD_TEXT;
         style.hint_text_color = FIELD_HINT.get();
@@ -478,7 +466,7 @@ impl StyleProvider<TextEditStyle> for EncoreFields {
 
 /// egui's colours for the dark look (`light` false) or the light one.
 fn visuals(light: bool) -> Visuals {
-    let c = |shade: Shade| shade.pick(light);
+    let c = |shade: Shade| shade.at(light);
     let mut visuals = if light {
         Visuals::light()
     } else {
@@ -486,35 +474,51 @@ fn visuals(light: bool) -> Visuals {
     };
     visuals.panel_fill = c(PANEL);
     visuals.window_fill = c(WINDOW);
-    visuals.window_stroke = Stroke::new(1.0, c(BORDER));
+    visuals.window_stroke = Stroke::new(HAIRLINE, c(BORDER));
     visuals.extreme_bg_color = c(FIELD);
-    visuals.faint_bg_color = c(Shade::gray(65, 236));
+    visuals.faint_bg_color = c(Shade::gray(65, 236).role(ColorToken::StateStripe));
     visuals.code_bg_color = c(FIELD);
     visuals.override_text_color = None;
     visuals.selection.bg_fill = c(SELECTION);
-    visuals.selection.stroke = Stroke::new(1.0, c(TEXT_STRONG));
+    visuals.selection.stroke = Stroke::new(HAIRLINE, c(TEXT_STRONG));
     // The text cursor stands in Encore's light fields (M6.465).
     visuals.text_cursor.stroke.color = FIELD_TEXT;
-    visuals.window_corner_radius = CornerRadius::same(4);
-    visuals.menu_corner_radius = CornerRadius::same(3);
+    visuals.window_corner_radius = CornerRadius::same(WINDOW_RADIUS);
+    visuals.menu_corner_radius = CornerRadius::same(MENU_RADIUS);
 
-    let radius = CornerRadius::same(2);
+    let radius = CornerRadius::same(WIDGET_RADIUS);
     let widgets = &mut visuals.widgets;
     widgets.noninteractive.bg_fill = c(PANEL);
     widgets.noninteractive.weak_bg_fill = c(PANEL);
-    widgets.noninteractive.bg_stroke = Stroke::new(1.0, c(BORDER));
-    widgets.noninteractive.fg_stroke = Stroke::new(1.0, c(TEXT));
+    widgets.noninteractive.bg_stroke = Stroke::new(HAIRLINE, c(BORDER));
+    widgets.noninteractive.fg_stroke = Stroke::new(HAIRLINE, c(TEXT));
     widgets.noninteractive.corner_radius = radius;
     for (state, fill, text) in [
-        (&mut widgets.inactive, Shade::gray(76, 226), TEXT),
-        (&mut widgets.hovered, Shade::gray(90, 236), TEXT_STRONG),
-        (&mut widgets.active, Shade::gray(104, 212), TEXT_STRONG),
-        (&mut widgets.open, Shade::gray(84, 230), TEXT_STRONG),
+        (
+            &mut widgets.inactive,
+            Shade::gray(76, 226).role(ColorToken::SurfaceControl),
+            TEXT,
+        ),
+        (
+            &mut widgets.hovered,
+            Shade::gray(90, 236).role(ColorToken::StateHover),
+            TEXT_STRONG,
+        ),
+        (
+            &mut widgets.active,
+            Shade::gray(104, 212).role(ColorToken::StatePressed),
+            TEXT_STRONG,
+        ),
+        (
+            &mut widgets.open,
+            Shade::gray(84, 230).role(ColorToken::StateSelected),
+            TEXT_STRONG,
+        ),
     ] {
         state.bg_fill = c(fill);
         state.weak_bg_fill = c(fill);
-        state.bg_stroke = Stroke::new(1.0, c(BORDER));
-        state.fg_stroke = Stroke::new(1.0, c(text));
+        state.bg_stroke = Stroke::new(HAIRLINE, c(BORDER));
+        state.fg_stroke = Stroke::new(HAIRLINE, c(text));
         state.corner_radius = radius;
     }
     visuals
@@ -524,7 +528,7 @@ fn visuals(light: bool) -> Visuals {
 pub(crate) fn bar_frame() -> Frame {
     Frame::new()
         .fill(PANEL.get())
-        .inner_margin(Margin::symmetric(GROUP_MARGIN, 3))
+        .inner_margin(Margin::symmetric(GROUP_MARGIN, GROUP_MARGIN_Y))
         .outer_margin(Margin::same(GUTTER_HALF))
 }
 
@@ -571,12 +575,12 @@ pub(crate) fn hover_box(painter: &egui::Painter, rect: egui::Rect) {
     painter.hline(
         inner.x_range(),
         inner.min.y + 0.5,
-        Stroke::new(1.0, HOVER_SHINE),
+        Stroke::new(HAIRLINE, HOVER_SHINE),
     );
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, HOVER_EDGE),
+        Stroke::new(HAIRLINE, HOVER_EDGE),
         egui::StrokeKind::Inside,
     );
 }
@@ -590,21 +594,21 @@ pub(crate) fn sunken_box(painter: &egui::Painter, rect: egui::Rect) {
     painter.rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, SUNKEN_EDGE),
+        Stroke::new(HAIRLINE, SUNKEN_EDGE),
         egui::StrokeKind::Inside,
     );
     painter.hline(
         rect.x_range(),
         rect.max.y + 0.5,
-        Stroke::new(1.0, GROUP_LIGHT),
+        Stroke::new(HAIRLINE, GROUP_LIGHT),
     );
 }
 
 /// The line between a bar's groups of buttons (Encore's monitor bar: a dark line with a light one beside it).
 pub(crate) fn bar_separator(painter: &egui::Painter, x: f32, y: egui::Rangef) {
     let x = x.round();
-    painter.vline(x + 0.5, y, Stroke::new(1.0, GROUP_DARK));
-    painter.vline(x + 1.5, y, Stroke::new(1.0, GROUP_LIGHT));
+    painter.vline(x + 0.5, y, Stroke::new(HAIRLINE, GROUP_DARK));
+    painter.vline(x + 1.5, y, Stroke::new(HAIRLINE, GROUP_LIGHT));
 }
 
 /// A rectangle shaded from `top` down to `bottom`.
@@ -631,12 +635,12 @@ fn header_shapes(table: egui::Rect, height: f32) -> Vec<egui::Shape> {
         egui::Shape::hline(
             body.x_range(),
             body.min.y + 0.5,
-            Stroke::new(1.0, HEADER_LINE_TOP),
+            Stroke::new(HAIRLINE, HEADER_LINE_TOP),
         ),
         egui::Shape::hline(
             body.x_range(),
             body.max.y + 0.5,
-            Stroke::new(1.0, HEADER_LINE_BOTTOM),
+            Stroke::new(HAIRLINE, HEADER_LINE_BOTTOM),
         ),
     ]
 }
@@ -764,15 +768,12 @@ pub(crate) fn resizable_header(
         (edge_x + 1.0, GROOVE_LIGHT),
     ] {
         ui.painter()
-            .vline(x + 0.5, cell.y_range(), Stroke::new(1.0, color));
+            .vline(x + 0.5, cell.y_range(), Stroke::new(HAIRLINE, color));
     }
     // The sorted column's mark at its right end (Encore: 名前 ▲).
     if sort.column == column {
         let center = egui::pos2(right - 6.0, cell.center().y);
-        let (dir, size) = (
-            if sort.ascending { -1.0 } else { 1.0 },
-            egui::vec2(9.0, 5.0),
-        );
+        let (dir, size) = (if sort.ascending { -1.0 } else { 1.0 }, SORT_MARK_SIZE);
         let _ = ui.painter().add(crate::scroll_bars::arrow(
             center,
             egui::vec2(0.0, dir),
@@ -954,7 +955,7 @@ pub(crate) fn elided_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     shown.push_str("...");
     let skip = glyphs.len().saturating_sub(tail);
     shown.extend(glyphs.iter().skip(skip).map(|(c, _)| *c));
-    ui.label(shown).on_hover_text(text)
+    ui.label(shown).tip(text)
 }
 
 /// `rows` を `sort` の列と向きで並べ替える（同じ鍵の行は元の順のまま）。
@@ -1057,16 +1058,16 @@ pub(crate) fn group_box(
     // The heading: a triangle (down while open) and the title, in from the frame's edge (Encore: ▼ 24 in).
     ui.horizontal(|ui| {
         ui.add_space(GROUP_INSET + 6.0);
-        let (mark, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), Sense::hover());
+        let (mark, _) = ui.allocate_exact_size(GROUP_MARK_BOX, Sense::hover());
         let direction = if open {
             egui::vec2(0.0, 1.0)
         } else {
             egui::vec2(1.0, 0.0)
         };
         let size = if open {
-            egui::vec2(8.0, 5.0)
+            GROUP_MARK_OPEN
         } else {
-            egui::vec2(5.0, 8.0)
+            GROUP_MARK_SHUT
         };
         let _ = ui.painter().add(crate::scroll_bars::arrow(
             mark.center(),
@@ -1089,12 +1090,7 @@ pub(crate) fn group_box(
                 top: 0,
                 bottom: 0,
             })
-            .inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 6,
-                bottom: 6,
-            })
+            .inner_margin(GROUP_PADDING)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 body(ui);
@@ -1104,21 +1100,21 @@ pub(crate) fn group_box(
         for (shift, color) in [(1.0, GROUP_LIGHT), (0.0, GROUP_DARK)] {
             let _ = painter.rect_stroke(
                 rect.translate(egui::vec2(shift, shift)),
-                2.0,
-                Stroke::new(1.0, color),
+                FRAME_RADIUS,
+                Stroke::new(HAIRLINE, color),
                 egui::StrokeKind::Inside,
             );
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(TIGHT_GAP);
 }
 
 /// How far a group's frame is in from the panel's sides (Encore: 9).
 const GROUP_INSET: f32 = 9.0;
 
 /// A group's etched edge: a dark line and a light one a pixel to the lower right (Encore: 29 and 78).
-const GROUP_DARK: Shade = Shade::gray(29, 169);
-const GROUP_LIGHT: Shade = Shade::gray(78, 251);
+const GROUP_DARK: Shade = Shade::gray(29, 169).role(ColorToken::LineBorder);
+const GROUP_LIGHT: Shade = Shade::gray(78, 251).role(ColorToken::LineDivider);
 
 /// 表の 1 行全体を押せる範囲にする。`first` と `last` は行の左端と右端のセル。どの列を押しても、右クリックしても、
 /// ピックウィップを落としても、その行になる（Encore のプロジェクトパネルと同じ）。マウスが乗った行は枠で示す。
@@ -1154,7 +1150,7 @@ fn table_row_sensing(
         .expand2(egui::vec2(gap * 0.5, ROW_GAP * 0.5));
     // Encore: a thin line under each row (no stripes).
     ui.painter()
-        .hline(rect.x_range(), rect.max.y, Stroke::new(1.0, ROW_LINE));
+        .hline(rect.x_range(), rect.max.y, Stroke::new(HAIRLINE, ROW_LINE));
     let response = ui.interact(rect, id, sense);
     if response.hovered() {
         let _ = ui.painter().rect_stroke(
@@ -1165,6 +1161,84 @@ fn table_row_sensing(
         );
     }
     response
+}
+
+// DiscCraft's palette (M9.91): the one place it makes colours from numbers, as the Craft apps' themes do: the values
+// of the Encore look that the tokens' roles fall back to (`Shade`), and the colours of the content (the kinds of
+// item, the clips, the pictures of the disc). Everywhere else takes a colour from here or from a token (craft-design-
+// lint's ban on egui's raw colour constructors, clippy.toml).
+
+/// The room between the items of `ui` across a row (M9.91): only the theme changes egui's style, as craft-ui sets its
+/// own from the tokens. 0 makes them touch.
+pub(crate) fn item_gap_x(ui: &mut egui::Ui, gap: f32) {
+    ui.spacing_mut().item_spacing.x = gap;
+}
+
+/// The room between the items of `ui` down a column; 0 makes the rows touch.
+pub(crate) fn item_gap_y(ui: &mut egui::Ui, gap: f32) {
+    ui.spacing_mut().item_spacing.y = gap;
+}
+
+/// The room inside the buttons of `ui` around their text.
+pub(crate) fn button_padding(ui: &mut egui::Ui, padding: egui::Vec2) {
+    ui.spacing_mut().button_padding = padding;
+}
+
+/// No fade at the edges of the scroll areas of `ui` with more beyond them (Encore's flowchart has none).
+pub(crate) fn no_scroll_fade(ui: &mut egui::Ui) {
+    ui.spacing_mut().scroll.fade.strength = 0.0;
+}
+
+/// White multiplied into a picture as it is drawn: the picture as it is, no tint.
+pub(crate) const NO_TINT: Color32 = rgb(255, 255, 255);
+/// The content's black, around and behind a picture of the disc (the monitor, the previews, the video output), as a
+/// television shows it whatever the interface's theme.
+pub(crate) const PICTURE_BLACK: Color32 = rgb(0, 0, 0);
+/// The words over a picture's black ("No video", "Shown full screen"): a mid grey that reads on black.
+pub(crate) const PICTURE_NOTE: Color32 = gray(160);
+/// White over the content (a picture, a clip, a subtitle cue, the dimmed window): a chosen clip's outline, a handle,
+/// a count or a value beside the pointer. It reads on any picture, whatever the theme.
+pub(crate) const ON_CONTENT: Color32 = rgb(255, 255, 255);
+/// Black over the content: a clip's edge, the edge of a colour's swatch, a number on a light badge.
+pub(crate) const EDGE_ON_CONTENT: Color32 = rgb(0, 0, 0);
+/// A mask's ink, where only the shape counts: the library's shape previews, a picture's mask, text laid out only to be
+/// measured.
+pub(crate) const MASK: Color32 = rgb(255, 255, 255);
+
+/// An opaque colour of the palette.
+#[allow(clippy::disallowed_methods)]
+pub(crate) const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// A grey of the palette.
+#[allow(clippy::disallowed_methods)]
+pub(crate) const fn gray(level: u8) -> Color32 {
+    Color32::from_gray(level)
+}
+
+/// A see-through colour of the palette, premultiplied.
+#[allow(clippy::disallowed_methods)]
+pub(crate) const fn rgba_premultiplied(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_premultiplied(r, g, b, a)
+}
+
+/// A see-through colour of the palette.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn rgba_unmultiplied(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// Black, `a` opaque (a shadow, a veil).
+#[allow(clippy::disallowed_methods)]
+pub(crate) const fn black_alpha(a: u8) -> Color32 {
+    Color32::from_black_alpha(a)
+}
+
+/// White, `a` opaque (a highlight, a veil).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn white_alpha(a: u8) -> Color32 {
+    Color32::from_white_alpha(a)
 }
 
 #[cfg(test)]

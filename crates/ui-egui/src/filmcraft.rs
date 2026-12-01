@@ -120,48 +120,52 @@ impl DiscCraftApp {
     }
 
     /// The dialog: the sequence to take the markers from, and which markers.
-    pub(crate) fn show_film_marker_dialog(&mut self, ctx: &egui::Context) {
+    pub(crate) fn show_film_marker_dialog(&mut self, ui: &mut egui::Ui) {
         let Some(mut dialog) = self.film_marker_dialog.take() else {
             return;
         };
-        let mut choice = None;
-        let response =
-            egui::Modal::new(egui::Id::unique("filmcraft_marker_dialog")).show(ctx, |ui| {
+        let title = if dialog.timeline.is_some() {
+            tl!("Import FilmCraft Markers")
+        } else {
+            tl!("New Timeline from FilmCraft Sequence")
+        };
+        let answer = crate::widgets::dialog("filmcraft_marker_dialog", title)
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
                 ui.set_width(460.0);
-                ui.strong(if dialog.timeline.is_some() {
-                    tl!("Import FilmCraft Markers")
-                } else {
-                    tl!("New Timeline from FilmCraft Sequence")
-                });
-                ui.add_space(6.0);
                 ui.label(tl!("Sequence:"));
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for (index, sequence) in dialog.sequences.iter().enumerate() {
-                            let text = tlf!(
-                                "{name} ({chapters} chapter markers, {markers} markers)",
-                                name = sequence.name,
-                                chapters = sequence.chapters,
-                                markers = sequence.markers
-                            );
-                            let _ = ui.radio_value(&mut dialog.chosen, index, text);
-                        }
+                let sequences = &dialog.sequences;
+                let chosen =
+                    crate::widgets::radio_group(ui, tl!("Sequence:"), dialog.chosen, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for (index, sequence) in sequences.iter().enumerate() {
+                                    let text = tlf!(
+                                        "{name} ({chapters} chapter markers, {markers} markers)",
+                                        name = sequence.name,
+                                        chapters = sequence.chapters,
+                                        markers = sequence.markers
+                                    );
+                                    let _ = crate::widgets::radio(ui, index, text);
+                                }
+                            });
                     });
-                ui.add_space(6.0);
-                let _ = ui.radio_value(&mut dialog.all, false, tl!("Chapter markers only"));
-                let _ = ui.radio_value(&mut dialog.all, true, tl!("All markers"));
-                ui.add_space(10.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                        choice = Some(true);
-                    }
-                });
+                if let Some(chosen) = chosen {
+                    dialog.chosen = chosen;
+                }
+                ui.add_space(crate::theme::GAP);
+                if let Some(all) =
+                    crate::widgets::radio_group(ui, tl!("All markers"), dialog.all, |ui| {
+                        let _ = crate::widgets::radio(ui, false, tl!("Chapter markers only"));
+                        let _ = crate::widgets::radio(ui, true, tl!("All markers"));
+                    })
+                {
+                    dialog.all = all;
+                }
             });
-        match choice {
+        match answer.accepted() {
             Some(true) => {
                 let Some(sequence) = dialog.sequences.get(dialog.chosen) else {
                     return;
@@ -190,7 +194,6 @@ impl DiscCraftApp {
                 }
             }
             Some(false) => {}
-            None if response.should_close() => {}
             None => self.film_marker_dialog = Some(dialog),
         }
     }

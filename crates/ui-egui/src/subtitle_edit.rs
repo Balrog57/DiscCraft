@@ -19,8 +19,9 @@ use crate::DiscCraftApp;
 use crate::i18n::tl;
 use crate::timeline_view::{seconds_to_ticks, set_playhead_seconds, ticks_to_seconds};
 use crate::tool_icons::Glyph;
+use crate::widgets::CraftTips as _;
 use disccraft_project::{AssetId, TimelineId};
-use egui::{Rect, Ui, pos2, vec2};
+use egui::{Rect, Ui, pos2};
 use serde_json::{Value, json};
 
 /// Ticks per second (`filmcraft-time`).
@@ -212,8 +213,10 @@ impl DiscCraftApp {
         let mut pressed = None;
         for (index, button) in SubtitleButton::ALL.into_iter().enumerate() {
             // `as` is exact for five buttons.
-            let rect =
-                Rect::from_min_size(pos2(at.x + index as f32 * 26.0, at.y), vec2(24.0, 24.0));
+            let rect = Rect::from_min_size(
+                pos2(at.x + index as f32 * 26.0, at.y),
+                crate::theme::BAR_SQUARE,
+            );
             let step = target
                 .and_then(|_| subtitle_step(button, &cues, now_ticks, (frame, added, shortest)));
             if subtitle_button(ui, rect, button, step.is_some())
@@ -308,6 +311,8 @@ impl DiscCraftApp {
 
     /// The text box for the subtitle being typed, where the subtitle shows on `picture`. As in Encore, Enter starts
     /// a new line, and Esc or a click elsewhere ends typing and keeps the text.
+    // egui's text field over the picture, at the subtitle's own size and centred as the subtitle shows.
+    #[allow(clippy::disallowed_types)]
     pub(crate) fn subtitle_edit_box(&mut self, ui: &mut Ui, picture: Rect) {
         let Some(edit) = self.subtitle_edit.as_mut() else {
             return;
@@ -392,11 +397,11 @@ fn subtitle_button(ui: &mut Ui, rect: Rect, button: SubtitleButton, enabled: boo
                 egui::Sense::hover()
             },
         )
-        .on_hover_text(button.tooltip());
+        .tip(button.tooltip());
     // Encore's bar (M6.476): a raised box and a gold icon under the pointer.
     let hovered = enabled && response.hovered();
     if hovered {
-        crate::theme::hover_box(ui.painter(), rect.shrink2(vec2(0.0, 3.0)));
+        crate::theme::hover_box(ui.painter(), rect.shrink2(crate::theme::BAR_BOX_INSET));
     }
     let color = if hovered {
         crate::theme::HOVER_ICON.get()
@@ -407,7 +412,7 @@ fn subtitle_button(ui: &mut Ui, rect: Rect, button: SubtitleButton, enabled: boo
     };
     crate::tool_icons::paint(
         ui.painter(),
-        Rect::from_center_size(rect.center(), vec2(16.0, 16.0)),
+        Rect::from_center_size(rect.center(), crate::theme::BAR_ICON_SIZE),
         button.glyph(),
         color,
     );

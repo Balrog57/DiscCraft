@@ -26,12 +26,17 @@ craft-behavior.workspace = true
 craft-host.workspace = true
 craft-window.workspace = true
 craft-theme.workspace = true
+# M9.81: the theme selection shared with the other Craft apps.
+craft-theme-store.workspace = true
 # M9.62: the settings file (config.toml), kept as the other Craft apps keep theirs.
 craft-settings.workspace = true
 # M9.64: native file dialogs that never hold up a frame.
 craft-dialogs.workspace = true
-# M9.74: the control channel of `disccraft --control` (its protocol, and base64 for the window's picture).
-craft-control-protocol.workspace = true
+# M9.74, M9.82: the control channel of `disccraft --control` (the Craft apps': server, channel, synthetic input), and
+# base64 for the window's picture.
+craft-automation = { workspace = true, features = ["ui"] }
+# M9.87: the colour wells (craft-ui's colour picker in a popover).
+craft-color-ui = { workspace = true, features = ["ui"] }
 craft-mcp-server.workspace = true
 # M9.65: checking for, downloading and installing a newer release.
 craft-update.workspace = true

@@ -3,10 +3,16 @@
 use crate::app::DiscCraftApp;
 use crate::build_panel::{format_bytes, problem_label, usage_fraction};
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_theme::ColorToken;
 
 use disccraft_build::OutputKind;
 use disccraft_project::{Capacity, DiscKind};
 use egui::{self, Ui};
+
+/// The size of a part's swatch in the usage sentence (Encore: 12 × 12).
+const SWATCH: egui::Vec2 = egui::vec2(12.0, 12.0);
 
 /// Plain disc kind label used in interpolated strings.
 fn kind_label(kind: DiscKind) -> &'static str {
@@ -64,15 +70,17 @@ const REGION_LABEL_COLUMN: f32 = 95.0;
 /// to (107, 158, 202)), its empty part, and the swatches under it (the used part's and the DVD-ROM content's).
 const USAGE_HEIGHT: f32 = 24.0;
 const USAGE_EDGE: crate::theme::Shade =
-    crate::theme::Shade::new(egui::Color32::from_gray(6), egui::Color32::from_gray(140));
+    crate::theme::Shade::new(crate::theme::gray(6), crate::theme::gray(140))
+        .role(ColorToken::LineBorder);
 const USAGE_EMPTY: crate::theme::Shade =
-    crate::theme::Shade::new(egui::Color32::from_gray(40), egui::Color32::from_gray(210));
-const USAGE_TOP: egui::Color32 = egui::Color32::from_rgb(77, 121, 151);
-const USAGE_BOTTOM: egui::Color32 = egui::Color32::from_rgb(107, 158, 202);
-const USED_COLOR: egui::Color32 = egui::Color32::from_rgb(103, 161, 198);
-const ROM_COLOR: egui::Color32 = egui::Color32::from_rgb(69, 234, 142);
+    crate::theme::Shade::new(crate::theme::gray(40), crate::theme::gray(210))
+        .role(ColorToken::SurfaceSunken);
+const USAGE_TOP: egui::Color32 = crate::theme::rgb(77, 121, 151);
+const USAGE_BOTTOM: egui::Color32 = crate::theme::rgb(107, 158, 202);
+const USED_COLOR: egui::Color32 = crate::theme::rgb(103, 161, 198);
+const ROM_COLOR: egui::Color32 = crate::theme::rgb(69, 234, 142);
 /// M6.501: what multiplexing adds (orange: told apart from the blue and the green whatever the colour vision).
-const MUX_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 159, 0);
+const MUX_COLOR: egui::Color32 = crate::theme::rgb(230, 159, 0);
 
 /// A label right-aligned in a column `width` wide (a build group's labels line up on the right, as in Encore).
 fn group_label(ui: &mut Ui, text: &str, width: f32) {
@@ -94,8 +102,9 @@ fn group_label(ui: &mut Ui, text: &str, width: f32) {
 
 /// A 12 by 12 swatch of `color` in a black edge (Encore's, before each part of the usage sentence).
 fn swatch(ui: &mut Ui, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+    let (rect, _) = ui.allocate_exact_size(SWATCH, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 0.0, crate::theme::EDGE_ON_CONTENT);
     ui.painter().rect_filled(rect.shrink(1.0), 0.0, color);
 }
 
@@ -134,7 +143,11 @@ fn draw_usage_bar(ui: &mut Ui, fraction: f32, (mux_fraction, rom_fraction): (f32
             (rom_x.max(left), used_x.min(right), ROM_COLOR),
         ] {
             if to > from {
-                painter.hline(from..=to, y, egui::Stroke::new(1.0, color));
+                painter.hline(
+                    from..=to,
+                    y,
+                    egui::Stroke::new(crate::theme::HAIRLINE, color),
+                );
             }
         }
     }
@@ -146,7 +159,7 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
         let value = f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0);
         value.round().clamp(0.0, 255.0) as u8
     };
-    egui::Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+    crate::theme::rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
 /// The region list after toggling `region` on or off.
@@ -204,13 +217,13 @@ pub(crate) fn custom_capacity_box(
         .unwrap_or_else(|| gigabytes(bytes));
     let response = ui
         .add(
-            egui::DragValue::new(&mut size)
+            crate::widgets::Number::new(&mut size)
                 .speed(0.01)
                 .range(gigabytes(*range.start())..=gigabytes(*range.end()))
                 .fixed_decimals(2)
                 .suffix(" GiB"),
         )
-        .on_hover_text(tl!(
+        .tip(tl!(
             "The disc's size, in gibibytes (1 GiB = 1,073,741,824 bytes)"
         ));
     if response.dragged() {
@@ -294,7 +307,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             ui.label(tl!("Format:"));
             self.format_combo(ui);
-            ui.add_space(12.0);
+            ui.add_space(crate::theme::GROUP_GAP);
             ui.label(tl!("Output:"));
             self.output_combo(ui);
 
@@ -313,7 +326,7 @@ impl DiscCraftApp {
         if ui
             .add_enabled(
                 !self.build_job.is_running() && !self.disc.is_busy() && ready,
-                egui::Button::new(tl!("Build")).min_size(BUTTON_SIZE),
+                crate::widgets::button(tl!("Build")).min_size(BUTTON_SIZE),
             )
             .clicked()
         {
@@ -338,7 +351,7 @@ impl DiscCraftApp {
             .layout_no_wrap(
                 description.clone(),
                 egui::TextStyle::Body.resolve(ui.style()),
-                egui::Color32::WHITE,
+                crate::theme::MASK,
             )
             .size()
             .x;
@@ -349,7 +362,7 @@ impl DiscCraftApp {
                 ui.label(description);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     check = ui
-                        .add(egui::Button::new(tl!("Check Project")).min_size(BUTTON_SIZE))
+                        .add(crate::widgets::button(tl!("Check Project")).min_size(BUTTON_SIZE))
                         .clicked();
                 });
             });
@@ -359,7 +372,7 @@ impl DiscCraftApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     check = ui
-                        .add(egui::Button::new(tl!("Check Project")).min_size(BUTTON_SIZE))
+                        .add(crate::widgets::button(tl!("Check Project")).min_size(BUTTON_SIZE))
                         .clicked();
                 });
             });
@@ -373,25 +386,14 @@ impl DiscCraftApp {
     /// Draws the disc format combo.
     fn format_combo(&mut self, ui: &mut Ui) {
         let current = self.session.project.settings.kind;
-        let mut selected = None;
-
-        egui::ComboBox::from_id_salt("build_format")
-            .selected_text(kind_label(current))
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(current == DiscKind::Dvd, "DVD")
-                    .clicked()
-                {
-                    selected = Some(DiscKind::Dvd);
-                }
-
-                if ui
-                    .selectable_label(current == DiscKind::BluRay, "Blu-ray")
-                    .clicked()
-                {
-                    selected = Some(DiscKind::BluRay);
-                }
-            });
+        let selected = crate::select::Choice::new(tl!("Format:"), current)
+            .option(DiscKind::Dvd, "DVD")
+            .option(DiscKind::BluRay, "Blu-ray")
+            .unlisted(kind_label(current))
+            // As narrow as the list's names: the Build button stands at the row's end (M9.37).
+            .width(100.0)
+            .show(ui)
+            .picked;
 
         if let Some(kind) = selected {
             self.set_disc_kind(kind);
@@ -403,52 +405,26 @@ impl DiscCraftApp {
         let kind = self.session.project.settings.kind;
         let disc = self.disc.chosen;
         let current = self.build_output;
-        let mut selected = None;
-        let mut disc_chosen = false;
-
-        egui::ComboBox::from_id_salt("build_output")
-            .selected_text(if disc {
-                disc_label(kind)
-            } else {
-                output_label(kind, current)
-            })
-            .show_ui(ui, |ui| {
-                // Encore's list starts with the disc (M9.35).
-                if ui.selectable_label(disc, disc_label(kind)).clicked() {
-                    disc_chosen = true;
-                }
-                let current = if disc { None } else { Some(current) };
-                if ui
-                    .selectable_label(
-                        current == Some(OutputKind::Folder),
-                        output_label(kind, OutputKind::Folder),
-                    )
-                    .clicked()
-                {
-                    selected = Some(OutputKind::Folder);
-                }
-
-                if ui
-                    .selectable_label(
-                        current == Some(OutputKind::Iso),
-                        output_label(kind, OutputKind::Iso),
-                    )
-                    .clicked()
-                {
-                    selected = Some(OutputKind::Iso);
-                }
-
-                if kind == DiscKind::Dvd
-                    && ui
-                        .selectable_label(
-                            current == Some(OutputKind::Ddp),
-                            output_label(kind, OutputKind::Ddp),
-                        )
-                        .clicked()
-                {
-                    selected = Some(OutputKind::Ddp);
-                }
-            });
+        // Encore's list starts with the disc (M9.35): `None` here.
+        let shown = if disc { None } else { Some(current) };
+        let mut outputs = vec![OutputKind::Folder, OutputKind::Iso];
+        if kind == DiscKind::Dvd {
+            outputs.push(OutputKind::Ddp);
+        }
+        let picked = crate::select::Choice::new(tl!("Output:"), shown)
+            .option(None, disc_label(kind))
+            .options(
+                outputs
+                    .into_iter()
+                    .map(|output| (Some(output), output_label(kind, output))),
+            )
+            .unlisted(output_label(kind, current))
+            .width(140.0)
+            .list_width(200.0)
+            .show(ui)
+            .picked;
+        let disc_chosen = picked == Some(None);
+        let selected = picked.flatten();
 
         if disc_chosen && !self.disc.is_busy() {
             self.disc.chosen = true;
@@ -474,27 +450,14 @@ impl DiscCraftApp {
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     group_label(ui, tl!("Source:"), LABEL_COLUMN);
-                    ui.add_enabled_ui(idle, |ui| {
-                        egui::ComboBox::from_id_salt("build_source")
-                            .selected_text(if from_image {
-                                tl!("Disc image")
-                            } else {
-                                tl!("Current project")
-                            })
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(!from_image, tl!("Current project"))
-                                    .clicked()
-                                {
-                                    chosen = Some(false);
-                                }
-                                if disc
-                                    && ui.selectable_label(from_image, tl!("Disc image")).clicked()
-                                {
-                                    chosen = Some(true);
-                                }
-                            });
-                    });
+                    let mut choice = crate::select::Choice::new(tl!("Source:"), from_image)
+                        .option(false, tl!("Current project"))
+                        .unlisted(tl!("Disc image"))
+                        .enabled(idle);
+                    if disc {
+                        choice.add(true, tl!("Disc image"));
+                    }
+                    chosen = choice.show(ui).picked;
                     ui.end_row();
 
                     group_label(ui, "", LABEL_COLUMN);
@@ -503,20 +466,20 @@ impl DiscCraftApp {
                         if from_image {
                             ui.add_enabled(
                                 idle,
-                                egui::TextEdit::singleline(&mut self.disc.source_image)
+                                crate::widgets::Text::singleline(&mut self.disc.source_image)
                                     .desired_width(width)
                                     .hint_text(tl!("The disc image (.iso) to write")),
                             );
                             browse = ui
-                                .add_enabled(idle, egui::Button::new(tl!("Browse…")))
+                                .add_enabled(idle, crate::widgets::button(tl!("Browse…")))
                                 .clicked();
                         } else {
                             let mut folder = String::new();
                             let _ = ui.add_enabled(
                                 false,
-                                egui::TextEdit::singleline(&mut folder).desired_width(width),
+                                crate::widgets::Text::singleline(&mut folder).desired_width(width),
                             );
-                            let _ = ui.add_enabled(false, egui::Button::new(tl!("Browse…")));
+                            let _ = ui.add_enabled(false, crate::widgets::button(tl!("Browse…")));
                         }
                     });
                 });
@@ -547,12 +510,12 @@ impl DiscCraftApp {
                         // Empty: the build goes next to the project; the box shows where.
                         let hint = self.default_build_path().to_string_lossy().into_owned();
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.build_path)
+                            crate::widgets::Text::singleline(&mut self.build_path)
                                 .desired_width(width)
                                 .hint_text(hint),
                         );
 
-                        if ui.button(tl!("Browse…")).clicked() {
+                        if ui.push_button(tl!("Browse…")).clicked() {
                             self.pick_build_path();
                         }
                     });
@@ -584,7 +547,7 @@ impl DiscCraftApp {
                     ui.horizontal(|ui| {
                         self.capacity_combo(ui);
 
-                        if ui.button(tl!("Refresh Usage")).clicked() {
+                        if ui.push_button(tl!("Refresh Usage")).clicked() {
                             self.update_usage();
                         }
                     });
@@ -605,13 +568,13 @@ impl DiscCraftApp {
                         let mut shown = folder.clone().unwrap_or_default();
                         ui.add_enabled(
                             false,
-                            egui::TextEdit::singleline(&mut shown).desired_width(width),
+                            crate::widgets::Text::singleline(&mut shown).desired_width(width),
                         );
-                        if ui.button(tl!("Browse…")).clicked() {
+                        if ui.push_button(tl!("Browse…")).clicked() {
                             self.pick_rom_content();
                         }
                         if ui
-                            .add_enabled(folder.is_some(), egui::Button::new(tl!("Clear")))
+                            .add_enabled(folder.is_some(), crate::widgets::button(tl!("Clear")))
                             .clicked()
                         {
                             self.clear_rom_content();
@@ -661,7 +624,7 @@ impl DiscCraftApp {
             ui.horizontal(|ui| {
                 swatch(ui, USED_COLOR);
                 ui.label(tlf!("{used} used. {free} free.", used = used, free = free))
-                    .on_hover_text(made_of);
+                    .tip(made_of);
                 // M6.501: what multiplexing adds, as a part of its own (it took room the bar showed free before).
                 if usage.mux_bytes > 0 {
                     swatch(ui, MUX_COLOR);
@@ -669,7 +632,7 @@ impl DiscCraftApp {
                         "{size} used for multiplexing.",
                         size = format_bytes(usage.mux_bytes)
                     ))
-                    .on_hover_text(tl!(
+                    .tip(tl!(
                         "What the disc adds to the video and sound: the headers of its packs and a navigation pack every half second"
                     ));
                 }
@@ -713,21 +676,17 @@ impl DiscCraftApp {
     fn capacity_combo(&mut self, ui: &mut Ui) {
         let kind = self.session.project.settings.kind;
         let current = self.session.project.settings.capacity;
-        let mut selected = None;
-
-        egui::ComboBox::from_id_salt("build_capacity")
-            .selected_text(capacity_text(&current))
-            .show_ui(ui, |ui| {
-                for choice in capacity_list(kind, current) {
-                    let text = match choice {
-                        Capacity::Custom { .. } => tl!("Custom").to_string(),
-                        other => capacity_text(&other),
-                    };
-                    if ui.selectable_label(current == choice, text).clicked() {
-                        selected = Some(choice);
-                    }
-                }
-            });
+        let mut selected = crate::select::Choice::new(tl!("Size:"), current)
+            .options(capacity_list(kind, current).into_iter().map(|choice| {
+                let text = match choice {
+                    Capacity::Custom { .. } => tl!("Custom").to_string(),
+                    other => capacity_text(&other),
+                };
+                (choice, text)
+            }))
+            .unlisted(capacity_text(&current))
+            .show(ui)
+            .picked;
         if let Capacity::Custom { bytes } = current
             && let Some(bytes) = custom_capacity_box(ui, "build_custom_capacity", kind, bytes)
         {
@@ -768,18 +727,14 @@ impl DiscCraftApp {
         let mut selected = None;
         ui.horizontal(|ui| {
             ui.label(tl!("Parental level:"));
-            egui::ComboBox::from_id_salt("build_parental_level")
-                .selected_text(text(current))
-                .show_ui(ui, |ui| {
-                    for level in 0..=8 {
-                        if ui.selectable_label(current == level, text(level)).clicked() {
-                            selected = Some(level);
-                        }
-                    }
-                });
+            selected = crate::select::Choice::new(tl!("Parental level:"), current)
+                .options((0..=8).map(|level| (level, text(level))))
+                .unlisted(text(current))
+                .show(ui)
+                .picked;
         })
         .response
-        .on_hover_text(if self.session.project.settings.kind == DiscKind::BluRay {
+        .tip(if self.session.project.settings.kind == DiscKind::BluRay {
             tl!(
                 "A Blu-ray player whose parental age is below the level's does not play the disc (levels 1 to 8: all ages, 6, 10, 13, 15, 17, 18 and 21)"
             )
@@ -798,12 +753,16 @@ impl DiscCraftApp {
     fn region_mode_controls(&mut self, ui: &mut Ui) {
         let is_all = self.session.project.settings.regions.is_empty();
 
-        if ui.radio(is_all, tl!("All regions")).clicked() && !is_all {
-            self.set_regions(Vec::new());
-        }
-
-        if ui.radio(!is_all, tl!("Custom")).clicked() && is_all {
-            self.set_regions(vec![1, 2, 3, 4, 5, 6, 8]);
+        let picked = crate::widgets::radio_group(ui, tl!("Valid:"), is_all, |ui| {
+            ui.horizontal(|ui| {
+                let _ = crate::widgets::radio(ui, true, tl!("All regions"));
+                let _ = crate::widgets::radio(ui, false, tl!("Custom"));
+            });
+        });
+        match picked {
+            Some(true) => self.set_regions(Vec::new()),
+            Some(false) => self.set_regions(vec![1, 2, 3, 4, 5, 6, 8]),
+            None => {}
         }
     }
 
@@ -818,10 +777,11 @@ impl DiscCraftApp {
                 for region in 1..=8 {
                     let mut checked = shown_checked(&self.session.project.settings.regions, region);
 
-                    let response = ui.add_enabled(
-                        is_custom,
-                        egui::Checkbox::new(&mut checked, region_label(region)),
-                    );
+                    let response = ui
+                        .add_enabled_ui(is_custom, |ui| {
+                            ui.check(&mut checked, region_label(region))
+                        })
+                        .inner;
 
                     if response.changed() {
                         let regions =
@@ -892,7 +852,7 @@ impl DiscCraftApp {
                 self.last_build.is_some() && self.last_output_kind == Some(OutputKind::Folder);
 
             if ui
-                .add_enabled(can_simulate, egui::Button::new(tl!("Simulate")))
+                .add_enabled(can_simulate, crate::widgets::button(tl!("Simulate")))
                 .clicked()
             {
                 self.simulate_last_build();

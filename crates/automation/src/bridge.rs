@@ -1,26 +1,22 @@
 //! `disccraft-cli mcp --bridge` (M9.74): the MCP tools of [`crate::McpServer`] run on the running application's
 //! project through its control channel (`disccraft --control <PORT>`), with a screenshot tool beside them.
 //!
-//! The channel is craft-libs' craft-control-protocol: one JSON request a line with the session token
-//! ([`TOKEN_VAR`], the same variable the application reads), one reply a line. The address must be a loopback one;
-//! one connection is kept, and made again when it breaks.
+//! The channel is the Craft apps' (craft-libs' craft-automation, M9.82): a connection signs in with the session token
+//! ([`TOKEN_VAR`], the same variable the application reads), then sends one JSON request a line and reads one reply a
+//! line. The address must be a loopback one. One connection is kept; one the application closed (an idle one) is
+//! made again before a request, and a request whose connection broke while it waited is not sent again (it may have
+//! run).
 
 use crate::mcp::{command_list, roots_instructions, success};
 use crate::roots::PathGuard;
+use craft_automation::client::{ConnectError, ControlClient};
 use craft_mcp_server::{Effect, Info, Server, Tools, object, text_result, tool};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::io::{BufRead, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 /// The environment variable that holds the application's session token (as the application reads it).
 pub const TOKEN_VAR: &str = "DISCCRAFT_CONTROL_TOKEN";
-
-/// The longest reply line read (64 MiB: a screenshot of a large window, base64).
-const MAX_REPLY: usize = 64 << 20;
-
-/// How long a reply may take (the application answers or gives up within a minute).
-const REPLY_WAIT: Duration = Duration::from_secs(90);
 
 /// What every client is told at `initialize`.
 const INSTRUCTIONS: &str = "DiscCraft is a disc authoring project editor, and these tools drive the DiscCraft window that is open on this computer: edits go to the project it shows, appear there, and can be undone there. Every edit is an engine command; call disccraft_commands first to discover command ids and parameter descriptions, then call disccraft_execute with a command id and params. Numeric ids returned by commands identify assets, timelines, chapters, menus, and other project objects. disccraft_screenshot shows the window.";
@@ -40,8 +36,7 @@ const INFO: Info = Info {
 pub struct Bridge {
     address: SocketAddr,
     token: String,
-    connection: Option<(BufReader<TcpStream>, TcpStream)>,
-    next_id: u64,
+    connection: Option<ControlClient>,
 }
 
 impl Bridge {
@@ -52,14 +47,13 @@ impl Bridge {
     pub fn new(address: &str, token: Option<&str>) -> Result<Self, String> {
         let address = loopback_address(address)?;
         let token = token
-            .filter(|token| craft_control_protocol::valid_token(token))
+            .filter(|token| craft_automation::security::is_hex256(token))
             .ok_or_else(|| format!("{TOKEN_VAR} must hold the 64-hexadecimal-character token the application was started with"))?
             .to_owned();
         Ok(Self {
             address,
             token,
             connection: None,
-            next_id: 0,
         })
     }
 
@@ -68,54 +62,26 @@ impl Bridge {
     /// # Errors
     /// The application's error, or why it could not be reached.
     pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        // A connection the application closed (an idle one, or after a refused line) is made again once.
-        match self.exchange(method, params) {
-            Ok(reply) => craft_control_protocol::reply_result(&reply),
-            Err(_) => {
-                self.connection = None;
-                let reply = self.exchange(method, params)?;
-                craft_control_protocol::reply_result(&reply)
-            }
-        }
-    }
-
-    /// One request and its reply line.
-    fn exchange(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        let unreachable = |error: std::io::Error| {
-            format!(
-                "DiscCraft is not reachable at {} ({error}); start it with --control and the same {TOKEN_VAR}",
-                self.address
-            )
+        // A connection the application closed meanwhile (an idle one) is made again before anything is sent.
+        let mut client = match self.connection.take().filter(ControlClient::is_usable) {
+            Some(client) => client,
+            None => ControlClient::connect(self.address, &self.token).map_err(|error| match error {
+                ConnectError::Refused(why) => format!(
+                    "DiscCraft at {} refused the connection ({why}); give the {TOKEN_VAR} it was started with",
+                    self.address
+                ),
+                other => format!(
+                    "DiscCraft is not reachable at {} ({other}); start it with --control and the same {TOKEN_VAR}",
+                    self.address
+                ),
+            })?,
         };
-        if self.connection.is_none() {
-            let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
-                .map_err(unreachable)?;
-            stream
-                .set_read_timeout(Some(REPLY_WAIT))
-                .map_err(unreachable)?;
-            stream
-                .set_write_timeout(Some(REPLY_WAIT))
-                .map_err(unreachable)?;
-            let reader = BufReader::new(stream.try_clone().map_err(unreachable)?);
-            self.connection = Some((reader, stream));
+        let reply = client.call(method, params.clone());
+        // A connection that broke while the request waited is dropped; the request is not sent again.
+        if !client.is_broken() {
+            self.connection = Some(client);
         }
-        self.next_id = self.next_id.wrapping_add(1);
-        let line =
-            craft_control_protocol::request_line(self.next_id, Some(&self.token), method, params);
-        let Some((reader, writer)) = self.connection.as_mut() else {
-            return Err("no connection".to_owned());
-        };
-        writer
-            .write_all(line.as_bytes())
-            .and_then(|()| writer.flush())
-            .map_err(|error| error.to_string())?;
-        let mut reply = Vec::new();
-        match craft_control_protocol::read_bounded_line(reader, &mut reply, MAX_REPLY) {
-            Ok(true) => {}
-            Ok(false) => return Err("the application closed the connection".to_owned()),
-            Err(failure) => return Err(format!("{failure:?}")),
-        }
-        serde_json::from_slice(&reply).map_err(|error| format!("a reply that is not JSON: {error}"))
+        reply
     }
 }
 

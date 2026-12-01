@@ -6,11 +6,29 @@
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::tl;
 use crate::menu_editor::{to_canvas, to_frame_point};
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
     DEFAULT_TEXT_SIZE, MAX_TEXT_SIZE, MIN_TEXT_SIZE, Menu, MenuId, MenuText, Rect,
 };
 use egui::Ui;
 use serde_json::json;
+
+/// The size of a text box's square handles.
+const HANDLE: egui::Vec2 = egui::vec2(9.0, 9.0);
+/// The size of the small squares at a text box's corners.
+const CORNER_HANDLE: egui::Vec2 = egui::vec2(5.0, 5.0);
+/// How far in from the box's corner the move mark stands.
+const MOVE_MARK_INSET: egui::Vec2 = egui::vec2(6.0, 6.0);
+/// The half lengths of the move mark's cross.
+const MOVE_MARK_ARM_X: egui::Vec2 = egui::vec2(3.0, 0.0);
+/// The same, up and down.
+const MOVE_MARK_ARM_Y: egui::Vec2 = egui::vec2(0.0, 3.0);
+/// The size of a button of the text's tool bar (Encore's character panel).
+const TOOL_BUTTON: egui::Vec2 = egui::vec2(26.0, 22.0);
+/// The size of the icon on such a button.
+const TOOL_ICON: egui::Vec2 = egui::vec2(18.0, 18.0);
 
 /// The numbers Encore's カーニング list offers (1/1000 em).
 const KERNING_CHOICES: [i16; 14] = [-100, -75, -50, -25, -10, -5, 0, 5, 10, 25, 50, 75, 100, 200];
@@ -113,7 +131,7 @@ pub(crate) fn height_handle(outline: egui::Rect, vertical: bool) -> egui::Rect {
     } else {
         outline.center_bottom()
     };
-    egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0))
+    egui::Rect::from_center_size(at, HANDLE)
 }
 
 /// A paragraph text's box width (its height for vertical text) after its handle moved from `origin` to `point`:
@@ -147,7 +165,7 @@ pub(crate) fn box_handle(outline: egui::Rect, vertical: bool) -> egui::Rect {
     } else {
         outline.right_center()
     };
-    egui::Rect::from_center_size(at, egui::vec2(9.0, 9.0))
+    egui::Rect::from_center_size(at, HANDLE)
 }
 
 /// Moves `start` by the pointer's travel from `origin` to `point`, kept inside the frame.
@@ -251,7 +269,7 @@ impl DiscCraftApp {
         ui.weak(tl!(
             "Nothing is selected: these are the characters of the next text typed"
         ));
-        ui.add_space(4.0);
+        ui.add_space(crate::theme::TIGHT_GAP);
         let text = |key: &str| {
             self.next_text
                 .get(key)
@@ -272,7 +290,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Size:"));
             let response = ui.add(
-                egui::DragValue::new(&mut size)
+                crate::widgets::Number::new(&mut size)
                     .range(MIN_TEXT_SIZE..=MAX_TEXT_SIZE)
                     .suffix(" px"),
             );
@@ -284,8 +302,8 @@ impl DiscCraftApp {
         let mut rgb = crate::app::rgb_to_f32(color.unwrap_or([255, 255, 255]));
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Color:"));
-            let toggled = ui.checkbox(&mut own, tl!("Own color")).changed();
-            let picked = own && ui.color_edit_button_rgb(&mut rgb).changed();
+            let toggled = ui.check(&mut own, tl!("Own color")).changed();
+            let picked = own && ui.color_well(tl!("Color:"), &mut rgb).changed();
             if toggled || picked {
                 let value = own.then(|| {
                     let [r, g, b] = crate::app::rgb_from_f32(rgb);
@@ -317,10 +335,13 @@ impl DiscCraftApp {
                 let _ = self.next_text.insert(key, value);
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(crate::theme::TIGHT_GAP);
         if ui
-            .add_enabled(!self.next_text.is_empty(), egui::Button::new(tl!("Reset")))
-            .on_hover_text(tl!("The next text typed gets the default characters"))
+            .add_enabled(
+                !self.next_text.is_empty(),
+                crate::widgets::button(tl!("Reset")),
+            )
+            .tip(tl!("The next text typed gets the default characters"))
             .clicked()
         {
             self.next_text.clear();
@@ -394,7 +415,7 @@ impl DiscCraftApp {
         painter.rect_stroke(
             outline,
             0.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 200, 255)),
+            egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get()),
             egui::StrokeKind::Outside,
         );
         // Small squares at the corners, like a selected object.
@@ -405,9 +426,9 @@ impl DiscCraftApp {
             outline.right_bottom(),
         ] {
             painter.rect_filled(
-                egui::Rect::from_center_size(corner, egui::vec2(5.0, 5.0)),
+                egui::Rect::from_center_size(corner, CORNER_HANDLE),
                 0.0,
-                egui::Color32::from_rgb(120, 200, 255),
+                crate::theme::GUIDE_ACCENT.get(),
             );
         }
         // A paragraph text's box: a handle to drag its width (its height for vertical text).
@@ -422,40 +443,38 @@ impl DiscCraftApp {
                 height_handle(outline, text.vertical),
             ];
             for handle in handles {
-                painter.rect_filled(handle, 0.0, egui::Color32::WHITE);
+                painter.rect_filled(handle, 0.0, crate::theme::ON_CONTENT);
                 painter.rect_stroke(
                     handle,
                     0.0,
-                    egui::Stroke::new(1.0, egui::Color32::from_rgb(120, 200, 255)),
+                    egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::GUIDE_ACCENT.get()),
                     egui::StrokeKind::Inside,
                 );
             }
             // Encore's overset mark: a red plus at the box's corner when lines are left out.
             if disccraft_menu::text_overset(menu, text) {
-                let mark = egui::Rect::from_center_size(
-                    outline.right_bottom() - egui::vec2(6.0, 6.0),
-                    egui::vec2(9.0, 9.0),
-                );
-                let red = egui::Color32::from_rgb(230, 60, 50);
-                painter.rect_filled(mark, 0.0, egui::Color32::WHITE);
+                let mark =
+                    egui::Rect::from_center_size(outline.right_bottom() - MOVE_MARK_INSET, HANDLE);
+                let red = crate::theme::rgb(230, 60, 50);
+                painter.rect_filled(mark, 0.0, crate::theme::ON_CONTENT);
                 painter.rect_stroke(
                     mark,
                     0.0,
-                    egui::Stroke::new(1.0, red),
+                    egui::Stroke::new(crate::theme::HAIRLINE, red),
                     egui::StrokeKind::Inside,
                 );
-                let stroke = egui::Stroke::new(1.5, red);
+                let stroke = egui::Stroke::new(crate::theme::MID_LINE, red);
                 painter.line_segment(
                     [
-                        mark.center() - egui::vec2(3.0, 0.0),
-                        mark.center() + egui::vec2(3.0, 0.0),
+                        mark.center() - MOVE_MARK_ARM_X,
+                        mark.center() + MOVE_MARK_ARM_X,
                     ],
                     stroke,
                 );
                 painter.line_segment(
                     [
-                        mark.center() - egui::vec2(0.0, 3.0),
-                        mark.center() + egui::vec2(0.0, 3.0),
+                        mark.center() - MOVE_MARK_ARM_Y,
+                        mark.center() + MOVE_MARK_ARM_Y,
                     ],
                     stroke,
                 );
@@ -647,15 +666,7 @@ impl DiscCraftApp {
         ui.horizontal_top(|ui| {
             crate::properties::prop_label(ui, tl!("Text:"));
             let focus = std::mem::take(&mut self.focus_rename);
-            let (response, value) = crate::properties::committed_text(
-                ui,
-                &text_field_salt(menu, index),
-                &text.text,
-                true,
-            );
-            if focus {
-                response.request_focus();
-            }
+            let value = selectable_text(ui, &text_field_salt(menu, index), &text.text, focus);
             changed = value.filter(|value| !value.trim().is_empty());
         });
         if let Some(value) = changed {
@@ -688,8 +699,8 @@ impl DiscCraftApp {
                         .replace("{end}", &range.end.to_string()),
                 );
                 whole = ui
-                    .small_button(tl!("Whole text"))
-                    .on_hover_text(tl!(
+                    .add(crate::widgets::button(tl!("Whole text")).small())
+                    .tip(tl!(
                         "Set the size, colour, font and style of the whole text instead"
                     ))
                     .clicked();
@@ -709,7 +720,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Size:"));
             let response = ui.add(
-                egui::DragValue::new(&mut size)
+                crate::widgets::Number::new(&mut size)
                     .range(MIN_TEXT_SIZE..=MAX_TEXT_SIZE)
                     .suffix(" px"),
             );
@@ -721,18 +732,17 @@ impl DiscCraftApp {
         }
 
         // Encore's text orientation: written across (horizontal text tool) or top to bottom (vertical one).
-        let mut vertical = text.vertical;
-        let mut orientation_changed = false;
+        let mut picked = None;
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Direction:"));
-            orientation_changed |= ui
-                .radio_value(&mut vertical, false, tl!("Horizontal"))
-                .changed();
-            orientation_changed |= ui
-                .radio_value(&mut vertical, true, tl!("Vertical"))
-                .changed();
+            picked = crate::widgets::radio_group(ui, tl!("Direction:"), text.vertical, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = crate::widgets::radio(ui, false, tl!("Horizontal"));
+                    let _ = crate::widgets::radio(ui, true, tl!("Vertical"));
+                });
+            });
         });
-        if orientation_changed && vertical != text.vertical {
+        if let Some(vertical) = picked {
             self.set_text_field(menu, index, json!({ "vertical": vertical }));
         }
 
@@ -743,14 +753,14 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Wrap:"));
             box_changed |= ui
-                .checkbox(&mut boxed, tl!("At a width"))
-                .on_hover_text(tl!(
+                .check(&mut boxed, tl!("At a width"))
+                .tip(tl!(
                     "Paragraph text: the lines wrap at this width (a vertical text's columns at this height). Dragging with a text tool draws such a box"
                 ))
                 .changed();
             let response = ui.add_enabled(
                 boxed,
-                egui::DragValue::new(&mut box_width)
+                crate::widgets::Number::new(&mut box_width)
                     .range(disccraft_project::MIN_TEXT_BOX..=disccraft_project::MAX_TEXT_BOX)
                     .suffix(" px"),
             );
@@ -780,14 +790,14 @@ impl DiscCraftApp {
             crate::properties::prop_label(ui, "");
             ui.add_enabled_ui(boxed, |ui| {
                 height_changed |= ui
-                    .checkbox(&mut limited, tl!("Box height"))
-                    .on_hover_text(tl!(
+                    .check(&mut limited, tl!("Box height"))
+                    .tip(tl!(
                         "The lines past this height are not drawn (a vertical text: the columns past this width)"
                     ))
                     .changed();
                 let response = ui.add_enabled(
                     limited,
-                    egui::DragValue::new(&mut box_height)
+                    crate::widgets::Number::new(&mut box_height)
                         .range(disccraft_project::MIN_TEXT_BOX..=disccraft_project::MAX_TEXT_BOX)
                         .suffix(" px"),
                 );
@@ -820,12 +830,12 @@ impl DiscCraftApp {
         let mut color_changed = None;
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Color:"));
-            if ui.checkbox(&mut own, tl!("Own color")).changed() {
+            if ui.check(&mut own, tl!("Own color")).changed() {
                 color_changed = Some(own.then_some(color));
             }
             if own {
                 let mut rgb = crate::app::rgb_to_f32(color);
-                if ui.color_edit_button_rgb(&mut rgb).changed() {
+                if ui.color_well(tl!("Color:"), &mut rgb).changed() {
                     color = crate::app::rgb_from_f32(rgb);
                     color_changed = Some(Some(color));
                 }
@@ -905,24 +915,18 @@ impl DiscCraftApp {
                 ),
             ];
             for (glyph, on, key, hint) in toggles {
-                let label = match key {
-                    "bold" => egui::RichText::new(glyph).strong(),
-                    "italic" => egui::RichText::new(glyph).italics(),
-                    "underline" => egui::RichText::new(glyph).underline(),
-                    _ => egui::RichText::new(glyph).strikethrough(),
-                };
-                if ui.selectable_label(on, label).on_hover_text(hint).clicked() {
+                if ui.toggle(on, glyph).tip(hint).clicked() {
                     change = Some(json!({ key: !on }));
                 }
             }
-            ui.separator();
+            ui.divider();
             use disccraft_project::TextCaps;
             for (glyph, caps, hint) in [
                 ("TT", TextCaps::All, tl!("All caps")),
                 ("Tt", TextCaps::Small, tl!("Small caps")),
             ] {
                 let on = format.caps == caps;
-                if ui.selectable_label(on, glyph).on_hover_text(hint).clicked() {
+                if ui.toggle(on, glyph).tip(hint).clicked() {
                     let next = if on { TextCaps::Normal } else { caps };
                     change = Some(json!({ "caps": next.as_str() }));
                 }
@@ -934,7 +938,7 @@ impl DiscCraftApp {
                 ("T₂", TextScript::Subscript, tl!("Subscript")),
             ] {
                 let on = format.script == script;
-                if ui.selectable_label(on, glyph).on_hover_text(hint).clicked() {
+                if ui.toggle(on, glyph).tip(hint).clicked() {
                     let next = if on { TextScript::Normal } else { script };
                     change = Some(json!({ "script": next.as_str() }));
                 }
@@ -949,18 +953,15 @@ impl DiscCraftApp {
                 ("⇥", TextAlign::Right, tl!("Align right")),
                 ("≡", TextAlign::Justify, tl!("Justify last left")),
             ] {
-                if ui
-                    .selectable_label(format.align == align, glyph)
-                    .on_hover_text(hint)
-                    .clicked()
+                if ui.toggle(format.align == align, glyph).tip(hint).clicked()
                     && format.align != align
                 {
                     change = Some(json!({ "align": align.as_str() }));
                 }
             }
             // Encore の行揃えの右の「aa」: アンチエイリアス（なし / 鮮明 / 強く / 滑らかに / シャープ）。
-            ui.separator();
-            let _ = ui.label("aa").on_hover_text(tl!("Anti-aliasing"));
+            ui.divider();
+            let _ = ui.label("aa").tip(tl!("Anti-aliasing"));
             use disccraft_project::TextAntialias;
             let name = |mode: TextAntialias| match mode {
                 TextAntialias::None => tl!("None"),
@@ -969,26 +970,20 @@ impl DiscCraftApp {
                 TextAntialias::Smooth => tl!("Smooth"),
                 TextAntialias::Sharp => tl!("Sharp"),
             };
-            egui::ComboBox::from_id_salt("menu_text_antialias")
+            if let Some(mode) = crate::select::Choice::new(tl!("Anti-aliasing"), format.antialias)
+                .options(TextAntialias::ALL.map(|mode| (mode, name(mode))))
                 .width(90.0)
-                .selected_text(name(format.antialias))
-                .show_ui(ui, |ui| {
-                    for mode in TextAntialias::ALL {
-                        if ui
-                            .selectable_label(format.antialias == mode, name(mode))
-                            .clicked()
-                            && format.antialias != mode
-                        {
-                            change = Some(json!({ "antialias": mode.as_str() }));
-                        }
-                    }
-                });
+                .show(ui)
+                .picked
+            {
+                change = Some(json!({ "antialias": mode.as_str() }));
+            }
         });
         let mut tracking = format.tracking;
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Tracking:"));
             let response = ui.add(
-                egui::DragValue::new(&mut tracking)
+                crate::widgets::Number::new(&mut tracking)
                     .range(disccraft_project::MIN_TRACKING..=disccraft_project::MAX_TRACKING)
                     .speed(5),
             );
@@ -1006,26 +1001,13 @@ impl DiscCraftApp {
             let auto = tl!("Automatic");
             let response = ui
                 .add(
-                    egui::DragValue::new(&mut pitch)
+                    crate::widgets::Number::new(&mut pitch)
+                        .label(tl!("Leading:"))
                         .range(0..=disccraft_project::MAX_LINE_PITCH)
-                        .custom_formatter(move |value, _| {
-                            if value < 0.5 {
-                                auto.to_owned()
-                            } else {
-                                format!("{value:.0} px")
-                            }
-                        })
-                        .custom_parser(move |text| {
-                            let text = text.trim().trim_end_matches("px").trim();
-                            if text.is_empty() || text == auto || text.eq_ignore_ascii_case("auto")
-                            {
-                                Some(0.0)
-                            } else {
-                                text.parse::<f64>().ok()
-                            }
-                        }),
+                        .suffix("px")
+                        .zero_is_auto(),
                 )
-                .on_hover_text(tl!(
+                .tip(tl!(
                     "How far apart the baselines of the lines are; Automatic: 120 % of the size"
                 ));
             let picked = |pitch: Option<u16>| json!({ "linePitch": pitch, "leading": 0 });
@@ -1034,30 +1016,23 @@ impl DiscCraftApp {
             {
                 change = Some(picked((pitch > 0).then_some(pitch)));
             }
-            let _ = ui.menu_button("▾", |ui| {
-                if ui
-                    .selectable_label(format.line_pitch.is_none(), auto)
-                    .clicked()
-                {
+            let _ = crate::widgets::menu_button(ui, "▾", |ui| {
+                if ui.menu_check(format.line_pitch.is_none(), auto).clicked() {
                     change = Some(picked(None));
-                    ui.close();
                 }
                 for px in disccraft_project::LINE_PITCHES {
                     if ui
-                        .selectable_label(format.line_pitch == Some(px), format!("{px} px"))
+                        .menu_check(format.line_pitch == Some(px), format!("{px} px"))
                         .clicked()
                     {
                         change = Some(picked(Some(px)));
-                        ui.close();
                     }
                 }
             });
             if format.leading != 0 {
-                let _ = ui
-                    .weak(format!("{:+} px", format.leading))
-                    .on_hover_text(tl!(
-                        "Extra leading from an older project: choosing a leading takes it away"
-                    ));
+                let _ = ui.weak(format!("{:+} px", format.leading)).tip(tl!(
+                    "Extra leading from an older project: choosing a leading takes it away"
+                ));
             }
         });
         // Encore の 詰め（日本語の文字のまわりの空きを詰める割合）と 文字組み（約物の幅）。
@@ -1066,11 +1041,11 @@ impl DiscCraftApp {
             crate::properties::prop_label(ui, tl!("Tsume:"));
             let response = ui
                 .add(
-                    egui::DragValue::new(&mut tsume)
+                    crate::widgets::Number::new(&mut tsume)
                         .range(0..=disccraft_project::MAX_TSUME)
                         .suffix(" %"),
                 )
-                .on_hover_text(tl!(
+                .tip(tl!(
                     "Takes this much of the blank around Japanese characters out"
                 ));
             if (response.drag_stopped() || (response.changed() && !response.dragged()))
@@ -1089,20 +1064,14 @@ impl DiscCraftApp {
                 TextMojikumi::LineEndFull => tl!("Full-width punctuation at line ends"),
                 TextMojikumi::PunctuationFull => tl!("Full-width punctuation"),
             };
-            egui::ComboBox::from_id_salt("menu_text_mojikumi")
+            if let Some(mode) = crate::select::Choice::new(tl!("Mojikumi:"), format.mojikumi)
+                .options(TextMojikumi::ALL.map(|mode| (mode, name(mode))))
                 .width(170.0)
-                .selected_text(name(format.mojikumi))
-                .show_ui(ui, |ui| {
-                    for mode in TextMojikumi::ALL {
-                        if ui
-                            .selectable_label(format.mojikumi == mode, name(mode))
-                            .clicked()
-                            && format.mojikumi != mode
-                        {
-                            change = Some(json!({ "mojikumi": mode.as_str() }));
-                        }
-                    }
-                });
+                .show(ui)
+                .picked
+            {
+                change = Some(json!({ "mojikumi": mode.as_str() }));
+            }
         });
         // Encore の 禁則処理（段落テキストの行頭・行末に置かない文字）。
         ui.horizontal(|ui| {
@@ -1113,23 +1082,16 @@ impl DiscCraftApp {
                 TextKinsoku::Strong => tl!("Strong kinsoku"),
                 TextKinsoku::Weak => tl!("Weak kinsoku"),
             };
-            egui::ComboBox::from_id_salt("menu_text_kinsoku")
+            let shown = crate::select::Choice::new(tl!("Kinsoku:"), format.kinsoku)
+                .options(TextKinsoku::ALL.map(|mode| (mode, name(mode))))
                 .width(170.0)
-                .selected_text(name(format.kinsoku))
-                .show_ui(ui, |ui| {
-                    for mode in TextKinsoku::ALL {
-                        if ui
-                            .selectable_label(format.kinsoku == mode, name(mode))
-                            .on_hover_text(tl!(
-                                "Where the lines of a text that wraps at a width may not break"
-                            ))
-                            .clicked()
-                            && format.kinsoku != mode
-                        {
-                            change = Some(json!({ "kinsoku": mode.as_str() }));
-                        }
-                    }
-                });
+                .tooltip(tl!(
+                    "Where the lines of a text that wraps at a width may not break"
+                ))
+                .show(ui);
+            if let Some(mode) = shown.picked {
+                change = Some(json!({ "kinsoku": mode.as_str() }));
+            }
         });
         // Encore の 禁則方法（追い込み優先 / 追い出し優先 / 追い出しのみ）と ぶら下がり。
         ui.horizontal(|ui| {
@@ -1140,33 +1102,24 @@ impl DiscCraftApp {
                 TextKinsokuMethod::PushOutFirst => tl!("Push Out First"),
                 TextKinsokuMethod::PushOutOnly => tl!("Push Out Only"),
             };
-            ui.add_enabled_ui(format.kinsoku != disccraft_project::TextKinsoku::None, |ui| {
-                egui::ComboBox::from_id_salt("menu_text_kinsoku_method")
-                    .width(170.0)
-                    .selected_text(name(format.kinsoku_method))
-                    .show_ui(ui, |ui| {
-                        for mode in TextKinsokuMethod::ALL {
-                            if ui
-                                .selectable_label(format.kinsoku_method == mode, name(mode))
-                                .clicked()
-                                && format.kinsoku_method != mode
-                            {
-                                change = Some(json!({ "kinsokuMethod": mode.as_str() }));
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(tl!(
-                        "How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down"
-                    ));
-            });
+            let shown = crate::select::Choice::new(tl!("Kinsoku method:"), format.kinsoku_method)
+                .options(TextKinsokuMethod::ALL.map(|mode| (mode, name(mode))))
+                .enabled(format.kinsoku != disccraft_project::TextKinsoku::None)
+                .width(170.0)
+                .tooltip(tl!(
+                    "How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down"
+                ))
+                .show(ui);
+            if let Some(mode) = shown.picked {
+                change = Some(json!({ "kinsokuMethod": mode.as_str() }));
+            }
         });
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, "");
             let mut hanging = format.hanging_punctuation;
             if ui
-                .checkbox(&mut hanging, tl!("Hanging punctuation"))
-                .on_hover_text(tl!(
+                .check(&mut hanging, tl!("Hanging punctuation"))
+                .tip(tl!(
                     "A full-width comma or full stop that does not fit hangs past the end of the line"
                 ))
                 .changed()
@@ -1182,27 +1135,24 @@ impl DiscCraftApp {
             } else {
                 format.manual_kerning.to_string()
             };
-            egui::ComboBox::from_id_salt("text_kerning")
+            // Metrics (`None`), or a value of its own.
+            let current = (!format.kerning).then_some(format.manual_kerning);
+            match crate::select::Choice::new(tl!("Kerning:"), current)
+                .option(None, tl!("Metrics"))
+                .options(KERNING_CHOICES.map(|value| (Some(value), value.to_string())))
+                .unlisted(shown)
                 .width(90.0)
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(format.kerning, tl!("Metrics"))
-                        .clicked()
-                    {
-                        change = Some(json!({ "kerning": true }));
-                    }
-                    for value in KERNING_CHOICES {
-                        let chosen = !format.kerning && format.manual_kerning == value;
-                        if ui.selectable_label(chosen, value.to_string()).clicked() {
-                            change = Some(json!({ "kerning": value }));
-                        }
-                    }
-                });
+                .show(ui)
+                .picked
+            {
+                Some(None) => change = Some(json!({ "kerning": true })),
+                Some(Some(value)) => change = Some(json!({ "kerning": value })),
+                None => {}
+            }
             if !format.kerning {
                 let mut value = format.manual_kerning;
                 let dragged = ui.add(
-                    egui::DragValue::new(&mut value)
+                    crate::widgets::Number::new(&mut value)
                         .range(disccraft_project::MIN_TRACKING..=disccraft_project::MAX_TRACKING),
                 );
                 if (dragged.drag_stopped() || dragged.lost_focus())
@@ -1229,7 +1179,7 @@ impl DiscCraftApp {
             ui.horizontal(|ui| {
                 crate::properties::prop_label(ui, label);
                 let response = ui.add(
-                    egui::DragValue::new(&mut value)
+                    crate::widgets::Number::new(&mut value)
                         .range(
                             disccraft_project::MIN_TEXT_SCALE..=disccraft_project::MAX_TEXT_SCALE,
                         )
@@ -1246,7 +1196,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Baseline:"));
             let response = ui.add(
-                egui::DragValue::new(&mut baseline)
+                crate::widgets::Number::new(&mut baseline)
                     .range(disccraft_project::MIN_BASELINE..=disccraft_project::MAX_BASELINE)
                     .suffix(" px"),
             );
@@ -1279,50 +1229,24 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Font:"));
             let shown = current.map_or_else(|| tl!("Default font").to_owned(), str::to_owned);
-            egui::ComboBox::from_id_salt(salt)
+            // Fonts are hundreds: the list's own filter narrows them by name.
+            chosen = crate::select::Choice::new(tl!("Font:"), current.map(str::to_owned))
+                .salt(salt)
+                .option(None, tl!("Default font"))
+                .options(
+                    families
+                        .iter()
+                        .map(|family| (Some(family.clone()), family.clone())),
+                )
+                .unlisted(shown)
+                .searchable()
                 .width(200.0)
-                .height(320.0)
-                // 検索の欄を押しても閉じない。選んだら閉じる。
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    // フォントは数百あるので、上の欄で名前を絞り込む。
-                    let filter_id = egui::Id::unique("font_filter").with(salt);
-                    let mut filter = ui
-                        .data(|data| data.get_temp::<String>(filter_id))
-                        .unwrap_or_default();
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut filter)
-                            .hint_text(tl!("Search fonts"))
-                            .desired_width(180.0),
-                    );
-                    if search.changed() {
-                        ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
-                    }
-                    let needle = filter.trim().to_lowercase();
-                    if ui
-                        .selectable_label(current.is_none(), tl!("Default font"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                        ui.close();
-                    }
-                    for family in families.iter().filter(|family| {
-                        needle.is_empty() || family.to_lowercase().contains(&needle)
-                    }) {
-                        if ui
-                            .selectable_label(current == Some(family.as_str()), family)
-                            .clicked()
-                        {
-                            chosen = Some(Some(family.clone()));
-                            ui.close();
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
             if current.is_some_and(|font| !families.iter().any(|family| family == font)) {
                 let _ = ui
                     .small(tl!("(not on this computer)"))
-                    .on_hover_text(tl!("The default font is used instead"));
+                    .tip(tl!("The default font is used instead"));
             }
         });
         chosen.filter(|choice: &Option<String>| choice.as_deref() != current)
@@ -1348,13 +1272,13 @@ impl DiscCraftApp {
         } else {
             egui::Sense::hover()
         };
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), sense);
-        let response = response.on_hover_text(crate::actions::Action::EditMenuInPhotoCraft.label());
+        let (rect, response) = ui.allocate_exact_size(TOOL_BUTTON, sense);
+        let response = response.tip(crate::actions::Action::EditMenuInPhotoCraft.label());
         let visuals = ui.style().interact(&response);
         if enabled && response.hovered() {
             ui.painter().rect(
                 rect,
-                2.0,
+                crate::theme::FRAME_RADIUS,
                 visuals.weak_bg_fill,
                 visuals.bg_stroke,
                 egui::StrokeKind::Inside,
@@ -1365,13 +1289,13 @@ impl DiscCraftApp {
         }
         if let Some(icon) = &self.photocraft_icon {
             let tint = if enabled {
-                egui::Color32::WHITE
+                crate::theme::NO_TINT
             } else {
-                egui::Color32::from_white_alpha(90)
+                crate::theme::white_alpha(90)
             };
             ui.painter().image(
                 icon.id(),
-                egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0)),
+                egui::Rect::from_center_size(rect.center(), TOOL_ICON),
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 tint,
             );
@@ -1387,9 +1311,8 @@ impl DiscCraftApp {
             if !typing && ui.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
                 self.tool = tool;
             }
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
-            let response = response.on_hover_text(format!("{} ({})", tool.label(), key.name()));
+            let (rect, response) = ui.allocate_exact_size(TOOL_BUTTON, egui::Sense::click());
+            let response = response.tip(format!("{} ({})", tool.label(), key.name()));
             if response.clicked() {
                 self.tool = tool;
             }
@@ -1414,11 +1337,11 @@ impl DiscCraftApp {
                 color,
             );
         }
-        ui.separator();
+        ui.divider();
         self.edit_in_photocraft_button(ui);
         // プレビュー（ビルド結果をモニターで開く）: Craft の共通の再生のアイコン。
         let response = crate::icons::icon_button(ui, crate::icons::Icon::Play, false)
-            .on_hover_text(crate::actions::Action::Preview.label());
+            .tip(crate::actions::Action::Preview.label());
         if response.clicked() {
             self.run_action(ui, crate::actions::Action::Preview);
         }
@@ -1433,8 +1356,40 @@ fn text_field_salt(menu: MenuId, index: usize) -> String {
     format!("menu_text_value_{}_{index}", menu.0)
 }
 
+/// The menu text's field (M6.389): egui's own text field, as the character rows set the characters selected in it
+/// and craft-ui's text field keeps its selection to itself. What is typed stays in the field until it loses the
+/// keyboard, which commits it; `focus` gives it the keyboard (Edit ▸ Rename…).
+#[allow(clippy::disallowed_types)]
+fn selectable_text(ui: &mut Ui, salt: &str, current: &str, focus: bool) -> Option<String> {
+    let id = egui::Id::unique(salt);
+    let buffer_id = id.with("buffer");
+    let mut buffer = ui
+        .data(|data| data.get_temp::<String>(buffer_id))
+        .unwrap_or_else(|| current.to_owned());
+    let width = (ui.available_width() - 8.0).max(120.0);
+    // Encore's text box: several lines.
+    let response = ui.add(
+        egui::TextEdit::multiline(&mut buffer)
+            .id(id)
+            .desired_rows(13)
+            .desired_width(width),
+    );
+    if focus {
+        response.request_focus();
+    }
+    let committed = (response.lost_focus() && buffer != current).then(|| buffer.clone());
+    if response.has_focus() {
+        ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
+    } else {
+        ui.data_mut(|data| data.remove::<String>(buffer_id));
+    }
+    committed
+}
+
 /// The characters selected in the field of text `index` of `menu` (M6.389), when some are and they are inside
 /// `text`: counted in characters.
+// The menu text's field is egui's: its selection is read here (craft-ui's text field keeps its own).
+#[allow(clippy::disallowed_types)]
 fn selected_chars(
     ctx: &egui::Context,
     menu: MenuId,
@@ -1450,6 +1405,8 @@ fn selected_chars(
 
 /// Lets go of the characters selected in the field of text `index` of `menu`: the character rows set the whole
 /// text again.
+// The menu text's field is egui's (see selected_chars).
+#[allow(clippy::disallowed_types)]
 fn clear_selected_chars(ctx: &egui::Context, menu: MenuId, index: usize) {
     let id = egui::Id::unique(text_field_salt(menu, index).as_str());
     if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
@@ -1499,18 +1456,17 @@ pub(crate) fn font_style_row(
     let mut chosen = None;
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, tl!("Font style:"));
-        egui::ComboBox::from_id_salt(salt)
-            .width(200.0)
-            .selected_text(current.unwrap_or(REGULAR))
-            .show_ui(ui, |ui| {
-                let styles = disccraft_menu::font_styles(family);
-                for style in &styles {
-                    let on = current.map_or(style == REGULAR, |current| current == style);
-                    if ui.selectable_label(on, style).clicked() {
-                        chosen = Some((style != REGULAR).then(|| style.clone()));
-                    }
-                }
-            });
+        let styles = disccraft_menu::font_styles(family);
+        // The family's styles, Regular standing for none of its own.
+        chosen =
+            crate::select::Choice::new(tl!("Font style:"), current.unwrap_or(REGULAR).to_owned())
+                .salt(salt)
+                .options(styles.iter().map(|style| (style.clone(), style.clone())))
+                .unlisted(current.unwrap_or(REGULAR))
+                .width(200.0)
+                .show(ui)
+                .picked
+                .map(|style| (style != REGULAR).then_some(style));
     });
     chosen.filter(|choice: &Option<String>| choice.as_deref() != current)
 }
@@ -1564,6 +1520,8 @@ mod tests {
     /// formatting; a selection of another text's field, an empty one or one past the text is not, and letting go
     /// of it leaves the whole text.
     #[test]
+    // The menu text's field is egui's (see selected_chars).
+    #[allow(clippy::disallowed_types)]
     fn the_characters_selected_in_the_field_are_the_ones_set() {
         use egui::text::{CCursor, CCursorRange};
         let ctx = egui::Context::default();

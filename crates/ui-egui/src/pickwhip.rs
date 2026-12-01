@@ -1,3 +1,4 @@
+use crate::widgets::CraftTips as _;
 use egui::{
     Color32, Context, CursorIcon, Id, LayerId, Order, Painter, Pos2, Rect, Response, Sense, Stroke,
     Ui, Vec2,
@@ -8,6 +9,11 @@ use crate::DiscCraftApp;
 use crate::flowchart::{NodeId, Port, command_for_port, link_to, port_accepts};
 use crate::i18n::tl;
 use disccraft_project::{AssetId, AssetKind, Link, MenuId, TimelineId};
+
+/// The width of the pick whip's line.
+const TETHER: f32 = 2.5;
+/// The width of the dark edge under it.
+const TETHER_EDGE: f32 = 4.5;
 
 /// `response.dnd_release_payload::<T>()` that leaves a dragged item of another type for its own target. egui takes
 /// whatever is dragged and keeps it only when it is a `T`, so a drop target that checks for one type first threw away
@@ -105,14 +111,24 @@ impl Aim {
 /// Mark `rect` as where a drop links (M6.524): a faint gold fill under a gold edge, the same on every kind of target
 /// (Encore fills a Project panel row grey-green, edges a flowchart node gold and marks a menu's button its own way).
 pub(crate) fn mark_target(painter: &Painter, rect: Rect) {
-    let _ = painter.rect_filled(rect, 2.0, GOLD.gamma_multiply(0.18));
-    let _ = painter.rect_stroke(rect, 2.0, Stroke::new(2.0, GOLD), egui::StrokeKind::Inside);
+    let _ = painter.rect_filled(rect, crate::theme::FRAME_RADIUS, GOLD.gamma_multiply(0.18));
+    let _ = painter.rect_stroke(
+        rect,
+        crate::theme::FRAME_RADIUS,
+        Stroke::new(crate::theme::THICK_LINE, GOLD),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Frame the field `rect` while its pick whip is dragged (M6.524; Encore: a gold frame round the field, so that it
 /// stays clear which field the drop fills).
 fn mark_source(painter: &Painter, rect: Rect) {
-    let _ = painter.rect_stroke(rect, 2.0, Stroke::new(2.0, GOLD), egui::StrokeKind::Outside);
+    let _ = painter.rect_stroke(
+        rect,
+        crate::theme::FRAME_RADIUS,
+        Stroke::new(crate::theme::THICK_LINE, GOLD),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// Frame `rect`, the field of the link port `port`, while that field's pick whip is dragged.
@@ -196,7 +212,11 @@ where
     let ring = if lit { GOLD } else { ui.visuals().text_color() };
     let painter = ui.painter();
     let _ = painter.circle_filled(center, size * 0.4, ui.visuals().selection.bg_fill);
-    let _ = painter.circle_stroke(center, size * 0.4, Stroke::new(1.5, ring));
+    let _ = painter.circle_stroke(
+        center,
+        size * 0.4,
+        Stroke::new(crate::theme::MID_LINE, ring),
+    );
     let _ = painter.circle_filled(center, size * 0.12, ring);
     if response.hovered() && !active {
         ctx.set_cursor_icon(CursorIcon::Grab);
@@ -234,8 +254,11 @@ pub(crate) fn draw_line(ctx: &Context, from: Pos2, to: Pos2, aim: Aim) {
     let (color, cursor) = aim.look();
     let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, tether_id()));
     // A dark edge under the line keeps it in sight on a light clip or picture as on a grey panel.
-    painter.line_segment([from, to], Stroke::new(4.5, Color32::from_black_alpha(150)));
-    painter.line_segment([from, to], Stroke::new(2.5, color));
+    painter.line_segment(
+        [from, to],
+        Stroke::new(TETHER_EDGE, crate::theme::black_alpha(150)),
+    );
+    painter.line_segment([from, to], Stroke::new(TETHER, color));
     painter.circle_filled(to, 3.0, color);
     ctx.set_cursor_icon(cursor);
 }
@@ -298,7 +321,7 @@ impl DiscCraftApp {
     /// Project panel).
     pub(crate) fn pick_whip(&mut self, ui: &mut Ui, port: Port) {
         let response = whip_handle(ui, PickWhip(port));
-        let _ = response.on_hover_text(tl!(
+        let _ = response.tip(tl!(
             "Drag onto an item in the Project panel, a box in the Flowchart, a button in the Menu Viewer or a chapter marker to link it"
         ));
     }
@@ -307,7 +330,7 @@ impl DiscCraftApp {
     /// Project panel, it puts that asset in the field.
     pub(crate) fn asset_pick_whip(&mut self, ui: &mut Ui, slot: AssetSlot) {
         let response = whip_handle(ui, AssetWhip(slot));
-        let _ = response.on_hover_text(tl!("Drag onto an asset in the Project panel to use it"));
+        let _ = response.tip(tl!("Drag onto an asset in the Project panel to use it"));
     }
 
     /// Make `response` (a Project panel row of the asset `asset`) a target of asset fields' pick whips (M6.520): the

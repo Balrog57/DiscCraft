@@ -9,6 +9,7 @@
 
 use crate::actions::{Action, Trigger, menu_check, menu_item};
 use crate::i18n::Language;
+use crate::widgets::CraftWidgets as _;
 use crate::workspace::WorkspaceId;
 use craft_menu::{Chord, CommandRef, Item, ItemRole, Menu, MenuBar, MenuRole, Node, Platforms};
 use disccraft_project::AssetId;
@@ -242,8 +243,14 @@ impl MenuSink for EguiSink<'_> {
     }
 
     fn action_as(&mut self, label: &str, action: Action, enabled: bool) {
-        let button = egui::Button::new(label).shortcut_text(action.shortcut_text(self.ui.ctx()));
-        if self.ui.add_enabled(enabled, button).clicked() {
+        use craft_ui::contract::{Props as _, Show as _};
+        let shortcut = action.shortcut_text(self.ui.ctx());
+        let mut row = craft_ui::menu::MenuItem::new(label.to_owned())
+            .enabled(enabled && self.ui.is_enabled());
+        if !shortcut.is_empty() {
+            row = row.shortcut(shortcut);
+        }
+        if row.show(self.ui).ran {
             self.chosen.push(MenuCommand::Action(action));
         }
     }
@@ -255,11 +262,14 @@ impl MenuSink for EguiSink<'_> {
     }
 
     fn command(&mut self, label: String, command: MenuCommand, enabled: bool, radio: Option<bool>) {
+        use crate::widgets::CraftMenuRows as _;
         let response = match radio {
-            Some(selected) => self
-                .ui
-                .add_enabled(enabled, egui::Button::selectable(selected, label)),
-            None => self.ui.add_enabled(enabled, egui::Button::new(label)),
+            Some(selected) => {
+                self.ui
+                    .add_enabled_ui(enabled, |ui| ui.menu_check(selected, label))
+                    .inner
+            }
+            None => self.ui.menu_item_enabled(enabled, label),
         };
         if response.clicked() {
             self.chosen.push(command);
@@ -271,16 +281,16 @@ impl MenuSink for EguiSink<'_> {
     }
 
     fn separator(&mut self) {
-        self.ui.separator();
+        self.ui.divider();
     }
 
     fn submenu(&mut self, label: &str, enabled: bool, build: &mut dyn FnMut(&mut dyn MenuSink)) {
         let mut chosen = Vec::new();
         self.ui.add_enabled_ui(enabled, |ui| {
-            ui.menu_button(label, |ui| {
+            crate::widgets::submenu(ui, label, |ui| {
                 let mut child = EguiSink::new(ui);
                 build(&mut child);
-                chosen = child.chosen;
+                chosen = std::mem::take(&mut child.chosen);
             });
         });
         self.chosen.extend(chosen);

@@ -15,10 +15,10 @@ filmcraft-codecs
 filmcraft-project
 filmcraft-format
 
-Pinned revision: a9429d82d2e5b87539eb38926d5fc0f2ddcd7724
+Pinned revision: 23989089a960357861c916288e56ab96a2f21e93
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
-FilmCraft up to the pinned revision above):
+FilmCraft up to a9429d82d2e5b87539eb38926d5fc0f2ddcd7724):
 crates/ui-egui/src/i18n.rs (from FilmCraft crates/ui-egui/src/i18n.rs: its tl!/tlf! macros and placeholder filling)
 crates/ui-egui/src/icons.rs (from FilmCraft crates/ui-egui/src/icons.rs at 19d46c0748cf5c0ef5b0b2a421b85e8ae6d99db6, the
 code-drawn icons the Craft apps share; FilmCraft's theme-bound `button` left out; the Go To In / Out braces as at
@@ -42,45 +42,53 @@ the check's result window shows)
 
 This product includes software from PhotoCraft (https://github.com/storytold/photocraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: photocraft-io, photocraft-doc, photocraft-compose, photocraft-geom, photocraft-raster.
-Pinned revision: 391cb0171004a5cb6b7b5138ac96c1ceb5ed8ae1
+Pinned revision: c5ca44cd2f13f2098b7895283343472702b03b2a
 
 This product includes software from EffectCraft (https://github.com/storytold/effectcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: effectcraft-engine, effectcraft-host (and, through them, EffectCraft's project, render, media and export crates).
-Pinned revision: 1855d02c4727be0eea58f87a5ad5dc4ecdfd30a3
+Pinned revision: 9f3e8ef8106e67bf29ce79537a35da9114c9f23d
 
 This product includes software from SoundCraft (https://github.com/storytold/soundcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: soundcraft-engine, soundcraft-dsp.
-Pinned revision: 0fce3e7aba3943b837d588637b713a660a911a87
+Pinned revision: a3e10d89d7c5b7eda9c8761f5620920b90aea007
 
 This product includes software from craft-libs (https://github.com/storytold/craft-libs), licensed under the MIT License
 or the Apache License 2.0, at your option. FilmCraft, PhotoCraft, EffectCraft and SoundCraft pull in its crates at their own
 revisions. DiscCraft uses directly craft-audio (its AC-3 encoder, which makes the transcoded soundtracks Dolby Digital, and its
-AC-3 decoder, with which a raw AC-3 file is heard in the monitor;
-revision 6bfe8e7678dd470432b949154e78ec1f92fc64fc), craft-video (its H.264 encoder, formerly FilmCraft's
+AC-3 decoder, with which a raw AC-3 file is heard in the monitor, and its streaming decoder, which reads AIFF, AAC,
+MPEG audio, AC-3 and FLAC files a block at a time; revision 1c3d82795a1e3a8fc9063643b14669844abd37c2), craft-video (its H.264 encoder, formerly FilmCraft's
 filmcraft-h264enc, which makes the HD Blu-ray video, and, only in a build with the transcode crate's `hevc` feature,
 its HEVC encoder for Ultra HD video; the same revision; in tests also its MPEG-2 decoder), craft-media
 (its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are, and its
 MXF reader, which finds the DV frames in an MXF file; the same revision), craft-ui (its docking, which arranges the panels and workspaces, on the UI runtime the Crafting Apps share,
-with craft-behavior's dock model, craft-host, craft-window and craft-theme; the same revision) craft-i18n (the
+with craft-behavior's dock model, craft-host, craft-window and craft-theme; the same revision), craft-theme-store (the
+theme selection and library the Crafting Apps share; the same revision), craft-i18n (the
 translation lookup the Crafting Apps share; the same revision), craft-menu with craft-keymap (the menu bar the
 Crafting Apps share; the same revision), craft-captions (the caption files DiscCraft does not read itself: ASS / SSA,
 SCC, MCC, EBU STL, TTML / DFXP, SAMI; the same revision), craft-mcp-server (the MCP server machinery the Crafting
 Apps share, behind `disccraft-cli mcp`; the same revision), craft-mcp (the read and write roots of `disccraft-cli
-mcp`, with craft-jsonrpc; the same revision), craft-control-protocol (the token-checked, bounded JSON
-lines of `disccraft --control` and `disccraft-cli mcp --bridge`; the same revision), craft-sniff (an imported file's kind from its first
+mcp`, with craft-jsonrpc; the same revision), craft-color-ui (the colour wells and their colour picker, as PhotoCraft's colour buttons; the same revision),
+craft-automation (the control channel of `disccraft --control`
+the Crafting Apps share: its loopback server and sign-in, its UI-thread channel and its synthetic input, and the client of
+`disccraft-cli mcp --bridge`; the same revision), craft-sniff (an imported file's kind from its first
 bytes; the same revision), craft-settings (the settings file, config.toml, as the Crafting Apps keep theirs; the
 same revision), craft-dialogs (native file dialogs that never hold up a frame; the same
 revision), craft-update (Help > Check for Updates...: finding, downloading and installing a newer release; the
 same revision), craft-platform (the autosave timer and recovery folder, the log file and the crash log; the same
 revision), craft-ipc (a second launch hands its project to the running DiscCraft; the same revision),
 craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the same revision) and
-craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; revision
-f83e228e8179ffff6118c798e232d550a2e129e3, newer than the other crates'), and in tests
+craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; the same revision), and in tests
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
-are for the tests that compare with them; the same revision). craft-video and craft-media are taken from the fork https://github.com/mOqOm/craft-libs (branch
+are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
+Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (branch
 disccraft, under the same licences), which adds to that revision craft-libs pull requests #1992 and #2017 (H.264
-field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, and interlaced (1080i) H.264 encoding. Its vendored Hayro crates (with the vello and
-linesweeper crates they draw with) are patched to revision 3eb5b528b08211844bc5c95c5a4fd169894d52ff in Cargo.toml.
+field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding,
+and seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660). Its vendored Hayro crates (with the vello and
+linesweeper crates they draw with) are patched to revision 873b8fd2a798c6a3f27daf842a82c0655abecf5b (the one PhotoCraft uses) in Cargo.toml.
+
+craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia
+(https://github.com/pdeljanov/Symphonia), licensed under the Mozilla Public License 2.0 and used unmodified; its source
+is at that address and on crates.io.
 
 Builds made with craft-fonts (https://github.com/storytold/craft-fonts; DISCCRAFT_FONTS_DIR, which the release
 builds set, at revision b076417b5880bd4154bd22f00695b1d28c6bea83) also embed these fonts from it, unmodified, under the

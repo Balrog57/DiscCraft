@@ -6,6 +6,8 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_project::{ChapterPlaylist, PlaybackOrder, Timeline, format_time};
 use egui::{Ui, vec2};
@@ -53,10 +55,10 @@ impl DiscCraftApp {
             });
         });
 
-        ui.separator();
+        ui.divider();
         ui.horizontal(|ui| {
             ui.label(tlf!("Duration: {time}", time = self.duration_text(total)));
-            ui.add_space(12.0);
+            ui.add_space(crate::theme::GROUP_GAP);
             ui.label(tl!("Playback:"));
             self.playback_order_combo(ui, id, playlist.order, "viewer");
         });
@@ -237,8 +239,8 @@ impl DiscCraftApp {
             .map(|(_, entry)| entry)
             .filter(|entry| *entry < playlist.chapters.len());
         if ui
-            .add_enabled(!picks.is_empty(), egui::Button::new(tl!("Add →")))
-            .on_hover_text(tl!(
+            .add_enabled(!picks.is_empty(), crate::widgets::button(tl!("Add →")))
+            .tip(tl!(
                 "Add the selected chapters to the playlist in chapter order (or double-click one). Shift+click picks a range, Ctrl+click one more, Ctrl+A every chapter"
             ))
             .clicked()
@@ -246,25 +248,25 @@ impl DiscCraftApp {
             self.add_chapter_playlist_entries(id, &picks);
         }
         if ui
-            .add_enabled(entry.is_some(), egui::Button::new(tl!("Remove")))
-            .on_hover_text(tl!("Remove the selected entry (or double-click it)"))
+            .add_enabled(entry.is_some(), crate::widgets::button(tl!("Remove")))
+            .tip(tl!("Remove the selected entry (or double-click it)"))
             .clicked()
             && let Some(entry) = entry
         {
             self.remove_chapter_playlist_entry(id, entry);
         }
-        ui.add_space(8.0);
+        ui.add_space(crate::theme::WIDE_GAP);
         let can_up = entry.is_some_and(|entry| entry > 0);
         let can_down = entry.is_some_and(|entry| entry.saturating_add(1) < playlist.chapters.len());
         if ui
-            .add_enabled(can_up, egui::Button::new(tl!("Up")))
+            .add_enabled(can_up, crate::widgets::button(tl!("Up")))
             .clicked()
             && let Some(entry) = entry
         {
             self.move_chapter_playlist_entry(id, entry, entry.saturating_sub(1));
         }
         if ui
-            .add_enabled(can_down, egui::Button::new(tl!("Down")))
+            .add_enabled(can_down, crate::widgets::button(tl!("Down")))
             .clicked()
             && let Some(entry) = entry
         {
@@ -280,19 +282,11 @@ impl DiscCraftApp {
         current: PlaybackOrder,
         salt: &str,
     ) {
-        let mut chosen = None;
-        egui::ComboBox::from_id_salt(("playback_order", id, salt))
-            .selected_text(playback_order_label(current))
-            .show_ui(ui, |ui| {
-                for order in PlaybackOrder::ALL {
-                    if ui
-                        .selectable_label(order == current, playback_order_label(order))
-                        .clicked()
-                    {
-                        chosen = Some(order);
-                    }
-                }
-            });
+        let chosen = crate::select::Choice::new(tl!("Playback:"), current)
+            .salt(("playback_order", id, salt))
+            .options(PlaybackOrder::ALL.map(|order| (order, playback_order_label(order))))
+            .show(ui)
+            .picked;
         if let Some(order) = chosen
             && order != current
         {

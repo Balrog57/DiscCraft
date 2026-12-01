@@ -10,6 +10,8 @@
 //! and frame rate, its own on an HD Blu-ray (M6.325; the codec since M10.39, every format in both), else the
 //! project's (Transcode Defaults…).
 
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
     Asset, AssetId, AssetKind, BEST_QUALITY, BdCodec, BdVideo, BlurayTranscode, MAX_TRANSCODE_KBPS,
     MIN_QUALITY, MIN_TRANSCODE_KBPS, TranscodeAudio, TranscodeMode, VideoStandard,
@@ -603,58 +605,55 @@ pub(crate) fn preset_combo<P: Clone>(
     extra: Option<&str>,
     width: f32,
 ) -> Option<Picked<P>> {
-    let mut picked = None;
+    /// A row of the list.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Row {
+        Preset(usize),
+        Automatic,
+        ProjectSettings,
+        AsIs,
+    }
     let locked = fits && !forceable;
     // Goes on the disc as it is: a video that fits, with no preset of its own (or none that can change that).
     let as_is = fits && (locked || current == automatic);
-    let shown = if as_is {
-        tl!("Don't Transcode")
+    let ticked = if as_is {
+        Some(Row::AsIs)
+    } else if !fits && current == automatic {
+        Some(Row::Automatic)
     } else {
-        current
+        presets
+            .iter()
+            .position(|(name, _)| name == current)
+            .map(Row::Preset)
     };
-    let _ = egui::ComboBox::from_id_salt(salt)
+    let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
+        .salt(salt)
+        .unlisted(current)
         .width(width)
-        .selected_text(shown)
-        .show_ui(ui, |ui| {
-            ui.set_min_width(300.0);
-            for (name, preset) in presets {
-                let response = ui.add_enabled(
-                    !locked,
-                    egui::Button::selectable(!as_is && current == name, name),
-                );
-                if response.clicked() {
-                    picked = Some(Picked::Preset(preset.clone()));
-                }
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    !locked,
-                    egui::Button::selectable(!fits && current == automatic, automatic),
-                )
-                .clicked()
-            {
-                picked = Some(Picked::Automatic);
-            }
-            if let Some(label) = extra
-                && ui
-                    .add_enabled(!locked, egui::Button::selectable(false, label))
-                    .clicked()
-            {
-                picked = Some(Picked::ProjectSettings);
-            }
-            if fits {
-                let response = ui
-                    .add(egui::Button::selectable(as_is, tl!("Don't Transcode")))
-                    .on_hover_text(tl!(
-                        "This video goes on the disc as it is: it is not transcoded"
-                    ));
-                if response.clicked() && !locked {
-                    picked = Some(Picked::Automatic);
-                }
-            }
-        });
-    picked
+        .list_width(300.0);
+    for (index, (name, _)) in presets.iter().enumerate() {
+        choice.add_enabled(Some(Row::Preset(index)), name.clone(), !locked);
+    }
+    choice.add_separator();
+    choice.add_enabled(Some(Row::Automatic), automatic, !locked);
+    if let Some(label) = extra {
+        choice.add_enabled(Some(Row::ProjectSettings), label, !locked);
+    }
+    if fits {
+        choice.add_entry(
+            craft_ui::contract::Entry::new(Some(Row::AsIs), tl!("Don't Transcode")).description(
+                tl!("This video goes on the disc as it is: it is not transcoded"),
+            ),
+        );
+    }
+    match choice.show(ui).picked.flatten()? {
+        Row::Preset(index) => presets
+            .get(index)
+            .map(|(_, preset)| Picked::Preset(preset.clone())),
+        Row::Automatic => Some(Picked::Automatic),
+        Row::ProjectSettings => Some(Picked::ProjectSettings),
+        Row::AsIs => (!locked).then_some(Picked::Automatic),
+    }
 }
 
 /// The name of what a video's sound is made when it is transcoded.
@@ -672,13 +671,13 @@ pub(crate) fn rendering_checkboxes(
     (max_quality, frame_blend): &mut (bool, bool),
 ) -> bool {
     let quality = ui
-        .checkbox(max_quality, tl!("Use Maximum Render Quality"))
-        .on_hover_text(tl!(
+        .check(max_quality, tl!("Use Maximum Render Quality"))
+        .tip(tl!(
             "Scaling down averages the pixels each new one covers (fine detail does not shimmer); scaling up blends between pixel centres. Slower"
         ));
     let blend = ui
-        .checkbox(frame_blend, tl!("Use Frame Blending"))
-        .on_hover_text(tl!(
+        .check(frame_blend, tl!("Use Frame Blending"))
+        .tip(tl!(
             "When the disc's frame rate differs from the video's, a picture that falls between two frames mixes them instead of repeating one"
         ));
     quality.changed() || blend.changed()
@@ -691,13 +690,14 @@ fn encoding_combo(
     mode: &mut TranscodeMode,
 ) {
     let name = |mode: TranscodeMode| mode_name(mode).unwrap_or(tl!("VBR, 1 Pass"));
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(name(*mode))
-        .show_ui(ui, |ui| {
-            for choice in TranscodeMode::ALL {
-                let _ = ui.selectable_value(mode, choice, name(choice));
-            }
-        });
+    if let Some(choice) = crate::select::Choice::new(tl!("Encoding"), *mode)
+        .salt(salt)
+        .options(TranscodeMode::ALL.map(|choice| (choice, name(choice))))
+        .show(ui)
+        .picked
+    {
+        *mode = choice;
+    }
 }
 
 /// A combo of what the sound is made (Dolby Digital or PCM) for `audio`.
@@ -706,13 +706,14 @@ fn audio_combo(
     salt: impl std::hash::Hash + std::fmt::Debug,
     audio: &mut TranscodeAudio,
 ) {
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(audio_name(*audio))
-        .show_ui(ui, |ui| {
-            for choice in TranscodeAudio::ALL {
-                let _ = ui.selectable_value(audio, choice, audio_name(choice));
-            }
-        });
+    if let Some(choice) = crate::select::Choice::new(tl!("Audio:"), *audio)
+        .salt(&salt)
+        .options(TranscodeAudio::ALL.map(|choice| (choice, audio_name(choice))))
+        .show(ui)
+        .picked
+    {
+        *audio = choice;
+    }
 }
 
 /// The name of a way of keeping the rate, as Encore's quality presets end ("VBR, 2 Pass"); `None` for one-pass VBR
@@ -978,50 +979,62 @@ impl DiscCraftApp {
                 .clone()
                 .unwrap_or_else(|| tl!("Automatic").to_owned())
         };
-        let mut picked = None;
+        /// A row of the list.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Row {
+            Entry(usize),
+            ProjectSettings,
+            AsIs,
+        }
+        let rows: Vec<_> = presets.iter().chain(&automatic).collect();
+        let ticked = if as_is {
+            Some(Row::AsIs)
+        } else {
+            match &current {
+                None => Some(Row::ProjectSettings),
+                Some(name) => rows
+                    .iter()
+                    .position(|entry| entry.name == *name)
+                    .map(Row::Entry),
+            }
+        };
         // As wide as the Properties panel allows (Encore's fields run to its right edge, M6.464).
-        let _ = egui::ComboBox::from_id_salt(salt)
+        let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
+            .salt(salt)
+            .unlisted(text)
             .width((ui.available_width() - 8.0).max(COMBO_WIDTH))
-            .height(480.0)
-            .selected_text(text)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(340.0);
-                for entry in presets.iter().chain(&automatic) {
-                    let ticked = !as_is && current.as_deref() == Some(entry.name.as_str());
-                    let mut response = ui.add_enabled(
-                        entry.unavailable.is_none(),
-                        egui::Button::selectable(ticked, &entry.name),
-                    );
-                    if let Some(why) = entry.unavailable {
-                        response = response.on_disabled_hover_text(why);
-                    }
-                    if response.clicked() {
-                        picked = Some(ListChoice::Pick(entry.pick.clone()));
-                    }
-                }
-                ui.separator();
-                let project = !as_is && current.is_none();
-                if ui
-                    .add(egui::Button::selectable(project, tl!("Automatic")))
-                    .on_hover_text(tl!(
-                        "The project's Blu-ray format and codec, at the rate that fits the disc"
-                    ))
-                    .clicked()
-                {
-                    picked = Some(ListChoice::ProjectSettings);
-                }
-                if passes
-                    && ui
-                        .add(egui::Button::selectable(as_is, tl!("Don't Transcode")))
-                        .on_hover_text(tl!(
-                            "This video goes on the disc as it is: it is not transcoded"
-                        ))
-                        .clicked()
-                {
-                    picked = Some(ListChoice::AsIs);
-                }
-            });
-        picked
+            .list_width(340.0);
+        for (index, entry) in rows.iter().enumerate() {
+            let mut row =
+                craft_ui::contract::Entry::new(Some(Row::Entry(index)), entry.name.clone())
+                    .enabled(entry.unavailable.is_none());
+            if let Some(why) = entry.unavailable {
+                row = row.disabled_reason(why);
+            }
+            choice.add_entry(row);
+        }
+        choice.add_separator();
+        choice.add_entry(
+            craft_ui::contract::Entry::new(Some(Row::ProjectSettings), tl!("Automatic"))
+                .description(tl!(
+                    "The project's Blu-ray format and codec, at the rate that fits the disc"
+                )),
+        );
+        if passes {
+            choice.add_entry(
+                craft_ui::contract::Entry::new(Some(Row::AsIs), tl!("Don't Transcode"))
+                    .description(tl!(
+                        "This video goes on the disc as it is: it is not transcoded"
+                    )),
+            );
+        }
+        match choice.show(ui).picked.flatten()? {
+            Row::Entry(index) => rows
+                .get(index)
+                .map(|entry| ListChoice::Pick(entry.pick.clone())),
+            Row::ProjectSettings => Some(ListChoice::ProjectSettings),
+            Row::AsIs => Some(ListChoice::AsIs),
+        }
     }
 
     /// Sets an asset's Blu-ray setting from the whole list (one undo step): a preset or an Automatic of an HD
@@ -1101,7 +1114,7 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open (Encore's layout).
-    pub(crate) fn transcode_settings_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn transcode_settings_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.transcode_settings_dialog.clone() else {
             return;
         };
@@ -1120,14 +1133,28 @@ impl DiscCraftApp {
             bluray_passes = self.fits_bluray_as(draft.asset, video, &mut draft.fits_as);
         }
         let format = bluray_format(video, mpeg2, settings.standard);
-        let mut done = None;
-        let mut edit_presets = false;
-        let mut defaults = false;
-        let response =
-            egui::Modal::new(egui::Id::unique("transcode_settings_dialog")).show(ctx, |ui| {
-                ui.heading(tl!("Transcode Settings"));
-                ui.label(egui::RichText::new(&asset.name).weak());
-                ui.add_space(4.0);
+        // As Encore's: OK, Cancel, Edit Quality Presets… and Transcode Defaults… in a column beside the groups (the
+        // last two open their dialogs over this one, which stays), the rendering boxes under them.
+        let mut rendering = draft.rendering;
+        let answer = crate::widgets::dialog("transcode_settings_dialog", tl!("Transcode Settings"))
+            .title_note(asset.name.clone())
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .footer_button(
+                craft_ui::sections::FooterButton::new(tl!("Edit Quality Presets…"), craft_ui::sections::DialogRole::Other)
+                    .stays_open(true),
+            )
+            .footer_button(
+                craft_ui::sections::FooterButton::new(tl!("Transcode Defaults…"), craft_ui::sections::DialogRole::Other)
+                    .stays_open(true)
+                    .tooltip(tl!("The project's settings: its TV standard and Blu-ray format")),
+            )
+            .side_buttons()
+            .footer(|ui| {
+                // DiscCraft's conversion always scales and picks frames the same way.
+                let _ = rendering_checkboxes(ui, &mut rendering);
+            })
+            .show(ui, |ui| {
                 let shown = draft.as_asset(&asset);
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
@@ -1147,7 +1174,7 @@ impl DiscCraftApp {
                                 }
                             });
                         });
-                        ui.add_space(4.0);
+                        ui.add_space(crate::theme::TIGHT_GAP);
                         crate::theme::group_box(
                             ui,
                             "transcode_bluray",
@@ -1192,39 +1219,35 @@ impl DiscCraftApp {
                                         for (label, value, options, part) in rows {
                                             ui.label(label);
                                             ui.add_enabled_ui(project_hd, |ui| {
-                                                let _ = egui::ComboBox::from_id_salt(label)
+                                                if let Some(option) = crate::select::Choice::new(label, value.clone())
+                                                    .options(options.iter().map(|option| (option.clone(), option.clone())))
+                                                    .unlisted(value.clone())
                                                     .width(260.0)
-                                                    .selected_text(value.as_str())
-                                                    .show_ui(ui, |ui| {
-                                                        for option in &options {
-                                                            if ui
-                                                                .selectable_label(*option == value, option.as_str())
-                                                                .clicked()
-                                                            {
-                                                                let mut wanted = [
-                                                                    format.codec.to_owned(),
-                                                                    format.dimensions.clone(),
-                                                                    format.rate.to_owned(),
-                                                                ];
-                                                                if let Some(slot) = wanted.get_mut(part) {
-                                                                    slot.clone_from(option);
-                                                                }
-                                                                chosen = hd_video_of(&wanted, standard);
-                                                            }
-                                                        }
-                                                    });
+                                                    .show(ui)
+                                                    .picked
+                                                {
+                                                    let mut wanted = [
+                                                        format.codec.to_owned(),
+                                                        format.dimensions.clone(),
+                                                        format.rate.to_owned(),
+                                                    ];
+                                                    if let Some(slot) = wanted.get_mut(part) {
+                                                        *slot = option;
+                                                    }
+                                                    chosen = hd_video_of(&wanted, standard);
+                                                }
                                             })
                                             .response
-                                            .on_disabled_hover_text(fixed);
+                                            .disabled_tip(fixed);
                                             ui.end_row();
                                         }
                                         ui.label(tl!("Field:"));
-                                        ui.add_enabled_ui(false, |ui| {
-                                            let _ = egui::ComboBox::from_id_salt("transcode_bluray_field")
-                                                .width(260.0)
-                                                .selected_text(field)
-                                                .show_ui(ui, |_| {});
-                                        });
+                                        // The field order follows the format: shown, not chosen.
+                                        let _ = crate::select::Choice::new(tl!("Field:"), field)
+                                            .option(field, field)
+                                            .enabled(false)
+                                            .width(260.0)
+                                            .show(ui);
                                         ui.end_row();
                                         ui.label(tl!("Quality Preset:"));
                                         if let Some(picked) = self.bluray_preset_combo(
@@ -1263,48 +1286,20 @@ impl DiscCraftApp {
                             },
                         );
                     });
-                    ui.add_space(8.0);
-                    ui.vertical(|ui| {
-                        ui.set_width(200.0);
-                        let wide = egui::vec2(200.0, 0.0);
-                        if ui.add(crate::theme::default_button(tl!("OK")).min_size(wide)).clicked() {
-                            done = Some(true);
-                        }
-                        if ui.add(crate::theme::dialog_button(tl!("Cancel")).min_size(wide)).clicked() {
-                            done = Some(false);
-                        }
-                        ui.add_space(12.0);
-                        if ui
-                            .add(crate::theme::dialog_button(tl!("Edit Quality Presets…")).min_size(wide))
-                            .clicked()
-                        {
-                            edit_presets = true;
-                        }
-                        if ui
-                            .add(crate::theme::dialog_button(tl!("Transcode Defaults…")).min_size(wide))
-                            .on_hover_text(tl!(
-                                "The project's settings: its TV standard and Blu-ray format"
-                            ))
-                            .clicked()
-                        {
-                            defaults = true;
-                        }
-                        ui.add_space(12.0);
-                        // DiscCraft's conversion always scales and picks frames the same way.
-                        rendering_checkboxes(ui, &mut draft.rendering);
-                    });
                 });
             });
-        if response.should_close() {
-            done = Some(false);
-        }
-        if edit_presets {
+        draft.rendering = rendering;
+        let done = match answer {
+            crate::widgets::DialogAnswer::Picked(2 | 3) => None,
+            answer => answer.accepted(),
+        };
+        if answer == crate::widgets::DialogAnswer::Picked(2) {
             // The presets are edited in their own dialog; this one stays open beneath it.
             self.transcode_settings_dialog = Some(draft);
             self.open_quality_presets();
             return;
         }
-        if defaults {
+        if answer == crate::widgets::DialogAnswer::Picked(3) {
             self.transcode_settings_dialog = Some(draft);
             self.open_project_settings();
             return;
@@ -1407,36 +1402,40 @@ impl PresetRow {
 /// One preset's row of Edit Quality Presets (`index` keeps its widgets apart): whether Delete was clicked.
 fn preset_row(ui: &mut egui::Ui, index: usize, row: &mut PresetRow) -> bool {
     let _ = ui.add(
-        egui::TextEdit::singleline(&mut row.name)
+        crate::widgets::Text::singleline(&mut row.name)
             .desired_width(200.0)
             .char_limit(60),
     );
     let rates = MIN_TRANSCODE_KBPS as f32 / 1000.0..=MAX_TRANSCODE_KBPS as f32 / 1000.0;
     let _ = ui.add(
-        egui::DragValue::new(&mut row.mbps)
+        crate::widgets::Number::new(&mut row.mbps)
             .range(rates.clone())
             .speed(0.1)
             .fixed_decimals(1)
             .suffix(" Mbps"),
     );
     // Encore's export formats: MPEG2-DVD, or a Blu-ray one (M6.328: for any Blu-ray format, with a peak rate).
-    let _ = egui::ComboBox::from_id_salt(("quality_preset_disc", index))
-        .selected_text(if row.bluray { "Blu-ray" } else { "DVD" })
-        .show_ui(ui, |ui| {
-            let _ = ui.selectable_value(&mut row.bluray, false, "DVD");
-            let _ = ui.selectable_value(&mut row.bluray, true, "Blu-ray");
-        });
+    if let Some(bluray) = crate::select::Choice::new(tl!("Disc:"), row.bluray)
+        .salt(("quality_preset_disc", index))
+        .option(false, "DVD")
+        .option(true, "Blu-ray")
+        .show(ui)
+        .picked
+    {
+        row.bluray = bluray;
+    }
     if row.bluray {
+        ui.label(tl!("Peak "));
         let _ = ui
             .add(
-                egui::DragValue::new(&mut row.max_mbps)
+                crate::widgets::Number::new(&mut row.max_mbps)
                     .range(rates)
                     .speed(0.1)
                     .fixed_decimals(1)
-                    .prefix(tl!("Peak "))
+                    .label(tl!("Peak "))
                     .suffix(" Mbps"),
             )
-            .on_hover_text(tl!("The highest rate a moment of the video may take"));
+            .tip(tl!("The highest rate a moment of the video may take"));
     }
     encoding_combo(ui, ("quality_preset_mode", index), &mut row.mode);
     // A Blu-ray's sound is Dolby Digital.
@@ -1444,13 +1443,14 @@ fn preset_row(ui: &mut egui::Ui, index: usize, row: &mut PresetRow) -> bool {
         audio_combo(ui, ("quality_preset_audio", index), &mut row.audio);
     });
     // Encore's quality slider: how hard the encoder searches for motion.
+    ui.label(tl!("Quality "));
     let _ = ui
         .add(
-            egui::DragValue::new(&mut row.quality)
+            crate::widgets::Number::new(&mut row.quality)
                 .range(MIN_QUALITY..=BEST_QUALITY)
-                .prefix(tl!("Quality ")),
+                .label(tl!("Quality ")),
         )
-        .on_hover_text(tl!(
+        .tip(tl!(
             "How hard the encoder looks for movement, 1 to 5: lower is faster, and the picture is a little worse at the same bit rate"
         ));
     ui.add(crate::theme::dialog_button(tl!("Delete")).small())
@@ -1466,15 +1466,15 @@ impl DiscCraftApp {
 
     /// Draws the Edit Quality Presets dialog while it is open (Encore: Edit Quality Presets…, where named
     /// transcode settings are kept; here a preset is a name, a video bit rate and how the rate is kept).
-    pub(crate) fn quality_presets_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn quality_presets_window(&mut self, ui: &mut egui::Ui) {
         let Some(mut presets) = self.quality_presets_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response =
-            egui::Modal::new(egui::Id::unique("quality_presets_dialog")).show(ctx, |ui| {
+        let answer = crate::widgets::dialog("quality_presets_dialog", tl!("Edit Quality Presets"))
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
                 ui.set_width(680.0);
-                ui.heading(tl!("Edit Quality Presets"));
                 ui.label(
                     egui::RichText::new(tl!(
                         "Named video bit rates and encodings, offered in Transcode Settings. They are kept with DiscCraft's settings, for every project."
@@ -1482,7 +1482,7 @@ impl DiscCraftApp {
                     .weak()
                     .small(),
                 );
-                ui.add_space(6.0);
+                ui.add_space(crate::theme::GAP);
                 let mut removed = None;
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for (index, row) in presets.iter_mut().enumerate() {
@@ -1514,20 +1514,8 @@ impl DiscCraftApp {
                         max_mbps: 30.0,
                     });
                 }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                        done = Some(true);
-                    }
-                    if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                        done = Some(false);
-                    }
-                });
             });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        match answer.accepted() {
             Some(true) => {
                 self.quality_presets_dialog = None;
                 let kept = crate::workspace::sane_quality_presets(

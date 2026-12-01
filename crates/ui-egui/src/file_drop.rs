@@ -8,6 +8,11 @@ use crate::workspace::Panel;
 use disccraft_project::AssetId;
 use std::path::{Path, PathBuf};
 
+/// The rounding of the drop's frame over the window.
+const DROP_RADIUS: f32 = 8.0;
+/// The size of its words.
+const DROP_TEXT: f32 = 22.0;
+
 /// The file types DiscCraft imports as assets (the File ▸ Import ▸ Asset dialog's list).
 pub(crate) const MEDIA_EXTENSIONS: [&str; 62] = [
     "mp4", "mov", "m4v", "avi", "mkv", "webm", "mxf", "m2v", "m1v", "mpg", "mpeg", "vob", "m2ts",
@@ -112,12 +117,12 @@ fn paint_drop_hint(ctx: &egui::Context, count: usize) {
         egui::Order::Foreground,
         egui::Id::unique("file_drop_hint"),
     ));
-    painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
+    painter.rect_filled(screen, 0.0, crate::theme::black_alpha(140));
     let frame = screen.shrink(24.0);
     let _ = painter.rect_stroke(
         frame,
-        8.0,
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(0x4a, 0x90, 0xff)),
+        DROP_RADIUS,
+        egui::Stroke::new(crate::theme::THICK_LINE, crate::theme::DROP_ACCENT.get()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -127,8 +132,8 @@ fn paint_drop_hint(ctx: &egui::Context, count: usize) {
             "Drop to import {count} items into the project",
             count = count
         ),
-        egui::FontId::proportional(22.0),
-        egui::Color32::WHITE,
+        egui::FontId::proportional(DROP_TEXT),
+        crate::theme::ON_CONTENT,
     );
 }
 

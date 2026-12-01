@@ -13,49 +13,58 @@
 
 use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
+/// The size of a clip's name.
+const CLIP_NAME_TEXT: f32 = 11.5;
+/// How far above and below the scroll bar's thumb a press still takes it.
+const THUMB_SLACK: egui::Vec2 = egui::vec2(0.0, 4.0);
+
 /// The Timeline's colours: FilmCraft's Medium theme (Premiere's brightness slider at its middle).
 pub(crate) mod style {
     use crate::theme::Shade;
+    use craft_theme::ColorToken;
     use egui::Color32;
 
     /// Background of the tracks, the ruler and the headers (the light look: Encore's 242).
     pub(crate) const TL_BG: Shade =
-        Shade::new(Color32::from_rgb(0x32, 0x32, 0x32), Color32::from_gray(242));
+        Shade::new(crate::theme::rgb(0x32, 0x32, 0x32), crate::theme::gray(242))
+            .role(ColorToken::SurfaceCanvas);
     /// The ruler's ticks.
-    pub(crate) const RULER_TICK: Shade = Shade::gray(0x8d, 120);
+    pub(crate) const RULER_TICK: Shade = Shade::gray(0x8d, 120).role(ColorToken::LineDivider);
     /// The ruler's timecodes.
-    pub(crate) const RULER_TEXT: Shade = Shade::gray(0xb0, 60);
+    pub(crate) const RULER_TEXT: Shade = Shade::gray(0xb0, 60).role(ColorToken::TextMuted);
     /// Encore's playhead (M6.484, measured; the same in both looks): its head shaded from (239,184,5) at the top to
     /// (208,158,3) at the point, its line orange-red through the ruler and red through the tracks.
-    pub(crate) const PLAYHEAD_HEAD_TOP: Color32 = Color32::from_rgb(239, 184, 5);
-    pub(crate) const PLAYHEAD_HEAD_BOTTOM: Color32 = Color32::from_rgb(208, 158, 3);
-    pub(crate) const PLAYHEAD_IN_RULER: Color32 = Color32::from_rgb(240, 87, 11);
-    pub(crate) const PLAYHEAD_LINE: Color32 = Color32::from_rgb(252, 0, 0);
+    pub(crate) const PLAYHEAD_HEAD_TOP: Color32 = crate::theme::rgb(239, 184, 5);
+    pub(crate) const PLAYHEAD_HEAD_BOTTOM: Color32 = crate::theme::rgb(208, 158, 3);
+    pub(crate) const PLAYHEAD_IN_RULER: Color32 = crate::theme::rgb(240, 87, 11);
+    pub(crate) const PLAYHEAD_LINE: Color32 = crate::theme::rgb(252, 0, 0);
     /// A selected clip's border.
-    pub(crate) const SELECTED_BORDER: Shade = Shade::same(Color32::from_rgb(0xeb, 0xeb, 0xeb));
+    pub(crate) const SELECTED_BORDER: Shade =
+        Shade::same(crate::theme::rgb(0xeb, 0xeb, 0xeb)).role(ColorToken::TextNormal);
     /// The scroll bar's track and its thumb.
-    pub(crate) const SEPARATOR: Shade = Shade::gray(0x30, 200);
-    pub(crate) const SCROLL_THUMB: Shade = Shade::gray(0x4b, 190);
-    pub(crate) const SCROLL_THUMB_HOVER: Shade = Shade::gray(0x6a, 165);
+    pub(crate) const SEPARATOR: Shade = Shade::gray(0x30, 200).role(ColorToken::LineDivider);
+    pub(crate) const SCROLL_THUMB: Shade = Shade::gray(0x4b, 190).role(ColorToken::LineGrip);
+    pub(crate) const SCROLL_THUMB_HOVER: Shade = Shade::gray(0x6a, 165).role(ColorToken::TextFaint);
     /// Text and icons.
-    pub(crate) const TEXT: Shade = Shade::gray(0xd1, 40);
-    pub(crate) const TEXT_DIM: Shade = Shade::gray(0xb0, 90);
-    pub(crate) const ICON_ACTIVE: Shade = Shade::gray(0xd1, 40);
+    pub(crate) const TEXT: Shade = Shade::gray(0xd1, 40).role(ColorToken::TextNormal);
+    pub(crate) const TEXT_DIM: Shade = Shade::gray(0xb0, 90).role(ColorToken::TextMuted);
+    pub(crate) const ICON_ACTIVE: Shade = Shade::gray(0xd1, 40).role(ColorToken::TextNormal);
     /// A hovered toolbar button.
-    pub(crate) const HOVER: Shade = Shade::gray(64, 215);
+    pub(crate) const HOVER: Shade = Shade::gray(64, 215).role(ColorToken::StateHover);
     /// FilmCraft's default marker colour (its label colour "Green").
-    pub(crate) const MARKER: Shade = Shade::same(Color32::from_rgb(0x3d, 0xa8, 0x4b));
+    pub(crate) const MARKER: Shade = Shade::same(crate::theme::rgb(0x3d, 0xa8, 0x4b));
     /// The audio clips' colour: Premiere's default label for audio (Caribbean) media (the same in both looks, as
     /// Encore keeps its clips' colours; the video clips are Encore's since M6.483).
-    pub(crate) const CLIP_AUDIO: Shade = Shade::same(Color32::from_rgb(0x35, 0x54, 0x18));
+    pub(crate) const CLIP_AUDIO: Shade = Shade::same(crate::theme::rgb(0x35, 0x54, 0x18));
     /// A clip's name.
-    pub(crate) const CLIP_NAME: Shade = Shade::same(Color32::from_rgb(0xd9, 0xd9, 0xd9));
+    pub(crate) const CLIP_NAME: Shade = Shade::same(crate::theme::rgb(0xd9, 0xd9, 0xd9));
     /// A caption (subtitle) block, and its track's lane.
-    pub(crate) const CAPTION: Shade = Shade::same(Color32::from_rgb(0x6b, 0x4f, 0x8f));
+    pub(crate) const CAPTION: Shade = Shade::same(crate::theme::rgb(0x6b, 0x4f, 0x8f));
     pub(crate) const CAPTION_LANE: Shade = Shade::new(
-        Color32::from_rgb(0x23, 0x20, 0x2a),
-        Color32::from_rgb(225, 222, 232),
-    );
+        crate::theme::rgb(0x23, 0x20, 0x2a),
+        crate::theme::rgb(225, 222, 232),
+    )
+    .role(ColorToken::SurfaceSunken);
 }
 
 /// Height of a clip's name band (FilmCraft's `draw_clip`).
@@ -65,12 +74,12 @@ pub(crate) const NAME_BAND: f32 = 16.0;
 fn lighten(c: Color32, f: f32) -> Color32 {
     // `as` saturates; the value is 0..=255.
     let l = |v: u8| (f32::from(v) + (255.0 - f32::from(v)) * f).round() as u8;
-    Color32::from_rgb(l(c.r()), l(c.g()), l(c.b()))
+    crate::theme::rgb(l(c.r()), l(c.g()), l(c.b()))
 }
 
 /// The waveform's colour on a clip: half the clip's colour (FilmCraft's `draw_clip`).
 pub(crate) fn darker(c: Color32) -> Color32 {
-    Color32::from_rgb(c.r() / 2, c.g() / 2, c.b() / 2)
+    crate::theme::rgb(c.r() / 2, c.g() / 2, c.b() / 2)
 }
 
 /// The height of a clip's waveform for a clip body `body_height` tall: the lower part of a tall clip,
@@ -149,7 +158,7 @@ pub(crate) fn clip_body(painter: &egui::Painter, body: Rect, fill: Color32) {
             pos2(body.min.x, body.min.y + 0.5),
             pos2(body.max.x, body.min.y + 0.5),
         ],
-        Stroke::new(1.0, lighten(fill, 0.15)),
+        Stroke::new(crate::theme::HAIRLINE, lighten(fill, 0.15)),
     );
 }
 
@@ -169,7 +178,7 @@ pub(crate) fn clip_name_and_edges(
             pos2(body.min.x + 6.0, body.min.y + 8.5),
             egui::Align2::LEFT_CENTER,
             name,
-            egui::FontId::proportional(11.5),
+            egui::FontId::proportional(CLIP_NAME_TEXT),
             text,
         );
     }
@@ -181,7 +190,7 @@ pub(crate) fn clip_name_and_edges(
                 body.min + vec2(tri, 0.0),
                 body.min + vec2(0.0, tri),
             ],
-            Color32::from_white_alpha(220),
+            crate::theme::white_alpha(220),
             Stroke::NONE,
         ));
     }
@@ -189,7 +198,7 @@ pub(crate) fn clip_name_and_edges(
         let tr = pos2(body.max.x, body.min.y);
         clip.add(egui::Shape::convex_polygon(
             vec![tr, tr + vec2(0.0, tri), tr - vec2(tri, 0.0)],
-            Color32::from_white_alpha(220),
+            crate::theme::white_alpha(220),
             Stroke::NONE,
         ));
     }
@@ -198,7 +207,7 @@ pub(crate) fn clip_name_and_edges(
             pos2(body.min.x + 0.5, body.min.y),
             pos2(body.min.x + 0.5, body.max.y),
         ],
-        Stroke::new(1.0, Color32::BLACK),
+        Stroke::new(crate::theme::HAIRLINE, crate::theme::EDGE_ON_CONTENT),
     );
 }
 
@@ -310,7 +319,7 @@ pub(crate) fn draw_playhead(
             (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
         };
         let (a, b) = (style::PLAYHEAD_HEAD_TOP, style::PLAYHEAD_HEAD_BOTTOM);
-        Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+        crate::theme::rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
     };
     let mut mesh = egui::Mesh::default();
     let middle = pos2(px, top + 6.0);
@@ -328,11 +337,11 @@ pub(crate) fn draw_playhead(
     let ruler_bottom = ruler_bottom.clamp(tip, bottom.max(tip));
     painter.add(egui::Shape::line(
         vec![pos2(px, tip), pos2(px, ruler_bottom)],
-        Stroke::new(1.0, style::PLAYHEAD_IN_RULER),
+        Stroke::new(crate::theme::HAIRLINE, style::PLAYHEAD_IN_RULER),
     ));
     painter.add(egui::Shape::line(
         vec![pos2(px, ruler_bottom), pos2(px, bottom)],
-        Stroke::new(1.0, style::PLAYHEAD_LINE),
+        Stroke::new(crate::theme::HAIRLINE, style::PLAYHEAD_LINE),
     ));
 }
 
@@ -639,7 +648,7 @@ pub(crate) enum ZoomThumbPart {
 
 impl ZoomThumbPart {
     pub(crate) fn at(thumb: Rect, pos: egui::Pos2) -> Self {
-        if !thumb.expand2(vec2(0.0, 4.0)).contains(pos) {
+        if !thumb.expand2(THUMB_SLACK).contains(pos) {
             Self::Beside
         } else if (pos.x - thumb.min.x).abs() < 9.0 {
             Self::Left
@@ -694,7 +703,7 @@ pub(crate) fn zoom_scrollbar(
         painter.circle_stroke(
             pos2(x, thumb.center().y),
             4.5,
-            Stroke::new(1.5, style::ICON_ACTIVE),
+            Stroke::new(crate::theme::MID_LINE, style::ICON_ACTIVE),
         );
     }
     let resp = ui.interact(bar, id, Sense::click_and_drag());

@@ -3,8 +3,10 @@
 
 use crate::app::{DiscCraftApp, rgb_from_f32, rgb_to_f32};
 use crate::i18n::tl;
+use crate::widgets::CraftWidgets as _;
+use craft_ui::sections::DialogRole;
 use disccraft_project::{DropShadow, MAX_SHADOW_DISTANCE, MAX_SHADOW_SIZE, Menu, MenuId};
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
 
 /// What the dialog's shadow belongs to.
@@ -120,36 +122,26 @@ impl DiscCraftApp {
     }
 
     /// Draws the dialog while it is open.
-    pub(crate) fn shadow_window(&mut self, ctx: &Context) {
+    pub(crate) fn shadow_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.shadow_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = Modal::new(Id::unique("shadow_dialog")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading(tl!("Drop Shadow"));
-            ui.add_space(4.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.checkbox(&mut state.enabled, tl!("Drop Shadow"));
-                    ui.add_enabled_ui(state.enabled, |ui| shadow_fields(ui, &mut state.draft));
-                });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                        done = Some(true);
-                    }
-                    if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                        done = Some(false);
-                    }
-                    ui.checkbox(&mut state.preview, tl!("Preview"));
-                });
+        // As Encore's: OK, Cancel and Preview in a column beside the fields.
+        let mut preview = state.preview;
+        let answer = crate::widgets::dialog("shadow_dialog", tl!("Drop Shadow"))
+            .button(tl!("OK"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .side_buttons()
+            .footer(|ui| {
+                let _ = ui.check(&mut preview, tl!("Preview"));
+            })
+            .show(ui, |ui| {
+                ui.set_width(260.0);
+                ui.check(&mut state.enabled, tl!("Drop Shadow"));
+                ui.add_enabled_ui(state.enabled, |ui| shadow_fields(ui, &mut state.draft));
             });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        state.preview = preview;
+        match answer.accepted() {
             Some(true) => {
                 self.shadow_dialog = None;
                 self.apply_shadow_dialog(&state);
@@ -185,14 +177,14 @@ fn shadow_fields(ui: &mut Ui, draft: &mut DropShadow) {
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, tl!("Shadow color:"));
         let mut rgb = rgb_to_f32(draft.color);
-        if ui.color_edit_button_rgb(&mut rgb).changed() {
+        if ui.color_well(tl!("Shadow color:"), &mut rgb).changed() {
             draft.color = rgb_from_f32(rgb);
         }
     });
     percent_row(ui, tl!("Opacity:"), &mut draft.opacity, 100, "%");
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, tl!("Angle:"));
-        ui.add(egui::DragValue::new(&mut draft.angle).range(0..=359));
+        ui.add(crate::widgets::Number::new(&mut draft.angle).range(0..=359));
         ui.label(tl!("degrees"));
     });
     percent_row(
@@ -217,7 +209,7 @@ fn percent_row(ui: &mut Ui, label: &str, value: &mut u8, max: u8, unit: &str) {
     ui.horizontal(|ui| {
         crate::properties::prop_label(ui, label);
         let mut number = u16::from(*value);
-        ui.add(egui::DragValue::new(&mut number).range(0..=u16::from(max)));
+        ui.add(crate::widgets::Number::new(&mut number).range(0..=u16::from(max)));
         *value = u8::try_from(number).unwrap_or(max);
         ui.label(unit);
     });

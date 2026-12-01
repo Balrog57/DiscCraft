@@ -10,12 +10,18 @@ use crate::DiscCraftApp;
 use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::user_library::{FileItem, FileKind, LayerItem, UserItem, UserItemKind};
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 use disccraft_project::{
     AssetId, AssetKind, GraphicKind, LAYER_PRESETS, LIBRARY, LibraryItem, LibraryKind, Link,
     MenuGraphic, MenuId, ShapeKind, layer_preset, library_item,
 };
-use egui::{Color32, Ui};
+use egui::Ui;
 use serde_json::{Value, json};
+
+/// The room between the tool buttons under the library's list (Encore's are close together).
+const TOOL_GAP: f32 = 2.0;
 
 /// 一覧で選べるもの: プリセット、プロジェクトの画像アセット、シェイプ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,18 +201,12 @@ impl DiscCraftApp {
                 .iter()
                 .find(|(set, _)| *set == self.library.set)
                 .map_or(String::new(), |(_, name)| name.clone());
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("library_set")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for (set, name) in sets {
-                        if ui.selectable_label(set == self.library.set, name).clicked() {
-                            chosen = Some(set);
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tl!("Select a library set"));
+            let shown = crate::select::Choice::new(tl!("Set:"), self.library.set)
+                .options(sets)
+                .unlisted(current)
+                .tooltip(tl!("Select a library set"))
+                .show(ui);
+            let chosen = shown.picked;
             if let Some(set) = chosen
                 && set != self.library.set
             {
@@ -221,7 +221,7 @@ impl DiscCraftApp {
         // Encore: the eight kinds as picture toggles in a row in the middle (M6.485). A narrow panel wraps them, so
         // that none is cut off (M9.37).
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = crate::library_icons::TOGGLE_GAP;
+            crate::theme::item_gap_x(ui, crate::library_icons::TOGGLE_GAP);
             let spare = ui.available_width() - crate::library_icons::TOGGLES_WIDTH;
             if spare > 0.0 {
                 ui.add_space(spare / 2.0);
@@ -233,7 +233,7 @@ impl DiscCraftApp {
                     group,
                     self.library_shows(group),
                 )
-                .on_hover_text(format!(
+                .tip(format!(
                     "{}\n{}",
                     group.hint(),
                     tl!("Click: this kind only (again: every kind). Ctrl+click: add or remove it.")
@@ -243,7 +243,7 @@ impl DiscCraftApp {
                 }
             }
         });
-        ui.add_space(2.0);
+        ui.add_space(crate::theme::HAIR_GAP);
 
         // The list fills the panel down to the row of actions.
         let spacing = ui.spacing().item_spacing.y;
@@ -386,7 +386,7 @@ impl DiscCraftApp {
         ui.painter().rect_stroke(
             frame,
             0.0,
-            egui::Stroke::new(1.0, crate::theme::LIST_EDGE),
+            egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::LIST_EDGE),
             egui::StrokeKind::Inside,
         );
         let mut clicked = None;
@@ -401,7 +401,7 @@ impl DiscCraftApp {
             .id_salt("library_rows")
             .auto_shrink([false, false])
             .show(&mut inside, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
+                crate::theme::item_gap_y(ui, 0.0);
                 let row_height = ui.spacing().interact_size.y.max(18.0);
                 let font = egui::TextStyle::Body.resolve(ui.style());
                 for row in &rows {
@@ -418,7 +418,7 @@ impl DiscCraftApp {
                         painter.hline(
                             rect.x_range(),
                             rect.max.y - 0.5,
-                            egui::Stroke::new(1.0, crate::theme::LIST_ROW_LINE),
+                            egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::LIST_ROW_LINE),
                         );
                         let text = crate::theme::TEXT.get();
                         crate::library_icons::row_picture(
@@ -435,7 +435,7 @@ impl DiscCraftApp {
                             text,
                         );
                     }
-                    let response = response.on_hover_text(row.kind);
+                    let response = response.tip(row.kind);
                     // Encore: an item dragged into the menu viewer is placed where it is dropped.
                     if response.drag_started() {
                         egui::DragAndDrop::set_payload(ui.ctx(), LibraryDrag(row.pick));
@@ -446,7 +446,7 @@ impl DiscCraftApp {
                     if response.double_clicked() {
                         double_clicked = Some(row.pick);
                     }
-                    let _ = response.context_menu(|ui| {
+                    crate::widgets::context_menu(ui, &response, tl!("Library"), |ui| {
                         if let Some(action) = self.library_menu_items(ui, row.pick) {
                             menu_action = Some((row.pick, action));
                         }
@@ -555,11 +555,11 @@ impl DiscCraftApp {
             egui::vec2(ui.available_width(), crate::library_icons::TOOLS_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+                crate::theme::item_gap_x(ui, TOOL_GAP);
                 // Right to left: the last first.
                 for (tool, tool_action, enabled, name, hint) in tools.into_iter().rev() {
                     let response = crate::library_icons::tool_button(ui, tool, enabled)
-                        .on_hover_text(format!("{name}\n{hint}"));
+                        .tip(format!("{name}\n{hint}"));
                     if enabled && response.clicked() {
                         action = Some(tool_action);
                     }
@@ -813,49 +813,43 @@ impl DiscCraftApp {
         let kind = self.pick_kind(Some(pick));
         let mut action = None;
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 kind == Some(LibraryKind::Button) && menu.is_some(),
-                egui::Button::new(tl!("Place")),
+                tl!("Place"),
             )
             .clicked()
         {
             action = Some(LibraryAction::Place);
         }
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 kind == Some(LibraryKind::Menu) && menu.is_some(),
-                egui::Button::new(tl!("Replace")),
+                tl!("Replace"),
             )
             .clicked()
         {
             action = Some(LibraryAction::Replace);
         }
         if ui
-            .add_enabled(
-                kind == Some(LibraryKind::Menu),
-                egui::Button::new(tl!("Create New Menu")),
-            )
+            .menu_item_enabled(kind == Some(LibraryKind::Menu), tl!("Create New Menu"))
             .clicked()
         {
             action = Some(LibraryAction::NewMenu);
         }
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 kind == Some(LibraryKind::Background) && menu.is_some(),
-                egui::Button::new(tl!("Set Background")),
+                tl!("Set Background"),
             )
             .clicked()
         {
             action = Some(LibraryAction::SetBackground);
         }
         if matches!(pick, LibraryPick::User(_)) {
-            ui.separator();
-            if ui.button(tl!("Delete")).clicked() {
+            ui.divider();
+            if ui.menu_item(tl!("Delete")).clicked() {
                 action = Some(LibraryAction::Remove);
             }
-        }
-        if action.is_some() {
-            ui.close();
         }
         action
     }
@@ -1211,7 +1205,11 @@ impl DiscCraftApp {
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter_at(outer);
-                painter.rect_filled(outer, 2.0, ui.visuals().extreme_bg_color);
+                painter.rect_filled(
+                    outer,
+                    crate::theme::FRAME_RADIUS,
+                    ui.visuals().extreme_bg_color,
+                );
                 if let Some(texture) = texture {
                     let size = texture.size_vec2();
                     let scale = (outer.width() / size.x.max(1.0))
@@ -1222,7 +1220,7 @@ impl DiscCraftApp {
                         texture.id(),
                         rect,
                         egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
+                        crate::theme::NO_TINT,
                     );
                 }
             }
@@ -1232,17 +1230,21 @@ impl DiscCraftApp {
                     egui::Sense::hover(),
                 );
                 let painter = ui.painter_at(outer);
-                painter.rect_filled(outer, 2.0, ui.visuals().extreme_bg_color);
+                painter.rect_filled(
+                    outer,
+                    crate::theme::FRAME_RADIUS,
+                    ui.visuals().extreme_bg_color,
+                );
                 let rect = egui::Rect::from_center_size(
                     outer.center(),
                     egui::vec2(preview * 1.2, preview * 0.6),
                 );
                 match shape {
                     ShapeKind::Rectangle => {
-                        let _ = painter.rect_filled(rect, 0.0, Color32::WHITE);
+                        let _ = painter.rect_filled(rect, 0.0, crate::theme::MASK);
                     }
                     ShapeKind::RoundedRectangle => {
-                        let _ = painter.rect_filled(rect, rect.height() / 8.0, Color32::WHITE);
+                        let _ = painter.rect_filled(rect, rect.height() / 8.0, crate::theme::MASK);
                     }
                     ShapeKind::Ellipse => {
                         let points: Vec<egui::Pos2> = (0..64)
@@ -1257,7 +1259,7 @@ impl DiscCraftApp {
                             .collect();
                         let _ = painter.add(egui::Shape::convex_polygon(
                             points,
-                            Color32::WHITE,
+                            crate::theme::MASK,
                             egui::Stroke::NONE,
                         ));
                     }
@@ -1412,57 +1414,49 @@ impl DiscCraftApp {
             _ => None,
         };
         let mut set_action = None;
-        // Behind the check mark column, as the panel menu's other items (Encore lines them all up).
-        let label = |text: &str| egui::Button::new(crate::actions::indented(text.to_owned()));
         if ui
-            .add_enabled(!importing, label(tl!("Add Items from Files…")))
-            .on_hover_text(tl!(
+            .menu_item_enabled(!importing, tl!("Add Items from Files…"))
+            .tip(tl!(
                 "Copy files into the set shown: each is a menu, a button, a picture, a layer set or a replacement layer by its contents"
             ))
             .clicked()
         {
-            ui.close();
             self.library_add_files();
         }
         if ui
-            .add_enabled(!importing, label(tl!("Import Folder…")))
-            .on_hover_text(tl!(
+            .menu_item_enabled(!importing, tl!("Import Folder…"))
+            .tip(tl!(
                 "Make a set of the folder chosen and of each folder under it that has PSDs or pictures"
             ))
             .clicked()
         {
-            ui.close();
             self.library_import_folder();
         }
-        ui.separator();
-        if ui.add(label(tl!("New Set…"))).clicked() {
+        ui.divider();
+        if ui.menu_item(tl!("New Set…")).clicked() {
             set_action = Some(SetAction::New);
-            ui.close();
         }
         if ui
-            .add_enabled(own.is_some(), label(tl!("Delete Set")))
-            .on_hover_text(tl!("Its items move to the User set"))
+            .menu_item_enabled(own.is_some(), tl!("Delete Set"))
+            .tip(tl!("Its items move to the User set"))
             .clicked()
         {
             set_action = own.map(SetAction::Delete);
-            ui.close();
         }
         if ui
-            .add_enabled(own.is_some(), label(tl!("Rename Set…")))
+            .menu_item_enabled(own.is_some(), tl!("Rename Set…"))
             .clicked()
         {
             set_action = own.map(SetAction::Rename);
-            ui.close();
         }
-        ui.separator();
+        ui.divider();
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 self.viewer_menu().is_some(),
-                label(tl!("Add the Menu's Layers as a Layer Set")),
+                tl!("Add the Menu's Layers as a Layer Set"),
             )
             .clicked()
         {
-            ui.close();
             self.add_menu_layers_item();
         }
         if let Some(action) = set_action {
@@ -1508,44 +1502,34 @@ impl DiscCraftApp {
     }
 
     /// The New Set / Rename Set dialog while it is open (Encore's Library ▸ New Set…): a name, OK and Cancel.
-    pub(crate) fn library_set_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn library_set_window(&mut self, ui: &mut Ui) {
         let Some(mut draft) = self.library_set_dialog.clone() else {
             return;
         };
-        let mut done = None;
-        let response = egui::Modal::new(egui::Id::unique("library_set_dialog")).show(ctx, |ui| {
-            ui.set_width(320.0);
-            ui.heading(if draft.renaming.is_some() {
-                tl!("Rename Set")
-            } else {
-                tl!("New Set")
-            });
-            ui.horizontal(|ui| {
-                ui.label(tl!("Name:"));
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut draft.name)
+        let title = if draft.renaming.is_some() {
+            tl!("Rename Set")
+        } else {
+            tl!("New Set")
+        };
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("library_set_dialog", title)
+            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
+            .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(320.0);
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Name:"));
+                    let field = crate::widgets::Text::singleline(&mut draft.name)
+                        .label(tl!("Name:"))
                         .char_limit(crate::user_library::MAX_SET_NAME)
-                        .desired_width(220.0),
-                );
-                field.request_focus();
-                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    done = Some(true);
-                }
+                        .desired_width(220.0)
+                        .focus_when_none()
+                        .show(ui);
+                    submitted |= field.submitted();
+                });
             });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.add(crate::theme::default_button(tl!("OK"))).clicked() {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-            });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
-        match done {
+        // Enter in the field is the OK.
+        match answer.accepted().or(submitted.then_some(true)) {
             Some(true) => {
                 let result = match draft.renaming {
                     Some(index) => self
@@ -1600,16 +1584,20 @@ fn preset_preview(ui: &mut Ui, item: Option<&PreviewItem>) {
         egui::Rect::from_center_size(outer.center(), egui::vec2(width, width * 480.0 / 720.0));
     let painter = ui.painter_at(outer);
     let Some(item) = item else {
-        painter.rect_filled(frame, 2.0, ui.visuals().extreme_bg_color);
+        painter.rect_filled(
+            frame,
+            crate::theme::FRAME_RADIUS,
+            ui.visuals().extreme_bg_color,
+        );
         return;
     };
     let scale = frame.width() / 720.0;
-    let color = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let color = |[r, g, b]: [u8; 3]| crate::theme::rgb(r, g, b);
     let fill = match item.kind {
         LibraryKind::Menu | LibraryKind::Background => color(item.background),
-        LibraryKind::Button => Color32::from_gray(24),
+        LibraryKind::Button => crate::theme::gray(24),
     };
-    painter.rect_filled(frame, 2.0, fill);
+    painter.rect_filled(frame, crate::theme::FRAME_RADIUS, fill);
     for (index, (label, x, y, w, h)) in item.buttons.iter().enumerate() {
         let size = egui::vec2(f32::from(*w), f32::from(*h)) * scale;
         let rect = match item.kind {
@@ -1620,7 +1608,7 @@ fn preset_preview(ui: &mut Ui, item: Option<&PreviewItem>) {
             ),
         };
         if item.kind == LibraryKind::Button {
-            painter.rect_filled(rect, 2.0, color(item.background));
+            painter.rect_filled(rect, crate::theme::FRAME_RADIUS, color(item.background));
         }
         let stroke_color = if index == 0 {
             color(item.highlight)
@@ -1629,8 +1617,8 @@ fn preset_preview(ui: &mut Ui, item: Option<&PreviewItem>) {
         };
         painter.rect_stroke(
             rect,
-            2.0,
-            egui::Stroke::new(1.0, stroke_color),
+            crate::theme::FRAME_RADIUS,
+            egui::Stroke::new(crate::theme::HAIRLINE, stroke_color),
             egui::StrokeKind::Inside,
         );
         // ビデオサムネールの場所（灰色）と、その下の文字。
@@ -1643,7 +1631,7 @@ fn preset_preview(ui: &mut Ui, item: Option<&PreviewItem>) {
                 egui::vec2(rect.width() * part(area.w), rect.height() * part(area.h)),
             )
             .shrink(1.0);
-            painter.rect_filled(thumb, 0.0, Color32::from_gray(110));
+            painter.rect_filled(thumb, 0.0, crate::theme::gray(110));
             if rect.bottom() - thumb.bottom() > 4.0 {
                 text_center = egui::pos2(rect.center().x, (thumb.bottom() + rect.bottom()) / 2.0);
             }
@@ -1672,7 +1660,7 @@ fn layers_preview(ui: &mut Ui, item: &LayerItem, frame: (u16, u16)) {
     let width = height * frame_w / frame_h;
     let area = egui::Rect::from_center_size(outer.center(), egui::vec2(width, height));
     let painter = ui.painter_at(outer);
-    painter.rect_filled(area, 2.0, Color32::from_gray(24));
+    painter.rect_filled(area, crate::theme::FRAME_RADIUS, crate::theme::gray(24));
     let scale = width / frame_w;
     for graphic in &item.graphics {
         let rect = egui::Rect::from_min_size(
@@ -1682,7 +1670,7 @@ fn layers_preview(ui: &mut Ui, item: &LayerItem, frame: (u16, u16)) {
         let alpha = f32::from(graphic.opacity.min(100)) / 100.0;
         match graphic.kind {
             GraphicKind::Shape { shape, color } => {
-                let fill = Color32::from_rgb(color[0], color[1], color[2]).gamma_multiply(alpha);
+                let fill = crate::theme::rgb(color[0], color[1], color[2]).gamma_multiply(alpha);
                 match shape {
                     ShapeKind::Rectangle => {
                         let _ = painter.rect_filled(rect, 0.0, fill);
@@ -1702,11 +1690,11 @@ fn layers_preview(ui: &mut Ui, item: &LayerItem, frame: (u16, u16)) {
             }
             GraphicKind::Image { .. } => {
                 let _ =
-                    painter.rect_filled(rect, 0.0, Color32::from_gray(110).gamma_multiply(alpha));
+                    painter.rect_filled(rect, 0.0, crate::theme::gray(110).gamma_multiply(alpha));
             }
         }
         if graphic.replacement {
-            let stroke = egui::Stroke::new(1.0, Color32::from_gray(220));
+            let stroke = egui::Stroke::new(crate::theme::HAIRLINE, crate::theme::gray(220));
             let _ = painter.line_segment([rect.left_top(), rect.right_bottom()], stroke);
             let _ = painter.line_segment([rect.right_top(), rect.left_bottom()], stroke);
         }

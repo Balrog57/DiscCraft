@@ -155,12 +155,19 @@ pub(crate) fn paste_buttons(menu: u64, buttons: &[crate::button_edit::ClipButton
         .iter()
         .map(|button| {
             let target = serde_json::to_value(&button.target).unwrap_or(Value::Null);
-            json!({
+            let mut item = json!({
                 "label": button.label,
                 "rect": rect_json(button.rect),
                 "target": target,
                 "autoActivate": button.auto_activate,
-            })
+            });
+            // M6.579: the whole button, so that the copy looks and behaves as the button copied.
+            if let (Some(whole), Some(fields)) = (&button.button, item.as_object_mut())
+                && let Ok(whole) = serde_json::to_value(whole)
+            {
+                let _ = fields.insert("button".to_string(), whole);
+            }
+            item
         })
         .collect();
     json!({ "menu": menu, "buttons": buttons })
@@ -331,6 +338,7 @@ mod tests {
             },
             target: Link::Stop,
             auto_activate: true,
+            button: None,
         }];
         session.execute("menu.pasteButtons", &paste_buttons(menu, &copies))?;
         session.execute(

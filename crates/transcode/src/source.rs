@@ -236,8 +236,14 @@ impl Source {
                 // MPEG video in an AVI (M6.417).
                 (mpeg, None)
             } else if let Some(es) = crate::es_source::open(name, path, &reader, &head)? {
-                // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573).
-                (es, None)
+                // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573); an MPEG-2
+                // video elementary stream, read a picture at a time (M6.580) and timed by its pulldown as before.
+                let timing = es_timing(&*es, path);
+                (es, timing)
+            } else if let Some(sound) = crate::sound_file::open(name, path, &head) {
+                // AIFF, AAC, MPEG audio, AC-3, FLAC and Ogg sound, read a block at a time instead of decoded whole
+                // (M6.583).
+                (sound, None)
             } else if filmcraft_codecs::mpeg::sniff(&head) {
                 let mpeg = MpegSource::open_reader(name, reader)
                     .map_err(|error| TranscodeError::Decode(error.to_string()))?;
@@ -270,6 +276,25 @@ impl Source {
 /// The real timeline of an MPEG source's MPEG-2 video and its media info with the real length, when its frames are
 /// spaced unevenly (soft pulldown): from the presentation timestamps of a program or transport stream, or the
 /// repeat_first_field flags of an elementary stream.
+/// [`mpeg_timing`] of an MPEG-2 video elementary stream opened by [`crate::es_source`] (M6.580): its pictures shown one
+/// frame apart, timed by the fields they present when that is uneven (pulldown).
+fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<(Timeline, MediaInfo)> {
+    let info = media.info();
+    let video = info.video.as_ref()?;
+    if !video.codec.contains("MPEG") {
+        return None;
+    }
+    let rate = video.frame_rate;
+    let pictures = pulldown::scan_elementary_stream(path).ok()??;
+    let timeline = Timeline::from_fields(&pulldown::presented_fields(&pictures), rate)?;
+    if !timeline.is_uneven(rate) {
+        return None;
+    }
+    let mut info = info.clone();
+    info.duration = info.duration.max(timeline.duration());
+    Some((timeline, info))
+}
+
 fn mpeg_timing(mpeg: &MpegSource, path: &Path) -> Option<(Timeline, MediaInfo)> {
     let info = mpeg.info();
     let video = info.video.as_ref()?;

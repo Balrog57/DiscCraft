@@ -6,9 +6,13 @@ use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{canvas_scale, to_frame_point};
 
+use craft_ui::sections::DialogRole;
 use disccraft_project::{Guide, GuideOrientation, Menu, MenuId, Rect};
-use egui::{Context, Id, Modal, Ui};
+use egui::Ui;
 use serde_json::json;
+
+/// The room inside the orientation's frame.
+const ORIENTATION_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
 
 /// ガイドをつかめる距離（キャンバス上のピクセル）。
 const GRAB_PX: f32 = 4.0;
@@ -74,7 +78,7 @@ impl DiscCraftApp {
     }
 
     /// 「新規ガイド」ダイアログ（Encore と同じ: 方向のラジオボタン、位置のピクセル、OK / キャンセル）。
-    pub(crate) fn guide_dialog_window(&mut self, ctx: &Context) {
+    pub(crate) fn guide_dialog_window(&mut self, ui: &mut Ui) {
         let Some(mut state) = self.guide_dialog.clone() else {
             return;
         };
@@ -87,58 +91,47 @@ impl DiscCraftApp {
             .ok()
             .filter(|position| *position <= limit);
 
-        let mut done = None;
-        let response = Modal::new(Id::unique("guide_dialog")).show(ctx, |ui| {
-            ui.set_width(300.0);
-            ui.heading(tl!("New Guide"));
-            ui.add_space(6.0);
-            let _ = egui::Frame::group(ui.style())
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label(tl!("Orientation"));
-                    if ui
-                        .radio(state.horizontal, tl!("Horizontal Guide"))
-                        .clicked()
-                    {
-                        state.horizontal = true;
-                    }
-                    if ui.radio(!state.horizontal, tl!("Vertical Guide")).clicked() {
-                        state.horizontal = false;
-                    }
-                });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(tl!("Position:"));
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut state.position)
+        let mut submitted = false;
+        let answer = crate::widgets::dialog("guide_dialog", tl!("New Guide"))
+            .button_if(tl!("OK"), DialogRole::Accept, position.is_some())
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(300.0);
+                let _ = egui::Frame::group(ui.style())
+                    .inner_margin(ORIENTATION_PADDING)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(tl!("Orientation"));
+                        if let Some(horizontal) = crate::widgets::radio_group(
+                            ui,
+                            tl!("Orientation"),
+                            state.horizontal,
+                            |ui| {
+                                let _ = crate::widgets::radio(ui, true, tl!("Horizontal Guide"));
+                                let _ = crate::widgets::radio(ui, false, tl!("Vertical Guide"));
+                            },
+                        ) {
+                            state.horizontal = horizontal;
+                        }
+                    });
+                ui.add_space(crate::theme::GAP);
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Position:"));
+                    let edit = crate::widgets::Text::singleline(&mut state.position)
+                        .label(tl!("Position:"))
                         .desired_width(60.0)
-                        .align(egui::Align2::RIGHT_CENTER),
-                );
-                ui.label(tl!("pixels"));
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    done = Some(true);
+                        .show(ui);
+                    ui.label(tl!("pixels"));
+                    submitted |= edit.submitted();
+                });
+                if position.is_none() {
+                    ui.small(tlf!("0 to {max}", max = limit));
                 }
             });
-            if position.is_none() {
-                ui.small(tlf!("0 to {max}", max = limit));
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(position.is_some(), crate::theme::default_button(tl!("OK")))
-                    .clicked()
-                {
-                    done = Some(true);
-                }
-                if ui.add(crate::theme::dialog_button(tl!("Cancel"))).clicked() {
-                    done = Some(false);
-                }
-            });
-        });
-        if response.should_close() {
-            done = Some(false);
-        }
+        // Enter in the field is the OK, while the position is one.
+        let done = answer
+            .accepted()
+            .or((submitted && position.is_some()).then_some(true));
 
         match done {
             Some(true) => {
@@ -168,8 +161,8 @@ impl DiscCraftApp {
         }
         let scale = canvas_scale(frame, canvas);
         let alpha = if self.lock_guides { 140 } else { 220 };
-        let color = egui::Color32::from_rgba_unmultiplied(80, 190, 255, alpha);
-        let stroke = egui::Stroke::new(1.0, color);
+        let color = crate::theme::rgba_unmultiplied(80, 190, 255, alpha);
+        let stroke = egui::Stroke::new(crate::theme::HAIRLINE, color);
         for (index, guide) in menu.guides.iter().enumerate() {
             let position = match self.guide_drag {
                 Some(drag) if drag.menu == menu.id && drag.index == index => drag.position,

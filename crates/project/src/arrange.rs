@@ -426,10 +426,28 @@ impl Project {
                 } else {
                     Link::NotSet
                 };
+                // M6.579: a whole button copied keeps its override where that still goes somewhere; its hand-set
+                // routes name the buttons of the menu it came from, so the copy is routed automatically.
+                let override_link = button
+                    .override_link
+                    .filter(|target| self.link_resolves(target));
+                // Encore's pasted button set keeps its name (M6.579); a default name ("Button 3") takes the copy's
+                // number, and a button pasted by its text alone is named as a new one is.
+                let default_name = button
+                    .name
+                    .strip_prefix(&words.button(""))
+                    .is_some_and(|number| number.parse::<usize>().is_ok());
+                let name = if button.name.is_empty() || default_name {
+                    words.button(start.saturating_add(offset).saturating_add(1))
+                } else {
+                    button.name.clone()
+                };
                 Button {
-                    name: words.button(start.saturating_add(offset).saturating_add(1)),
+                    name,
                     rect: keep_in_frame(button.rect, frame),
                     link,
+                    override_link,
+                    routes: None,
                     ..button
                 }
             })

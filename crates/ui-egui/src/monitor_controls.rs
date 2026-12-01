@@ -12,10 +12,18 @@ use crate::craft_timeline::{self, style};
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::timeline_view::{frame_rate, playhead_seconds, set_playhead_seconds, timecode};
+use crate::widgets::CraftTips as _;
 
 use disccraft_project::TimelineId;
 use egui::{Align2, FontId, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
+
+/// The size of the magnification list.
+const ZOOM_LIST: egui::Vec2 = egui::vec2(96.0, 24.0);
+/// The size of the current time.
+const TIME_TEXT: f32 = 12.5;
+/// The size of the chapter number.
+const NUMBER_TEXT: f32 = 12.0;
 
 /// 1 段目（操作バー）の高さ。
 const ROW1: f32 = 26.0;
@@ -33,6 +41,7 @@ const OPEN_WIDTH: f32 = 120.0;
 const EXTRA_GAP: f32 = 8.0;
 /// 操作バーのボタンの間隔と、マウスが乗ったときの箱の大きさ（Encore: 25 おきに 23 × 16）。
 const BAR_PITCH: f32 = 25.0;
+/// The box under the pointer (Encore: 23 × 16).
 const BAR_BOX: egui::Vec2 = vec2(23.0, 16.0);
 /// ボタンのアイコンの大きさ（描いた絵が Encore のアイコンと同じくらいの 10 前後になる大きさ）。
 const BAR_ICON_SIZE: f32 = 18.0;
@@ -136,7 +145,7 @@ impl DiscCraftApp {
             vec2((width - 2.0 * SIDE).max(1.0), ROW1),
         );
         let painter = ui.painter().clone();
-        let zoom_rect = Rect::from_min_size(pos2(row1.min.x, row1.min.y + 1.0), vec2(96.0, 24.0));
+        let zoom_rect = Rect::from_min_size(pos2(row1.min.x, row1.min.y + 1.0), ZOOM_LIST);
         let mut zoom = self.monitor_zoom;
         ui.scope_builder(egui::UiBuilder::new().max_rect(zoom_rect), |ui| {
             crate::monitor::zoom_combo(ui, "monitor_zoom", &mut zoom);
@@ -145,11 +154,11 @@ impl DiscCraftApp {
         // Encore と同じく、拡大率の右にセーフエリアの表示 / 非表示。
         let safe = Rect::from_min_size(
             pos2(zoom_rect.max.x + 6.0, zoom_rect.min.y),
-            vec2(24.0, 24.0),
+            crate::theme::BAR_SQUARE,
         );
         crate::monitor::safe_area_button(ui, safe, &mut self.show_monitor_safe_areas);
         let now_text = timecode(now, num, den);
-        let time_font = FontId::proportional(12.5);
+        let time_font = FontId::proportional(TIME_TEXT);
         // M9.77: measured with tabular figures, so the controls left of the time stay put while it runs.
         let time_width = crate::hot_text::tabular_width(&painter, &now_text, &time_font);
         let mut moved_to: Option<f64> = None;
@@ -227,7 +236,7 @@ impl DiscCraftApp {
             number_rect.center(),
             Align2::CENTER_CENTER,
             &number,
-            FontId::proportional(12.0),
+            FontId::proportional(NUMBER_TEXT),
             crate::theme::BAR_ICON.get(),
         );
         let _ = ui
@@ -236,7 +245,7 @@ impl DiscCraftApp {
                 ui.scope_id().with("monitor_chapter_number"),
                 Sense::hover(),
             )
-            .on_hover_text(tlf!("Chapter {n}", n = number));
+            .tip(tlf!("Chapter {n}", n = number));
         x += BAR_PITCH;
         // Encore: 最後のチャプターでは灰色。
         let next = crate::monitor::next_point(&points, now);
@@ -266,12 +275,9 @@ impl DiscCraftApp {
         if layout.open {
             let open_rect = Rect::from_min_size(
                 pos2(extra_right - OPEN_WIDTH, middle_y - 11.0),
-                vec2(OPEN_WIDTH, 22.0),
+                vec2(OPEN_WIDTH, crate::theme::BAR_CONTROL_HEIGHT),
             );
-            let open = ui.put(
-                open_rect,
-                egui::Button::new(tl!("Open Build Output")).wrap_mode(egui::TextWrapMode::Truncate),
-            );
+            let open = ui.put(open_rect, crate::widgets::button(tl!("Open Build Output")));
             if open.clicked() {
                 self.open_preview();
             }
@@ -280,24 +286,32 @@ impl DiscCraftApp {
         if layout.speed {
             let speed_rect = Rect::from_min_size(
                 pos2(extra_right - SPEED_WIDTH, middle_y - 11.0),
-                vec2(SPEED_WIDTH, 22.0),
+                vec2(SPEED_WIDTH, crate::theme::BAR_CONTROL_HEIGHT),
             );
             let mut speed = self.playback_speed;
             ui.scope_builder(egui::UiBuilder::new().max_rect(speed_rect), |ui| {
-                egui::ComboBox::from_id_salt("monitor_speed")
+                // The speeds as their places in the list (a speed is a float, which a list cannot compare as a key).
+                let at = crate::playback::PLAYBACK_SPEEDS
+                    .iter()
+                    .position(|step| (step - speed).abs() < 1e-9);
+                let shown = crate::select::Choice::new(tl!("Speed"), at)
+                    .options(
+                        crate::playback::PLAYBACK_SPEEDS
+                            .iter()
+                            .enumerate()
+                            .map(|(index, step)| (Some(index), crate::playback::speed_label(*step))),
+                    )
+                    .unlisted(crate::playback::speed_label(speed))
                     .width(SPEED_WIDTH)
-                    .selected_text(crate::playback::speed_label(speed))
-                    .show_ui(ui, |ui| {
-                        for step in crate::playback::PLAYBACK_SPEEDS {
-                            let _ = ui.selectable_value(
-                                &mut speed,
-                                step,
-                                crate::playback::speed_label(step),
-                            );
-                        }
-                    })
-                    .response
-                    .on_hover_text(tl!(
+                    .show(ui);
+                if let Some(step) = shown
+                    .picked
+                    .flatten()
+                    .and_then(|index| crate::playback::PLAYBACK_SPEEDS.get(index))
+                {
+                    speed = *step;
+                }
+                let _ = shown.response.tip(tl!(
                         "Playback speed (J slower, L faster, K stop). The sound keeps its pitch up to 2×; faster playback is silent."
                     ));
             });
@@ -433,7 +447,7 @@ fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, enabled: bool, tip: &str) -> 
                 Sense::hover()
             },
         )
-        .on_hover_text(tip);
+        .tip(tip);
     let hovered = enabled && response.hovered();
     if hovered {
         crate::theme::hover_box(ui.painter(), rect);
@@ -486,7 +500,7 @@ fn scrub_bar(
         let height = if frame % major == 0 { 8.0 } else { 3.5 };
         painter.line_segment(
             [pos2(x, bar.max.y - height), pos2(x, bar.max.y)],
-            Stroke::new(1.0, style::RULER_TICK),
+            Stroke::new(crate::theme::HAIRLINE, style::RULER_TICK),
         );
         frame = frame.saturating_add(minor);
     }
@@ -519,7 +533,7 @@ fn scrub_bar(
     ));
     painter.line_segment(
         [pos2(x, head + 8.0), pos2(x, bar.max.y)],
-        Stroke::new(1.0, style::PLAYHEAD_LINE),
+        Stroke::new(crate::theme::HAIRLINE, style::PLAYHEAD_LINE),
     );
 
     if !(response.clicked() || response.dragged()) {

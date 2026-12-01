@@ -10,7 +10,7 @@
 use super::always_enabled;
 use crate::params::opt_str;
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{DiscKind, Link, Project};
+use disccraft_project::{DiscKind, Project};
 use disccraft_vm::{
     BdDisc, BdLocation, BdState, BdVm, DiscModel, Key, Location, Registers, Vm, load_bdmv,
     load_video_ts,
@@ -331,7 +331,8 @@ impl Default for Preview {
 }
 
 /// Blu-ray のプロジェクトの、タイトルごとのポップアップメニュー（[`Preview::popups`]）。タイムラインの
-/// リモートメニューが「Blu-ray のポップアップメニューに設定」したボタンのあるメニューなら、そのページの PGCN
+/// ポップアップメニュー（M6.579。なければリモートメニュー）が「Blu-ray のポップアップメニューに設定」した
+/// ボタンのあるメニューなら（`Project::timeline_popup`）、そのページの PGCN
 /// （メニューの順。ページがまとめてポップアップになるメニューは全ページ、最初のページが先。そうでなければその
 /// メニューだけ）。スライドショーとチャプター再生リストにはない（空）。DVD では空。
 fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
@@ -343,22 +344,23 @@ fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
     project
         .timelines
         .values()
-        .map(|timeline| match &timeline.menu_remote {
-            Link::Menu { id, .. } => project
-                .menus
-                .get(id)
-                .filter(|menu| menu.popup && !menu.buttons.is_empty())
-                .and_then(|_| project.menus.keys().position(|key| key == id))
-                .map_or_else(Vec::new, |index| {
-                    groups
-                        .iter()
-                        .find(|group| group.contains(&index))
-                        .map_or_else(|| vec![index], Clone::clone)
-                        .into_iter()
-                        .filter_map(pgcn)
-                        .collect()
-                }),
-            _ => Vec::new(),
+        .map(|timeline| match project.timeline_popup(timeline) {
+            Some(id) => {
+                project
+                    .menus
+                    .keys()
+                    .position(|key| *key == id)
+                    .map_or_else(Vec::new, |index| {
+                        groups
+                            .iter()
+                            .find(|group| group.contains(&index))
+                            .map_or_else(|| vec![index], Clone::clone)
+                            .into_iter()
+                            .filter_map(pgcn)
+                            .collect()
+                    })
+            }
+            None => Vec::new(),
         })
         .collect()
 }

@@ -8,6 +8,11 @@ use crate::menu_editor::{CanvasDrag, DragKind, to_canvas, to_frame_point};
 use disccraft_project::{Button, Menu, Rect};
 use serde_json::json;
 
+/// The size of the reference point's marks.
+const PART_MARK: egui::Vec2 = egui::vec2(5.0, 5.0);
+/// The size of the angle shown while rotating.
+const ANGLE_TEXT: f32 = 13.0;
+
 /// A part inside a button that the direct selection tool picks (Encore's layers of a button set).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ButtonPart {
@@ -163,7 +168,7 @@ pub(crate) fn move_tool_pick(
 }
 
 /// The outline and handles of a part picked with the direct selection tool (Encore's blue).
-const PART_COLOR: egui::Color32 = egui::Color32::from_rgb(0x4a, 0x90, 0xff);
+const PART_COLOR: crate::theme::Shade = crate::theme::DROP_ACCENT;
 
 impl DiscCraftApp {
     /// What is selected on `menu`: the buttons, or the text, or the graphic.
@@ -371,7 +376,7 @@ impl DiscCraftApp {
         let _ = painter.rect_stroke(
             area,
             0.0,
-            egui::Stroke::new(1.0, PART_COLOR),
+            egui::Stroke::new(crate::theme::HAIRLINE, PART_COLOR.get()),
             egui::StrokeKind::Outside,
         );
         // Handles at the corners and the middles of the sides.
@@ -381,9 +386,9 @@ impl DiscCraftApp {
                     continue;
                 }
                 painter.rect_filled(
-                    egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(5.0, 5.0)),
+                    egui::Rect::from_center_size(egui::pos2(x, y), PART_MARK),
                     0.0,
-                    PART_COLOR,
+                    PART_COLOR.get(),
                 );
             }
         }
@@ -516,18 +521,18 @@ impl DiscCraftApp {
         let painter = ui.painter();
         painter.add(egui::Shape::closed_line(
             points.clone(),
-            egui::Stroke::new(1.5, PART_COLOR),
+            egui::Stroke::new(crate::theme::MID_LINE, PART_COLOR.get()),
         ));
         let (cx, cy) = centre(drag.rect);
         let at = canvas.min + egui::vec2(cx * scale.x, cy * scale.y);
-        painter.circle_filled(at, 2.5, PART_COLOR);
+        painter.circle_filled(at, 2.5, PART_COLOR.get());
         let top = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
         painter.text(
             egui::pos2(at.x, top - 6.0),
             egui::Align2::CENTER_BOTTOM,
             format!("{:.1}°", f32::from(drag.now) / 10.0),
-            egui::FontId::proportional(13.0),
-            egui::Color32::WHITE,
+            egui::FontId::proportional(ANGLE_TEXT),
+            crate::theme::ON_CONTENT,
         );
     }
 

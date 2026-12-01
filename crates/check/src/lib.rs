@@ -135,6 +135,23 @@ mod tests {
         Ok(())
     }
 
+    /// M6.579: an empty timeline (no video yet) adds nothing to the estimate instead of failing it; the check reports
+    /// it.
+    #[test]
+    fn an_empty_timeline_is_left_out_of_the_estimate() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let _ = project.add_empty_timeline(None)?;
+        let estimate = usage(&project)?;
+        assert!(estimate.timelines.is_empty());
+        assert!(
+            check_project(&project)
+                .iter()
+                .any(|problem| problem.code == "emptyTimeline"
+                    && problem.severity == Severity::Error)
+        );
+        Ok(())
+    }
+
     #[test]
     fn usage_reports_missing_asset() -> Result<(), Box<dyn Error>> {
         let path = std::env::temp_dir().join(format!(

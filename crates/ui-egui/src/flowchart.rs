@@ -15,6 +15,8 @@ use crate::i18n::{tl, tlf};
 use crate::menu_editor::link_label;
 use crate::project_panel::{RowIcon, draw_fitted_tinted, paint_glyph};
 use crate::scroll_bars::{Axis, BAR, Span, scroll_bar};
+use crate::widgets::CraftTips as _;
+use craft_theme::ColorToken;
 use disccraft_project::{
     AssetId, Button, FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, Link, Menu, MenuId, PlaylistItem,
     Project, SubtitleDefault, Tick, TimelineId,
@@ -65,11 +67,25 @@ const ARROW_AT: f32 = 0.69;
 /// Size of the texts: names, rows, headings and marks (Encore: all Tahoma at 11 pixels, see
 /// [`crate::fonts::chart_font`]).
 const TEXT_SIZE: f32 = 11.0;
+/// The rounding of a node's card and of a drop target's outline.
+const CARD_RADIUS: u8 = 2;
+/// Where a picture's kind mark stands in its corner (at 100 %).
+const BADGE_GLYPH_AT: Vec2 = vec2(2.0, 3.0);
+/// The size of that mark.
+const BADGE_GLYPH: Vec2 = vec2(14.0, 11.0);
+/// The rounding of that mark.
+const BADGE_GLYPH_RADIUS: u8 = 1;
+/// Where a badge's number stands on its backing.
+const BADGE_TEXT_AT: Vec2 = vec2(3.0, -1.0);
+/// The size of a badge's backing.
+const BADGE_BACKING: Vec2 = vec2(14.0, 12.0);
 /// Gap between the tray's items.
 const TRAY_GAP: f32 = 14.0;
 /// Room in the tray above, below and left of its items (Encore: 17, 20 and 7).
 const TRAY_TOP: f32 = 17.0;
+/// Room in the tray below its items.
 const TRAY_BOTTOM: f32 = 20.0;
+/// Room in the tray left of its items.
 const TRAY_LEFT: f32 = 7.0;
 /// The smallest zoom of the slider (Encore: 10 %).
 pub(crate) const MIN_ZOOM: f32 = 0.1;
@@ -94,86 +110,108 @@ const ZOOM_THUMB: f32 = 11.0;
 
 /// The flowchart's ground.
 const GROUND: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(64), Color32::from_gray(242));
+    crate::theme::Shade::new(crate::theme::gray(64), crate::theme::gray(242))
+        .role(ColorToken::SurfaceCanvas);
 /// The tray's ground.
 const TRAY: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(64), Color32::from_gray(242));
+    crate::theme::Shade::new(crate::theme::gray(64), crate::theme::gray(242))
+        .role(ColorToken::SurfacePanel);
 /// A picture's ground (and the letterbox of a picture of another shape).
-const PICTURE_FILL: Color32 = Color32::from_gray(0);
+const PICTURE_FILL: Color32 = crate::theme::gray(0);
 /// A node without a picture (an empty slideshow or playlist).
 const NO_PICTURE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(127), Color32::from_gray(190));
+    crate::theme::Shade::new(crate::theme::gray(127), crate::theme::gray(190))
+        .role(ColorToken::SurfaceSunken);
 /// The top and bottom of a name bar and a page heading: shaded from 82 to 58 down their 17 pixels (Encore).
 const NAME_TOP: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(83), Color32::from_gray(235));
+    crate::theme::Shade::new(crate::theme::gray(83), crate::theme::gray(235))
+        .role(ColorToken::SurfaceRaised);
 const NAME_BOTTOM: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(57), Color32::from_gray(205));
+    crate::theme::Shade::new(crate::theme::gray(57), crate::theme::gray(205))
+        .role(ColorToken::SurfaceChrome);
 /// A menu's button rows.
 const ROWS_FILL: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(89), Color32::from_gray(226));
+    crate::theme::Shade::new(crate::theme::gray(89), crate::theme::gray(226))
+        .role(ColorToken::SurfaceControl);
 /// The selected button's row: darker than the others, its text as it is (Encore).
 const ROW_LIT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(68), Color32::from_gray(200));
+    crate::theme::Shade::new(crate::theme::gray(68), crate::theme::gray(200))
+        .role(ColorToken::StateSelected);
 /// The top and bottom of the band between a menu's name and its pages: (230, 185, 161) down to (205, 118, 70).
-const ACCENT_TOP: Color32 = Color32::from_rgb(232, 190, 168);
-const ACCENT_BOTTOM: Color32 = Color32::from_rgb(203, 113, 64);
+const ACCENT_TOP: Color32 = crate::theme::rgb(232, 190, 168);
+const ACCENT_BOTTOM: Color32 = crate::theme::rgb(203, 113, 64);
 /// The glow around the selected node at its edge (fading to the ground over [`GLOW_WIDTH`]), and around a repeat of
 /// it.
 const GLOW: crate::theme::Shade = crate::theme::Shade::new(
-    Color32::from_rgb(92, 98, 113),
-    Color32::from_rgb(170, 180, 205),
-);
+    crate::theme::rgb(92, 98, 113),
+    crate::theme::rgb(170, 180, 205),
+)
+.role(ColorToken::AccentSoft);
 const GLOW_REPEAT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(82), Color32::from_gray(200));
+    crate::theme::Shade::new(crate::theme::gray(82), crate::theme::gray(200))
+        .role(ColorToken::StateHover);
 /// The backing of a kind's mark on a picture.
-const MARK_FILL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 150);
+const MARK_FILL: Color32 = crate::theme::rgba_premultiplied(0, 0, 0, 150);
 /// The backing of a link's marks: half-transparent white over the picture (Encore).
-const BADGE_FILL: Color32 = Color32::from_rgba_premultiplied(128, 128, 128, 128);
+const BADGE_FILL: Color32 = crate::theme::rgba_premultiplied(128, 128, 128, 128);
 /// The text of a link's marks.
-const BADGE_TEXT: Color32 = Color32::BLACK;
+const BADGE_TEXT: Color32 = crate::theme::gray(0);
 /// Text of rows.
 const TEXT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(215), Color32::from_gray(40));
+    crate::theme::Shade::new(crate::theme::gray(215), crate::theme::gray(40))
+        .role(ColorToken::TextNormal);
 /// Names and page headings.
 const TEXT_STRONG: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::WHITE, Color32::from_gray(0));
+    crate::theme::Shade::new(crate::theme::gray(255), crate::theme::gray(0))
+        .role(ColorToken::TextNormal);
 /// A repeat's name.
 const TEXT_REPEAT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(175), Color32::from_gray(100));
+    crate::theme::Shade::new(crate::theme::gray(175), crate::theme::gray(100))
+        .role(ColorToken::TextMuted);
 /// Links and arrows.
 const LINE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(188), Color32::from_gray(90));
+    crate::theme::Shade::new(crate::theme::gray(188), crate::theme::gray(90))
+        .role(ColorToken::LineMark);
 /// The selected button's link.
-const LINE_LIT: Color32 = Color32::from_rgb(0, 83, 227);
+const LINE_LIT: crate::theme::Shade =
+    crate::theme::Shade::same(crate::theme::rgb(0, 83, 227)).role(ColorToken::AccentSolid);
 /// The edge of the node a drop would link (Encore).
-pub(crate) const DROP_EDGE: Color32 = Color32::from_rgb(199, 138, 17);
+pub(crate) const DROP_EDGE: Color32 = crate::theme::rgb(199, 138, 17);
 /// The dark lines above and below the row under the flowchart, and around the zoom slider's groove (Encore: 6).
 const ROW_LINE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(6), Color32::from_gray(160));
+    crate::theme::Shade::new(crate::theme::gray(6), crate::theme::gray(160))
+        .role(ColorToken::LineDivider);
 /// The zoom slider's groove and the light line under it (Encore: 45 and 66).
 const GROOVE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(45), Color32::from_gray(200));
+    crate::theme::Shade::new(crate::theme::gray(45), crate::theme::gray(200))
+        .role(ColorToken::SurfaceSunken);
 const GROOVE_LIGHT: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(66), Color32::from_gray(252));
+    crate::theme::Shade::new(crate::theme::gray(66), crate::theme::gray(252))
+        .role(ColorToken::LineDivider);
 /// The zoom slider's thumb: its edge and face (Encore: 13, and 87 down to 65).
 const ZOOM_THUMB_EDGE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(13), Color32::from_gray(120));
+    crate::theme::Shade::new(crate::theme::gray(13), crate::theme::gray(120))
+        .role(ColorToken::LineKnobEdge);
 const ZOOM_THUMB_FACE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(76), Color32::from_gray(230));
+    crate::theme::Shade::new(crate::theme::gray(76), crate::theme::gray(230))
+        .role(ColorToken::SurfaceKnob);
 /// The zoom marks, and a mark at its end (Encore: 188 and 87).
 const ZOOM_MARK: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(188), Color32::from_gray(90));
+    crate::theme::Shade::new(crate::theme::gray(188), crate::theme::gray(90))
+        .role(ColorToken::LineMark);
 const ZOOM_MARK_DIM: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(87), Color32::from_gray(190));
+    crate::theme::Shade::new(crate::theme::gray(87), crate::theme::gray(190))
+        .role(ColorToken::TextDisabled);
 /// The disc's picture.
-const DISC_FILL: Color32 = Color32::from_gray(186);
+const DISC_FILL: Color32 = crate::theme::gray(186);
 /// The disc's grooves.
-const DISC_RING: Color32 = Color32::from_gray(150);
+const DISC_RING: Color32 = crate::theme::gray(150);
 /// The disc's hub.
-const DISC_HUB: Color32 = Color32::from_gray(222);
+const DISC_HUB: Color32 = crate::theme::gray(222);
 /// The border of the disc's name.
 const DISC_EDGE: crate::theme::Shade =
-    crate::theme::Shade::new(Color32::from_gray(35), Color32::from_gray(150));
+    crate::theme::Shade::new(crate::theme::gray(35), crate::theme::gray(150))
+        .role(ColorToken::LineBorder);
 
 /// The sizes of the flowchart at one zoom.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1655,18 +1693,18 @@ fn node_icon(id: NodeId) -> RowIcon {
 fn border_color(id: NodeId) -> Color32 {
     match id {
         NodeId::FirstPlay => DISC_EDGE.get(),
-        NodeId::Menu(_) => Color32::from_rgb(134, 90, 66),
-        NodeId::Timeline(_) => Color32::from_rgb(77, 100, 111),
-        NodeId::Slideshow(_) => Color32::from_rgb(92, 90, 123),
-        NodeId::ChapterPlaylist(_) => Color32::from_rgb(93, 128, 121),
-        NodeId::Playlist(_) => Color32::from_rgb(87, 109, 89),
+        NodeId::Menu(_) => crate::theme::rgb(134, 90, 66),
+        NodeId::Timeline(_) => crate::theme::rgb(77, 100, 111),
+        NodeId::Slideshow(_) => crate::theme::rgb(92, 90, 123),
+        NodeId::ChapterPlaylist(_) => crate::theme::rgb(93, 128, 121),
+        NodeId::Playlist(_) => crate::theme::rgb(87, 109, 89),
     }
 }
 
 /// The line between a node's picture and its name: its edge's colour 32 darker (Encore).
 fn divider_color(edge: Color32) -> Color32 {
     let [r, g, b, _] = edge.to_array();
-    Color32::from_rgb(
+    crate::theme::rgb(
         r.saturating_sub(32),
         g.saturating_sub(32),
         b.saturating_sub(32),
@@ -1683,7 +1721,7 @@ fn mix(color: Color32, to: Color32, amount: f32) -> Color32 {
         // `as` saturates.
         value.round() as u8
     };
-    Color32::from_rgb(channel(r, r2), channel(g, g2), channel(b, b2))
+    crate::theme::rgb(channel(r, r2), channel(g, g2), channel(b, b2))
 }
 
 /// A rectangle shaded from `top` at its top edge to `bottom` at its bottom edge (Encore's name bars, page headings
@@ -1811,7 +1849,10 @@ fn draw_glow(painter: &Painter, rect: Rect, color: Color32, m: &Metrics) {
     // `as` saturates; `steps` is between 1 and 64.
     for step in 1..=(steps as u8) {
         let out = f32::from(step);
-        let stroke = Stroke::new(1.0, mix(GROUND.get(), color, (steps + 1.0 - out) / steps));
+        let stroke = Stroke::new(
+            crate::theme::HAIRLINE,
+            mix(GROUND.get(), color, (steps + 1.0 - out) / steps),
+        );
         let corner = CornerRadius::same(2_u8.saturating_add(step));
         painter.rect_stroke(rect.expand(out - 0.5), corner, stroke, StrokeKind::Middle);
     }
@@ -1831,7 +1872,7 @@ fn draw_disc_glow(painter: &Painter, rect: Rect, picture: bool, m: &Metrics) {
     for step in 1..=(steps as u8) {
         let out = f32::from(step);
         let stroke = Stroke::new(
-            1.0,
+            crate::theme::HAIRLINE,
             mix(GROUND.get(), GLOW.get(), (steps + 1.0 - out) / steps),
         );
         painter.circle_stroke(center, radius + out - 0.5, stroke);
@@ -1848,7 +1889,7 @@ fn lit_edge(edge: Color32, glow: Color32) -> Color32 {
         // `as` saturates.
         value.round() as u8
     };
-    Color32::from_rgb(lift(r, gr), lift(g, gg), lift(b, gb))
+    crate::theme::rgb(lift(r, gr), lift(g, gg), lift(b, gb))
 }
 
 /// A node's picture (with its kind's mark and its link's marks) over its name, as Encore draws them: the card in
@@ -1878,7 +1919,7 @@ fn draw_card(
         edge = lit_edge(edge, glow);
     }
     let card = Rect::from_min_size(rect.min, vec2(rect.width(), card_height(node, m)));
-    painter.rect_filled(card, CornerRadius::same(2), edge);
+    painter.rect_filled(card, CornerRadius::same(CARD_RADIUS), edge);
     let name_top = card.min.y + picture_height(node, m);
     let name = if node.picture {
         let picture = Rect::from_min_max(
@@ -1894,9 +1935,9 @@ fn draw_card(
                 {
                     Some(shown) => {
                         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                        painter.image(texture.id(), shown, uv, Color32::WHITE);
+                        painter.image(texture.id(), shown, uv, crate::theme::NO_TINT);
                     }
-                    None => draw_fitted_tinted(painter, picture, texture, Color32::WHITE),
+                    None => draw_fitted_tinted(painter, picture, texture, crate::theme::NO_TINT),
                 }
             }
             None => {
@@ -1913,11 +1954,13 @@ fn draw_card(
         let fade = if repeat { REPEAT_FADE } else { 1.0 };
         // Encore's mark of the kind is 14 x 11, 2 in from the picture's left and 3 from its top, and covers nothing
         // around it (M6.455: the backing was 18 x 16).
-        let glyph = Rect::from_min_size(
-            picture.min + vec2(2.0, 3.0) * m.zoom,
-            vec2(14.0, 11.0) * m.zoom,
+        let glyph =
+            Rect::from_min_size(picture.min + BADGE_GLYPH_AT * m.zoom, BADGE_GLYPH * m.zoom);
+        painter.rect_filled(
+            glyph,
+            CornerRadius::same(BADGE_GLYPH_RADIUS),
+            MARK_FILL.gamma_multiply(fade),
         );
-        painter.rect_filled(glyph, CornerRadius::same(1), MARK_FILL.gamma_multiply(fade));
         paint_glyph(painter, glyph, node_icon(node.id), fade);
         // A repeat's marks are as clear as a node's (Encore): they say where its link goes in.
         if look != Look::Tray {
@@ -1975,7 +2018,7 @@ fn draw_badge(painter: &Painter, picture: Rect, badge: &str, m: &Metrics) {
     let at = Pos2::new(picture.max.x - inset - size.x, picture.min.y + inset);
     let backing = Rect::from_min_size(at, size);
     painter.rect_filled(backing, CornerRadius::ZERO, BADGE_FILL);
-    painter.galley(backing.min + vec2(3.0, -1.0) * m.zoom, galley, BADGE_TEXT);
+    painter.galley(backing.min + BADGE_TEXT_AT * m.zoom, galley, BADGE_TEXT);
 }
 
 /// A menu's rows under its name: the band (from the name's lower edge), each page's heading in an edge of its
@@ -2005,7 +2048,7 @@ fn draw_rows(painter: &Painter, scene: &Scene, node: &Node, rect: Rect) {
         shaded_rect(painter, row, NAME_TOP.get(), NAME_BOTTOM.get());
         let glyph = Rect::from_min_size(
             Pos2::new(row.min.x + m.pad, row.center().y - 6.0 * m.zoom),
-            vec2(14.0, 12.0) * m.zoom,
+            BADGE_BACKING * m.zoom,
         );
         paint_glyph(painter, glyph, RowIcon::Menu, 1.0);
         let heading = tlf!("Page {n}", n = page);
@@ -2038,8 +2081,16 @@ fn draw_disc(painter: &Painter, node: &Node, rect: Rect, m: &Metrics) {
         let radius = m.disc * 0.5;
         let center = Pos2::new(rect.center().x, rect.min.y + radius);
         painter.circle_filled(center, radius, DISC_FILL);
-        painter.circle_stroke(center, radius * 0.78, Stroke::new(1.0, DISC_RING));
-        painter.circle_stroke(center, radius * 0.56, Stroke::new(1.0, DISC_RING));
+        painter.circle_stroke(
+            center,
+            radius * 0.78,
+            Stroke::new(crate::theme::HAIRLINE, DISC_RING),
+        );
+        painter.circle_stroke(
+            center,
+            radius * 0.56,
+            Stroke::new(crate::theme::HAIRLINE, DISC_RING),
+        );
         painter.circle_filled(center, radius * 0.32, DISC_HUB);
         painter.circle_filled(center, radius * 0.1, GROUND.get());
     }
@@ -2111,7 +2162,7 @@ fn draw_edges(painter: &Painter, scene: &Scene) {
         let to = Pos2::new(rect.min.x, rect.min.y + entry_offset(node, m));
         // One pixel, blue when lit (Encore).
         let (color, width) = if scene.lit.contains(&edge.from) {
-            (LINE_LIT, 1.0)
+            (LINE_LIT.get(), 1.0)
         } else {
             (LINE.get(), 1.0)
         };
@@ -2523,7 +2574,12 @@ fn pick(app: &mut DiscCraftApp, selection: Selection, open: bool) {
 
 /// Right-click menu of the flowchart: of the node under the pointer when the right button was clicked, or of the
 /// background (Encore: すべてのサムネールを表示 / 新規 ▸ / 読み込み ▸ / プレビュー).
-fn node_context_menu(app: &mut DiscCraftApp, ui: &Ui, response: &Response, placement: &Placement) {
+fn node_context_menu(
+    app: &mut DiscCraftApp,
+    ui: &mut Ui,
+    response: &Response,
+    placement: &Placement,
+) {
     let key = Id::unique("flowchart_context_node");
     if response.secondary_clicked() {
         let node = response
@@ -2543,7 +2599,7 @@ fn node_context_menu(app: &mut DiscCraftApp, ui: &Ui, response: &Response, place
     let node = ui
         .data(|data| data.get_temp::<Option<NodeId>>(key))
         .flatten();
-    let _ = response.context_menu(|ui| match node {
+    crate::widgets::context_menu(ui, response, tl!("Flowchart"), |ui| match node {
         Some(node) => app.flow_node_menu(ui, node),
         None => app.flow_background_menu(ui),
     });
@@ -2570,8 +2626,8 @@ fn hover_text(nodes: &[Node], edges: &[Edge], id: NodeId) -> Option<String> {
 fn draw_drop_target(painter: &Painter, rect: Rect) {
     painter.rect_stroke(
         rect,
-        CornerRadius::same(2),
-        Stroke::new(2.0, DROP_EDGE),
+        CornerRadius::same(CARD_RADIUS),
+        Stroke::new(crate::theme::THICK_LINE, DROP_EDGE),
         StrokeKind::Inside,
     );
 }
@@ -2724,7 +2780,7 @@ impl DiscCraftApp {
         );
         let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(canvas));
         // Encore's flowchart does not fade at an edge with more beyond it.
-        inside.spacing_mut().scroll.fade.strength = 0.0;
+        crate::theme::no_scroll_fade(&mut inside);
         // Where the bars scrolled to last frame.
         let scroll_to = Id::unique("flowchart_canvas_scroll_to");
         let mut area = ScrollArea::both()
@@ -2789,8 +2845,11 @@ impl DiscCraftApp {
         }
         // The row's dark lines above and below, across the bar and the corner (Encore).
         for y in [row.min.y + 0.5, row.max.y - 0.5] {
-            ui.painter()
-                .hline(row.x_range(), y, Stroke::new(1.0, ROW_LINE.get()));
+            ui.painter().hline(
+                row.x_range(),
+                y,
+                Stroke::new(crate::theme::HAIRLINE, ROW_LINE.get()),
+            );
         }
         self.flow_zoom_controls(ui, zoom);
         let _ = ui.advance_cursor_after_rect(Rect::from_min_max(full.min, row.max));
@@ -2845,7 +2904,7 @@ impl DiscCraftApp {
             let hit = Rect::from_center_size(mark.center(), vec2(mark.width() + 8.0, BAR - 2.0));
             if ui
                 .interact(hit, Id::unique("flowchart").with(key), Sense::click())
-                .on_hover_text(tip)
+                .tip(tip)
                 .clicked()
             {
                 self.flow_zoom = step(self.flow_zoom, by);
@@ -2862,7 +2921,7 @@ impl DiscCraftApp {
         painter.hline(
             groove.x_range(),
             groove.max.y + 0.5,
-            Stroke::new(1.0, GROOVE_LIGHT.get()),
+            Stroke::new(crate::theme::HAIRLINE, GROOVE_LIGHT.get()),
         );
         let travel = groove.width() - ZOOM_THUMB;
         let share = ((self.flow_zoom - MIN_ZOOM) / (MAX_ZOOM - MIN_ZOOM)).clamp(0.0, 1.0);
@@ -2879,7 +2938,7 @@ impl DiscCraftApp {
                 Id::unique("flowchart_zoom_slider"),
                 Sense::click_and_drag(),
             )
-            .on_hover_text(tl!("Zoom"));
+            .tip(tl!("Zoom"));
         if (response.dragged() || response.is_pointer_button_down_on())
             && let Some(pointer) = response.interact_pointer_pos()
             && travel > 0.0
@@ -3055,13 +3114,7 @@ impl DiscCraftApp {
             crate::pickwhip::draw_line(ui.ctx(), from, point, aim);
             // M6.540: the dragged item's name beside the pointer (Encore shows it while the line is drawn).
             if let Some(node) = find(nodes, payload.node) {
-                let _ = egui::Tooltip::always_open(
-                    ui.ctx().clone(),
-                    response.layer_id,
-                    response.id.with("node_drop_name"),
-                    egui::PopupAnchor::Pointer,
-                )
-                .show(|ui| ui.label(node.title.as_str()));
+                let _ = response.clone().tip_now_at_pointer(node.title.as_str());
             }
         }
         drag = finish_flow_drag(self, ui, &response, drag, targets);
@@ -3090,7 +3143,7 @@ impl DiscCraftApp {
             && let Some(center) = center_of(&centers, *port)
         {
             // Where a link can be dragged from (Encore shows no ports; DiscCraft marks the one under the pointer).
-            painter.circle_filled(center, 3.0, LINE_LIT);
+            painter.circle_filled(center, 3.0, LINE_LIT.get());
         }
 
         let open = response.double_clicked();
@@ -3108,7 +3161,7 @@ impl DiscCraftApp {
                 .and_then(|point| placement.hit(point))
                 .and_then(|(id, _)| hover_text(nodes, edges, id))
         {
-            let _ = response.on_hover_text_at_pointer(text);
+            let _ = response.tip_at_pointer(text);
         }
         placement.tray
     }
@@ -3244,7 +3297,7 @@ impl DiscCraftApp {
         ui.add_space(TRAY_TOP);
         ui.horizontal(|ui| {
             // Encore's spacing: 7 in from the left, 14 between items.
-            ui.spacing_mut().item_spacing.x = 0.0;
+            crate::theme::item_gap_x(ui, 0.0);
             ui.add_space(TRAY_LEFT);
             for id in tray {
                 let Some(node) = find(&chart.tray_nodes, *id) else {
@@ -3288,8 +3341,10 @@ impl DiscCraftApp {
                     let selection = crate::context_menus::node_selection(*id);
                     pick(self, selection, response.double_clicked());
                 }
-                let response = response.on_hover_text(node.title.clone());
-                let _ = response.context_menu(|ui| self.flow_node_menu(ui, *id));
+                let response = response.tip(node.title.clone());
+                crate::widgets::context_menu(ui, &response, tl!("Flowchart"), |ui| {
+                    self.flow_node_menu(ui, *id)
+                });
                 ui.add_space(TRAY_GAP);
             }
         });

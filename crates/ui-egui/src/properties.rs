@@ -9,20 +9,25 @@ use crate::flowchart::{NodeId, Port};
 use crate::i18n::{tl, tlf};
 use crate::menu_editor::{link_label, link_targets};
 use crate::timeline_view::{chapter_label, frame_rate, set_selected_chapter, ticks_to_seconds};
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
 
 use disccraft_project::{
     AssetId, Capacity, DiscKind, Link, MenuId, TimelineId, VideoStandard, format_time,
 };
-use egui::class::HasClasses as _;
 use egui::{Align, Layout, Ui};
 use serde_json::json;
+
+/// The size of the mark drawn on a colour's swatch.
+const SWATCH_MARK_TEXT: f32 = 14.0;
 
 /// ラベルの列の幅。
 const LABEL_WIDTH: f32 = 130.0;
 /// 選択欄の幅。
 const FIELD_WIDTH: f32 = 130.0;
 /// リンクの欄の後ろの ▶ の幅（間を含む）。
-const LINK_BUTTON: f32 = 30.0;
+const LINK_BUTTON: f32 = 40.0;
 
 /// 行の残りをパネルの右端まで埋める欄の幅（Encore の選択欄とリンクの欄は右端まで伸びる。M6.464）。`after` は
 /// その後ろに置くもの（リンクの欄の ▶）の幅。狭いパネルでも [`FIELD_WIDTH`] より狭くしない。
@@ -73,7 +78,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Name:"));
             let (response, text) = committed_text(ui, "disc_name", &name, false);
-            let _ = response.on_hover_text(tl!(
+            let _ = response.tip(tl!(
                 "Also the volume label of the ISO image (letters and digits only)"
             ));
             changed_name = text;
@@ -93,7 +98,7 @@ impl DiscCraftApp {
                 serde_json::json!({ "description": description }),
             );
         }
-        ui.separator();
+        ui.divider();
 
         let first_play = self.session.project.settings.first_play.clone();
         let targets = link_targets(&self.session.project, true);
@@ -125,14 +130,14 @@ impl DiscCraftApp {
                     self.link_row(ui, tl!("Override:"), Port::DiscOverride, &current, &targets);
             })
             .response
-            .on_disabled_hover_text(tl!(
+            .disabled_tip(tl!(
                 "Set the first play to a timeline, slideshow or playlist first"
             ));
         if let Some(link) = chosen {
             let _ =
                 self.run_link_command_pub("nav.setFirstPlayOverride", serde_json::json!({}), &link);
         }
-        ui.separator();
+        ui.divider();
 
         let title = self.session.project.settings.title_remote.clone();
         let menus: Vec<(String, Link)> = link_targets(&self.session.project, false)
@@ -144,13 +149,13 @@ impl DiscCraftApp {
         {
             self.set_title_remote(&link);
         }
-        ui.separator();
+        ui.divider();
         self.disc_stream_rows(ui);
-        ui.separator();
+        ui.divider();
         // Encore と同じく、ディスクのユーザー操作（ファーストプレイと、すべてのタイトルとメニュー）。
         let disc_ops = self.session.project.settings.prohibited_ops.clone();
         self.user_ops_row(ui, crate::user_ops::UserOpsTarget::Disc, &disc_ops);
-        ui.separator();
+        ui.divider();
 
         self.disc_format_rows(ui);
     }
@@ -319,7 +324,7 @@ impl DiscCraftApp {
             return;
         };
         self.description_row(ui, "asset", id.0, &asset.description);
-        ui.separator();
+        ui.divider();
         self.composition_row(ui, id, &asset);
 
         if let Some((dvd, bluray)) = self.transcode_columns(id) {
@@ -373,7 +378,7 @@ impl DiscCraftApp {
                 prop_label(ui, tl!("Blu-ray Transcode Status:"));
                 let status = ui.add(egui::Label::new(bluray.status_label()).wrap());
                 if let Some(reason) = reason {
-                    let _ = status.on_hover_text(mismatch_text(reason));
+                    let _ = status.tip(mismatch_text(reason));
                 }
             });
             if asset.transcode_audio != disccraft_project::TranscodeAudio::DolbyDigital {
@@ -396,14 +401,14 @@ impl DiscCraftApp {
                     })
                 })
                 .response
-                .on_hover_text(tl!("Changed in Transcode Settings…"));
+                .tip(tl!("Changed in Transcode Settings…"));
             if let Some(picked) = dvd_pick {
                 self.apply_dvd_pick(id, picked);
             }
             if let Some(picked) = bluray_pick {
                 self.apply_bluray_list(id, picked);
             }
-            ui.separator();
+            ui.divider();
         }
 
         text_row(ui, tl!("Location:"), &asset.path);
@@ -429,12 +434,12 @@ impl DiscCraftApp {
             ui.horizontal(|ui| {
                 prop_label(ui, "");
                 crate::theme::status_label(ui, crate::theme::Status::Warning, tl!("Offline"));
-                if ui.button(tl!("Locate Asset…")).clicked() {
+                if ui.push_button(tl!("Locate Asset…")).clicked() {
                     self.relink_asset(id);
                 }
             });
         }
-        ui.separator();
+        ui.divider();
 
         let probe = self.asset_probe(id);
         if let Some(seconds) = probe.seconds {
@@ -472,7 +477,7 @@ impl DiscCraftApp {
             return;
         };
         self.description_row(ui, "timeline", id.0, &timeline.description);
-        ui.separator();
+        ui.divider();
         let targets = link_targets(&self.session.project, false);
         let port = Port::EndAction(NodeId::Timeline(id));
         if let Some(link) =
@@ -494,7 +499,7 @@ impl DiscCraftApp {
                     self.link_row(ui, tl!("Override:"), Port::Override(id), &current, &targets);
             })
             .response
-            .on_disabled_hover_text(tl!(
+            .disabled_tip(tl!(
                 "Set the end action to a timeline, slideshow or playlist first"
             ));
         if let Some(link) = chosen {
@@ -528,10 +533,10 @@ impl DiscCraftApp {
                 );
             })
             .response
-            .on_hover_text(tl!(
+            .tip(tl!(
                 "What plays in the title's place on a player below its parental level (not set: it stops)"
             ))
-            .on_disabled_hover_text(tl!("Set a parental level first"));
+            .disabled_tip(tl!("Set a parental level first"));
         if let Some(link) = alternative {
             let _ = self.run_link_command_pub(
                 "timeline.setParentalAlternative",
@@ -551,12 +556,51 @@ impl DiscCraftApp {
         ) {
             self.set_menu_remote(id, &link);
         }
+        // M6.579: Encore's "Set Pop-up Menu": the pop-up menu the remote's Pop-up Menu key opens over this title on a
+        // Blu-ray disc. Only menus set as a Blu-ray pop-up menu are listed (their first pages).
+        let mut popups: Vec<(Option<u64>, String)> = vec![(None, tl!("Not set").to_string())];
+        popups.extend(
+            self.session
+                .project
+                .menus
+                .values()
+                .filter(|menu| menu.popup && menu.page_of.is_none())
+                .map(|menu| (Some(menu.id.0), menu.name.clone())),
+        );
+        let current = match timeline.popup_menu {
+            disccraft_project::Link::Menu { id: menu, .. } => {
+                Some(self.session.project.menu_root(menu).0)
+            }
+            _ => None,
+        };
+        let borrowed: Vec<(Option<u64>, &str)> = popups
+            .iter()
+            .map(|(value, name)| (*value, name.as_str()))
+            .collect();
+        let popup_field = ui.scope(|ui| {
+            choice_row(
+                ui,
+                tl!("Pop-up Menu:"),
+                "timeline_popup_menu",
+                current,
+                &borrowed,
+            )
+        });
+        let _ = popup_field.response.tip(tl!(
+            "The Blu-ray pop-up menu the remote's Pop-up Menu button opens over this timeline (menus set as a Blu-ray pop-up menu)"
+        ));
+        if let Some(menu) = popup_field.inner {
+            let _ = self.run_command(
+                "timeline.setPopupMenu",
+                serde_json::json!({ "timeline": id.0, "menu": menu }),
+            );
+        }
         self.user_ops_row(
             ui,
             crate::user_ops::UserOpsTarget::Timeline(id),
             &timeline.prohibited_ops,
         );
-        ui.separator();
+        ui.divider();
 
         let video = self.asset_display_name(timeline.video);
         // The whole timeline: its clips added up.
@@ -612,7 +656,7 @@ impl DiscCraftApp {
 
     /// Timeline ▸ Edit Timeline Color Set… (Encore: a dialog of the timeline's colour set): the rows the
     /// timeline's Properties have, in a dialog of their own.
-    pub(crate) fn timeline_color_set_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn timeline_color_set_window(&mut self, ui: &mut Ui) {
         let Some(id) = self.timeline_color_set_dialog else {
             return;
         };
@@ -620,20 +664,15 @@ impl DiscCraftApp {
             self.timeline_color_set_dialog = None;
             return;
         };
-        let mut close = false;
-        let response =
-            egui::Modal::new(egui::Id::unique("timeline_color_set_dialog")).show(ctx, |ui| {
+        // The colours apply as they are chosen: Close is the one answer.
+        let answer = crate::widgets::dialog("timeline_color_set_dialog", tl!("Timeline Color Set"))
+            .button(tl!("Close"), craft_ui::sections::DialogRole::Accept)
+            .show(ui, |ui| {
                 ui.set_width(460.0);
-                ui.heading(tl!("Timeline Color Set"));
                 ui.label(timeline.name.as_str());
                 self.subtitle_color_rows(ui, id, &timeline);
-                ui.add_space(6.0);
-                if ui.add(crate::theme::default_button(tl!("Close"))).clicked() {
-                    close = true;
-                }
             });
-        // A colour picker open over the dialog is not a click outside it.
-        if close || (response.should_close() && !egui::Popup::is_any_open(ctx)) {
+        if answer.accepted().is_some() {
             self.timeline_color_set_dialog = None;
         }
     }
@@ -657,22 +696,20 @@ impl DiscCraftApp {
             let mut chosen = None;
             ui.horizontal(|ui| {
                 prop_label(ui, &tlf!("Subtitle {n}:", n = track.saturating_add(1)));
-                egui::ComboBox::from_id_salt(("subtitle_track_group", id.0, track))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(tlf!("Group {n}", n = subtitle.group.saturating_add(1)))
-                    .show_ui(ui, |ui| {
-                        for group in 0..disccraft_project::SubtitleColorSet::GROUPS {
-                            if ui
-                                .selectable_label(
-                                    subtitle.group == group,
-                                    tlf!("Group {n}", n = group.saturating_add(1)),
-                                )
-                                .clicked()
-                            {
-                                chosen = Some(group);
-                            }
-                        }
-                    });
+                let group_name = |group: u8| tlf!("Group {n}", n = group.saturating_add(1));
+                let width = field_width(ui, 0.0);
+                chosen = crate::select::Choice::new(
+                    tlf!("Subtitle {n}:", n = track.saturating_add(1)),
+                    subtitle.group,
+                )
+                .options(
+                    (0..disccraft_project::SubtitleColorSet::GROUPS)
+                        .map(|group| (group, group_name(group))),
+                )
+                .unlisted(group_name(subtitle.group))
+                .width(width)
+                .show(ui)
+                .picked;
             });
             if let Some(group) = chosen.filter(|group| *group != subtitle.group) {
                 let _ = self.run_command(
@@ -728,12 +765,12 @@ impl DiscCraftApp {
 
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Name:"));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.chapter_name_value)
-                    .id(name_id)
-                    .desired_width(200.0),
-            );
-            if committed(ui, &response) && self.chapter_name_value.trim() != name.trim() {
+            let response = crate::widgets::Text::singleline(&mut self.chapter_name_value)
+                .label(tl!("Name:"))
+                .id_salt(name_id)
+                .desired_width(200.0)
+                .show(ui);
+            if response.submitted() && self.chapter_name_value.trim() != name.trim() {
                 let typed = self.chapter_name_value.clone();
                 let _ = self.run_command(
                     "timeline.renameChapter",
@@ -741,7 +778,7 @@ impl DiscCraftApp {
                 );
             }
         });
-        ui.separator();
+        ui.divider();
 
         text_row(
             ui,
@@ -754,12 +791,12 @@ impl DiscCraftApp {
         } else {
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("In:"));
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.chapter_in_value)
-                        .id(in_id)
-                        .desired_width(FIELD_WIDTH),
-                );
-                if committed(ui, &response) && self.chapter_in_value.trim() != in_point {
+                let response = crate::widgets::Text::singleline(&mut self.chapter_in_value)
+                    .label(tl!("In:"))
+                    .id_salt(in_id)
+                    .desired_width(FIELD_WIDTH)
+                    .show(ui);
+                if response.submitted() && self.chapter_in_value.trim() != in_point {
                     let typed = self.chapter_in_value.trim().to_owned();
                     let moved = self.run_command(
                         "timeline.moveChapter",
@@ -781,13 +818,13 @@ impl DiscCraftApp {
         // ポスターフレーム（Encore と同じタイムコードの欄。空にするとチャプターの頭に戻る）。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Poster Frame:"));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.chapter_poster_value)
-                    .id(poster_id)
-                    .desired_width(FIELD_WIDTH)
-                    .hint_text(in_point.as_str()),
-            );
-            if committed(ui, &response) && self.chapter_poster_value.trim() != poster {
+            let response = crate::widgets::Text::singleline(&mut self.chapter_poster_value)
+                .label(tl!("Poster Frame:"))
+                .id_salt(poster_id)
+                .desired_width(FIELD_WIDTH)
+                .hint_text(in_point.as_str())
+                .show(ui);
+            if response.submitted() && self.chapter_poster_value.trim() != poster {
                 let typed = self.chapter_poster_value.trim().to_owned();
                 let params = if typed.is_empty() {
                     json!({"timeline": id.0, "chapter": index, "time": serde_json::Value::Null})
@@ -799,7 +836,7 @@ impl DiscCraftApp {
         });
         // M13.18: another video for players below a parental level (a DVD parental block, M13.17; M6.548: a
         // Blu-ray's parental versions too).
-        ui.separator();
+        ui.divider();
         self.chapter_parental_rows(ui, id, index);
     }
 
@@ -829,41 +866,43 @@ impl DiscCraftApp {
                     chapter: index,
                 };
                 self.asset_pick_whip(ui, slot);
-                let field = egui::ComboBox::from_id_salt(("chapter_parental_video", id.0, index))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        let _ = ui.selectable_value(&mut chosen.0, None, tl!("None"));
-                        for (video, name) in &videos {
-                            let _ = ui.selectable_value(&mut chosen.0, Some(*video), name);
-                        }
-                    })
-                    .response;
-                crate::pickwhip::mark_asset_source(ui, slot, field.rect);
+                let width = field_width(ui, 0.0);
+                let field = crate::select::Choice::new(tl!("Parental Alternative:"), chosen.0)
+                    .option(None, tl!("None"))
+                    .options(videos.iter().map(|(video, name)| (Some(*video), name.clone())))
+                    .unlisted(shown)
+                    .width(width)
+                    .show(ui);
+                if let Some(video) = field.picked {
+                    chosen.0 = video;
+                }
+                crate::pickwhip::mark_asset_source(ui, slot, field.response.rect);
             })
             .response
-            .on_hover_text(tl!(
+            .tip(tl!(
                 "The video a player set below the level plays in this chapter's place (a DVD parental block)"
             ));
         let _ = ui
             .add_enabled_ui(chosen.0.is_some(), |ui| {
                 ui.horizontal(|ui| {
                     prop_label(ui, tl!("For Levels Below:"));
-                    egui::ComboBox::from_id_salt(("chapter_parental_level", id.0, index))
-                        .width(field_width(ui, 0.0))
-                        .selected_text(chosen.1.to_string())
-                        .show_ui(ui, |ui| {
-                            for choice in 2..=8u8 {
-                                let _ = ui.selectable_value(&mut chosen.1, choice, choice.to_string());
-                            }
-                        });
+                    let width = field_width(ui, 0.0);
+                    if let Some(level) = crate::select::Choice::new(tl!("For Levels Below:"), chosen.1)
+                        .options((2..=8u8).map(|choice| (choice, choice.to_string())))
+                        .unlisted(chosen.1.to_string())
+                        .width(width)
+                        .show(ui)
+                        .picked
+                    {
+                        chosen.1 = level;
+                    }
                 });
             })
             .response
-            .on_hover_text(tl!(
+            .tip(tl!(
                 "Players set below this parental level play the alternative; players at it or above, and players with no level set, play the chapter"
             ))
-            .on_disabled_hover_text(tl!("Choose an alternative video first"));
+            .disabled_tip(tl!("Choose an alternative video first"));
         if chosen != (asset, level) {
             let params = match chosen.0 {
                 Some(video) => json!({
@@ -893,19 +932,16 @@ impl DiscCraftApp {
         // Encore の 基本 / モーション / ポップアップ のタブ。
         let tab_id = egui::Id::unique("menu_sheet_tab");
         let mut tab = ui.data(|data| data.get_temp::<u8>(tab_id)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            for (index, label) in [tl!("Basic"), tl!("Motion"), tl!("Pop-up")]
-                .into_iter()
-                .enumerate()
-            {
-                let index = u8::try_from(index).unwrap_or(0);
-                if ui.selectable_label(tab == index, label).clicked() {
-                    tab = index;
-                }
-            }
-        });
+        if let Some(picked) = crate::widgets::segmented(
+            ui,
+            tl!("Menu"),
+            tab,
+            [(0_u8, tl!("Basic")), (1, tl!("Motion")), (2, tl!("Pop-up"))],
+        ) {
+            tab = picked;
+        }
         ui.data_mut(|data| data.insert_temp(tab_id, tab));
-        ui.separator();
+        ui.divider();
         match tab {
             1 => {
                 self.menu_motion_rows(ui, &menu);
@@ -919,7 +955,7 @@ impl DiscCraftApp {
         }
         self.name_row(ui);
         self.description_row(ui, "menu", id.0, &menu.description);
-        ui.separator();
+        ui.divider();
         // Encore の「基本」と同じく名前の次にエンドアクション。デュレーションは「モーション」の項目。
         let targets = link_targets(&self.session.project, true);
         let port = Port::EndAction(NodeId::Menu(id));
@@ -948,7 +984,7 @@ impl DiscCraftApp {
                 );
             })
             .response
-            .on_disabled_hover_text(tl!(
+            .disabled_tip(tl!(
                 "Set the end action to a timeline, slideshow or playlist first"
             ));
         if let Some(link) = chosen {
@@ -958,7 +994,7 @@ impl DiscCraftApp {
                 &link,
             );
         }
-        ui.separator();
+        ui.divider();
         let buttons: Vec<(usize, String)> = menu
             .buttons
             .iter()
@@ -972,18 +1008,14 @@ impl DiscCraftApp {
             .map_or_else(|| tl!("None").to_owned(), |(_, text)| text.clone());
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Default button:"));
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("menu_default_button")
-                .width(field_width(ui, 0.0))
-                .selected_text(current_text)
-                .show_ui(ui, |ui| {
-                    for (index, text) in &buttons {
-                        if ui.selectable_label(*index == current, text).clicked() {
-                            chosen = Some(*index);
-                        }
-                    }
-                });
-            if let Some(index) = chosen.filter(|index| *index != current) {
+            let width = field_width(ui, 0.0);
+            let chosen = crate::select::Choice::new(tl!("Default button:"), current)
+                .options(buttons.iter().cloned())
+                .unlisted(current_text)
+                .width(width)
+                .show(ui)
+                .picked;
+            if let Some(index) = chosen {
                 self.set_default_button(id, index);
             }
         });
@@ -992,7 +1024,8 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Offset:"));
             let response = ui.add(
-                egui::DragValue::new(&mut offset).range(0..=disccraft_project::MAX_BUTTON_OFFSET),
+                crate::widgets::Number::new(&mut offset)
+                    .range(0..=disccraft_project::MAX_BUTTON_OFFSET),
             );
             if (response.drag_stopped() || (response.changed() && !response.dragged()))
                 && offset != menu.button_offset
@@ -1007,23 +1040,14 @@ impl DiscCraftApp {
         let own = menu.color_set.is_some();
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Color Set:"));
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt(("menu_color_set_kind", id.0))
-                .width(field_width(ui, 0.0))
-                .selected_text(if own {
-                    tl!("Menu Default")
-                } else {
-                    tl!("Automatic")
-                })
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(!own, tl!("Automatic")).clicked() {
-                        chosen = Some(false);
-                    }
-                    if ui.selectable_label(own, tl!("Menu Default")).clicked() {
-                        chosen = Some(true);
-                    }
-                });
-            if let Some(own_set) = chosen.filter(|own_set| *own_set != own) {
+            let width = field_width(ui, 0.0);
+            let chosen = crate::select::Choice::new(tl!("Color Set:"), own)
+                .option(false, tl!("Automatic"))
+                .option(true, tl!("Menu Default"))
+                .width(width)
+                .show(ui)
+                .picked;
+            if let Some(own_set) = chosen {
                 let set = if own_set {
                     serde_json::to_value(menu.color_set_or_default())
                         .unwrap_or(serde_json::Value::Null)
@@ -1041,7 +1065,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui
-                .checkbox(&mut auto_route, tl!("Automatically Route Buttons"))
+                .check(&mut auto_route, tl!("Automatically Route Buttons"))
                 .changed()
             {
                 let _ = self.run_command(
@@ -1055,7 +1079,7 @@ impl DiscCraftApp {
             crate::user_ops::UserOpsTarget::Menu(id),
             &menu.prohibited_ops,
         );
-        ui.separator();
+        ui.divider();
         // Encore と同じ 4:3 / 16:9 のラジオボタン。DVD のメニューはすべて最初のメニューの縦横比になる。
         if let Some(wide) = radio_row(
             ui,
@@ -1070,14 +1094,14 @@ impl DiscCraftApp {
                 serde_json::json!({ "menu": id.0, "aspect": aspect }),
             );
         }
-        ui.separator();
+        ui.divider();
         // Encore の ハイライトをリッチカラーで書き出し（Blu-ray のハイライトを 256 色の絵に）。
         let mut rich = menu.rich_highlights;
         let changed = ui
             .horizontal(|ui| {
                 prop_label(ui, "");
-                ui.checkbox(&mut rich, tl!("Export Highlights in Rich Color"))
-                    .on_hover_text(tl!(
+                ui.check(&mut rich, tl!("Export Highlights in Rich Color"))
+                    .tip(tl!(
                         "When enabled, rich color highlights are exported for Blu-ray as 256-color images."
                     ))
                     .changed()
@@ -1091,7 +1115,7 @@ impl DiscCraftApp {
         }
         // ここから下は Encore ではレイヤーやパネルで決める DiscCraft の項目（ボタンの文字のフォント、背景、
         // ハイライトの色）。
-        ui.separator();
+        ui.divider();
         if let Some(font) = self.font_row(ui, "menu_label_font", menu.label_font.as_deref()) {
             let _ = self.run_command(
                 "menu.setLabelFont",
@@ -1099,7 +1123,7 @@ impl DiscCraftApp {
             );
         }
         self.menu_look_rows(ui, &menu);
-        ui.separator();
+        ui.divider();
         text_row(ui, tl!("Buttons:"), &menu.buttons.len().to_string());
     }
 
@@ -1118,27 +1142,22 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Video:"));
             self.asset_pick_whip(ui, crate::pickwhip::AssetSlot::MenuVideo(menu.id));
-            let field = egui::ComboBox::from_id_salt(("menu_motion_video", menu.id.0))
-                .width(field_width(ui, 0.0))
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(current.is_none(), tl!("None"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for (asset, name) in &videos {
-                        if ui.selectable_label(current == Some(*asset), name).clicked() {
-                            chosen = Some(Some(*asset));
-                        }
-                    }
-                })
-                .response;
+            let width = field_width(ui, 0.0);
+            let field = crate::select::Choice::new(tl!("Video:"), current)
+                .option(None, tl!("None"))
+                .options(
+                    videos
+                        .iter()
+                        .map(|(asset, name)| (Some(*asset), name.clone())),
+                )
+                .unlisted(shown)
+                .width(width)
+                .show(ui);
+            chosen = field.picked;
             crate::pickwhip::mark_asset_source(
                 ui,
                 crate::pickwhip::AssetSlot::MenuVideo(menu.id),
-                field.rect,
+                field.response.rect,
             );
         });
         match chosen.filter(|choice| *choice != current) {
@@ -1164,7 +1183,7 @@ impl DiscCraftApp {
         }
         self.menu_audio_row(ui, menu);
         self.duration_row(ui, menu);
-        ui.separator();
+        ui.divider();
         self.motion_buttons_row(ui, menu);
         self.loop_point_row(ui, menu);
         self.loops_row(ui, menu);
@@ -1176,8 +1195,8 @@ impl DiscCraftApp {
         let changed = ui
             .horizontal(|ui| {
                 prop_label(ui, "");
-                ui.checkbox(&mut on, tl!("Motion Buttons"))
-                    .on_hover_text(tl!("Set menu buttons to motion buttons"))
+                ui.check(&mut on, tl!("Motion Buttons"))
+                    .tip(tl!("Set menu buttons to motion buttons"))
                     .changed()
             })
             .inner;
@@ -1239,35 +1258,31 @@ impl DiscCraftApp {
         ui.add_enabled_ui(motion, |ui| {
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Loop #:"));
-                egui::ComboBox::from_id_salt(("menu_loops", menu.id.0))
+                let choices = [
+                    MenuLoops::Once,
+                    MenuLoops::Times(2),
+                    MenuLoops::Times(3),
+                    MenuLoops::Times(17),
+                    MenuLoops::Times(20),
+                    MenuLoops::Times(40),
+                    MenuLoops::Times(128),
+                    MenuLoops::Times(1024),
+                    MenuLoops::Forever,
+                ];
+                if let Some(choice) = crate::select::Choice::new(tl!("Loop #:"), current)
+                    .options(choices.map(|choice| (choice, label(choice))))
+                    .unlisted(label(current))
                     .width(90.0)
-                    .selected_text(label(current))
-                    .show_ui(ui, |ui| {
-                        let choices = [
-                            MenuLoops::Once,
-                            MenuLoops::Times(2),
-                            MenuLoops::Times(3),
-                            MenuLoops::Times(17),
-                            MenuLoops::Times(20),
-                            MenuLoops::Times(40),
-                            MenuLoops::Times(128),
-                            MenuLoops::Times(1024),
-                            MenuLoops::Forever,
-                        ];
-                        for choice in choices {
-                            if ui
-                                .selectable_label(current == choice, label(choice))
-                                .clicked()
-                            {
-                                chosen = Some(choice);
-                            }
-                        }
-                    });
+                    .show(ui)
+                    .picked
+                {
+                    chosen = Some(choice);
+                }
                 // Encore と同じく、ほかの回数も打ち込める。
                 if let MenuLoops::Times(times) = current {
                     let mut value = times;
                     let response = ui.add(
-                        egui::DragValue::new(&mut value)
+                        crate::widgets::Number::new(&mut value)
                             .range(2..=disccraft_project::MAX_MENU_LOOPS),
                     );
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
@@ -1302,7 +1317,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui
-                .checkbox(&mut popup, tl!("Set as Blu-ray Pop-up Menu"))
+                .check(&mut popup, tl!("Set as Blu-ray Pop-up Menu"))
                 .changed()
             {
                 let _ = self.run_command(
@@ -1311,13 +1326,23 @@ impl DiscCraftApp {
                 );
             }
         });
-        ui.separator();
+        ui.divider();
         // Encore の 背景 タイムライン / 背景フレーム: ビューアでポップアップをそのタイムラインの絵の上に見せる。
-        let timelines: Vec<(disccraft_project::TimelineId, String)> = self
-            .session
-            .project
+        // M6.579: Encore lists only the timelines this pop-up opens over (their Pop-up Menu); one chosen before
+        // stays listed.
+        let root = self.session.project.menu_root(menu.id);
+        let project = &self.session.project;
+        let timelines: Vec<(disccraft_project::TimelineId, String)> = project
             .timelines
             .iter()
+            .filter(|(id, timeline)| {
+                project
+                    .timeline_popup(timeline)
+                    .is_some_and(|popup| project.menu_root(popup) == root)
+                    || menu
+                        .popup_background
+                        .is_some_and(|background| background.timeline == **id)
+            })
             .map(|(id, timeline)| (*id, timeline.name.clone()))
             .collect();
         let current = menu.popup_background.map(|background| background.timeline);
@@ -1329,25 +1354,18 @@ impl DiscCraftApp {
         ui.add_enabled_ui(menu.popup, |ui| {
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Background Timeline:"));
-                egui::ComboBox::from_id_salt(("menu_popup_timeline", menu.id.0))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(current.is_none(), tl!("None"))
-                            .clicked()
-                        {
-                            chosen = Some(None);
-                        }
-                        for (timeline, name) in &timelines {
-                            if ui
-                                .selectable_label(current == Some(*timeline), name)
-                                .clicked()
-                            {
-                                chosen = Some(Some(*timeline));
-                            }
-                        }
-                    });
+                let width = field_width(ui, 0.0);
+                chosen = crate::select::Choice::new(tl!("Background Timeline:"), current)
+                    .option(None, tl!("None"))
+                    .options(
+                        timelines
+                            .iter()
+                            .map(|(timeline, name)| (Some(*timeline), name.clone())),
+                    )
+                    .unlisted(shown.clone())
+                    .width(width)
+                    .show(ui)
+                    .picked;
             });
             ui.add_enabled_ui(current.is_some(), |ui| {
                 ui.horizontal(|ui| {
@@ -1383,10 +1401,10 @@ impl DiscCraftApp {
             );
         }
         ui.label(tl!(
-            "A Blu-ray pop-up menu belongs to the timelines whose remote menu it is: it appears over the video while they play. On a DVD, and when this is off, the remote menu goes to the menu instead."
+            "A Blu-ray pop-up menu opens over the video of the timelines that choose it as their Pop-up Menu (in the timeline's properties). On a DVD, and when this is off, it is an ordinary menu."
         ));
         ui.label(tl!(
-            "To see how the pop-up looks over the video, choose a background timeline and frame above (the viewer only)."
+            "To see how the pop-up looks over the video, choose one of those timelines and a frame above (the viewer only)."
         ));
     }
 
@@ -1422,14 +1440,15 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Duration:"));
             if ui
-                .add_enabled(!animated, egui::Checkbox::new(&mut still, tl!("Still")))
+                .add_enabled_ui(!animated, |ui| ui.check(&mut still, tl!("Still")))
+                .inner
                 .changed()
             {
                 chosen = Some((!still).then_some(seconds));
             }
             if !still || animated {
                 let response = ui.add(
-                    egui::DragValue::new(&mut seconds)
+                    crate::widgets::Number::new(&mut seconds)
                         .range(1..=disccraft_project::MAX_MENU_SECONDS)
                         .suffix(tl!(" s")),
                 );
@@ -1466,8 +1485,8 @@ impl DiscCraftApp {
                 prop_label(ui, &tlf!("Highlight {n}:", n = number));
                 let mut selected = crate::app::rgb_to_f32(group.selected);
                 if ui
-                    .color_edit_button_rgb(&mut selected)
-                    .on_hover_text(tl!("Selected"))
+                    .color_well(tl!("Color:"), &mut selected)
+                    .tip(tl!("Selected"))
                     .changed()
                 {
                     change = Some((number, Some(crate::app::rgb_from_f32(selected)), None));
@@ -1475,8 +1494,8 @@ impl DiscCraftApp {
                 ui.label(tl!("Activated:"));
                 let mut activated = crate::app::rgb_to_f32(group.activated);
                 if ui
-                    .color_edit_button_rgb(&mut activated)
-                    .on_hover_text(tl!("Activated"))
+                    .color_well(tl!("Color:"), &mut activated)
+                    .tip(tl!("Activated"))
                     .changed()
                 {
                     change = Some((number, None, Some(crate::app::rgb_from_f32(activated))));
@@ -1559,30 +1578,22 @@ impl DiscCraftApp {
                 ui,
                 crate::pickwhip::AssetSlot::ButtonTransition { menu: id, index },
             );
-            let field = egui::ComboBox::from_id_salt(("button_transition", id.0, index))
-                .width(field_width(ui, 0.0))
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(button.transition.is_none(), tl!("None"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for (asset, name) in &videos {
-                        if ui
-                            .selectable_label(button.transition == Some(*asset), name)
-                            .clicked()
-                        {
-                            chosen = Some(Some(*asset));
-                        }
-                    }
-                })
-                .response;
+            let width = field_width(ui, 0.0);
+            let field = crate::select::Choice::new(tl!("Asset:"), button.transition)
+                .option(None, tl!("None"))
+                .options(
+                    videos
+                        .iter()
+                        .map(|(asset, name)| (Some(*asset), name.clone())),
+                )
+                .unlisted(current.clone())
+                .width(width)
+                .show(ui);
+            chosen = field.picked;
             crate::pickwhip::mark_asset_source(
                 ui,
                 crate::pickwhip::AssetSlot::ButtonTransition { menu: id, index },
-                field.rect,
+                field.response.rect,
             );
         });
         if let Some(asset) = chosen.filter(|asset| *asset != button.transition) {
@@ -1606,17 +1617,12 @@ impl DiscCraftApp {
         let mut chosen = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Number:"));
-            egui::ComboBox::from_id_salt("button_number")
+            chosen = crate::select::Choice::new(tl!("Number:"), index)
+                .options((0..count).map(|number| (number, number.saturating_add(1).to_string())))
+                .unlisted(index.saturating_add(1).to_string())
                 .width(60.0)
-                .selected_text(index.saturating_add(1).to_string())
-                .show_ui(ui, |ui| {
-                    for number in 0..count {
-                        let text = number.saturating_add(1).to_string();
-                        if ui.selectable_label(number == index, text).clicked() {
-                            chosen = Some(number);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         if let Some(to) = chosen.filter(|to| *to != index) {
             self.renumber_button(id, index, to);
@@ -1642,28 +1648,20 @@ impl DiscCraftApp {
             // M6.526: a picture or a video dropped here becomes the background.
             let slot = crate::pickwhip::AssetSlot::MenuBackground(menu.id);
             self.asset_pick_whip(ui, slot);
-            let field = egui::ComboBox::from_id_salt("menu_background_kind")
-                .width(90.0)
-                .selected_text(kinds.get(kind).copied().unwrap_or_default())
-                .show_ui(ui, |ui| {
-                    for (index, label) in kinds.iter().enumerate() {
-                        // 画像と動画は、そのアセットがあるときだけ選べる。
-                        let available = match index {
-                            1 => !images.is_empty(),
-                            2 => false,
-                            _ => true,
-                        };
-                        if ui
-                            .add_enabled(available, egui::Button::selectable(index == kind, *label))
-                            .clicked()
-                        {
-                            chosen_kind = Some(index);
-                        }
-                    }
-                })
-                .response;
-            crate::pickwhip::mark_asset_source(ui, slot, field.rect);
-            if kind == 0 && ui.color_edit_button_rgb(&mut self.bg_color).changed() {
+            let mut choice = crate::select::Choice::new(tl!("Background:"), kind).width(90.0);
+            for (index, label) in kinds.iter().enumerate() {
+                // 画像と動画は、そのアセットがあるときだけ選べる。
+                let available = match index {
+                    1 => !images.is_empty(),
+                    2 => false,
+                    _ => true,
+                };
+                choice.add_enabled(index, *label, available);
+            }
+            let field = choice.show(ui);
+            chosen_kind = field.picked;
+            crate::pickwhip::mark_asset_source(ui, slot, field.response.rect);
+            if kind == 0 && ui.color_well(tl!("Color:"), &mut self.bg_color).changed() {
                 self.set_background_color(menu.id);
             }
             if video_tab {
@@ -1712,7 +1710,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Loop:"));
             let response = ui.add(
-                egui::DragValue::new(&mut value)
+                crate::widgets::Number::new(&mut value)
                     .range(1..=MAX_LOOP_SECONDS)
                     .suffix(tl!(" s")),
             );
@@ -1739,26 +1737,19 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Audio:"));
             self.asset_pick_whip(ui, crate::pickwhip::AssetSlot::MenuAudio(menu.id));
-            let field = egui::ComboBox::from_id_salt("menu_audio")
-                .width(field_width(ui, 0.0))
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(menu.audio.is_none(), tl!("None"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for (asset, name) in &sounds {
-                        if ui
-                            .selectable_label(menu.audio == Some(*asset), name)
-                            .clicked()
-                        {
-                            chosen = Some(Some(*asset));
-                        }
-                    }
-                })
-                .response;
+            let width = field_width(ui, 0.0);
+            let shown = crate::select::Choice::new(tl!("Audio:"), menu.audio)
+                .option(None, tl!("None"))
+                .options(
+                    sounds
+                        .iter()
+                        .map(|(asset, name)| (Some(*asset), name.clone())),
+                )
+                .unlisted(current.clone())
+                .width(width)
+                .show(ui);
+            chosen = shown.picked;
+            let field = shown.response;
             crate::pickwhip::mark_asset_source(
                 ui,
                 crate::pickwhip::AssetSlot::MenuAudio(menu.id),
@@ -1794,19 +1785,20 @@ impl DiscCraftApp {
         // Encore の 基本 / トランジション のタブ。文字 は Encore の文字パネル（ボタンの文字のレイヤー）に当たる。
         let tab_id = egui::Id::unique("button_sheet_tab");
         let mut tab = ui.data(|data| data.get_temp::<u8>(tab_id)).unwrap_or(0);
-        ui.horizontal(|ui| {
-            for (number, label) in [tl!("Basic"), tl!("Transition"), tl!("Character")]
-                .into_iter()
-                .enumerate()
-            {
-                let number = u8::try_from(number).unwrap_or(0);
-                if ui.selectable_label(tab == number, label).clicked() {
-                    tab = number;
-                }
-            }
-        });
+        if let Some(picked) = crate::widgets::segmented(
+            ui,
+            tl!("Button"),
+            tab,
+            [
+                (0_u8, tl!("Basic")),
+                (1, tl!("Transition")),
+                (2, tl!("Character")),
+            ],
+        ) {
+            tab = picked;
+        }
         ui.data_mut(|data| data.insert_temp(tab_id, tab));
-        ui.separator();
+        ui.divider();
         match tab {
             1 => {
                 self.button_transition_rows(ui, id, index, &button);
@@ -1840,13 +1832,16 @@ impl DiscCraftApp {
         self.sync_button_label(id, index, &button.label);
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Button text:"));
-            let response =
-                ui.add(egui::TextEdit::singleline(&mut self.button_label).desired_width(200.0));
             // 編集 ▸ 名前の変更… とキャンバスの右クリックの「名前の変更…」はここに来る。
-            if std::mem::take(&mut self.focus_rename) {
-                response.request_focus();
+            let response = crate::widgets::Text::singleline(&mut self.button_label)
+                .label(tl!("Button text:"))
+                .desired_width(200.0)
+                .request_focus(self.focus_rename)
+                .show(ui);
+            if response.has_focus() {
+                self.focus_rename = false;
             }
-            if committed(ui, &response) && self.button_label != button.label {
+            if response.submitted() && self.button_label != button.label {
                 self.set_button_label(id, index);
             }
         });
@@ -1854,21 +1849,15 @@ impl DiscCraftApp {
         // 種類（Encore のボタンの「種類」）: 標準 / チャプター / 次へ / 前へ / メイン。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Kind:"));
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt(("button_kind", id.0, index))
-                .selected_text(button_kind_label(button.kind))
-                .width(field_width(ui, 0.0))
-                .show_ui(ui, |ui| {
-                    for kind in disccraft_project::ButtonKind::ALL {
-                        if ui
-                            .selectable_label(button.kind == kind, button_kind_label(kind))
-                            .clicked()
-                        {
-                            chosen = Some(kind);
-                        }
-                    }
-                });
-            if let Some(kind) = chosen.filter(|kind| *kind != button.kind) {
+            let width = field_width(ui, 0.0);
+            let chosen = crate::select::Choice::new(tl!("Kind:"), button.kind)
+                .options(
+                    disccraft_project::ButtonKind::ALL.map(|kind| (kind, button_kind_label(kind))),
+                )
+                .width(width)
+                .show(ui)
+                .picked;
+            if let Some(kind) = chosen {
                 let _ = self.run_command(
                     "button.setKind",
                     serde_json::json!({ "menu": id.0, "button": index, "kind": kind.as_str() }),
@@ -1878,24 +1867,14 @@ impl DiscCraftApp {
         // ハイライト（Encore のボタンの「ハイライト」）: カラーセットのグループ 1〜3。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Highlight:"));
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt(("button_highlight_group", id.0, index))
-                .selected_text(tlf!("Group {n}", n = button.highlight_group))
-                .width(field_width(ui, 0.0))
-                .show_ui(ui, |ui| {
-                    for group in 1..=3_u8 {
-                        if ui
-                            .selectable_label(
-                                button.highlight_group == group,
-                                tlf!("Group {n}", n = group),
-                            )
-                            .clicked()
-                        {
-                            chosen = Some(group);
-                        }
-                    }
-                });
-            if let Some(group) = chosen.filter(|group| *group != button.highlight_group) {
+            let width = field_width(ui, 0.0);
+            let chosen = crate::select::Choice::new(tl!("Highlight:"), button.highlight_group)
+                .options((1..=3_u8).map(|group| (group, tlf!("Group {n}", n = group))))
+                .unlisted(tlf!("Group {n}", n = button.highlight_group))
+                .width(width)
+                .show(ui)
+                .picked;
+            if let Some(group) = chosen {
                 let _ = self.run_command(
                     "button.setHighlightGroup",
                     serde_json::json!({ "menu": id.0, "button": index, "group": group }),
@@ -1903,7 +1882,7 @@ impl DiscCraftApp {
             }
         });
         self.route_rows(ui, id, index);
-        ui.separator();
+        ui.divider();
 
         let targets = link_targets(&self.session.project, true);
         let port = Port::Button { menu: id, index };
@@ -1930,7 +1909,7 @@ impl DiscCraftApp {
                 );
             })
             .response
-            .on_disabled_hover_text(tl!(
+            .disabled_tip(tl!(
                 "Set the link to a timeline, slideshow or playlist first"
             ));
         if let Some(link) = chosen {
@@ -1959,7 +1938,7 @@ impl DiscCraftApp {
         let mut auto = button.auto_activate;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            if ui.checkbox(&mut auto, tl!("Auto Activate")).changed() {
+            if ui.check(&mut auto, tl!("Auto Activate")).changed() {
                 self.run_command(
                     "button.setAutoActivate",
                     crate::gui_params::auto_activate(id.0, index, auto),
@@ -1971,7 +1950,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui
-                .checkbox(&mut text_subpicture, tl!("Create Text Subpicture"))
+                .check(&mut text_subpicture, tl!("Create Text Subpicture"))
                 .changed()
             {
                 let _ = self.run_command(
@@ -1987,7 +1966,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui
-                .checkbox(&mut sync, tl!("Sync Button Text and Name"))
+                .check(&mut sync, tl!("Sync Button Text and Name"))
                 .changed()
             {
                 options = Some(serde_json::json!({ "syncName": sync }));
@@ -1996,7 +1975,7 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             if ui
-                .checkbox(&mut from_link, tl!("Set Name from Link"))
+                .check(&mut from_link, tl!("Set Name from Link"))
                 .changed()
             {
                 options = Some(serde_json::json!({ "nameFromLink": from_link }));
@@ -2051,20 +2030,20 @@ impl DiscCraftApp {
                     .checked_sub(1)
                     .and_then(|i| names.get(i).cloned())
                     .unwrap_or_else(|| tl!("None").to_owned());
-                egui::ComboBox::from_id_salt(("button_route", id.0, index, key))
-                    .selected_text(text)
-                    .width(field_width(ui, 0.0))
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_label(value == 0, tl!("None")).clicked() {
-                            change = Some((key, 0));
-                        }
-                        for (i, name) in names.iter().enumerate().take(count) {
-                            let number = u8::try_from(i.saturating_add(1)).unwrap_or(u8::MAX);
-                            if ui.selectable_label(value == number, name).clicked() {
-                                change = Some((key, number));
-                            }
-                        }
-                    });
+                let width = field_width(ui, 0.0);
+                let mut choice = crate::select::Choice::new(label, value)
+                    .option(0, tl!("None"))
+                    .unlisted(text)
+                    .width(width);
+                for (i, name) in names.iter().enumerate().take(count) {
+                    choice.add(
+                        u8::try_from(i.saturating_add(1)).unwrap_or(u8::MAX),
+                        name.clone(),
+                    );
+                }
+                if let Some(number) = choice.show(ui).picked {
+                    change = Some((key, number));
+                }
             });
         }
         if let Some((key, number)) = change {
@@ -2092,7 +2071,7 @@ impl DiscCraftApp {
             id,
             slideshow.subtitle_colors,
         );
-        ui.separator();
+        ui.divider();
         let targets = link_targets(&self.session.project, false);
         let port = Port::EndAction(NodeId::Slideshow(id));
         if let Some(link) = self.link_row(
@@ -2112,11 +2091,11 @@ impl DiscCraftApp {
                 serde_json::json!({ "slideshow": id, "level": level }),
             );
         }
-        ui.separator();
+        ui.divider();
         ui.horizontal(|ui| {
             prop_label(ui, "");
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                crate::theme::item_gap_x(ui, crate::theme::TIGHT_GAP);
                 self.slide_duration_row(ui, id, "sheet");
             });
         });
@@ -2124,7 +2103,7 @@ impl DiscCraftApp {
             prop_label(ui, "");
             self.manual_advance_row(ui, id);
         });
-        ui.separator();
+        ui.divider();
         // Encore の「トランジション」タブ: トランジションとデュレーション。
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Transition:"));
@@ -2137,7 +2116,7 @@ impl DiscCraftApp {
                 self.transition_duration_row(ui, id, "sheet");
             });
         });
-        ui.separator();
+        ui.divider();
 
         let ticks = slideshow
             .slides
@@ -2169,29 +2148,19 @@ impl DiscCraftApp {
                 Some(transition) => crate::slideshow_view::transition_label(transition.kind),
                 None => tl!("Match slideshow setting"),
             };
-            egui::ComboBox::from_id_salt(("slide_transition", id, index))
-                .selected_text(current_text)
-                .width(200.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(own.is_none(), tl!("Match slideshow setting"))
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for kind in TransitionKind::ALL {
-                        let selected = own.is_some_and(|transition| transition.kind == kind);
-                        if ui
-                            .selectable_label(
-                                selected,
-                                crate::slideshow_view::transition_label(kind),
-                            )
-                            .clicked()
-                        {
-                            chosen = Some(Some(kind));
-                        }
-                    }
-                });
+            chosen = crate::select::Choice::new(
+                tl!("Transition:"),
+                own.map(|transition| transition.kind),
+            )
+            .option(None, tl!("Match slideshow setting"))
+            .options(
+                TransitionKind::ALL
+                    .map(|kind| (Some(kind), crate::slideshow_view::transition_label(kind))),
+            )
+            .unlisted(current_text)
+            .width(200.0)
+            .show(ui)
+            .picked;
         });
         match chosen {
             Some(None) if own.is_some() => {
@@ -2285,7 +2254,7 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "description": description}),
             );
         }
-        ui.separator();
+        ui.divider();
         if let Some(asset) = &asset {
             text_row(ui, tl!("Location:"), &asset.path);
             text_row(
@@ -2293,7 +2262,7 @@ impl DiscCraftApp {
                 tl!("Format:"),
                 crate::project_panel::asset_kind_label(asset.kind),
             );
-            ui.separator();
+            ui.divider();
         }
 
         // デュレーション（タイムコードで入力）と、スライドショーの設定と一致のチェック。
@@ -2319,7 +2288,7 @@ impl DiscCraftApp {
         let mut wanted = matches;
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            let _ = ui.checkbox(&mut wanted, tl!("Match slideshow setting"));
+            let _ = ui.check(&mut wanted, tl!("Match slideshow setting"));
         });
         if wanted && !matches {
             let _ = self.run_command(
@@ -2327,24 +2296,19 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "time": slideshow.slide_duration.0}),
             );
         }
-        ui.separator();
+        ui.divider();
         // スケール（Encore と同じ 3 択）。
         let mut chosen_scale = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Scale:"));
-            egui::ComboBox::from_id_salt(("slide_scale", id, index))
-                .selected_text(slide_scale_label(slide.scale))
+            chosen_scale = crate::select::Choice::new(tl!("Scale:"), slide.scale)
+                .options(
+                    disccraft_project::SlideScale::ALL
+                        .map(|scale| (scale, slide_scale_label(scale))),
+                )
                 .width(200.0)
-                .show_ui(ui, |ui| {
-                    for scale in disccraft_project::SlideScale::ALL {
-                        if ui
-                            .selectable_label(slide.scale == scale, slide_scale_label(scale))
-                            .clicked()
-                        {
-                            chosen_scale = Some(scale);
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         if let Some(scale) = chosen_scale.filter(|scale| *scale != slide.scale) {
             let _ = self.run_command(
@@ -2352,7 +2316,7 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "scale": scale.as_str()}),
             );
         }
-        ui.separator();
+        ui.divider();
         // 手動で進める（Encore: このスライドは、観る人が次へ進めるまで出したまま）。スライドショー全体が手動なら
         // どのスライドも止まるので、チェックは入ったまま変えられない。
         let whole_show = self
@@ -2364,11 +2328,11 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             let _ = ui
-                .add_enabled(
-                    !whole_show,
-                    egui::Checkbox::new(&mut manual, tl!("Manual advance")),
-                )
-                .on_hover_text(tl!(
+                .add_enabled_ui(!whole_show, |ui| {
+                    ui.check(&mut manual, tl!("Manual advance"))
+                })
+                .inner
+                .tip(tl!(
                     "This slide holds until the viewer presses Next or Enter"
                 ));
         });
@@ -2383,8 +2347,8 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             let _ = ui
-                .checkbox(&mut subtitle, tl!("Create Subtitle"))
-                .on_hover_text(tl!("Create a subtitle that matches the slide"));
+                .check(&mut subtitle, tl!("Create Subtitle"))
+                .tip(tl!("Create a subtitle that matches the slide"));
         });
         if subtitle != slide.subtitle {
             let _ = self.run_command(
@@ -2398,8 +2362,8 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Include:"));
             ui.add_enabled_ui(slide.subtitle, |ui| {
-                let _ = ui.checkbox(&mut with_name, tl!("Name"));
-                let _ = ui.checkbox(&mut with_description, tl!("Description"));
+                let _ = ui.check(&mut with_name, tl!("Name"));
+                let _ = ui.check(&mut with_description, tl!("Description"));
             });
         });
         if with_name == slide.subtitle_without_name
@@ -2414,27 +2378,18 @@ impl DiscCraftApp {
         let mut chosen_group = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Highlight:"));
-            ui.add_enabled_ui(slide.subtitle, |ui| {
-                egui::ComboBox::from_id_salt(("slide_subtitle_group", id, index))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(tlf!(
-                        "Group {n}",
-                        n = slide.subtitle_group.saturating_add(1)
-                    ))
-                    .show_ui(ui, |ui| {
-                        for group in 0..disccraft_project::SubtitleColorSet::GROUPS {
-                            if ui
-                                .selectable_label(
-                                    slide.subtitle_group == group,
-                                    tlf!("Group {n}", n = group.saturating_add(1)),
-                                )
-                                .clicked()
-                            {
-                                chosen_group = Some(group);
-                            }
-                        }
-                    });
-            });
+            let group_name = |group: u8| tlf!("Group {n}", n = group.saturating_add(1));
+            let width = field_width(ui, 0.0);
+            chosen_group = crate::select::Choice::new(tl!("Highlight:"), slide.subtitle_group)
+                .options(
+                    (0..disccraft_project::SubtitleColorSet::GROUPS)
+                        .map(|group| (group, group_name(group))),
+                )
+                .unlisted(group_name(slide.subtitle_group))
+                .enabled(slide.subtitle)
+                .width(width)
+                .show(ui)
+                .picked;
         });
         if let Some(group) = chosen_group.filter(|group| *group != slide.subtitle_group) {
             let _ = self.run_command(
@@ -2447,30 +2402,26 @@ impl DiscCraftApp {
         let mut align = slide.subtitle_align;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Stroke:"));
-            ui.add_enabled_ui(slide.subtitle, |ui| {
-                egui::ComboBox::from_id_salt(("slide_stroke", id, index))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(slide_stroke_label(slide.subtitle_stroke))
-                    .show_ui(ui, |ui| {
-                        for stroke in disccraft_project::SlideStroke::ALL {
-                            if ui
-                                .selectable_label(
-                                    slide.subtitle_stroke == stroke,
-                                    slide_stroke_label(stroke),
-                                )
-                                .clicked()
-                            {
-                                chosen_stroke = Some(stroke);
-                            }
-                        }
-                    });
-            });
+            let width = field_width(ui, 0.0);
+            chosen_stroke = crate::select::Choice::new(tl!("Stroke:"), slide.subtitle_stroke)
+                .options(
+                    disccraft_project::SlideStroke::ALL
+                        .map(|stroke| (stroke, slide_stroke_label(stroke))),
+                )
+                .enabled(slide.subtitle)
+                .width(width)
+                .show(ui)
+                .picked;
         });
         let mut align_done = false;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Vertical Alignment:"));
             ui.add_enabled_ui(slide.subtitle, |ui| {
-                let response = ui.add(egui::DragValue::new(&mut align).range(0..=100).suffix(" %"));
+                let response = ui.add(
+                    crate::widgets::Number::new(&mut align)
+                        .range(0..=100)
+                        .suffix(" %"),
+                );
                 align_done = response.drag_stopped() || response.lost_focus();
                 // The value while it is being dragged or typed.
                 let editing = egui::Id::unique(("slide_align_edit", id, index));
@@ -2494,12 +2445,12 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "align": align}),
             );
         }
-        ui.separator();
+        ui.divider();
         // トランジション（Encore のスライドの「トランジション」タブ）: スライドショーの設定か、このスライドだけの
         // もの。1 枚目には切り替わりがない。
         if index > 0 {
             self.slide_transition_rows(ui, id, index, &slideshow, &slide);
-            ui.separator();
+            ui.divider();
         }
         // エフェクト（Encore のスライドの「エフェクト」タブ）: パンとズーム / パン / ズーム。
         let mut effect_on = slide.effect.is_some();
@@ -2508,35 +2459,40 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, "");
             let _ = ui
-                .checkbox(&mut effect_on, tl!("Pan & Zoom"))
-                .on_hover_text(tl!("The picture moves slowly while the slide is up"));
+                .check(&mut effect_on, tl!("Pan & Zoom"))
+                .tip(tl!("The picture moves slowly while the slide is up"));
         });
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Pan:"));
-            ui.add_enabled_ui(slide.effect.is_some(), |ui| {
-                egui::ComboBox::from_id_salt(("slide_pan", id, index))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(slide_pan_label(pan))
-                    .show_ui(ui, |ui| {
-                        for choice in disccraft_project::SlidePan::ALL {
-                            let _ = ui.selectable_value(&mut pan, choice, slide_pan_label(choice));
-                        }
-                    });
-            });
+            let width = field_width(ui, 0.0);
+            if let Some(choice) = crate::select::Choice::new(tl!("Pan:"), pan)
+                .options(
+                    disccraft_project::SlidePan::ALL
+                        .map(|choice| (choice, slide_pan_label(choice))),
+                )
+                .enabled(slide.effect.is_some())
+                .width(width)
+                .show(ui)
+                .picked
+            {
+                pan = choice;
+            }
         });
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Zoom:"));
-            ui.add_enabled_ui(slide.effect.is_some(), |ui| {
-                egui::ComboBox::from_id_salt(("slide_zoom", id, index))
-                    .width(field_width(ui, 0.0))
-                    .selected_text(slide_zoom_label(zoom))
-                    .show_ui(ui, |ui| {
-                        for choice in disccraft_project::SlideZoom::ALL {
-                            let _ =
-                                ui.selectable_value(&mut zoom, choice, slide_zoom_label(choice));
-                        }
-                    });
-            });
+            let width = field_width(ui, 0.0);
+            if let Some(choice) = crate::select::Choice::new(tl!("Zoom:"), zoom)
+                .options(
+                    disccraft_project::SlideZoom::ALL
+                        .map(|choice| (choice, slide_zoom_label(choice))),
+                )
+                .enabled(slide.effect.is_some())
+                .width(width)
+                .show(ui)
+                .picked
+            {
+                zoom = choice;
+            }
         });
         if effect_on != slide.effect.is_some() {
             let _ = self.run_command(
@@ -2549,7 +2505,7 @@ impl DiscCraftApp {
                 json!({"slideshow": id, "slide": index, "pan": pan.as_str(), "zoom": zoom.as_str()}),
             );
         }
-        ui.separator();
+        ui.divider();
         let in_point = slideshow
             .slides
             .iter()
@@ -2573,13 +2529,13 @@ impl DiscCraftApp {
     fn playlist_sheet(&mut self, ui: &mut Ui, id: u64) {
         sheet_title(ui, tl!("Playlist"));
         self.name_row(ui);
-        ui.separator();
+        ui.divider();
 
         let Some(playlist) = self.session.project.playlist(id).cloned() else {
             return;
         };
         self.playlist_items_rows(ui, id, &playlist);
-        ui.separator();
+        ui.divider();
 
         let targets = link_targets(&self.session.project, false);
         let port = Port::EndAction(NodeId::Playlist(id));
@@ -2590,7 +2546,7 @@ impl DiscCraftApp {
                     self.link_row(ui, tl!("End Action:"), port, &playlist.end_action, &targets);
             })
             .response
-            .on_disabled_hover_text(tl!("Add an item to the playlist first"));
+            .disabled_tip(tl!("Add an item to the playlist first"));
         if let Some(link) = chosen {
             self.set_playlist_end_action(id, &link);
         }
@@ -2614,7 +2570,7 @@ impl DiscCraftApp {
         let mut moved = None;
         ui.horizontal_top(|ui| {
             prop_label(ui, tl!("Timelines:"));
-            let frame = egui::Frame::group(ui.style()).inner_margin(4.0);
+            let frame = egui::Frame::group(ui.style()).inner_margin(crate::theme::TIGHT_GAP);
             frame.show(ui, |ui| {
                 ui.set_width((ui.available_width() - 64.0).max(160.0));
                 ui.set_min_height(120.0);
@@ -2632,7 +2588,7 @@ impl DiscCraftApp {
                                 .name_in(&self.session.project)
                                 .unwrap_or_else(|| tl!("(missing)").to_string());
                             let text = format!("{} {}", index.saturating_add(1), name);
-                            let response = ui.selectable_label(pick == Some(index), text);
+                            let response = ui.list_row(pick == Some(index), text);
                             if response.clicked() {
                                 picked = Some(index);
                             }
@@ -2644,50 +2600,43 @@ impl DiscCraftApp {
                     });
             });
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                crate::theme::item_gap_y(ui, crate::theme::TIGHT_GAP);
                 self.pick_whip(ui, Port::PlaylistItems(id));
-                let _ = ui
-                    .menu_button("▶", |ui| {
-                        ui.menu_button(tl!("Specify Link"), |ui| {
-                            for (name, item) in playlist_candidates(&self.session.project) {
-                                if ui.button(name).clicked() {
-                                    added = Some(item);
-                                    ui.close();
-                                }
+                let _ = crate::widgets::menu_button(ui, "▶", |ui| {
+                    crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
+                        for (name, item) in playlist_candidates(&self.session.project) {
+                            if ui.menu_item(name).clicked() {
+                                added = Some(item);
                             }
-                        });
-                        if ui
-                            .add_enabled(pick.is_some(), egui::Button::new(tl!("Delete")))
-                            .clicked()
-                        {
-                            removed = pick;
-                            ui.close();
                         }
-                    })
-                    .response
-                    .on_hover_text(tl!("Add an item or remove the selected one"));
+                    });
+                    if ui.menu_item_enabled(pick.is_some(), tl!("Delete")).clicked() {
+                        removed = pick;
+                    }
+                })
+                    .tip(tl!("Add an item or remove the selected one"));
                 let can_up = pick.is_some_and(|index| index > 0);
                 let can_down =
                     pick.is_some_and(|index| index.saturating_add(1) < playlist.items.len());
                 if ui
-                    .add_enabled(can_up, egui::Button::new("▲"))
-                    .on_hover_text(tl!("Up"))
+                    .add_enabled(can_up, crate::widgets::button("▲"))
+                    .tip(tl!("Up"))
                     .clicked()
                     && let Some(index) = pick
                 {
                     moved = Some((index, index.saturating_sub(1)));
                 }
                 if ui
-                    .add_enabled(can_down, egui::Button::new("▼"))
-                    .on_hover_text(tl!("Down"))
+                    .add_enabled(can_down, crate::widgets::button("▼"))
+                    .tip(tl!("Down"))
                     .clicked()
                     && let Some(index) = pick
                 {
                     moved = Some((index, index.saturating_add(1)));
                 }
                 if ui
-                    .add_enabled(pick.is_some(), egui::Button::new(tl!("Remove")))
-                    .on_hover_text(tl!("Remove the selected entry (or double-click it)"))
+                    .add_enabled(pick.is_some(), crate::widgets::button(tl!("Remove")))
+                    .tip(tl!("Remove the selected entry (or double-click it)"))
                     .clicked()
                 {
                     removed = pick;
@@ -2718,7 +2667,7 @@ impl DiscCraftApp {
             return;
         };
         self.description_row(ui, "chapterPlaylist", id, &playlist.description);
-        ui.separator();
+        ui.divider();
         let targets = link_targets(&self.session.project, false);
         let port = Port::EndAction(NodeId::ChapterPlaylist(id));
         if let Some(link) =
@@ -2756,7 +2705,7 @@ impl DiscCraftApp {
                 );
             })
             .response
-            .on_disabled_hover_text(tl!(
+            .disabled_tip(tl!(
                 "Set the end action to a timeline, slideshow or playlist first"
             ));
         if let Some(link) = chosen {
@@ -2766,7 +2715,7 @@ impl DiscCraftApp {
                 &link,
             );
         }
-        ui.separator();
+        ui.divider();
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Playback:"));
             self.playback_order_combo(ui, id, playlist.order, "sheet");
@@ -2776,7 +2725,7 @@ impl DiscCraftApp {
             crate::user_ops::UserOpsTarget::ChapterPlaylist(id),
             &playlist.prohibited_ops,
         );
-        ui.separator();
+        ui.divider();
 
         let master = self.session.project.timeline(playlist.timeline).cloned();
         let seconds = self.chapter_playlist_seconds(id);
@@ -2857,34 +2806,18 @@ impl DiscCraftApp {
         let mut chosen: Option<Option<String>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Composition:"));
-            egui::ComboBox::from_id_salt(("asset_composition", id.0))
-                .width(field_width(ui, 0.0))
-                .selected_text(
-                    asset
-                        .composition
-                        .clone()
-                        .unwrap_or_else(|| active_label.clone()),
-                )
+            // A composition the file no longer has still shows by its name.
+            let shown = asset
+                .composition
+                .clone()
+                .unwrap_or_else(|| active_label.clone());
+            chosen = crate::select::Choice::new(tl!("Composition:"), asset.composition.clone())
+                .option(None, active_label.clone())
+                .options(names.iter().map(|name| (Some(name.clone()), name.clone())))
+                .unlisted(shown)
                 .width(220.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(asset.composition.is_none(), active_label.as_str())
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
-                    for name in &names {
-                        if ui
-                            .selectable_label(
-                                asset.composition.as_ref() == Some(name),
-                                name.as_str(),
-                            )
-                            .clicked()
-                        {
-                            chosen = Some(Some(name.clone()));
-                        }
-                    }
-                });
+                .show(ui)
+                .picked;
         });
         if let Some(composition) = chosen.filter(|chosen| *chosen != asset.composition) {
             let done = self.run_command(
@@ -2896,7 +2829,7 @@ impl DiscCraftApp {
                 self.forget_pictures(Some(id));
             }
         }
-        ui.separator();
+        ui.divider();
     }
 
     /// カラーセットの欄（タイムラインとスライドショーで共通）: 3 つのグループの文字とストロークの色と不透明度。色を
@@ -2908,7 +2841,7 @@ impl DiscCraftApp {
         id: u64,
         own: Option<disccraft_project::SubtitleColorSet>,
     ) {
-        ui.separator();
+        ui.divider();
         // カラーセット: 初期設定、プロジェクトの名前付きのセット（Encore のダイアログの一覧）、またはその場の色。
         let current = own.unwrap_or_default();
         let named: Vec<(String, disccraft_project::SubtitleColorSet)> = self
@@ -2932,25 +2865,25 @@ impl DiscCraftApp {
         let mut pick: Option<Option<String>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Color Set:"));
-            egui::ComboBox::from_id_salt(("color_set_choice", command, id))
-                .width(field_width(ui, 0.0))
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(own.is_none(), tl!("Timeline Default"))
-                        .clicked()
-                    {
-                        pick = Some(None);
-                    }
-                    for (name, _) in &named {
-                        if ui
-                            .selectable_label(matching.as_ref() == Some(name), name.as_str())
-                            .clicked()
-                        {
-                            pick = Some(Some(name.clone()));
-                        }
-                    }
-                });
+            // The timeline's default, a named set, or (unlisted) a set of its own: Custom.
+            let current = if own.is_none() {
+                Some(None)
+            } else {
+                matching.clone().map(Some)
+            };
+            let width = field_width(ui, 0.0);
+            pick = crate::select::Choice::new(tl!("Color Set:"), current)
+                .option(Some(None), tl!("Timeline Default"))
+                .options(
+                    named
+                        .iter()
+                        .map(|(name, _)| (Some(Some(name.clone())), name.clone())),
+                )
+                .unlisted(shown.clone())
+                .width(width)
+                .show(ui)
+                .picked
+                .flatten();
         });
         match pick {
             Some(None) if own.is_some() => {
@@ -2969,12 +2902,15 @@ impl DiscCraftApp {
         let (mut save, mut delete) = (false, false);
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Name:"));
-            let _ = ui.add(egui::TextEdit::singleline(&mut new_name).desired_width(120.0));
+            let _ = ui.add(crate::widgets::Text::singleline(&mut new_name).desired_width(120.0));
             save = ui
-                .add_enabled(!new_name.trim().is_empty(), egui::Button::new(tl!("New")))
+                .add_enabled(
+                    !new_name.trim().is_empty(),
+                    crate::widgets::button(tl!("New")),
+                )
                 .clicked();
             delete = ui
-                .add_enabled(matching.is_some(), egui::Button::new(tl!("Delete")))
+                .add_enabled(matching.is_some(), crate::widgets::button(tl!("Delete")))
                 .clicked();
         });
         if save {
@@ -2996,9 +2932,9 @@ impl DiscCraftApp {
             ui.horizontal(|ui| {
                 prop_label(ui, &tlf!("Group {n}", n = index.saturating_add(1)));
                 for color in [&mut group.fill, &mut group.stroke] {
-                    let _ = ui.color_edit_button_srgb(&mut color.rgb);
+                    let _ = ui.color_well_u8(tl!("Color:"), &mut color.rgb);
                     let _ = ui.add(
-                        egui::DragValue::new(&mut color.opacity)
+                        crate::widgets::Number::new(&mut color.opacity)
                             .range(0..=100)
                             .suffix(" %"),
                     );
@@ -3006,9 +2942,9 @@ impl DiscCraftApp {
                 // アンチエイリアスの色: 自分の色を持つときだけ変えられる（持たないときは塗りとストロークの中間）。
                 let mut antialias = group.antialias_color();
                 ui.add_enabled_ui(group.antialias.is_some(), |ui| {
-                    let _ = ui.color_edit_button_srgb(&mut antialias.rgb);
+                    let _ = ui.color_well_u8(tl!("Color:"), &mut antialias.rgb);
                     let _ = ui.add(
-                        egui::DragValue::new(&mut antialias.opacity)
+                        crate::widgets::Number::new(&mut antialias.opacity)
                             .range(0..=100)
                             .suffix(" %"),
                     );
@@ -3018,14 +2954,14 @@ impl DiscCraftApp {
                 }
             })
             .response
-            .on_hover_text(tl!("Fill, stroke and anti-alias colors with their opacity"));
+            .tip(tl!("Fill, stroke and anti-alias colors with their opacity"));
         }
         // Encore の「塗りおよびストロークからアンチエイリアスカラーを作成」。外すと今の中間の色から変えられる。
         ui.horizontal(|ui| {
             prop_label(ui, "");
             let mut derived = edit.groups.iter().all(|group| group.antialias.is_none());
             if ui
-                .checkbox(
+                .check(
                     &mut derived,
                     tl!("Create anti-alias color from fill and stroke"),
                 )
@@ -3068,7 +3004,7 @@ impl DiscCraftApp {
         // 書き出し / 読み込み（Encore のカラーセットのダイアログのボタン）と、初期設定に戻す。
         ui.horizontal(|ui| {
             prop_label(ui, "");
-            if ui.button(tl!("Export…")).clicked() {
+            if ui.push_button(tl!("Export…")).clicked() {
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::save()
                         .filter(tl!("Subtitle Color Set"), &["dccolors"])
@@ -3080,7 +3016,7 @@ impl DiscCraftApp {
                     },
                 );
             }
-            if ui.button(tl!("Import…")).clicked() {
+            if ui.push_button(tl!("Import…")).clicked() {
                 crate::file_dialogs::ask(
                     craft_dialogs::FileDialog::open()
                         .filter(tl!("Subtitle Color Set"), &["dccolors"]),
@@ -3091,7 +3027,7 @@ impl DiscCraftApp {
                     },
                 );
             }
-            if own.is_some() && ui.button(tl!("Reset to Default")).clicked() {
+            if own.is_some() && ui.push_button(tl!("Reset to Default")).clicked() {
                 let _ = self.run_command(command, json!({ owner: id, "groups": null }));
             }
         });
@@ -3171,7 +3107,7 @@ impl DiscCraftApp {
         if let Some(text) = changed_text {
             set(self, json!({ "text": text }));
         }
-        ui.separator();
+        ui.divider();
         text_row(
             ui,
             tl!("Duration:"),
@@ -3179,7 +3115,7 @@ impl DiscCraftApp {
         );
         text_row(ui, tl!("In point:"), &self.duration_text(cue.start));
         text_row(ui, tl!("Out point:"), &self.duration_text(cue.end));
-        ui.separator();
+        ui.divider();
 
         // ハイライト（カラーグループ）: トラックのグループか、この字幕だけのグループ。
         let track_group = tlf!(
@@ -3189,31 +3125,22 @@ impl DiscCraftApp {
         let mut group_choice: Option<Option<u8>> = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Highlight:"));
-            egui::ComboBox::from_id_salt(("cue_group", id.0, track, index))
-                .width(field_width(ui, 0.0))
-                .selected_text(match cue.look.group {
-                    Some(group) => tlf!("Group {n}", n = group.saturating_add(1)),
-                    None => track_group.clone(),
-                })
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(cue.look.group.is_none(), track_group.as_str())
-                        .clicked()
-                    {
-                        group_choice = Some(None);
-                    }
-                    for group in 0..disccraft_project::SubtitleColorSet::GROUPS {
-                        if ui
-                            .selectable_label(
-                                cue.look.group == Some(group),
-                                tlf!("Group {n}", n = group.saturating_add(1)),
-                            )
-                            .clicked()
-                        {
-                            group_choice = Some(Some(group));
-                        }
-                    }
-                });
+            let group_name = |group: u8| tlf!("Group {n}", n = group.saturating_add(1));
+            let width = field_width(ui, 0.0);
+            group_choice = crate::select::Choice::new(tl!("Highlight:"), cue.look.group)
+                .option(None, track_group.clone())
+                .options(
+                    (0..disccraft_project::SubtitleColorSet::GROUPS)
+                        .map(|group| (Some(group), group_name(group))),
+                )
+                .unlisted(
+                    cue.look
+                        .group
+                        .map_or_else(|| track_group.clone(), group_name),
+                )
+                .width(width)
+                .show(ui)
+                .picked;
         });
         if let Some(choice) = group_choice.filter(|choice| *choice != cue.look.group) {
             set(
@@ -3232,19 +3159,15 @@ impl DiscCraftApp {
         let mut stroke_choice = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Stroke:"));
-            egui::ComboBox::from_id_salt(("cue_stroke", id.0, track, index))
-                .width(field_width(ui, 0.0))
-                .selected_text(slide_stroke_label(current_stroke))
-                .show_ui(ui, |ui| {
-                    for stroke in disccraft_project::SlideStroke::ALL {
-                        if ui
-                            .selectable_label(current_stroke == stroke, slide_stroke_label(stroke))
-                            .clicked()
-                        {
-                            stroke_choice = Some(stroke);
-                        }
-                    }
-                });
+            let width = field_width(ui, 0.0);
+            stroke_choice = crate::select::Choice::new(tl!("Stroke:"), current_stroke)
+                .options(
+                    disccraft_project::SlideStroke::ALL
+                        .map(|stroke| (stroke, slide_stroke_label(stroke))),
+                )
+                .width(width)
+                .show(ui)
+                .picked;
         });
         if let Some(stroke) = stroke_choice.filter(|stroke| *stroke != current_stroke) {
             set(self, json!({ "stroke": stroke.as_str() }));
@@ -3255,19 +3178,14 @@ impl DiscCraftApp {
         let mut justify_choice = None;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Justify:"));
-            egui::ComboBox::from_id_salt(("cue_justify", id.0, track, index))
-                .width(field_width(ui, 0.0))
-                .selected_text(justify_label(current_justify))
-                .show_ui(ui, |ui| {
-                    for side in disccraft_project::SubtitleJustify::ALL {
-                        if ui
-                            .selectable_label(current_justify == side, justify_label(side))
-                            .clicked()
-                        {
-                            justify_choice = Some(side);
-                        }
-                    }
-                });
+            let width = field_width(ui, 0.0);
+            justify_choice = crate::select::Choice::new(tl!("Justify:"), current_justify)
+                .options(
+                    disccraft_project::SubtitleJustify::ALL.map(|side| (side, justify_label(side))),
+                )
+                .width(width)
+                .show(ui)
+                .picked;
         });
         if let Some(side) = justify_choice.filter(|side| *side != current_justify) {
             set(self, json!({ "justify": side.as_str() }));
@@ -3279,7 +3197,11 @@ impl DiscCraftApp {
         let mut align_done = false;
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Vertical Alignment:"));
-            let response = ui.add(egui::DragValue::new(&mut align).range(0..=100).suffix(" %"));
+            let response = ui.add(
+                crate::widgets::Number::new(&mut align)
+                    .range(0..=100)
+                    .suffix(" %"),
+            );
             align_done = response.drag_stopped() || response.lost_focus();
             let editing = egui::Id::unique(("cue_align_edit", id.0, track, index));
             if response.dragged() || response.has_focus() {
@@ -3336,17 +3258,24 @@ impl DiscCraftApp {
         let _ = ui
             .horizontal(|ui| {
                 prop_label(ui, tl!("Parental level:"));
-                egui::ComboBox::from_id_salt(salt)
-                    .width(field_width(ui, 0.0))
-                    .selected_text(name(current))
-                    .show_ui(ui, |ui| {
-                        for choice in [None, Some(0)].into_iter().chain((1..=8).map(Some)) {
-                            let _ = ui.selectable_value(&mut chosen, choice, name(choice));
-                        }
-                    });
+                let width = field_width(ui, 0.0);
+                if let Some(choice) = crate::select::Choice::new(tl!("Parental level:"), current).salt(salt)
+                    .options(
+                        [None, Some(0)]
+                            .into_iter()
+                            .chain((1..=8).map(Some))
+                            .map(|choice| (choice, name(choice))),
+                    )
+                    .unlisted(name(current))
+                    .width(width)
+                    .show(ui)
+                    .picked
+                {
+                    chosen = choice;
+                }
             })
             .response
-            .on_hover_text(
+            .tip(
                 if self.session.project.settings.kind == disccraft_project::DiscKind::BluRay {
                     // M6.543: a Blu-ray asks the player's age setting.
                     tl!(
@@ -3392,41 +3321,48 @@ impl DiscCraftApp {
         ui.horizontal(|ui| {
             prop_label(ui, label);
             self.pick_whip(ui, port);
-            let salt = ("link_row", format!("{port:?}"));
-            let list = egui::Id::unique(&salt);
-            // M6.519: a click in the list (its filter box) leaves it open; a choice closes it.
-            let field = egui::ComboBox::from_id_salt(salt)
-                .with_class(crate::theme::LINK_FIELD)
-                .width(field_width(ui, LINK_BUTTON))
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .height(LINK_LIST_HEIGHT + 64.0)
-                .selected_text(current_label)
-                .show_ui(ui, |ui| {
-                    if let Some(link) = link_choices(ui, list, current, targets) {
-                        selected = Some(link);
-                        ui.close();
-                    }
-                })
-                .response;
-            crate::pickwhip::mark_link_source(ui, port, field.rect);
+            // The targets under a heading for each kind; a long list has the list's filter field (M6.519).
+            let mut choice = crate::select::Choice::new(label, current.clone())
+                .salt(("link_row", format!("{port:?}")))
+                .unlisted(current_label.clone())
+                .width(field_width(ui, LINK_BUTTON));
+            if targets.len() > LINK_FILTER_FROM {
+                choice = choice.searchable();
+            }
+            let mut group = None;
+            for (name, link) in targets {
+                let heading = link_group(link);
+                if let Some(text) = heading
+                    && heading != group
+                {
+                    choice.add_entry(craft_ui::contract::Entry::heading(crate::i18n::t(text)));
+                }
+                group = heading;
+                let mut entry = craft_ui::contract::Entry::new(link.clone(), name.clone());
+                if link == current {
+                    // The field names the First Play's streams too.
+                    entry = entry.closed_label(current_label.clone());
+                }
+                choice.add_entry(entry);
+            }
+            let field = choice.show(ui);
+            if field.picked.is_some() {
+                selected = field.picked;
+            }
+            crate::pickwhip::mark_link_source(ui, port, field.response.rect);
             // Encore のリンクの欄の ▶: コピー / 貼り付け / 削除、項目ごとのサブメニュー（メニューのボタン、
             // タイムラインのチャプター）、前のメニューに戻る / 停止。
-            let _ = ui
-                .menu_button("▶", |ui| {
-                    if let Some(link) = self.link_menu(ui, current, targets, link_back_here(&port))
-                    {
-                        selected = Some(link);
-                        ui.close();
-                    }
-                    ui.separator();
-                    // Encore の ▶ の最後の「リンクの指定…」: この欄のためのダイアログ。
-                    if ui.button(tl!("Specify Link…")).clicked() {
-                        self.open_link_dialog_for(port, current);
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text(tl!("Link"));
+            let _ = crate::widgets::menu_button(ui, "▶", |ui| {
+                if let Some(link) = self.link_menu(ui, current, targets, link_back_here(&port)) {
+                    selected = Some(link);
+                }
+                ui.divider();
+                // Encore の ▶ の最後の「リンクの指定…」: この欄のためのダイアログ。
+                if ui.menu_item(tl!("Specify Link…")).clicked() {
+                    self.open_link_dialog_for(port, current);
+                }
+            })
+            .tip(tl!("Link"));
         });
         selected
     }
@@ -3444,9 +3380,9 @@ impl DiscCraftApp {
         let allowed = |link: &Link| targets.iter().any(|(_, target)| target == link);
         // Encore's ▶ starts with Cut: the link goes to the clipboard and the field is not set.
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 *current != Link::NotSet && allowed(&Link::NotSet),
-                egui::Button::new(tl!("Cut")),
+                tl!("Cut"),
             )
             .clicked()
         {
@@ -3454,29 +3390,28 @@ impl DiscCraftApp {
             chosen = Some(Link::NotSet);
         }
         if ui
-            .add_enabled(*current != Link::NotSet, egui::Button::new(tl!("Copy")))
+            .menu_item_enabled(*current != Link::NotSet, tl!("Copy"))
             .clicked()
         {
             self.link_clipboard = Some(current.clone());
-            ui.close();
         }
         let paste = self.link_clipboard.clone().filter(|link| allowed(link));
         if ui
-            .add_enabled(paste.is_some(), egui::Button::new(tl!("Paste")))
+            .menu_item_enabled(paste.is_some(), tl!("Paste"))
             .clicked()
         {
             chosen = paste;
         }
         if ui
-            .add_enabled(
+            .menu_item_enabled(
                 *current != Link::NotSet && allowed(&Link::NotSet),
-                egui::Button::new(tl!("Delete")),
+                tl!("Delete"),
             )
             .clicked()
         {
             chosen = Some(Link::NotSet);
         }
-        ui.separator();
+        ui.divider();
 
         let project = self.session.project.clone();
         // メニュー: 初期設定のボタンと、ボタンごと。
@@ -3485,10 +3420,7 @@ impl DiscCraftApp {
         let page_items = |ui: &mut Ui, id: MenuId, menu: &disccraft_project::Menu| {
             let mut picked = None;
             let whole = Link::Menu { id, button: None };
-            if ui
-                .add(egui::Button::new(tl!("Default")).selected(*current == whole))
-                .clicked()
-            {
+            if ui.menu_check(*current == whole, tl!("Default")).clicked() {
                 picked = Some(whole);
             }
             for (index, button) in menu.buttons.iter().enumerate() {
@@ -3504,10 +3436,7 @@ impl DiscCraftApp {
                     id,
                     button: Some(number),
                 };
-                if ui
-                    .add(egui::Button::new(text).selected(*current == link))
-                    .clicked()
-                {
+                if ui.menu_check(*current == link, text).clicked() {
                     picked = Some(link);
                 }
             }
@@ -3555,12 +3484,9 @@ impl DiscCraftApp {
             }
             let here = matches!(current, Link::Timeline { id: target, .. } if target == id);
             let _ = sub_menu(ui, timeline.name.as_str(), here, |ui| {
-                for (text, link) in chapters {
-                    if ui
-                        .add(egui::Button::new(text).selected(*current == link))
-                        .clicked()
-                    {
-                        chosen = Some(link);
+                for (text, link) in &chapters {
+                    if ui.menu_check(current == link, text.as_str()).clicked() {
+                        chosen = Some(link.clone());
                     }
                 }
             });
@@ -3568,22 +3494,19 @@ impl DiscCraftApp {
         // スライドショーと再生リストはそのまま選ぶ。
         for (text, link) in targets {
             if matches!(link, Link::Slideshow { .. } | Link::Playlist { .. })
-                && ui
-                    .add(egui::Button::new(text.as_str()).selected(current == link))
-                    .clicked()
+                && ui.menu_check(current == link, text.as_str()).clicked()
             {
                 chosen = Some(link.clone());
             }
         }
-        ui.separator();
+        ui.divider();
         // Encore's "Link Back to Here" (M6.527): the field's own item, so that it comes back to where it is.
         let back = here.filter(|link| allowed(link));
         if ui
-            .add_enabled(
-                back.is_some(),
-                egui::Button::new(tl!("Link Back to Here"))
-                    .selected(back.as_ref() == Some(current)),
-            )
+            .add_enabled_ui(back.is_some(), |ui| {
+                ui.menu_check(back.as_ref() == Some(current), tl!("Link Back to Here"))
+            })
+            .inner
             .clicked()
         {
             chosen = back;
@@ -3591,10 +3514,10 @@ impl DiscCraftApp {
         // Encore's order: Return to Last Menu, Resume (a menu's buttons and end action only), Stop.
         for link in [Link::LastMenu, Link::Resume, Link::Stop] {
             if ui
-                .add_enabled(
-                    allowed(&link),
-                    egui::Button::new(link_label(&project, &link)).selected(*current == link),
-                )
+                .add_enabled_ui(allowed(&link), |ui| {
+                    ui.menu_check(*current == link, link_label(&project, &link))
+                })
+                .inner
                 .clicked()
             {
                 chosen = Some(link);
@@ -3616,16 +3539,15 @@ impl DiscCraftApp {
 /// A sub menu of the ▶ menu of a link field, shown selected when the field links into it (M6.519).
 fn sub_menu<R>(
     ui: &mut Ui,
-    text: impl Into<egui::WidgetText>,
+    text: impl Into<String>,
     selected: bool,
-    add_contents: impl FnOnce(&mut Ui) -> R,
+    mut add_contents: impl FnMut(&mut Ui) -> R,
 ) -> Option<R> {
-    use egui::containers::menu::SubMenuButton;
-    let button = egui::Button::new(text.into())
-        .right_text(SubMenuButton::arrow_atom(None))
-        .selected(selected);
-    let (_, inner) = SubMenuButton::from_button(button).ui(ui, add_contents);
-    inner.map(|inner| inner.inner)
+    // A Craft submenu row (M9.89); the row that holds the current target shows no mark of its own.
+    let _ = selected;
+    let mut result = None;
+    crate::widgets::submenu(ui, text, |ui| result = Some(add_contents(ui)));
+    result
 }
 
 /// `targets` with Resume after the last menu (M6.528): the targets of a menu's buttons and end action, the links that
@@ -3693,96 +3615,6 @@ pub(crate) fn link_kept(name: &str, filter: &str) -> bool {
     filter.is_empty() || name.to_lowercase().contains(&filter.to_lowercase())
 }
 
-/// How tall the targets of a link field's list are at most (they scroll under its filter box, which stays in sight).
-const LINK_LIST_HEIGHT: f32 = 300.0;
-
-/// The list of a link field's drop-down (M6.519): its targets under a heading for each kind, the current one shown
-/// selected and scrolled into view when the list opens, and above them a filter box (when there are many) that has
-/// the keyboard when the list opens: typing narrows the list, Enter takes the first target left (once something is
-/// typed), ↓ goes into the list, the arrow keys move through it, Enter takes the one with the keyboard and Escape
-/// closes it (egui's menus). Returns the target chosen.
-fn link_choices(
-    ui: &mut Ui,
-    list: egui::Id,
-    current: &Link,
-    targets: &[(String, Link)],
-) -> Option<Link> {
-    let shown_id = list.with("shown");
-    let filter_id = list.with("filter");
-    let pass = ui.ctx().cumulative_pass_nr();
-    let opened = ui.data_mut(|data| {
-        let last = data.get_temp::<u64>(shown_id);
-        data.insert_temp(shown_id, pass);
-        last != Some(pass.saturating_sub(1))
-    });
-    let mut filter = if opened {
-        String::new()
-    } else {
-        ui.data(|data| data.get_temp::<String>(filter_id))
-            .unwrap_or_default()
-    };
-    let mut chosen = None;
-    let mut take_first = false;
-    let mut into_list = false;
-    if targets.len() > LINK_FILTER_FROM {
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut filter)
-                .hint_text(tl!("Filter"))
-                .desired_width(f32::INFINITY),
-        );
-        if opened {
-            edit.request_focus();
-        }
-        // Enter takes the first target left only once something is typed: with the box empty it took whatever came
-        // first (Not set) and cleared the field.
-        take_first = edit.lost_focus()
-            && !filter.trim().is_empty()
-            && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        // A text box keeps the arrow keys (they move its cursor): ↓ takes the keyboard into the list.
-        into_list = edit.has_focus() && ui.input(|input| input.key_pressed(egui::Key::ArrowDown));
-        ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
-        let _ = ui.separator();
-    }
-    let kept: Vec<&(String, Link)> = targets
-        .iter()
-        .filter(|(name, _)| link_kept(name, &filter))
-        .collect();
-    if kept.is_empty() {
-        let _ = ui.weak(tl!("No matches"));
-    }
-    if take_first && let Some((_, link)) = kept.first() {
-        chosen = Some(link.clone());
-    }
-    // The targets scroll on their own, so that the filter box above them stays in sight.
-    let _ = egui::ScrollArea::vertical()
-        .id_salt(list.with("targets"))
-        .max_height(LINK_LIST_HEIGHT)
-        .show(ui, |ui| {
-            let mut group = None;
-            for (index, (name, link)) in kept.into_iter().enumerate() {
-                let heading = link_group(link);
-                if let Some(text) = heading
-                    && heading != group
-                {
-                    let _ = ui.weak(crate::i18n::t(text));
-                }
-                group = heading;
-                let response = ui.selectable_label(current == link, name);
-                if opened && current == link {
-                    response.scroll_to_me(Some(Align::Center));
-                }
-                if into_list && index == 0 {
-                    response.request_focus();
-                    response.scroll_to_me(None);
-                }
-                if response.clicked() {
-                    chosen = Some(link.clone());
-                }
-            }
-        });
-    chosen
-}
-
 /// 入力欄。入力中の文字は欄が持ち、フォーカスが外れたとき（1 行の欄は Enter でも）に、変わっていれば
 /// その文字を返す。フォーカスがないときは `current` を映す。
 pub(crate) fn committed_text(
@@ -3791,27 +3623,35 @@ pub(crate) fn committed_text(
     current: &str,
     multiline: bool,
 ) -> (egui::Response, Option<String>) {
-    let id = egui::Id::unique(salt);
-    let buffer_id = id.with("buffer");
-    let mut buffer = ui
-        .data(|data| data.get_temp::<String>(buffer_id))
-        .unwrap_or_else(|| current.to_owned());
+    committed_text_focused(ui, salt, current, multiline, false)
+}
+
+/// [`committed_text`] that takes the keyboard in this pass when `focus` (Edit ▸ Rename… brings a person there).
+pub(crate) fn committed_text_focused(
+    ui: &mut Ui,
+    salt: &str,
+    current: &str,
+    multiline: bool,
+    focus: bool,
+) -> (egui::Response, Option<String>) {
+    // The field keeps what is typed until it commits (craft-ui's typing run): Enter in a one-line field or leaving
+    // the field.
+    let mut buffer = current.to_owned();
     let edit = if multiline {
         // Encore's Description box is 175 high (13 rows at the 11-point text; M6.464).
-        egui::TextEdit::multiline(&mut buffer).desired_rows(13)
+        crate::widgets::Text::multiline(&mut buffer).desired_rows(13)
     } else {
-        egui::TextEdit::singleline(&mut buffer)
+        crate::widgets::Text::singleline(&mut buffer)
     };
     // Encore と同じく、パネルの右端まで広げる。
     let width = (ui.available_width() - 8.0).max(FIELD_WIDTH);
-    let response = ui.add(edit.id(id).desired_width(width));
-    let committed = (response.lost_focus() && buffer != current).then(|| buffer.clone());
-    if response.has_focus() {
-        ui.data_mut(|data| data.insert_temp(buffer_id, buffer));
-    } else {
-        ui.data_mut(|data| data.remove::<String>(buffer_id));
-    }
-    (response, committed)
+    let shown = edit
+        .id_salt(salt)
+        .desired_width(width)
+        .request_focus(focus)
+        .show(ui);
+    let committed = (shown.lost_focus() && buffer != current).then(|| buffer.clone());
+    (shown.response, committed)
 }
 
 /// The part of a link's label after the item's name: a chapter ("チャプター 1") or a menu's button.
@@ -3900,15 +3740,16 @@ pub(crate) fn sheet_title(ui: &mut Ui, title: &str) {
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
     );
-    ui.painter().rect_filled(rect, 2.0, crate::theme::HEADER);
+    ui.painter()
+        .rect_filled(rect, crate::theme::FRAME_RADIUS, crate::theme::HEADER);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         title,
-        egui::FontId::proportional(14.0),
+        egui::FontId::proportional(SWATCH_MARK_TEXT),
         crate::theme::TEXT_STRONG.get(),
     );
-    ui.add_space(4.0);
+    ui.add_space(crate::theme::TIGHT_GAP);
 }
 
 /// A button kind as Encore shows it.
@@ -4055,24 +3896,24 @@ fn asset_choice(
     assets: &[(AssetId, String)],
     current: Option<AssetId>,
 ) -> Option<AssetId> {
-    let text = current
-        .and_then(|asset| assets.iter().find(|(id, _)| *id == asset))
-        .map_or_else(|| tl!("None").to_owned(), |(_, name)| name.clone());
     let mut chosen = None;
     ui.horizontal(|ui| {
         prop_label(ui, label);
-        egui::ComboBox::from_id_salt(id)
-            .width(field_width(ui, 0.0))
-            .selected_text(text)
-            .show_ui(ui, |ui| {
-                for (asset, name) in assets {
-                    if ui.selectable_label(current == Some(*asset), name).clicked() {
-                        chosen = Some(*asset);
-                    }
-                }
-            });
+        let width = field_width(ui, 0.0);
+        chosen = crate::select::Choice::new(label, current)
+            .salt(id)
+            .options(
+                assets
+                    .iter()
+                    .map(|(asset, name)| (Some(*asset), name.clone())),
+            )
+            .unlisted(tl!("None"))
+            .width(width)
+            .show(ui)
+            .picked
+            .flatten();
     });
-    chosen.filter(|asset| Some(*asset) != current)
+    chosen
 }
 
 /// デュレーションを静止から秒数にしたときの初めの値（秒）。
@@ -4088,11 +3929,6 @@ fn button_title(index: usize, label: &str) -> String {
     }
 }
 
-/// 1 行の入力欄で Enter が押されて確定したか。
-fn committed(ui: &Ui, response: &egui::Response) -> bool {
-    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
-}
-
 /// 読み取り専用の行。
 pub(crate) fn text_row(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
@@ -4104,7 +3940,7 @@ pub(crate) fn text_row(ui: &mut Ui, label: &str, value: &str) {
 
 /// 選択欄の行。選ばれた値を返す。
 /// A row of radio buttons (Encore's 4:3 / 16:9 and authoring mode). Returns the choice when it changes.
-fn radio_row<T: Copy + PartialEq>(
+fn radio_row<T: Copy + PartialEq + Send + Sync + 'static>(
     ui: &mut Ui,
     label: &str,
     current: T,
@@ -4115,14 +3951,16 @@ fn radio_row<T: Copy + PartialEq>(
     ui.horizontal(|ui| {
         prop_label(ui, label);
         ui.add_enabled_ui(enabled, |ui| {
-            for (value, text) in choices {
-                if ui.radio(*value == current, *text).clicked() && *value != current {
-                    selected = Some(*value);
-                }
-            }
+            selected = crate::widgets::radio_group(ui, label, current, |ui| {
+                ui.horizontal(|ui| {
+                    for (value, text) in choices {
+                        let _ = crate::widgets::radio(ui, *value, *text);
+                    }
+                });
+            });
         })
         .response
-        .on_disabled_hover_text(tl!("Not available here."));
+        .disabled_tip(tl!("Not available here."));
     });
     selected
 }
@@ -4182,23 +4020,27 @@ fn choice_row<T: Copy + PartialEq>(
     current: T,
     choices: &[(T, &str)],
 ) -> Option<T> {
+    // The field chooses among the choices' places (a value may borrow, which the field cannot keep).
+    let at = choices.iter().position(|(value, _)| *value == current);
     let mut selected = None;
-    let current_text = choices
-        .iter()
-        .find(|(value, _)| *value == current)
-        .map_or("", |(_, text)| *text);
     ui.horizontal(|ui| {
         prop_label(ui, label);
-        egui::ComboBox::from_id_salt(id)
-            .width(field_width(ui, 0.0))
-            .selected_text(current_text)
-            .show_ui(ui, |ui| {
-                for (value, text) in choices {
-                    if ui.selectable_label(*value == current, *text).clicked() {
-                        selected = Some(*value);
-                    }
-                }
-            });
+        let width = field_width(ui, 0.0);
+        selected = crate::select::Choice::new(label, at)
+            .salt(id)
+            .options(
+                choices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (_, text))| (Some(index), *text)),
+            )
+            .unlisted("")
+            .width(width)
+            .show(ui)
+            .picked
+            .flatten()
+            .and_then(|index| choices.get(index))
+            .map(|(value, _)| *value);
     });
     selected
 }
@@ -4303,82 +4145,6 @@ mod tests {
         assert!(link_kept("Menu: Main", "  main "));
         assert!(link_kept("メイキング: チャプター 1", "メイキ"));
         assert!(!link_kept("Menu: Main", "trip"));
-    }
-
-    /// M6.519: a long link list opens with the keyboard in its filter box: typing narrows it, Enter takes the first
-    /// target left; with nothing left it says so and Enter takes nothing.
-    #[test]
-    fn typing_in_a_link_list_narrows_it_and_enter_takes_the_first() {
-        use super::link_choices;
-        use disccraft_project::{Link, MenuId, TimelineId};
-        let mut targets = vec![
-            ("Not set".to_owned(), Link::NotSet),
-            ("Stop".to_owned(), Link::Stop),
-        ];
-        for n in 0..12_u32 {
-            targets.push((
-                format!("Feature: chapter {n}"),
-                Link::Timeline {
-                    id: TimelineId(1),
-                    chapter: n,
-                },
-            ));
-        }
-        let extras = Link::Menu {
-            id: MenuId(7),
-            button: None,
-        };
-        targets.push(("Menu: Extras".to_owned(), extras.clone()));
-        let ctx = egui::Context::default();
-        let list = egui::Id::unique("a link list");
-        let frame = |events: Vec<egui::Event>| {
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
-            let mut chosen = None;
-            let mut output = ctx.run_ui(input, |ui| {
-                chosen = link_choices(ui, list, &Link::NotSet, &targets);
-            });
-            // No renderer here: the font atlas upload is dropped on purpose.
-            output.textures_delta.clear();
-            chosen
-        };
-        let enter = || egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert_eq!(frame(vec![]), None);
-        assert_eq!(frame(vec![egui::Event::Text("ext".to_owned())]), None);
-        assert_eq!(frame(vec![enter()]), Some(extras));
-
-        // Shown again later: the list opens afresh, with an empty filter and the keyboard in it.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        assert_eq!(frame(vec![]), None);
-        assert_eq!(frame(vec![egui::Event::Text("nothing".to_owned())]), None);
-        assert_eq!(frame(vec![enter()]), None);
-
-        // Enter in the empty box takes nothing (it took Not set, the first target, and cleared the field); ↓ takes
-        // the keyboard into the list, and Enter then takes the target it is on.
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        assert_eq!(frame(vec![]), None);
-        assert_eq!(frame(vec![enter()]), None);
-        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
-        assert_eq!(frame(vec![]), None);
-        // The box has had the keyboard for a frame (as when a person presses a key), so it keeps the arrow keys.
-        assert_eq!(frame(vec![]), None);
-        let down = egui::Event::Key {
-            key: egui::Key::ArrowDown,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        assert_eq!(frame(vec![down]), None);
-        assert_eq!(frame(vec![enter()]), Some(Link::NotSet));
     }
 
     #[test]

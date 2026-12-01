@@ -16,9 +16,41 @@ use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::monitor::{MonitorZoom, RemoteKey, parse_preview_state};
 use crate::preview_playback::title_timeline;
+use crate::widgets::CraftMenuRows as _;
+use crate::widgets::CraftTips as _;
+use crate::widgets::CraftWidgets as _;
+use craft_theme::ColorToken;
 
 use egui::{Context, Ui, ViewportBuilder, ViewportId};
 use serde_json::{Value, json};
+
+/// How far in the output button stands, over the magnification list (Encore's place).
+const OUTPUT_INDENT: f32 = 27.0;
+/// The size of the icons of the bar's sound and subtitle lists.
+const READOUT_ICON: egui::Vec2 = egui::vec2(16.0, 16.0);
+/// The rounding of the readout's box (where it plays, the chapter, the time).
+const READOUT_RADIUS: u8 = 6;
+/// The room inside the readout's box.
+const READOUT_PADDING: egui::Margin = egui::Margin::symmetric(8, 4);
+/// The size of an icon before a readout's line.
+const READOUT_ROW_ICON: egui::Vec2 = egui::vec2(13.0, 13.0);
+/// The size of a transport button (Play, Stop…).
+const TRANSPORT_BUTTON: egui::Vec2 = egui::vec2(26.0, 22.0);
+/// The size of the Stop button's square.
+const STOP_MARK: egui::Vec2 = egui::vec2(9.0, 9.0);
+/// The rounding of that square.
+const STOP_RADIUS: f32 = 1.0;
+/// The side of the remote's arrow pad.
+const ARROW_PAD: f32 = 62.0;
+
+/// The room between the groups of the bar under the picture.
+const BAR_GAP: f32 = 6.0;
+/// The room between the rows of the bar's columns of buttons.
+const BAR_ROW_GAP: f32 = 2.0;
+/// The room between the lines of the readout (where it plays, the chapter, the time).
+const READOUT_ROW_GAP: f32 = 1.0;
+/// The room between an icon of the readout and its words.
+const READOUT_GAP: f32 = 5.0;
 
 /// 開いているプロジェクトプレビュー。
 #[derive(Clone)]
@@ -90,8 +122,41 @@ pub(crate) fn matte(black: &[u8], white: &[u8]) -> Vec<u8> {
     rgba
 }
 
-/// 窓の大きさ（Encore のプロジェクトプレビューと同じくらい）。
+/// 窓の大きさ（Encore のプロジェクトプレビューと同じくらい）: the first size, before the bar under the picture has
+/// been measured.
 const WINDOW_SIZE: [f32; 2] = [1040.0, 680.0];
+
+/// M6.582: the Project Preview's magnifications, Encore's: 100 % (the disc's frame, 1920 × 1080 for an HD Blu-ray)
+/// and 50 %.
+const PREVIEW_ZOOMS: [MonitorZoom; 2] = [MonitorZoom::Percent(100), MonitorZoom::Percent(50)];
+
+/// The bar under the picture, until it has been measured (width, height).
+const BAR_SIZE_GUESS: [f32; 2] = [820.0, 78.0];
+
+/// What the window leaves of a display for its own frame and the taskbar, when a picture at its magnification would
+/// not fit (Encore's window then ran off the display, its bar out of reach).
+const DISPLAY_MARGIN: f32 = 96.0;
+
+/// The window that holds `picture` above a bar of `bar` (width, height): as wide as the wider, the picture shrunk in
+/// its shape when the window would not fit a display of `display` (M6.582).
+fn preview_window_size(
+    picture: egui::Vec2,
+    bar: egui::Vec2,
+    display: Option<egui::Vec2>,
+) -> egui::Vec2 {
+    let mut picture = picture;
+    if let Some(display) = display.filter(|size| size.x > 0.0 && size.y > 0.0) {
+        let room = egui::vec2(
+            (display.x - DISPLAY_MARGIN).max(320.0),
+            (display.y - DISPLAY_MARGIN - bar.y).max(180.0),
+        );
+        let shrink = (room.x / picture.x.max(1.0))
+            .min(room.y / picture.y.max(1.0))
+            .min(1.0);
+        picture *= shrink;
+    }
+    egui::vec2(picture.x.max(bar.x).round(), (picture.y + bar.y).round())
+}
 
 /// Where `display` is, said so that displays of one size are told apart: the main one, or left / right / above /
 /// below it (by its centre against the main display's).
@@ -188,14 +253,23 @@ impl DiscCraftApp {
             .as_ref()
             .and_then(|open| open.fullscreen)
             .and_then(display_cover(ctx));
+        // M6.582: as Encore's, the window is as large as the picture at its magnification and its size is not the
+        // user's to change (no maximising): the picture fills it.
+        let bar_size_id = egui::Id::unique("disccraft_project_preview_bar_size");
+        let bar = ctx
+            .data(|data| data.get_temp::<egui::Vec2>(bar_size_id))
+            .unwrap_or(egui::Vec2::from(BAR_SIZE_GUESS));
+        let zoom = self
+            .project_preview
+            .as_ref()
+            .map_or(MonitorZoom::Percent(100), |open| open.zoom);
+        let picture = self.preview_picture_size(zoom);
         let mut builder = ViewportBuilder::default()
             .with_title(title)
-            .with_inner_size(WINDOW_SIZE)
-            .with_min_inner_size(if fullscreen.is_some() {
-                [640.0, BAR_WINDOW_HEIGHT]
-            } else {
-                [640.0, 420.0]
-            });
+            .with_inner_size(preview_window_size(picture, bar, None))
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_min_inner_size([320.0, BAR_WINDOW_HEIGHT]);
         // M6.571: while the picture fills a display, the bar's window stays above it (on the same display the picture
         // would hide it).
         if fullscreen.is_some() {
@@ -216,14 +290,22 @@ impl DiscCraftApp {
                 if ui.ctx().input(|input| input.viewport().close_requested()) {
                     exit = Some(Exit::Return);
                 }
-                egui::Panel::bottom("project_preview_bar")
+                let shown_bar = egui::Panel::bottom("project_preview_bar")
                     .frame(crate::theme::bar_frame())
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        if let Some(chosen) = self.preview_bar(ui) {
+                        let (chosen, width) = self.preview_bar(ui);
+                        if let Some(chosen) = chosen {
                             exit = Some(chosen);
                         }
+                        width
                     });
+                let measured = egui::vec2(
+                    shown_bar.inner + crate::theme::GROUP_GAP * 2.0,
+                    shown_bar.response.rect.height(),
+                );
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(bar_size_id, measured));
                 // M6.571: the window holds the bar alone while the picture fills a display, and its own size again
                 // after.
                 let bar_only = fullscreen.is_some();
@@ -232,30 +314,49 @@ impl DiscCraftApp {
                     .ctx()
                     .data(|data| data.get_temp::<bool>(was_bar_only_id))
                     .unwrap_or(false);
-                if bar_only != was_bar_only {
-                    let height = if bar_only {
-                        BAR_WINDOW_HEIGHT
-                    } else {
-                        WINDOW_SIZE[1]
-                    };
+                if bar_only != was_bar_only && bar_only && class != egui::ViewportClass::EmbeddedWindow {
                     let width = ui
                         .ctx()
                         .input(|input| input.viewport().inner_rect)
                         .map_or(WINDOW_SIZE[0], |rect| rect.width());
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                            width, height,
+                            width,
+                            BAR_WINDOW_HEIGHT,
                         )));
+                }
+                if bar_only != was_bar_only {
                     ui.ctx()
                         .data_mut(|data| data.insert_temp(was_bar_only_id, bar_only));
                 }
+                // M6.582: the window follows the picture's size at the magnification (and the bar's), as Encore's.
+                // Asked for once each time the size it should be changes (the system may give another).
+                let asked_id = egui::Id::unique("disccraft_project_preview_asked_size");
+                // Not when the preview is drawn inside the main window (the manual's captures): the size would be the
+                // main window's.
+                let embedded = class == egui::ViewportClass::EmbeddedWindow;
+                let wanted = (!bar_only && !embedded).then(|| {
+                    let display = ui.ctx().input(|input| input.viewport().monitor_size);
+                    preview_window_size(picture, measured, display)
+                });
+                let asked = ui.ctx().data(|data| data.get_temp::<egui::Vec2>(asked_id));
+                if let Some(wanted) = wanted
+                    && asked.is_none_or(|asked| (asked - wanted).length() > 1.5)
+                {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(wanted));
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(asked_id, wanted));
+                } else if wanted.is_none() {
+                    ui.ctx().data_mut(|data| data.remove::<egui::Vec2>(asked_id));
+                }
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .frame(egui::Frame::new().fill(crate::theme::PICTURE_BLACK))
                     .show(ui, |ui| {
                         if bar_only {
                             ui.centered_and_justified(|ui| {
                                 ui.colored_label(
-                                    egui::Color32::GRAY,
+                                    crate::theme::PICTURE_NOTE,
                                     tl!("Shown full screen. Esc there brings it back into this window."),
                                 );
                             });
@@ -315,7 +416,7 @@ impl DiscCraftApp {
                     input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
                 });
                 egui::CentralPanel::default()
-                    .frame(egui::Frame::new().fill(egui::Color32::BLACK))
+                    .frame(egui::Frame::new().fill(crate::theme::PICTURE_BLACK))
                     .show(ui, |ui| self.preview_screen(ui, true));
                 self.preview_keyboard(ui);
                 back
@@ -328,19 +429,15 @@ impl DiscCraftApp {
 
     /// 映像: メニュー（ハイライトつき）、再生中のタイトル、それ以外は今の場所の説明。
     fn preview_screen(&mut self, ui: &mut Ui, full_screen: bool) {
-        // M6.571: full screen, the disc's picture fills the display in its shape; in the window, the magnification.
-        let zoom = if full_screen {
-            MonitorZoom::Fit
-        } else {
-            self.project_preview
-                .as_ref()
-                .map_or(MonitorZoom::Fit, |open| open.zoom)
-        };
+        // M6.571: full screen, the disc's picture fills the display in its shape; in the window too, which is as
+        // large as the picture at its magnification (M6.582).
+        let _ = full_screen;
+        let zoom = MonitorZoom::Fit;
         let state = self.preview.clone();
         if self.preview_stopped() {
             ui.centered_and_justified(|ui| {
                 ui.colored_label(
-                    egui::Color32::GRAY,
+                    crate::theme::PICTURE_NOTE,
                     tl!("Stopped. Press Play to start again."),
                 );
             });
@@ -353,7 +450,7 @@ impl DiscCraftApp {
             else {
                 self.preview_motion = None;
                 ui.centered_and_justified(|ui| {
-                    ui.colored_label(egui::Color32::GRAY, state.label.clone());
+                    ui.colored_label(crate::theme::TEXT_WEAK.get(), state.label.clone());
                 });
                 return;
             };
@@ -377,7 +474,8 @@ impl DiscCraftApp {
             // scanned.
             let (screen, frame) =
                 crate::monitor::tv_screen(picture.wide, &self.preview_prefs, area, zoom);
-            ui.painter().rect_filled(screen, 0.0, egui::Color32::BLACK);
+            ui.painter()
+                .rect_filled(screen, 0.0, crate::theme::PICTURE_BLACK);
             let clipped = ui.painter().with_clip_rect(screen.intersect(area));
             if picture.fitted {
                 // A slide: on black, in its own shape, moved by its pan and zoom (as on the disc).
@@ -392,7 +490,7 @@ impl DiscCraftApp {
                     picture.texture.id(),
                     frame,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
+                    crate::theme::NO_TINT,
                 );
             }
             if let Some(subtitle) = &picture.subtitle {
@@ -406,7 +504,7 @@ impl DiscCraftApp {
             return;
         }
         ui.centered_and_justified(|ui| {
-            ui.colored_label(egui::Color32::GRAY, state.label.clone());
+            ui.colored_label(crate::theme::TEXT_WEAK.get(), state.label.clone());
         });
     }
 
@@ -525,7 +623,7 @@ impl DiscCraftApp {
             cached.texture.id(),
             screen,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
+            crate::theme::NO_TINT,
         );
         self.draw_buttons(
             ui,
@@ -591,85 +689,123 @@ impl DiscCraftApp {
         }
     }
 
-    /// 下の操作バー（Encore と同じ並び）。押された終わり方を返す。
-    fn preview_bar(&mut self, ui: &mut Ui) -> Option<Exit> {
+    /// 下の操作バー（Encore と同じ並び）。押された終わり方と、ボタンの並びの幅（窓の幅の下限、M6.582）を返す。
+    fn preview_bar(&mut self, ui: &mut Ui) -> (Option<Exit>, f32) {
         let mut exit = None;
+        let mut width = BAR_SIZE_GUESS[0];
         // A Blu-ray's bar has one button more (Pop-up Menu) and was wider than the window: its last buttons
-        // (Exit Here, Exit and Return) were cut off. The window is wider now, and a narrower one scrolls the bar.
+        // (Exit Here, Exit and Return) were cut off. The window is as wide as the bar now; a narrower display scrolls
+        // it.
         let scroll = egui::ScrollArea::horizontal()
             .id_salt("project_preview_bar")
             .auto_shrink([false, true]);
         let _ = scroll.show(ui, |ui| {
-            exit = self.preview_bar_buttons(ui);
+            let row = ui.horizontal(|ui| self.preview_bar_buttons(ui));
+            exit = row.inner;
+            width = row.response.rect.width();
         });
-        exit
+        (exit, width)
+    }
+
+    /// The disc's picture at the preview's magnification `zoom` (M6.582, Encore's): at 100 % the disc's frame, as high
+    /// as its lines (480 NTSC, 576 PAL, 1080 an HD Blu-ray) and as wide as its shape (an HD frame is always 16:9), at
+    /// 50 % half that.
+    fn preview_picture_size(&self, zoom: MonitorZoom) -> egui::Vec2 {
+        let settings = &self.session.project.settings;
+        let (_, lines) = disccraft_project::frame_size(settings);
+        let hd = lines > 576;
+        let aspect = if hd || settings.widescreen {
+            16.0 / 9.0
+        } else {
+            4.0 / 3.0
+        };
+        let scale = match zoom {
+            MonitorZoom::Percent(percent) => f32::from(percent) / 100.0,
+            MonitorZoom::Fit => 1.0,
+        };
+        let height = f32::from(lines) * scale;
+        egui::vec2((height * aspect).round(), height.round())
     }
 
     /// The buttons of [`Self::preview_bar`], left to right.
     fn preview_bar_buttons(&mut self, ui: &mut Ui) -> Option<Exit> {
         let mut exit = None;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            crate::theme::item_gap_x(ui, BAR_GAP);
             // 拡大率（M6.514: Encore と同じく、画面の絵の下に拡大率）。
             if let Some(open) = self.project_preview.as_mut() {
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    crate::theme::item_gap_y(ui, BAR_ROW_GAP);
                     // M6.571: the screen above the magnification is Encore's output button: where the picture is
                     // shown (this window, or a display full screen).
                     ui.horizontal(|ui| {
-                        ui.add_space(27.0);
+                        ui.add_space(OUTPUT_INDENT);
                         let response =
                             crate::icons::icon_button(ui, Icon::Monitor, open.fullscreen.is_some())
-                                .on_hover_text(tl!("Where the picture is shown"));
-                        let _ = egui::Popup::menu(&response).show(|ui| {
-                            if ui
-                                .selectable_label(open.fullscreen.is_none(), tl!("In This Window"))
-                                .clicked()
-                            {
-                                open.fullscreen = None;
-                            }
-                            let displays = disccraft_platform::displays();
-                            let primary = displays.iter().find(|display| display.primary).copied();
-                            for (number, display) in (1_u32..).zip(displays.iter().copied()) {
-                                let label = tlf!(
-                                    "Full Screen on Display {n} ({width} × {height}, {place})",
-                                    n = number,
-                                    width = display.width,
-                                    height = display.height,
-                                    place = display_place(display, primary)
-                                );
+                                .tip(tl!("Where the picture is shown"));
+                        crate::widgets::popup_menu(
+                            ui,
+                            &response,
+                            tl!("Where the picture is shown"),
+                            |ui| {
                                 if ui
-                                    .selectable_label(open.fullscreen == Some(number), label)
+                                    .menu_check(open.fullscreen.is_none(), tl!("In This Window"))
                                     .clicked()
                                 {
-                                    open.fullscreen = Some(number);
+                                    open.fullscreen = None;
                                 }
-                            }
-                        });
+                                let displays = disccraft_platform::displays();
+                                let primary =
+                                    displays.iter().find(|display| display.primary).copied();
+                                for (number, display) in (1_u32..).zip(displays.iter().copied()) {
+                                    let label = tlf!(
+                                        "Full Screen on Display {n} ({width} × {height}, {place})",
+                                        n = number,
+                                        width = display.width,
+                                        height = display.height,
+                                        place = display_place(display, primary)
+                                    );
+                                    if ui
+                                        .menu_check(open.fullscreen == Some(number), label)
+                                        .clicked()
+                                    {
+                                        open.fullscreen = Some(number);
+                                    }
+                                }
+                            },
+                        );
                     });
-                    crate::monitor::zoom_combo(ui, "project_preview_zoom", &mut open.zoom);
+                    crate::monitor::zoom_combo_of(
+                        ui,
+                        "project_preview_zoom",
+                        &mut open.zoom,
+                        &PREVIEW_ZOOMS,
+                    );
                 });
             }
-            ui.separator();
+            ui.divider();
             self.preview_streams(ui);
-            ui.separator();
+            ui.divider();
             self.preview_info(ui);
-            ui.separator();
+            ui.divider();
             self.preview_remote(ui);
-            ui.separator();
+            ui.divider();
             self.preview_transport(ui);
-            ui.separator();
+            ui.divider();
             ui.vertical(|ui| {
                 if ui
-                    .add_sized([110.0, 22.0], egui::Button::new(tl!("Exit Here")))
-                    .on_hover_text(tl!("Close the preview and open what it shows"))
+                    .add_sized([110.0, 22.0], crate::widgets::button(tl!("Exit Here")))
+                    .tip(tl!("Close the preview and open what it shows"))
                     .clicked()
                 {
                     exit = Some(Exit::Here);
                 }
                 if ui
-                    .add_sized([110.0, 22.0], egui::Button::new(tl!("Exit and Return")))
-                    .on_hover_text(tl!("Close the preview and go back to where you were"))
+                    .add_sized(
+                        [110.0, 22.0],
+                        crate::widgets::button(tl!("Exit and Return")),
+                    )
+                    .tip(tl!("Close the preview and go back to where you were"))
                     .clicked()
                 {
                     exit = Some(Exit::Return);
@@ -689,31 +825,21 @@ impl DiscCraftApp {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(audio_count > 0, |ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(READOUT_ICON, egui::Sense::hover());
                     icons::paint(ui.painter(), rect, Icon::Speaker, ui.visuals().text_color());
-                    egui::ComboBox::from_id_salt("project_preview_audio")
+                    chosen_audio = crate::select::Choice::new(tl!("Audio Track"), audio)
+                        .options((1..=audio_count.max(1)).map(|track| (track, track.to_string())))
+                        .unlisted(audio.to_string())
                         .width(48.0)
-                        .selected_text(audio.to_string())
-                        .show_ui(ui, |ui| {
-                            for track in 1..=audio_count.max(1) {
-                                if ui
-                                    .selectable_label(audio == track, track.to_string())
-                                    .clicked()
-                                    && audio != track
-                                {
-                                    chosen_audio = Some(track);
-                                }
-                            }
-                        });
+                        .show(ui)
+                        .picked;
                 })
                 .response
-                .on_hover_text(tl!("Audio Track"));
+                .tip(tl!("Audio Track"));
             });
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(subtitle_count > 0, |ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(READOUT_ICON, egui::Sense::hover());
                     icons::paint(
                         ui.painter(),
                         rect,
@@ -721,30 +847,16 @@ impl DiscCraftApp {
                         ui.visuals().text_color(),
                     );
                     let shown = subtitle.map_or_else(|| tl!("Off").to_owned(), |n| n.to_string());
-                    egui::ComboBox::from_id_salt("project_preview_subtitle")
+                    chosen_subtitle = crate::select::Choice::new(tl!("Subtitle Track"), subtitle)
+                        .option(None, tl!("Off"))
+                        .options((1..=subtitle_count).map(|track| (Some(track), track.to_string())))
+                        .unlisted(shown)
                         .width(48.0)
-                        .selected_text(shown)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(subtitle.is_none(), tl!("Off"))
-                                .clicked()
-                                && subtitle.is_some()
-                            {
-                                chosen_subtitle = Some(None);
-                            }
-                            for track in 1..=subtitle_count {
-                                if ui
-                                    .selectable_label(subtitle == Some(track), track.to_string())
-                                    .clicked()
-                                    && subtitle != Some(track)
-                                {
-                                    chosen_subtitle = Some(Some(track));
-                                }
-                            }
-                        });
+                        .show(ui)
+                        .picked;
                 })
                 .response
-                .on_hover_text(tl!("Subtitle Track"));
+                .tip(tl!("Subtitle Track"));
             });
         });
         if chosen_audio.is_some() || chosen_subtitle.is_some() {
@@ -809,19 +921,19 @@ impl DiscCraftApp {
             .and_then(|playback| playback.disc_picture.note());
         let response = egui::Frame::new()
             .fill(INFO_BOX.get())
-            .stroke(egui::Stroke::new(1.0, INFO_EDGE.get()))
-            .corner_radius(6)
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .stroke(egui::Stroke::new(crate::theme::HAIRLINE, INFO_EDGE.get()))
+            .corner_radius(READOUT_RADIUS)
+            .inner_margin(READOUT_PADDING)
             .show(ui, |ui| {
                 ui.set_width(190.0);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
+                    crate::theme::item_gap_y(ui, READOUT_ROW_GAP);
                     let color = crate::theme::TEXT_STRONG.get();
                     for (icon, text) in rows {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            let (rect, _) = ui
-                                .allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                            crate::theme::item_gap_x(ui, READOUT_GAP);
+                            let (rect, _) =
+                                ui.allocate_exact_size(READOUT_ROW_ICON, egui::Sense::hover());
                             if let Some(icon) = icon {
                                 icons::paint(ui.painter(), rect, icon, color);
                             }
@@ -834,7 +946,7 @@ impl DiscCraftApp {
             })
             .response;
         if let Some(note) = disc_picture {
-            response.on_hover_text(note);
+            response.tip(note);
         }
     }
 
@@ -901,7 +1013,7 @@ impl DiscCraftApp {
         let playing = open && self.preview.menu.is_none();
         let mut key = None;
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            crate::theme::item_gap_y(ui, BAR_ROW_GAP);
             if transport_button(ui, Icon::Type, open, tl!("Title")) {
                 key = Some(RemoteKey::Title);
             }
@@ -942,16 +1054,16 @@ impl DiscCraftApp {
                 }
                 // 停止: 四角を描く（Craft のアイコンには停止がない）。
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
-                let response = response.on_hover_text(tl!("Stop"));
+                    ui.allocate_exact_size(TRANSPORT_BUTTON, egui::Sense::click());
+                let response = response.tip(tl!("Stop"));
                 let color = if open {
                     ui.visuals().text_color()
                 } else {
                     ui.visuals().weak_text_color()
                 };
                 ui.painter().rect_filled(
-                    egui::Rect::from_center_size(rect.center(), egui::vec2(9.0, 9.0)),
-                    1.0,
+                    egui::Rect::from_center_size(rect.center(), STOP_MARK),
+                    STOP_RADIUS,
                     color,
                 );
                 if open && response.clicked() {
@@ -980,18 +1092,18 @@ impl DiscCraftApp {
                 let Some(preview) = self.project_preview.as_mut() else {
                     return;
                 };
-                let field = ui.add_enabled(
-                    in_title,
-                    egui::TextEdit::singleline(&mut preview.chapter_text)
-                        .desired_width(32.0)
-                        .hint_text(
-                            self.preview
-                                .title
-                                .map(|(_, chapter)| chapter.to_string())
-                                .unwrap_or_default(),
-                        ),
-                );
-                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let field = crate::widgets::Text::singleline(&mut preview.chapter_text)
+                    .label(tl!("Go to Chapter"))
+                    .desired_width(32.0)
+                    .hint_text(
+                        self.preview
+                            .title
+                            .map(|(_, chapter)| chapter.to_string())
+                            .unwrap_or_default(),
+                    )
+                    .enabled(in_title)
+                    .show(ui);
+                let entered = field.submitted();
                 if (transport_button(ui, Icon::ChevronRight, in_title, tl!("Go to Chapter"))
                     || entered)
                     && !preview.chapter_text.trim().is_empty()
@@ -1142,13 +1254,19 @@ impl DiscCraftApp {
 }
 
 /// The item box's ground and edge (M6.514).
-const INFO_BOX: crate::theme::Shade = crate::theme::Shade::gray(108, 206);
-const INFO_EDGE: crate::theme::Shade = crate::theme::Shade::gray(136, 172);
+const INFO_BOX: crate::theme::Shade =
+    crate::theme::Shade::gray(108, 206).role(ColorToken::SurfaceRaised);
+const INFO_EDGE: crate::theme::Shade =
+    crate::theme::Shade::gray(136, 172).role(ColorToken::LineBorder);
 /// The arrow pad: its ring, its edge, the Enter button in the middle (and under the pointer).
-const PAD_RING: crate::theme::Shade = crate::theme::Shade::gray(82, 214);
-const PAD_EDGE: crate::theme::Shade = crate::theme::Shade::gray(34, 150);
-const PAD_ENTER: crate::theme::Shade = crate::theme::Shade::gray(112, 236);
-const PAD_LIT: crate::theme::Shade = crate::theme::Shade::gray(140, 250);
+const PAD_RING: crate::theme::Shade =
+    crate::theme::Shade::gray(82, 214).role(ColorToken::SurfaceControl);
+const PAD_EDGE: crate::theme::Shade =
+    crate::theme::Shade::gray(34, 150).role(ColorToken::LineControlEdge);
+const PAD_ENTER: crate::theme::Shade =
+    crate::theme::Shade::gray(112, 236).role(ColorToken::SurfaceKnob);
+const PAD_LIT: crate::theme::Shade =
+    crate::theme::Shade::gray(140, 250).role(ColorToken::StateHover);
 
 /// Which part of the arrow pad centred on `center` (outer radius `outer`, Enter's radius `inner`) is at `offset`
 /// from its centre: Enter in the middle, else the arrow of the quarter it is in; `None` outside the pad.
@@ -1176,15 +1294,15 @@ fn pad_part(offset: egui::Vec2, outer: f32, inner: f32) -> Option<RemoteKey> {
 /// The remote's arrows and Enter as one round pad (M6.514, as the remote in Encore's preview; DiscCraft's own
 /// drawing): a ring with an arrow at each quarter and a round Enter button in the middle. The key pressed.
 fn arrow_pad(ui: &mut Ui, enabled: bool) -> Option<RemoteKey> {
-    const SIZE: f32 = 62.0;
+    // The pad is ARROW_PAD square.
     let sense = if enabled {
         egui::Sense::click()
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(SIZE, SIZE), sense);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ARROW_PAD, ARROW_PAD), sense);
     let center = rect.center();
-    let outer = SIZE / 2.0 - 1.0;
+    let outer = ARROW_PAD / 2.0 - 1.0;
     let inner = outer * 0.4;
     let under = response
         .hover_pos()
@@ -1203,7 +1321,7 @@ fn arrow_pad(ui: &mut Ui, enabled: bool) -> Option<RemoteKey> {
             center,
             outer,
             faded(PAD_RING.get()),
-            egui::Stroke::new(1.0, PAD_EDGE.get()),
+            egui::Stroke::new(crate::theme::HAIRLINE, PAD_EDGE.get()),
         );
         let arrow = faded(crate::theme::TEXT.get());
         let lit = crate::theme::TEXT_STRONG.get();
@@ -1236,10 +1354,10 @@ fn arrow_pad(ui: &mut Ui, enabled: bool) -> Option<RemoteKey> {
             center,
             inner - 2.0,
             enter,
-            egui::Stroke::new(1.0, PAD_EDGE.get()),
+            egui::Stroke::new(crate::theme::HAIRLINE, PAD_EDGE.get()),
         );
     }
-    let response = response.on_hover_text(match under {
+    let response = response.tip(match under {
         Some(RemoteKey::Enter) => tl!("Enter"),
         Some(RemoteKey::Up) => tl!("Up"),
         Some(RemoteKey::Down) => tl!("Down"),
@@ -1260,7 +1378,7 @@ fn transport_button(ui: &mut Ui, icon: Icon, enabled: bool, tip: &str) -> bool {
     let response = ui
         .add_enabled_ui(enabled, |ui| crate::icons::icon_button(ui, icon, false))
         .inner
-        .on_hover_text(tip);
+        .tip(tip);
     enabled && response.clicked()
 }
 

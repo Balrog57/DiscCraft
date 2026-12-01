@@ -416,7 +416,7 @@ pub(crate) fn draw_slides(
     (texture, view): (&egui::TextureHandle, SlideView),
     blend: Option<&SlideBlend>,
 ) {
-    let whole = (egui::Color32::WHITE, frame);
+    let whole = (crate::theme::NO_TINT, frame);
     let Some(blend) = blend else {
         draw_slide(painter, frame, texture, view, whole);
         return;
@@ -433,15 +433,15 @@ pub(crate) fn draw_slides(
         TransitionKind::None => draw_slide(painter, frame, to.0, to.1, whole),
         TransitionKind::CrossDissolve => {
             draw_slide(painter, frame, from.0, from.1, whole);
-            let tint = egui::Color32::from_white_alpha(byte(alpha));
+            let tint = crate::theme::white_alpha(byte(alpha));
             draw_slide(painter, frame, to.0, to.1, (tint, frame));
         }
         TransitionKind::DipToBlack => {
             if alpha < 0.5 {
-                let shade = egui::Color32::from_gray(byte(1.0 - alpha * 2.0));
+                let shade = crate::theme::gray(byte(1.0 - alpha * 2.0));
                 draw_slide(painter, frame, from.0, from.1, (shade, frame));
             } else {
-                let shade = egui::Color32::from_gray(byte(alpha * 2.0 - 1.0));
+                let shade = crate::theme::gray(byte(alpha * 2.0 - 1.0));
                 draw_slide(painter, frame, to.0, to.1, (shade, frame));
             }
         }
@@ -449,7 +449,7 @@ pub(crate) fn draw_slides(
             draw_slide(painter, frame, from.0, from.1, whole);
             let edge = frame.min.x + frame.width() * alpha;
             let wiped = egui::Rect::from_min_max(frame.min, egui::pos2(edge, frame.max.y));
-            draw_slide(painter, frame, to.0, to.1, (egui::Color32::WHITE, wiped));
+            draw_slide(painter, frame, to.0, to.1, (crate::theme::NO_TINT, wiped));
         }
     }
 }
@@ -1703,6 +1703,7 @@ mod tests {
             chapters: vec![chapter(0)],
             end_action: disccraft_project::Link::NotSet,
             menu_remote: disccraft_project::Link::NotSet,
+            popup_menu: disccraft_project::Link::NotSet,
             override_link: None,
             description: String::new(),
             prohibited_ops: Vec::new(),

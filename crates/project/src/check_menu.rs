@@ -25,6 +25,34 @@ pub(crate) fn check_menus(project: &Project, problems: &mut Vec<Problem>) {
         ));
     }
     check_letterbox_buttons(project, problems);
+    check_unused_popups(project, problems);
+}
+
+/// M6.579: a Blu-ray pop-up menu opens only over the timelines that choose it as their Pop-up Menu (Encore's timeline
+/// "Set Pop-up Menu"); one that no timeline chooses never shows on the disc, whatever its background timeline.
+fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
+    if project.settings.kind != crate::model::DiscKind::BluRay {
+        return;
+    }
+    for menu in project.menus.values() {
+        if !menu.popup || menu.page_of.is_some() {
+            continue;
+        }
+        let opened = project.timelines.values().any(|timeline| {
+            project
+                .timeline_popup(timeline)
+                .is_some_and(|popup| project.menu_root(popup) == menu.id)
+        });
+        if !opened {
+            problems.push(warning(
+                "popupUnused",
+                format!(
+                    "menu {} is set as a Blu-ray pop-up menu, but no timeline opens it: choose it as a timeline's Pop-up Menu",
+                    menu.id.0
+                ),
+            ));
+        }
+    }
 }
 
 /// A 16:9 DVD menu has its highlights for a 4:3 television's letterboxed picture in a second button group, of 18
@@ -529,6 +557,52 @@ mod tests {
             &problems_for(&project),
             "resumeUnreachable"
         ));
+        Ok(())
+    }
+
+    /// M6.579: a Blu-ray pop-up menu that no timeline opens is reported, on its first page only, until a timeline
+    /// chooses it as its Pop-up Menu (or, as before, its remote menu); a DVD has no pop-ups to report.
+    #[test]
+    fn a_popup_no_timeline_opens_is_reported() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        project.settings.kind = crate::model::DiscKind::BluRay;
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let popup = project.add_menu(Some("Pop".to_string()))?;
+        project.add_button(popup, "Back".to_string(), None, Link::Stop)?;
+        let page = project.add_menu_page(popup)?;
+        for id in [popup, page] {
+            if let Some(found) = project.menu_mut(id) {
+                found.popup = true;
+            }
+        }
+        let unused = |project: &Project| {
+            problems_for(project)
+                .iter()
+                .filter(|problem| problem.code == "popupUnused")
+                .count()
+        };
+        assert_eq!(unused(&project), 1);
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.popup_menu = Link::Menu {
+                id: page,
+                button: None,
+            };
+        }
+        assert_eq!(unused(&project), 0);
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.popup_menu = Link::NotSet;
+            found.menu_remote = Link::Menu {
+                id: popup,
+                button: None,
+            };
+        }
+        assert_eq!(unused(&project), 0);
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.menu_remote = Link::LastMenu;
+        }
+        project.settings.kind = crate::model::DiscKind::Dvd;
+        assert_eq!(unused(&project), 0);
         Ok(())
     }
 
