@@ -30,7 +30,8 @@
 Other rules:
 
 - Button highlights do not overlap on the disc (they can overlap in the editing screen).
-- A timeline must have video as its first track.
+- A timeline must have video as its first track (an empty timeline can be made, but the project check reports it as an
+  error and it cannot be built).
 - MPEG-2 that goes directly onto a disc cuts at GOP boundaries (trims and chapters snap to the nearest GOP boundary).
   Converted footage cuts at frame positions.
 - 16:9 menus on SD use the same 720×480 frame, stretched horizontally for display (HD Blu-ray uses a 1920×1080 frame).

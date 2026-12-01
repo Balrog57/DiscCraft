@@ -169,6 +169,8 @@ WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) a
 >   down). Larger audio reduces the peak video bitrate (stream limit is 48 Mbps).
 > - On PAL DVDs, 48 kHz MPEG-1 Layer II (`.mp2`, `.mpa`) also goes in directly. On NTSC DVDs and Blu-rays, it is
 >   converted (NTSC players may not support MPEG audio).
+> - A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time.
+>   Ogg Vorbis is still decoded whole when it is opened (about 400 MB for 10 minutes of stereo).
 
 When a video file contains multiple audio streams (such as a bilingual MKV), the timeline created from that file gets an
 audio track for each stream (up to 8). See [6.4](06-timelines.md#64-tracks) for how to choose which stream each track

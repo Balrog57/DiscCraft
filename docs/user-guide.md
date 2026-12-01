@@ -370,11 +370,15 @@ holding the pointer over the asset's **Blu-ray Transcode Status** in the Propert
 | Kind | Extensions |
 |---|---|
 | Video | mp4, mov, m4v, avi, mkv, webm, mxf, m2v, m1v, mpg, mpeg, vob, m2ts, mts, m2t, ts, dv, dif |
-| Audio | wav, ac3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff |
+| Audio | wav, ac3, eac3, ec3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff |
 | Images | png, jpg, jpeg, bmp, tif, tiff, psd, psb, pcraft, svg |
 | Subtitles | srt, vtt, txt, idx (VobSub), sup (PGS) |
 | Menu designs | psd, pcraft |
 | Craft documents | `.scraft` (a SoundCraft session → audio), `.ecproj` (an EffectCraft project → video), `.fcproj` (a FilmCraft sequence → a timeline) |
+
+A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time
+(Ogg Vorbis is still decoded whole when it is opened). An MPEG-2 `.m2v` is also read from the file a picture at a
+time.
 
 A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted. On a DVD
 a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it takes 4.6 Mbps, which comes off the video's
@@ -556,8 +560,9 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
 ### 5.1 Creating
 
 Select a video asset and choose **File ▸ New ▸ Timeline** (Ctrl+T), or **Timeline ▸ New Timeline**.
-With no video selected, choose one from the list of videos in the **New Timeline** submenu.
-A DiscCraft timeline always has a video as its first clip.
+With no video selected, an empty timeline (named **Timeline 1** and so on) is made and opens in the Timeline panel.
+Drag a video from the Project panel onto an empty timeline and it becomes the first clip. A timeline without video is
+an error in the project check (it cannot be built).
 
 For a work edited in FilmCraft there is **Timeline ▸ New Timeline from FilmCraft Sequence…**.
 **Timeline ▸ Import FilmCraft Markers…** adds the sequence's markers to the open timeline as chapter points.
@@ -631,8 +636,9 @@ moves the clip's start along with it; dragging an edge back out restores what wa
 end. A trimmed Dolby Digital file is cut at its own frames (32 ms) and not re-encoded; a trimmed WAV stays PCM; other
 sound is cut and converted to Dolby Digital; a DTS track cannot be trimmed. The Monitor and the previews play the trimmed part.
 A track holds several clips (up to 99): right-click the track where the clip is to start and choose **Add Audio Clip
-Here ▸** and a sound file of the project, or drag a sound file from the Project panel onto the track's row (a
-line marks where the clip will start; dropped anywhere else it becomes a new track). Each clip shows its own
+Here ▸** and a sound file of the project, or drag a sound file from the Project panel onto the track's row (wherever
+it is dropped on the row, it is butted on to the end of the track's last clip, and a line marks that place; dropped
+anywhere else it becomes a new track). Each clip shows its own
 file's waveform. Clips do not go over one another: a clip that would is refused, a clip
 dragged along the track stops at its neighbours, and an edge does not pass the clip next to it. **Clear Audio Clip**
 (right-click a clip of a track that has several) takes one off. On the disc the track is one stream: each clip's
@@ -644,13 +650,15 @@ The limits are 8 audio tracks and 32 subtitle tracks.
 
 ### 5.5 End action, override, remote menu
 
-The timeline's sheet in the Properties panel has the same three link fields as Encore.
+The timeline's sheet in the Properties panel has the same three link fields as Encore, and a field for the Blu-ray
+pop-up menu.
 
 | Field | Meaning |
 |---|---|
 | End Action | Where to go after it has played to the end (a menu, another timeline, a slideshow, a playlist, nothing) |
 | Override | Where to go after the end action's target has finished (a flow like warning → feature → extras menu) |
-| Remote Menu | The menu the remote control's Menu button shows (the pop-up menu on a Blu-ray) |
+| Remote Menu | The menu the remote control's Menu button shows |
+| Pop-up Menu | On a Blu-ray, the menu shown over the video by the remote control's Pop-up Menu button while the timeline plays. Only menus with **Set as Blu-ray Pop-up Menu** are listed ([Blu-ray](#1410-blu-ray)) |
 
 Links can be set in five ways ([five ways to link a button](#147-five-ways-to-link-a-button)). The three quickest:
 
@@ -729,7 +737,7 @@ order they are to play (so extras can be watched in any order).
 | **File ▸ New ▸ Menu** (Ctrl+M) | An empty menu, with the same guides as Encore |
 | **File ▸ Import ▸ Menu…** (Shift+Ctrl+I) | Makes a menu from a PSD / `.pcraft`. Groups whose names start with `(+)` become buttons |
 | **New Menu** on a **Library** preset | Made from one of DiscCraft's own templates |
-| **Menu ▸ Add New Page** | The next page of the open menu (same background and settings). A page is an empty menu of its own: put its buttons on it. The pages are listed under their menu in the Menus panel (**Page 1**, **Page 2**…), the viewer's tab says which page is open, and the arrows under the viewer go from page to page. The Layers panel shows them as Encore does, as `(#) Page n` groups above the first page's layers (the last page on top): a click on one shows that page, and its arrow opens it to the page's own layers. A menu made from a PSD lists the PSD's own layers, as Encore does (their names, the groups inside groups, the eye of a hidden layer, the mark of a `(+)` button set; at first only the shown page's `(#)` group is open, and a group opened or closed stays so from page to page): a click on a button set, or on a layer inside one, selects its button, and the set's eye hides the button. Texts, images and buttons added in DiscCraft are listed above the PSD's layers. A link reaches a page through its menu's name ▸ **Page n** in the link lists. On a Blu-ray the pages are one menu, as Encore builds them: going from page to page only changes the buttons and what the page draws, while the background video and the menu's sound play on without starting again. That needs pages that share the first page's background, sound, duration and loops (as **Add New Page** makes them), up to 254 pages, however much they draw; otherwise each page is built as a menu of its own and turning a page starts it from the beginning. A pop-up menu's pages pop up together over the title ([Blu-ray](#1410-blu-ray)). On a DVD each page is always a menu of its own |
+| **Menu ▸ Add New Page** | The next page of the open menu (same background and settings). A page is an empty menu of its own: put its buttons on it. In the Menus panel a menu with pages is still one row, and the button table under it lists the buttons of every page with a **Page Number** (0 for the first page); choosing a button's row shows its page in the viewer. The viewer's tab says which page is open, and the arrows under the viewer go from page to page. The Layers panel shows them as Encore does, as `(#) Page n` groups above the first page's layers (the last page on top): a click on one shows that page, and its arrow opens it to the page's own layers. A menu made from a PSD lists the PSD's own layers, as Encore does (their names, the groups inside groups, the eye of a hidden layer, the mark of a `(+)` button set; at first only the shown page's `(#)` group is open, and a group opened or closed stays so from page to page): a click on a button set, or on a layer inside one, selects its button, and the set's eye hides the button. Texts, images and buttons added in DiscCraft are listed above the PSD's layers. A link reaches a page through its menu's name ▸ **Page n** in the link lists. On a Blu-ray the pages are one menu, as Encore builds them: going from page to page only changes the buttons and what the page draws, while the background video and the menu's sound play on without starting again. That needs pages that share the first page's background, sound, duration and loops (as **Add New Page** makes them), up to 254 pages, however much they draw; otherwise each page is built as a menu of its own and turning a page starts it from the beginning. A pop-up menu's pages pop up together over the title ([Blu-ray](#1410-blu-ray)). On a DVD each page is always a menu of its own |
 
 The first menu made becomes **First Play** and the **Title Button** automatically.
 
@@ -773,7 +781,9 @@ preview does. A DVD's highlights stay in the colour set's colours.
 - **Object ▸ Align / Distribute / Arrange** (Bring Forward Ctrl+], Bring to Front Shift+Ctrl+], Send Backward
   Ctrl+[, Send to Back Shift+Ctrl+[). With **Align Relative to Safe Area** on, the safe area frame is the reference
   instead of the canvas
-- **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete)
+- **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete). A copy keeps the name,
+  the link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when
+  pasted into another menu
 - Up to 36 buttons in a menu. The **Default Button** (the one the remote control's arrows highlight first) is set
   in the properties or by right click
 - A 16:9 DVD menu of up to 18 buttons also gets highlights for a 4:3 television, which shows the menu letterboxed
@@ -1167,9 +1177,13 @@ The **Build** button always runs the check before building; when there are probl
 ### 12.1 Project Preview (preview without building)
 
 **File ▸ Preview** (Alt+Ctrl+Space), or the play button of the toolbar. Without building, a window opens that plays
-the project as it is with DiscCraft's own VM.
+the project as it is with DiscCraft's own VM. The window's size follows the disc's picture and the zoom; it cannot be
+resized or maximized by hand. At 100% the picture is 480 lines high for a DVD (576 for PAL) in its 4:3 or 16:9 shape,
+and 1920 × 1080 for an HD Blu-ray; the window holds it exactly. When that does not fit the display, it shrinks until
+it does.
 
-- The control bar below has the zoom, the audio and subtitle tracks, the current item (name, button or chapter
+- The control bar below has the zoom (**100%** or **50%**; choosing one resizes the window), the audio and subtitle
+  tracks, the current item (name, button or chapter
   number, still / motion or the playing time), **Title** / **Menu** (**Pop-up Menu** on a Blu-ray), the arrow keys
   and Enter, previous chapter / stop / pause / play / next chapter, **Run the End Action**, **Go to Chapter**
 - **Exit Here** (open the item being watched and exit) and **Exit and Return** (go back to where you were). Closing
@@ -1547,7 +1561,7 @@ slideshow shows its first slide, still, as in Encore.
 
 | Way | How | Use it when |
 |---|---|---|
-| Drag from the Project panel | Drag a timeline, slideshow, playlist or chapter playlist onto the canvas. It becomes a button there, named after the item and linked to it | You are making the menu and the item is to hand |
+| Drag and drop | Drag a timeline, slideshow, playlist or chapter playlist from the Project panel onto the canvas. It becomes a button there, named after the item and linked to it. Drop a chapter marker from the Timeline panel onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | You are making the menu and the item or chapter is to hand |
 | The **Link** field | Select the button and choose the target in its sheet. A button's list has the timelines' chapters as well as the timelines. The list is grouped under a heading for each kind and opens with the current target in view. With many targets a filter box appears at the top: type to narrow the list, and Enter takes the first target (↓ moves into the list, where the arrow keys and Enter also choose; Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current target is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), Return to Last Menu, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and Stop | You are setting several buttons in order |
 | The pick whip | Drag the circle at the left of the field onto the item in the Project panel or the Flowchart, a chapter marker or a menu's button | The target is far down a long list |
 | **Object ▸ Specify Link…** (Ctrl+L) | A dialog with every target grouped by kind. For buttons it also sets the audio and subtitle the button switches to | You want the whole project in one list, streams included |
@@ -1607,8 +1621,10 @@ The same project can be built as a Blu-ray. **File ▸ Project Settings…** or 
 authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2) or HD (H.264).
 
 - Blu-ray is HDMV only (no BD-J), and the menus work as they do on a DVD.
-- A **pop-up menu** is the Blu-ray's version of a remote menu: make it on the menu's **Pop-up** tab, and
-  set the timeline's **Remote Menu** to it. The viewer can call it up in the middle of a title. It shows what the
+- A **pop-up menu** is a Blu-ray menu shown over the video while it plays: make it on the menu's **Pop-up** tab,
+  and choose it as **Pop-up Menu** in the Properties of the timeline it should pop up over (only menus set as
+  pop-ups are listed; a pop-up menu that no timeline chooses does not appear on the disc, and the project check
+  warns about it; one chosen as **Remote Menu** by an earlier version still pops up). The viewer can call it up in the middle of a title. It shows what the
   menu draws over the video — texts, pictures and the buttons as you designed them — without the menu's
   background. A pop-up menu made from a PSD shows, as in Encore, its button sets and those of its `(#)` pages only;
   the other layers outside them (a white Background, say) do not show. The menu viewer, too, shows only what the
@@ -1647,7 +1663,7 @@ So that you are not looking for it:
 | Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes are in the build's destination and are not touched). Nothing is ever written into or beside your media files |
 | Menus | Button routing (movement up, down, left and right, how and by which rule to wrap, leaving out "Next" and "Previous" buttons), the default for syncing button names. **Kept in the project** (the routing is the same whichever computer builds it) |
 | Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colours goes to the encoder as it was decoded, with nothing converted. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
-| Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Brightness**: **Dark** (Encore's, the default) or **Light** (light grey panels with dark text). It changes at once and is kept for the next start |
+| Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Appearance**: **System** (follows the OS's dark or light), **Dark** (the default) or **Light**. **Dark Theme** / **Light Theme**: the theme for each appearance (**DiscCraft (Encore)**, the default, DiscCraft's colours after Encore's; the built-in themes the other Craft apps have; or a theme in the Craft theme library). They change at once and are kept for the next start. The appearance and the themes are shared with the other Craft apps |
 
 ## 16. Keyboard shortcuts
 
@@ -1805,7 +1821,8 @@ picture of the window is added; the manual's 21.2 has the details).
 Other rules:
 
 - Button highlights do not overlap on the disc (they may overlap on the editing screen)
-- A timeline has a video as its first clip
+- A timeline has a video as its first clip (an empty timeline can be made, but the project check reports it as an
+  error and it cannot be built)
 - MPEG-2 that goes on the disc as it is is cut at GOP starts (a trim or a chapter snaps to the nearest); video that is
   converted is cut on the frame
 - A 16:9 menu also uses the same 720×480 frame in SD and is shown stretched sideways (an HD Blu-ray uses a
