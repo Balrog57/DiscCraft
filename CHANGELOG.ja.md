@@ -29,7 +29,7 @@ DiscCraft の版ごとの変更。各 OS のファイルは [GitHub のリリー
 ### メモリー
 
 - MPEG-2 のエレメンタリーストリーム（.m2v）を、まるごとメモリーに読まなくなった。5 GB のタイトルのプレビューで、約 7 GB から約 1.6 GB に
-- 音声ファイル（AIFF、AAC、MP3、MP2、AC-3、FLAC）を、開くときに全部デコードせず、少しずつデコードする。10 分のステレオで約 300 MB から数 MB に（FLAC は約 60 MB）。長い音声のあるプロジェクトで、開いた直後のメモリーが約 2 GB から約 0.5 GB になった例がある
+- 音声ファイル（AIFF、AAC、MP3、MP2、AC-3、FLAC、Ogg Vorbis / Opus）を、開くときに全部デコードせず、少しずつデコードする。10 分のステレオで約 300〜450 MB から数 MB〜十数 MB に（FLAC は約 60 MB）。長い音声のあるプロジェクトで、開いた直後のメモリーが約 2 GB から約 0.5 GB になった例がある
 
 ### AI エージェントとコマンドライン
 
@@ -38,6 +38,7 @@ DiscCraft の版ごとの変更。各 OS のファイルは [GitHub のリリー
 ### 依存ライブラリ
 
 - craft-libs、FilmCraft、PhotoCraft、EffectCraft、SoundCraft を最新にした
+- craft-libs の音声のデコーダー（craft-audio）も、映像の部品と同じくフォーク版にした。Ogg Vorbis のシークが半ブロックずれる不具合と、Ogg Opus のシーク直後が不正確な不具合を直したもの（craft-libs に PR を出してある）
 - FLAC のデコードに使う symphonia（MPL-2.0、改変なし）を NOTICE に載せた
 
 ### 文書
@@ -51,7 +52,6 @@ DiscCraft の版ごとの変更。各 OS のファイルは [GitHub のリリー
 - ディスクのレーベルの印刷は DesignCraft から。プリンターのディスクトレイが印刷する位置に合わせて置くことは、DiscCraft はまだしない。トレイを A4 のページで印刷するプリンターでは、DesignCraft でそのページにレーベルを置く
 - DV のタイムコード（サブコード）は読まない（Encore も読まない）。DVCPRO HD は読めない
 - DivX / Xvid（MPEG-4 Part 2）の映像はまだ読めない
-- Ogg（Vorbis）の音声は、まだ開くときに全部デコードする
 - 測っていないメニューでは、自動ルートの行き先がまだ Encore と違うことがある
 - 開発者の証明書での署名はしていない。Windows ではインストーラーの初回に SmartScreen が、macOS では初回に Gatekeeper が確認を求める（macOS は右クリックの「開く」か、`xattr -d com.apple.quarantine` で外す）。そのため Windows では、アプリの中からの更新はダウンロードまで（自分では入れ替えない）
 - macOS のシステムのメニューバーへの表示は、まだ Mac で動かして確かめていない

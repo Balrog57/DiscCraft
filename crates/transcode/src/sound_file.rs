@@ -1,14 +1,15 @@
-//! A sound file read a block at a time (M6.583): AIFF, AAC (ADTS), MPEG audio (MP1 / MP2 / MP3), AC-3 / E-AC-3 and
-//! FLAC, decoded with craft-audio's streaming `Decoder`. The media reader's source for such a file decodes all of it
+//! A sound file read a block at a time (M6.583): AIFF, AAC (ADTS), MPEG audio (MP1 / MP2 / MP3), AC-3 / E-AC-3,
+//! FLAC and, since M6.584, Ogg Vorbis / Opus without video, decoded with craft-audio's streaming `Decoder`. The media reader's source for such a file decodes all of it
 //! when it is opened and keeps it while the file is open (measured: a 10-minute stereo file 275 to 400 MB, a
 //! feature-length soundtrack over 1 GB). Here the native formats read their packets from the file as they are decoded
-//! (an index of a few dozen bytes a packet); FLAC goes through symphonia, which keeps the compressed file, a fraction
-//! of its sound. The samples are the same as the media reader's: it decodes these formats with craft-audio too.
+//! (an index of a few dozen bytes a packet); FLAC and Vorbis go through symphonia, which keeps the compressed file, a
+//! fraction of its sound. The samples are the same as the media reader's: it decodes these formats with craft-audio too.
 //!
-//! WAV, MP4 and Matroska stay with the media reader, which already reads them as they are played, and so does Ogg:
-//! craft-audio's decoder seeks Ogg Vorbis to the wrong place (the samples after a seek come from 576 to 1024 frames
-//! later) and Ogg Opus without enough preroll (the first block after a seek 15 to 20 dB from the stream). CAF too, whose
-//! seeks craft-audio documents as not sample-exact.
+//! Ogg came in with M6.584: craft-audio's decoder sought Ogg Vorbis half a block late and Ogg Opus with too little
+//! pre-roll; the fixes (storytold/craft-libs PRs #4662 and #4660) are on the mOqOm fork DiscCraft patches craft-audio
+//! to. An Ogg file with Theora video stays with the media reader and DiscCraft's own Theora (M6.567). WAV, MP4 and
+//! Matroska stay with the media reader, which already reads them as they are played, and so does CAF, whose seeks
+//! craft-audio documents as not sample-exact.
 //!
 //! Sound is decoded forward from where it is asked for: a read that continues the last one goes on decoding, any other
 //! seeks, sample-exact. A few readers are kept, so the monitor playing a file and its waveform being drawn do not make
@@ -35,22 +36,35 @@ const READERS: usize = 3;
 const AHEAD_SECONDS: u64 = 1;
 /// The most channels a file may have.
 const MAX_CHANNELS: usize = 64;
+/// The start of a Theora identification header (its packet type and name), in an Ogg stream's first page.
+const THEORA_HEADER: &[u8] = b"\x80theora";
 
 /// Opens `path` as a sound file read a block at a time, when it is one of the formats this reads (by its first bytes,
 /// `head`, and its extension) and craft-audio can decode it. `None` leaves it to the media reader.
 pub(crate) fn open(name: &str, path: &Path, head: &[u8]) -> Option<Arc<dyn MediaSource>> {
     let ext = path.extension().and_then(|ext| ext.to_str());
     let container = craft_audio::detect_container(head, ext)?;
-    if !matches!(
-        container,
-        Container::Aiff | Container::Adts | Container::MpegAudio | Container::Ac3 | Container::Flac
-    ) {
+    let wanted = match container {
+        Container::Aiff
+        | Container::Adts
+        | Container::MpegAudio
+        | Container::Ac3
+        | Container::Flac => true,
+        // Every stream's first page comes before the rest of an Ogg file, so the head names a Theora stream.
+        Container::Ogg => !contains(head, THEORA_HEADER),
+        _ => false,
+    };
+    if !wanted {
         return None;
     }
     // A file craft-audio cannot decode is left to the media reader.
     SoundFile::open(name, path, ext)
         .ok()
         .map(|sound| Arc::new(sound) as Arc<dyn MediaSource>)
+}
+
+fn contains(bytes: &[u8], wanted: &[u8]) -> bool {
+    bytes.windows(wanted.len()).any(|window| window == wanted)
 }
 
 /// A sound file and the readers decoding it.
@@ -432,7 +446,7 @@ mod tests {
         let stereo = "aevalsrc=0.5*sin(2*PI*440*t)|0.3*sin(2*PI*(200+300*t)*t):s=48000:d=8";
         let six = "aevalsrc=0.4*sin(2*PI*220*t)|0.4*sin(2*PI*330*t)|0.4*sin(2*PI*440*t)|0.2*sin(2*PI*60*t)|\
                    0.3*sin(2*PI*550*t)|0.3*sin(2*PI*660*t):s=48000:d=5:c=5.1";
-        let cases: [(&str, &str, &[&str]); 7] = [
+        let cases: [(&str, &str, &[&str]); 9] = [
             ("tone.aiff", stereo, &["-c:a", "pcm_s16be"]),
             ("tone.aac", stereo, &["-c:a", "aac", "-b:a", "192k"]),
             ("tone.mp2", stereo, &["-c:a", "mp2", "-b:a", "192k"]),
@@ -444,6 +458,8 @@ mod tests {
             ("tone.flac", stereo, &["-c:a", "flac"]),
             ("tone.ac3", stereo, &["-c:a", "ac3", "-b:a", "192k"]),
             ("six.aac", six, &["-c:a", "aac", "-b:a", "384k"]),
+            ("tone.ogg", stereo, &["-c:a", "libvorbis"]),
+            ("tone.opus", stereo, &["-c:a", "libopus", "-b:a", "192k"]),
         ];
         cases
             .into_iter()
@@ -541,8 +557,10 @@ mod tests {
                 let count = (1 + (seed >> 13) as usize % 20_000).min(total - at);
                 let buffer = fresh.audio(at as i64, count, 48_000).unwrap();
                 for (channel, samples) in buffer.channels.iter().enumerate() {
+                    // Opus has no exact seek: its decoder settles over the pre-roll (about 90 dB on noise).
+                    let least = if name.ends_with(".opus") { 60.0 } else { 90.0 };
                     let snr = snr(&sound[channel][at..at + count], samples);
-                    assert!(snr > 90.0, "{name} channel {channel} at {at}: {snr:.1} dB");
+                    assert!(snr > least, "{name} channel {channel} at {at}: {snr:.1} dB");
                 }
             }
             // Before the start and past the end: silence, the read as long as asked (at another rate than the file's,
@@ -617,8 +635,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// WAV, Ogg and MP4 stay with the media reader, which reads them as they are played; so does a file craft-audio
-    /// cannot decode.
+    /// WAV and MP4 stay with the media reader, which reads them as they are played, and so does an Ogg file with Theora
+    /// video; so does a file craft-audio cannot decode.
     #[test]
     fn other_files_are_left_to_the_media_reader() {
         let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
@@ -628,12 +646,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("disccraft-sound-left-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (name, codec) in [
-            ("a.wav", "pcm_s16le"),
-            ("a.ogg", "libvorbis"),
-            ("a.opus", "libopus"),
-            ("a.m4a", "aac"),
-        ] {
+        for (name, codec) in [("a.wav", "pcm_s16le"), ("a.m4a", "aac")] {
             let path = dir.join(name);
             let status = Command::new(&ffmpeg)
                 .args([
@@ -656,6 +669,27 @@ mod tests {
                 open(name, &path, &head[..head.len().min(4096)]).is_none(),
                 "{name}"
             );
+        }
+        // An Ogg file of Theora video and Vorbis sound: its video is DiscCraft's own (M6.567).
+        let path = dir.join("movie.ogg");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10:duration=1",
+            ])
+            .args(["-f", "lavfi", "-i", "sine=f=440:r=48000:d=1"])
+            .args(["-c:v", "libtheora", "-c:a", "libvorbis"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        if status.success() {
+            let head = std::fs::read(&path).unwrap();
+            assert!(open("movie.ogg", &path, &head[..head.len().min(4096)]).is_none());
         }
         // Named as MP3, but not one.
         let path = dir.join("noise.mp3");

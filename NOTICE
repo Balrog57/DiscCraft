@@ -80,9 +80,10 @@ craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the
 craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; the same revision), and in tests
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
-Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video and craft-media are taken from the fork https://github.com/mOqOm/craft-libs (branch
+Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (branch
 disccraft, under the same licences), which adds to that revision craft-libs pull requests #1992 and #2017 (H.264
-field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, and interlaced (1080i) H.264 encoding. Its vendored Hayro crates (with the vello and
+field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding,
+and seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660). Its vendored Hayro crates (with the vello and
 linesweeper crates they draw with) are patched to revision 873b8fd2a798c6a3f27daf842a82c0655abecf5b (the one PhotoCraft uses) in Cargo.toml.
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia

@@ -204,10 +204,13 @@ type_complexity = "allow"
 # craft-video from the mOqOm fork of craft-libs (branch `disccraft`: the pinned revision with storytold/craft-libs
 # PRs #1992 and #2017, H.264 field pictures and MBAFF, not merged yet): every craft-video in the graph (DiscCraft's
 # and the Craft apps' media readers) decodes interlaced H.264 (camcorder and broadcast 1080i). Back to the storytold
-# revision once those PRs are merged.
+# revision once those PRs are merged. craft-audio from the same commit (M6.584): it carries PRs #4662 and #4660, a seek
+# in Ogg Vorbis that lands where it says and an Ogg Opus seek with enough pre-roll, so DiscCraft reads Ogg sound a block
+# at a time too (every craft-audio in the graph is this one; FilmCraft's media reader builds with it).
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "d2cc0833a9f5e322b95b487d761db48e3ff27228" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "d2cc0833a9f5e322b95b487d761db48e3ff27228" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "c9a522adb7b9526be0afb1fc20977b78bf9efac8" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "c9a522adb7b9526be0afb1fc20977b78bf9efac8" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "c9a522adb7b9526be0afb1fc20977b78bf9efac8" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one

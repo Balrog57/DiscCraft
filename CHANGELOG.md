@@ -29,7 +29,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 ### Memory
 
 - MPEG-2 video elementary streams (.m2v) are no longer read into memory whole: previewing a 5 GB title takes about 1.6 GB instead of about 7 GB
-- Sound files (AIFF, AAC, MP3, MP2, AC-3, FLAC) are decoded as they are played instead of whole when opened: a 10-minute stereo file takes a few MB instead of about 300 MB (FLAC about 60 MB). In one project with long soundtracks, memory right after opening went from about 2 GB to about 0.5 GB
+- Sound files (AIFF, AAC, MP3, MP2, AC-3, FLAC, Ogg Vorbis / Opus) are decoded as they are played instead of whole when opened: a 10-minute stereo file takes a few MB to a dozen instead of about 300 to 450 MB (FLAC about 60 MB). In one project with long soundtracks, memory right after opening went from about 2 GB to about 0.5 GB
 
 ### AI agents and command line
 
@@ -38,6 +38,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 ### Dependencies
 
 - craft-libs, FilmCraft, PhotoCraft, EffectCraft and SoundCraft brought up to date
+- craft-libs' sound decoder (craft-audio) now comes from the same fork as the video crates, with fixes for an Ogg Vorbis seek that landed half a block late and an Ogg Opus seek that was inaccurate just after it (sent to craft-libs as pull requests)
 - NOTICE now lists symphonia (MPL-2.0, unmodified), which decodes FLAC
 
 ### Documentation
@@ -51,7 +52,6 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 - A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
 - DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
 - DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
-- Ogg (Vorbis) sound is still decoded whole when it is opened
 - In menus that have not been measured, automatic routing can still go elsewhere than Encore's
 - Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
 - The menus in macOS's own menu bar have not been tried on a Mac yet

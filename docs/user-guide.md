@@ -376,8 +376,8 @@ holding the pointer over the asset's **Blu-ray Transcode Status** in the Propert
 | Menu designs | psd, pcraft |
 | Craft documents | `.scraft` (a SoundCraft session → audio), `.ecproj` (an EffectCraft project → video), `.fcproj` (a FilmCraft sequence → a timeline) |
 
-A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time
-(Ogg Vorbis is still decoded whole when it is opened). An MPEG-2 `.m2v` is also read from the file a picture at a
+A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time.
+An MPEG-2 `.m2v` is also read from the file a picture at a
 time.
 
 A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted. On a DVD
