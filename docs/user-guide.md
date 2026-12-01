@@ -1624,7 +1624,8 @@ authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2
 - A **pop-up menu** is a Blu-ray menu shown over the video while it plays: make it on the menu's **Pop-up** tab,
   and choose it as **Pop-up Menu** in the Properties of the timeline it should pop up over (only menus set as
   pop-ups are listed; a pop-up menu that no timeline chooses does not appear on the disc, and the project check
-  warns about it; one chosen as **Remote Menu** by an earlier version still pops up). The viewer can call it up in the middle of a title. It shows what the
+  warns about it; one chosen as **Remote Menu** by an earlier version still pops up). The pop-up appears wherever
+  the title is played from (a chapter, after a pop-up button jumps to a chapter, a resumed title). The viewer can call it up in the middle of a title. It shows what the
   menu draws over the video — texts, pictures and the buttons as you designed them — without the menu's
   background. A pop-up menu made from a PSD shows, as in Encore, its button sets and those of its `(#)` pages only;
   the other layers outside them (a white Background, say) do not show. The menu viewer, too, shows only what the
@@ -1842,6 +1843,7 @@ Other rules:
 |---|---|
 | Media is "offline" | Right-click in the Project panel ▸ **Replace Asset…** and give the new place |
 | The build stops with "there are problems" | Open **Check Project…** and read **Name** and **Problem**. When it cannot be fixed, choose **Ignore and Continue** in the dialog |
+| The pop-up menu does not appear with the remote | Is it a Blu-ray project? Is **Set as Blu-ray Pop-up Menu** checked on the menu's **Pop-up** tab? Is the menu chosen as **Pop-up Menu** in the Properties of the timeline it should pop up over (**Check Project…** warns about a pop-up no timeline chooses)? A pop-up shows only while a title plays (not over a menu) |
 | A menu does not play | Check First Play, the button links and the end actions in the Flowchart |
 | A button does not respond | See whether highlights overlap (red frame); **View ▸ Show Button Routing** shows where the arrows lead |
 | A hidden button cannot be reached | Its route has to come from a button that can be reached: [a hidden button and an Easter egg](#144-a-hidden-button-and-an-easter-egg) |

@@ -602,6 +602,7 @@ fn menu_playlist(
         in_time: play.in_time,
         out_time: play.out_time,
         streams: mpls::StnTable {
+            ig_sub_path: None,
             video: vec![streams.video],
             audio: streams.audio.into_iter().collect(),
             pg: Vec::new(),
@@ -616,6 +617,7 @@ fn menu_playlist(
         .collect();
 
     Ok(mpls::PlayList {
+        sub_paths: Vec::new(),
         items: vec![play_item],
         marks,
         uo_mask: 0,
@@ -668,6 +670,7 @@ fn build_ig_units_as(
         frame_rate_id: frame_rate(project.settings.standard),
         number: 0,
         popup: false,
+        out_of_mux: false,
         pages: vec![page],
     };
     let segments =
@@ -736,16 +739,19 @@ fn pages_ig_units(
     paletted_units(&composition, &palettes, &objects, pts, state)
 }
 
-/// The IG stream of a pop-up menu over a title clip that starts at `start` (its pages, the first first, each with its
-/// buttons' commands), and its stream entry: [`pages_composition`] without a page 0 of its own (GitHub issue #13: a
-/// pop-up's pages turn over the playing title). Its display set comes at the clip's start, or as many frames later
-/// as its objects take to decode (the pop-up can be shown from then on).
+/// The IG stream of a pop-up menu (its pages, the first first, each with its buttons' commands), for a clip of its own
+/// that starts at `start`, and its stream entry: [`pages_composition`] without a page 0 of its own (GitHub issue #13: a
+/// pop-up's pages turn over the playing title). The composition is out of the multiplex (M6.585, as Encore writes a
+/// pop-up): the player reads the clip before the title plays, so the pop-up is there wherever the title is entered
+/// (a chapter, a resume), which a display set multiplexed at the title clip's start was not. It comes at `start`, or
+/// as many frames later as its objects take to decode.
 pub(crate) fn popup_ig_units(
     project: &Project,
     pages: &[(&Menu, &[Vec<NavCommand>])],
     start: u64,
 ) -> Result<(Vec<EsUnit>, Stream), BdError> {
-    let (composition, palettes, objects) = pages_composition(project, pages, None)?;
+    let (mut composition, palettes, objects) = pages_composition(project, pages, None)?;
+    composition.out_of_mux = true;
     let state = CompositionState::EpochStart;
     let lead = disccraft_pgs::ig::display_set_lead(&composition, &objects, state);
     let frame = disccraft_pgs::ig::frame_ticks(composition.frame_rate_id);
@@ -983,6 +989,7 @@ fn pages_composition(
         frame_rate_id: frame_rate(project.settings.standard),
         number: 0,
         popup: dispatcher.is_none(),
+        out_of_mux: false,
         pages,
     };
     Ok((composition, palettes, objects))
@@ -1900,6 +1907,7 @@ fn build_composition(
         frame_rate_id: frame_rate(project.settings.standard),
         number: 0,
         popup: false,
+        out_of_mux: false,
         pages: vec![page],
     })
 }

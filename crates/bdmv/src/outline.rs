@@ -422,6 +422,7 @@ mod tests {
             ..PlayItem::default()
         };
         let playlist = PlayList {
+            sub_paths: Vec::new(),
             items: vec![item(b"00001", 10 * S, 70 * S), item(b"00002", 0, 30 * S)],
             marks: vec![
                 PlayListMark {
@@ -569,11 +570,13 @@ mod tests {
             },
         };
         let playlist = PlayList {
+            sub_paths: Vec::new(),
             items: vec![PlayItem {
                 clip: *b"00003",
                 in_time: 600 * S,
                 out_time: 700 * S,
                 streams: StnTable {
+                    ig_sub_path: None,
                     video: vec![Stream {
                         pid: 0x1011,
                         coding: StreamCoding::H264Video {
@@ -643,6 +646,7 @@ mod tests {
         assert!(read_outline(&file).is_err());
         // Every cut of a real playlist is refused or read, never a panic.
         let whole = write_mpls(&PlayList {
+            sub_paths: Vec::new(),
             items: vec![PlayItem {
                 clip: *b"00001",
                 out_time: S,

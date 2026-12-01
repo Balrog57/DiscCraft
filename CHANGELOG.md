@@ -4,6 +4,29 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.21 (2026-12-02)
+
+### Blu-ray pop-up menus
+
+- Pop-up menus go on the disc the way Encore puts them there: the pop-up sits in a small clip of its own that the player loads before the title plays. The remote now brings the pop-up up when the title is played from a chapter, after a pop-up button jumps to a chapter, or when it resumes (until now only when the title was played from its start)
+- How it was checked: its structure was compared with the Encore disc a tester sent, and the Blu-ray playback library libbluray loads the pop-up and selects its default button when the title is entered at chapter 3
+
+### Documentation
+
+- Manual (16.1, chapter 23) and user guide: the pop-up appears wherever the title is played from, and what to check when the remote does not bring it up
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. DTS and Dolby TrueHD sound are not imported; the disc's subtitles come into a Blu-ray project only, not yet into a DVD project
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus that have not been measured, automatic routing can still go elsewhere than Encore's
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+- A PSD button moved, resized or rotated in DiscCraft is still as it was in the PSD when the menu is opened in PhotoCraft
+
 ## 0.1.0-alpha.20 (2026-12-01)
 
 ### Interface and themes

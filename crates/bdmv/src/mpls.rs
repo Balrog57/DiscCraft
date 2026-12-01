@@ -1,8 +1,9 @@
 //! Movie PlayList (MPLS) files.
 //!
 //! This module implements the subset of `PLAYLIST/*.mpls` needed by DiscCraft:
-//! sequential playlists with one clip per play item, no sub-paths, and entry
-//! marks.
+//! sequential playlists with one clip per play item, entry marks, and (M6.585)
+//! sub-paths of one sub-play item each, such as the interactive graphics menu
+//! (a pop-up) that a title's playlist takes from a clip of its own.
 
 use crate::{BdmvError, Reader, Stream, StreamCoding, VERSION, len_u32, patch_u32};
 
@@ -34,6 +35,37 @@ pub struct StnTable {
     pub pg: Vec<Stream>,
     /// Primary interactive graphics streams.
     pub ig: Vec<Stream>,
+    /// The sub-path whose clip (its first sub-play item) carries the IG streams, instead of the play item's own
+    /// clip (M6.585: a pop-up menu preloaded from a clip of its own, as Encore writes it).
+    pub ig_sub_path: Option<u8>,
+}
+
+/// A sub-path type: an interactive graphics presentation menu (a sub-path's IG, preloaded before the main path
+/// plays).
+pub const SUB_PATH_IG_MENU: u8 = 3;
+
+/// A sub-path: clips played beside the main path (M6.585).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubPath {
+    /// SubPath_type, for example [`SUB_PATH_IG_MENU`].
+    pub kind: u8,
+    /// Its sub-play items.
+    pub items: Vec<SubPlayItem>,
+}
+
+/// A span of a sub-path's clip.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubPlayItem {
+    /// Clip_Information_file_name.
+    pub clip: [u8; 5],
+    /// Start time in 45 kHz units (on the sub clip's own time line).
+    pub in_time: u32,
+    /// End time in 45 kHz units.
+    pub out_time: u32,
+    /// The play item of the main path it is synchronised with.
+    pub sync_play_item: u16,
+    /// The time on that play item it starts at, in 45 kHz units.
+    pub sync_start: u32,
 }
 
 /// Entry mark (chapter).
@@ -94,6 +126,8 @@ pub struct PlayList {
     pub uo_mask: u64,
     /// In order, random or shuffle.
     pub playback: Playback,
+    /// Sub-paths (M6.585).
+    pub sub_paths: Vec<SubPath>,
 }
 
 /// Write a playlist file.
@@ -106,7 +140,7 @@ pub fn write_mpls(playlist: &PlayList) -> Result<Vec<u8>, BdmvError> {
     let playlist_addr = len_u32(buf.len())?;
     patch_u32(&mut buf, 8, playlist_addr)?;
 
-    write_play_list(&mut buf, &playlist.items)?;
+    write_play_list(&mut buf, &playlist.items, &playlist.sub_paths)?;
 
     let marks_addr = len_u32(buf.len())?;
     patch_u32(&mut buf, 12, marks_addr)?;
@@ -134,13 +168,14 @@ pub fn read_mpls(data: &[u8]) -> Result<PlayList, BdmvError> {
     let uo_mask = (u64::from(r.u32()?) << 32) | u64::from(r.u32()?);
     r.skip(app_len.saturating_sub(12))?;
 
-    let items = read_playlist(data, playlist_addr)?;
+    let (items, sub_paths) = read_playlist(data, playlist_addr)?;
     let marks = read_marks(data, marks_addr)?;
     Ok(PlayList {
         items,
         marks,
         uo_mask,
         playback: Playback::from_fields(kind, count),
+        sub_paths,
     })
 }
 
@@ -169,19 +204,57 @@ fn write_app_info(buf: &mut Vec<u8>, uo_mask: u64, playback: Playback) -> Result
     Ok(())
 }
 
-fn write_play_list(buf: &mut Vec<u8>, items: &[PlayItem]) -> Result<(), BdmvError> {
+fn write_play_list(
+    buf: &mut Vec<u8>,
+    items: &[PlayItem],
+    sub_paths: &[SubPath],
+) -> Result<(), BdmvError> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0; 2]);
 
     let n_items =
         u16::try_from(items.len()).map_err(|_| BdmvError("too many play items".to_string()))?;
     body.extend_from_slice(&n_items.to_be_bytes());
-    body.extend_from_slice(&0u16.to_be_bytes());
+    let n_sub_paths =
+        u16::try_from(sub_paths.len()).map_err(|_| BdmvError("too many sub-paths".to_string()))?;
+    body.extend_from_slice(&n_sub_paths.to_be_bytes());
 
     for item in items {
         write_play_item(&mut body, item)?;
     }
+    for sub_path in sub_paths {
+        write_sub_path(&mut body, sub_path)?;
+    }
 
+    let len = len_u32(body.len())?;
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&body);
+    Ok(())
+}
+
+/// SubPath(): its length (32 bits), a reserved byte, the type, 15 reserved bits and is_repeat_SubPath (0: played
+/// once), a reserved byte, the number of sub-play items, then each SubPlayItem(): its length (16 bits), the clip's
+/// name and codec identifier, 27 reserved bits, connection_condition (4 bits, 1 as a title's play item) and
+/// is_multi_Clip_entries (0), ref_to_STC_id, IN and OUT times, sync_PlayItem_id and sync_start_PTS_of_PlayItem. The
+/// same layout as Encore's pop-up sub-path (`00 03 00 00 00 01`, a 28-byte item).
+fn write_sub_path(buf: &mut Vec<u8>, sub_path: &SubPath) -> Result<(), BdmvError> {
+    let mut body = vec![0, sub_path.kind, 0, 0, 0];
+    body.push(count_u8(sub_path.items.len())?);
+    for item in &sub_path.items {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&item.clip);
+        entry.extend_from_slice(b"M2TS");
+        entry.extend_from_slice(&[0, 0, 0, 0x02]);
+        entry.push(0);
+        entry.extend_from_slice(&item.in_time.to_be_bytes());
+        entry.extend_from_slice(&item.out_time.to_be_bytes());
+        entry.extend_from_slice(&item.sync_play_item.to_be_bytes());
+        entry.extend_from_slice(&item.sync_start.to_be_bytes());
+        let len = u16::try_from(entry.len())
+            .map_err(|_| BdmvError("sub-play item too large".to_string()))?;
+        body.extend_from_slice(&len.to_be_bytes());
+        body.extend_from_slice(&entry);
+    }
     let len = len_u32(body.len())?;
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&body);
@@ -239,7 +312,10 @@ fn write_stn_table(buf: &mut Vec<u8>, streams: &StnTable) -> Result<(), BdmvErro
         write_stream(&mut body, stream)?;
     }
     for stream in &streams.ig {
-        write_stream(&mut body, stream)?;
+        match streams.ig_sub_path {
+            Some(sub_path) => write_sub_path_stream(&mut body, stream, sub_path)?,
+            None => write_stream(&mut body, stream)?,
+        }
     }
 
     let len =
@@ -254,6 +330,24 @@ fn write_stream(buf: &mut Vec<u8>, stream: &Stream) -> Result<(), BdmvError> {
     buf.push(1);
     buf.extend_from_slice(&stream.pid.to_be_bytes());
     buf.extend_from_slice(&[0; 6]);
+
+    write_stream_attributes(buf, &stream.coding)?;
+    Ok(())
+}
+
+/// A stream entry of type 2 (a stream of a sub-path's clip): ref_to_SubPath_id, ref_to_subClip_entry_id (0, the
+/// first), the PID and four reserved bytes (nine bytes, as a type 1 entry), as Encore lists its pop-up's IG.
+fn write_sub_path_stream(
+    buf: &mut Vec<u8>,
+    stream: &Stream,
+    sub_path: u8,
+) -> Result<(), BdmvError> {
+    buf.push(9);
+    buf.push(2);
+    buf.push(sub_path);
+    buf.push(0);
+    buf.extend_from_slice(&stream.pid.to_be_bytes());
+    buf.extend_from_slice(&[0; 4]);
 
     write_stream_attributes(buf, &stream.coding)?;
     Ok(())
@@ -329,22 +423,57 @@ fn write_marks(buf: &mut Vec<u8>, marks: &[PlayListMark]) -> Result<(), BdmvErro
     Ok(())
 }
 
-fn read_playlist(data: &[u8], addr: u32) -> Result<Vec<PlayItem>, BdmvError> {
+fn read_playlist(data: &[u8], addr: u32) -> Result<(Vec<PlayItem>, Vec<SubPath>), BdmvError> {
     let mut r = Reader::at(data, usize_from_u32(addr)?);
     let _len = r.u32()?;
     r.skip(2)?;
 
     let n_items = r.u16()?;
     let n_subpaths = r.u16()?;
-    if n_subpaths != 0 {
-        return Err(BdmvError("sub-paths are not supported".to_string()));
-    }
 
     let mut items = Vec::new();
     for _ in 0..u32::from(n_items) {
         items.push(read_play_item(&mut r)?);
     }
-    Ok(items)
+    let mut sub_paths = Vec::new();
+    for _ in 0..u32::from(n_subpaths) {
+        sub_paths.push(read_sub_path(&mut r)?);
+    }
+    Ok((items, sub_paths))
+}
+
+/// A sub-path as [`write_sub_path`] writes it (sub-play items of one clip each).
+fn read_sub_path(r: &mut Reader<'_>) -> Result<SubPath, BdmvError> {
+    let _len = r.u32()?;
+    r.skip(1)?;
+    let kind = r.u8()?;
+    r.skip(3)?;
+    let count = r.u8()?;
+    let mut items = Vec::new();
+    for _ in 0..count {
+        let _len = r.u16()?;
+        let clip = read_clip_name(r)?;
+        r.skip(4)?;
+        let flags = r.u32()?;
+        if flags & 1 != 0 {
+            return Err(BdmvError(
+                "sub-play items of several clips are not supported".to_string(),
+            ));
+        }
+        r.skip(1)?;
+        let in_time = r.u32()?;
+        let out_time = r.u32()?;
+        let sync_play_item = r.u16()?;
+        let sync_start = r.u32()?;
+        items.push(SubPlayItem {
+            clip,
+            in_time,
+            out_time,
+            sync_play_item,
+            sync_start,
+        });
+    }
+    Ok(SubPath { kind, items })
 }
 
 fn read_play_item(r: &mut Reader<'_>) -> Result<PlayItem, BdmvError> {
@@ -411,8 +540,11 @@ fn read_stn_table(r: &mut Reader<'_>) -> Result<StnTable, BdmvError> {
     for _ in 0..u32::from(n_pg) {
         pg.push(read_stream(r)?);
     }
+    let mut ig_sub_path = None;
     for _ in 0..u32::from(n_ig) {
-        ig.push(read_stream(r)?);
+        let (stream, sub_path) = read_any_stream(r)?;
+        ig_sub_path = ig_sub_path.or(sub_path);
+        ig.push(stream);
     }
 
     Ok(StnTable {
@@ -420,7 +552,38 @@ fn read_stn_table(r: &mut Reader<'_>) -> Result<StnTable, BdmvError> {
         audio,
         pg,
         ig,
+        ig_sub_path,
     })
+}
+
+/// A stream entry of type 1 (the play item's clip) or 2 (a sub-path's clip, with that sub-path's id).
+fn read_any_stream(r: &mut Reader<'_>) -> Result<(Stream, Option<u8>), BdmvError> {
+    let entry_len = r.u8()?;
+    if entry_len != 9 {
+        return Err(BdmvError("unexpected StreamEntry length".to_string()));
+    }
+    let (pid, sub_path) = match r.u8()? {
+        1 => {
+            let pid = r.u16()?;
+            r.skip(6)?;
+            (pid, None)
+        }
+        2 => {
+            let sub_path = r.u8()?;
+            let _sub_clip = r.u8()?;
+            let pid = r.u16()?;
+            r.skip(4)?;
+            (pid, Some(sub_path))
+        }
+        _ => return Err(BdmvError("unsupported StreamEntry type".to_string())),
+    };
+    let attr_len = r.u8()?;
+    if attr_len != 5 {
+        return Err(BdmvError("unexpected StreamAttributes length".to_string()));
+    }
+    let coding_type = r.u8()?;
+    let coding = read_stream_attributes(r, coding_type)?;
+    Ok((Stream { pid, coding }, sub_path))
 }
 
 fn read_stream(r: &mut Reader<'_>) -> Result<Stream, BdmvError> {
@@ -566,6 +729,7 @@ mod tests {
 
     fn sample_playlist() -> PlayList {
         let streams = StnTable {
+            ig_sub_path: None,
             video: vec![Stream {
                 pid: 0x1011,
                 coding: StreamCoding::Mpeg2Video {
@@ -590,6 +754,7 @@ mod tests {
         };
 
         PlayList {
+            sub_paths: Vec::new(),
             items: vec![PlayItem {
                 clip: *b"00001",
                 in_time: 0,

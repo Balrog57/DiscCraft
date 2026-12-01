@@ -35,7 +35,13 @@ pub struct ClipInfo {
     pub ep_pid: u16,
     /// Entry point map.
     pub ep_map: Vec<EpEntry>,
+    /// The clip's application type: 1 (or 0, taken as 1) a movie's main TS; [`APPLICATION_IG_MENU`] the sub TS of an
+    /// interactive graphics menu (M6.585: a pop-up's clip of its own, as Encore writes it), whose CPI is empty.
+    pub application_type: u8,
 }
+
+/// Application type 5: the sub TS of a sub-path's interactive graphics menu.
+pub const APPLICATION_IG_MENU: u8 = 5;
 
 /// Write a clip information file.
 pub fn write_clpi(clip: &ClipInfo) -> Result<Vec<u8>, BdmvError> {
@@ -79,7 +85,7 @@ pub fn read_clpi(data: &[u8]) -> Result<ClipInfo, BdmvError> {
     r.skip(12)?;
     check_block(data, mark_addr)?;
 
-    let (ts_recording_rate, source_packets) = read_clip_info(&mut r)?;
+    let (ts_recording_rate, source_packets, application_type) = read_clip_info(&mut r)?;
     let (pcr_pid, presentation_start, presentation_end) = read_sequence_info(data, seq_addr)?;
     let (pmt_pid, streams) = read_program_info(data, prog_addr)?;
     let (ep_pid, ep_map) = read_cpi(data, cpi_addr)?;
@@ -94,6 +100,7 @@ pub fn read_clpi(data: &[u8]) -> Result<ClipInfo, BdmvError> {
         streams,
         ep_pid,
         ep_map,
+        application_type,
     })
 }
 
@@ -269,7 +276,7 @@ fn write_clip_info(buf: &mut Vec<u8>, clip: &ClipInfo) -> Result<(), BdmvError> 
     let mut body = Vec::new();
     body.extend_from_slice(&[0; 2]);
     body.push(1);
-    body.push(1);
+    body.push(clip.application_type.max(1));
     body.extend_from_slice(&[0; 4]);
     body.extend_from_slice(&clip.ts_recording_rate.to_be_bytes());
     body.extend_from_slice(&clip.source_packets.to_be_bytes());
@@ -398,6 +405,11 @@ fn write_stream_coding_info(buf: &mut Vec<u8>, coding: &StreamCoding) -> Result<
 const STREAM_CODING_INFO_LEN: usize = 21;
 
 fn write_cpi(buf: &mut Vec<u8>, clip: &ClipInfo) -> Result<(), BdmvError> {
+    // An interactive graphics menu's sub TS has no entry points: an empty CPI (length 0), as Encore writes it.
+    if clip.application_type == APPLICATION_IG_MENU && clip.ep_map.is_empty() {
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        return Ok(());
+    }
     let fine_count = u32::try_from(clip.ep_map.len())
         .map_err(|_| BdmvError("too many EP fine entries".to_string()))?;
     if fine_count > 0x3FFFF {
@@ -527,11 +539,11 @@ fn fine_table_offset(coarse_count: usize) -> Result<u32, BdmvError> {
     u32::try_from(offset).map_err(|_| BdmvError("EP table offset too large".to_string()))
 }
 
-fn read_clip_info(r: &mut Reader<'_>) -> Result<(u32, u32), BdmvError> {
+fn read_clip_info(r: &mut Reader<'_>) -> Result<(u32, u32, u8), BdmvError> {
     let _len = r.u32()?;
     r.skip(2)?;
     let _clip_stream_type = r.u8()?;
-    let _application_type = r.u8()?;
+    let application_type = r.u8()?;
     r.skip(4)?;
 
     let ts_recording_rate = r.u32()?;
@@ -539,7 +551,7 @@ fn read_clip_info(r: &mut Reader<'_>) -> Result<(u32, u32), BdmvError> {
     r.skip(128)?;
     r.skip(32)?;
 
-    Ok((ts_recording_rate, source_packets))
+    Ok((ts_recording_rate, source_packets, application_type))
 }
 
 fn read_sequence_info(data: &[u8], addr: u32) -> Result<(u16, u32, u32), BdmvError> {
@@ -906,6 +918,7 @@ mod tests {
             streams,
             ep_pid: 0x1011,
             ep_map,
+            application_type: 1,
         }
     }
 

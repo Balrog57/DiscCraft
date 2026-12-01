@@ -113,16 +113,49 @@ Subtitle test
     p
 }
 
-/// M10.9: the title's pop-up menu reads back out of its clip: one pop-up composition, its one button with HDMV
-/// commands.
-fn popup_reads_back(out: &Path) {
-    let clip = std::fs::read(out.join("BDMV/STREAM/00001.m2ts")).unwrap();
+/// M10.9: the title's pop-up menu reads back: one pop-up composition, its one button with HDMV commands. M6.585: as
+/// Encore writes a pop-up, it is out of the multiplex in a clip of its own (application type 5, no entry points),
+/// which the title's playlist names in a sub-path of type 3 and lists the IG stream from (stream entry type 2); the
+/// title's own clip carries no IG, so the pop-up is there wherever the title is entered.
+fn popup_reads_back(out: &Path, main: &disccraft_bdmv::mpls::PlayList) {
+    let title_clip = std::fs::read(out.join("BDMV/STREAM/00001.m2ts")).unwrap();
+    assert!(
+        disccraft_m2tsmux::pes_payloads(&title_clip, disccraft_m2tsmux::IG_PID)
+            .unwrap()
+            .is_empty()
+    );
+    let item = main.items.first().unwrap();
+    assert_eq!(item.streams.ig.len(), 1);
+    assert_eq!(item.streams.ig_sub_path, Some(0));
+    let sub_path = main.sub_paths.first().unwrap();
+    assert_eq!(sub_path.kind, disccraft_bdmv::mpls::SUB_PATH_IG_MENU);
+    let sub_item = sub_path.items.first().unwrap();
+    let name = std::str::from_utf8(&sub_item.clip).unwrap();
+    let info = disccraft_bdmv::clpi::read_clpi(
+        &std::fs::read(out.join(format!("BDMV/CLIPINF/{name}.clpi"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        info.application_type,
+        disccraft_bdmv::clpi::APPLICATION_IG_MENU
+    );
+    assert!(info.ep_map.is_empty());
+    assert_eq!(
+        (info.presentation_start, info.presentation_end),
+        (sub_item.in_time, sub_item.out_time)
+    );
+    assert!(
+        out.join(format!("BDMV/BACKUP/CLIPINF/{name}.clpi"))
+            .is_file()
+    );
+    let clip = std::fs::read(out.join(format!("BDMV/STREAM/{name}.m2ts"))).unwrap();
     let segments: Vec<u8> = disccraft_m2tsmux::pes_payloads(&clip, disccraft_m2tsmux::IG_PID)
         .unwrap()
         .concat();
     let compositions = disccraft_pgs::read::interactive_compositions(&segments).unwrap();
     let popup = compositions.first().unwrap();
     assert!(popup.popup);
+    assert!(popup.out_of_mux);
     let page = popup.pages.first().unwrap();
     assert_eq!(page.buttons.len(), 1);
     assert!(!page.buttons.first().unwrap().commands.is_empty());
@@ -174,9 +207,9 @@ fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
         disccraft_bdmv::mpls::Playback::Shuffle { count: 2 }
     );
     assert_eq!(main.playback, disccraft_bdmv::mpls::Playback::Sequential);
-    // The pop-up menu rides in the title clip as an IG stream the playlist lists.
+    // The pop-up menu: a sub-path's IG the playlist lists (M6.585).
     assert_eq!(main_item.streams.ig.len(), 1);
-    popup_reads_back(&out);
+    popup_reads_back(&out, &main);
     let first = highlights.items.first().unwrap();
     let second = highlights.items.get(1).unwrap();
     assert_eq!(&first.clip, b"00001");
@@ -258,6 +291,10 @@ fn chapter_spans_start_at_gops(
 fn chapter_playlist_decodes(ffmpeg: &Path, input: &str) {
     let chapters = Command::new(ffmpeg)
         .args(["-v", "error", "-playlist", "2", "-i", input])
+        // The disc's own timestamps: the second entry goes back to the clip's start, and how ffmpeg shifts the
+        // timestamps of such a playlist into one output depends on which streams the clip lists (it flipped when
+        // the pop-up's IG left the title clip, M6.585; libbluray plays the same items either way).
+        .arg("-copyts")
         .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
         .output()
         .unwrap();
