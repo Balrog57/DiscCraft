@@ -1,0 +1,587 @@
+// DiscCraft's kernels for the GPU transcode (crates/platform/src/nvdec.rs), written by hand in PTX as NVIDIA's PTX ISA
+// reference describes it (ISA 6.0 for sm_50 and later; the driver compiles it for the card it runs on): M12.57 turns a
+// picture, M12.58 converts its colours by a table (crates/transcode/src/colour_table.rs). Part of DiscCraft (MIT OR
+// Apache-2.0).
+//
+.version 6.0
+.target sm_50
+.address_size 64
+
+// A picture turned (a quarter, a half or three quarters): each output sample (x, y) of a width x height rectangle at
+// `to` (`to_pitch` bytes a row) takes the source's sample (m00 x + m01 y + o0, m10 x + m11 y + o1) at `from`
+// (`from_pitch` bytes a row), one thread a sample; `turn8` moves bytes (NV12's luma), `turn16` pairs of bytes (its
+// interleaved chroma). The arithmetic is 32-bit and wraps, so a negative factor is its two's complement.
+.visible .entry turn8(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 height,
+    .param .u32 m00, .param .u32 m01, .param .u32 o0,
+    .param .u32 m10, .param .u32 m11, .param .u32 o1)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [height];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    ld.param.u32 %r8, [m00];
+    ld.param.u32 %r9, [m01];
+    ld.param.u32 %r10, [o0];
+    mul.lo.u32 %r11, %r8, %r4;
+    mad.lo.u32 %r11, %r9, %r5, %r11;
+    add.u32 %r11, %r11, %r10;
+    ld.param.u32 %r8, [m10];
+    ld.param.u32 %r9, [m11];
+    ld.param.u32 %r10, [o1];
+    mul.lo.u32 %r12, %r8, %r4;
+    mad.lo.u32 %r12, %r9, %r5, %r12;
+    add.u32 %r12, %r12, %r10;
+    ld.param.u64 %rd1, [from];
+    ld.param.u32 %r13, [from_pitch];
+    mul.wide.u32 %rd2, %r12, %r13;
+    cvt.u64.u32 %rd3, %r11;
+    add.u64 %rd2, %rd2, %rd3;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.u8 %r14, [%rd1];
+    ld.param.u64 %rd4, [to];
+    ld.param.u32 %r15, [to_pitch];
+    mul.wide.u32 %rd5, %r5, %r15;
+    cvt.u64.u32 %rd6, %r4;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd4, %rd4, %rd5;
+    st.u8 [%rd4], %r14;
+DONE:
+    ret;
+}
+
+.visible .entry turn16(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 height,
+    .param .u32 m00, .param .u32 m01, .param .u32 o0,
+    .param .u32 m10, .param .u32 m11, .param .u32 o1)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [height];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    ld.param.u32 %r8, [m00];
+    ld.param.u32 %r9, [m01];
+    ld.param.u32 %r10, [o0];
+    mul.lo.u32 %r11, %r8, %r4;
+    mad.lo.u32 %r11, %r9, %r5, %r11;
+    add.u32 %r11, %r11, %r10;
+    ld.param.u32 %r8, [m10];
+    ld.param.u32 %r9, [m11];
+    ld.param.u32 %r10, [o1];
+    mul.lo.u32 %r12, %r8, %r4;
+    mad.lo.u32 %r12, %r9, %r5, %r12;
+    add.u32 %r12, %r12, %r10;
+    ld.param.u64 %rd1, [from];
+    ld.param.u32 %r13, [from_pitch];
+    mul.wide.u32 %rd2, %r12, %r13;
+    mul.wide.u32 %rd3, %r11, 2;
+    add.u64 %rd2, %rd2, %rd3;
+    add.u64 %rd1, %rd1, %rd2;
+    ld.u16 %r14, [%rd1];
+    ld.param.u64 %rd4, [to];
+    ld.param.u32 %r15, [to_pitch];
+    mul.wide.u32 %rd5, %r5, %r15;
+    mul.wide.u32 %rd6, %r4, 2;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd4, %rd4, %rd5;
+    st.u16 [%rd4], %r14;
+DONE:
+    ret;
+}
+
+// The source's samples at luma position (x, y): its Y' and the Cb and Cr of its chroma pair (x / 2, y / 2), raw
+// (bytes, or 16-bit words when `wide` is not 0).
+.func (.reg .b32 out_y, .reg .b32 out_b, .reg .b32 out_r) sample(
+    .param .b64 from_p, .param .b32 pitch_p, .param .b64 chroma_p, .param .b32 wide_p,
+    .param .b32 x_p, .param .b32 y_p)
+{
+    .reg .pred %wide;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<12>;
+
+    ld.param.u64 %rd1, [from_p];
+    ld.param.u32 %r1, [pitch_p];
+    ld.param.u64 %rd2, [chroma_p];
+    ld.param.u32 %r2, [wide_p];
+    ld.param.u32 %r3, [x_p];
+    ld.param.u32 %r4, [y_p];
+    setp.ne.u32 %wide, %r2, 0;
+    selp.u32 %r5, 2, 1, %wide;
+    mul.lo.u32 %r6, %r3, %r5;
+    mul.wide.u32 %rd3, %r4, %r1;
+    cvt.u64.u32 %rd4, %r6;
+    add.u64 %rd3, %rd3, %rd4;
+    add.u64 %rd3, %rd1, %rd3;
+    @%wide ld.u16 %r7, [%rd3];
+    @!%wide ld.u8 %r7, [%rd3];
+    shr.u32 %r8, %r3, 1;
+    shr.u32 %r9, %r4, 1;
+    mul.lo.u32 %r10, %r8, %r5;
+    shl.b32 %r10, %r10, 1;
+    mul.wide.u32 %rd5, %r9, %r1;
+    cvt.u64.u32 %rd6, %r10;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd5, %rd2, %rd5;
+    @%wide ld.u16 %r11, [%rd5];
+    @%wide ld.u16 %r12, [%rd5+2];
+    @!%wide ld.u8 %r11, [%rd5];
+    @!%wide ld.u8 %r12, [%rd5+1];
+    mov.b32 out_y, %r7;
+    mov.b32 out_b, %r11;
+    mov.b32 out_r, %r12;
+    ret;
+}
+
+// The table (`points` a side, three floats a point, Y' slowest and Cr fastest) at (y, b, r) in grid units, each
+// clamped to the grid, interpolated between the eight points around it.
+.func (.reg .f32 out0, .reg .f32 out1, .reg .f32 out2) lookup(
+    .param .b64 table_p, .param .b32 points_p, .param .f32 y_p, .param .f32 b_p, .param .f32 r_p)
+{
+    .reg .b32 %r<16>;
+    .reg .f32 %f<40>;
+    .reg .b64 %rd<16>;
+
+    ld.param.u64 %rd1, [table_p];
+    ld.param.u32 %r1, [points_p];
+    ld.param.f32 %f1, [y_p];
+    ld.param.f32 %f2, [b_p];
+    ld.param.f32 %f3, [r_p];
+    sub.u32 %r2, %r1, 1;
+    cvt.rn.f32.u32 %f4, %r2;
+    max.f32 %f1, %f1, 0f00000000;
+    min.f32 %f1, %f1, %f4;
+    max.f32 %f2, %f2, 0f00000000;
+    min.f32 %f2, %f2, %f4;
+    max.f32 %f3, %f3, 0f00000000;
+    min.f32 %f3, %f3, %f4;
+    sub.u32 %r3, %r1, 2;
+    cvt.rmi.u32.f32 %r4, %f1;
+    min.u32 %r4, %r4, %r3;
+    cvt.rmi.u32.f32 %r5, %f2;
+    min.u32 %r5, %r5, %r3;
+    cvt.rmi.u32.f32 %r6, %f3;
+    min.u32 %r6, %r6, %r3;
+    cvt.rn.f32.u32 %f5, %r4;
+    sub.f32 %f5, %f1, %f5;
+    cvt.rn.f32.u32 %f6, %r5;
+    sub.f32 %f6, %f2, %f6;
+    cvt.rn.f32.u32 %f7, %r6;
+    sub.f32 %f7, %f3, %f7;
+    mad.lo.u32 %r7, %r4, %r1, %r5;
+    mad.lo.u32 %r7, %r7, %r1, %r6;
+    mul.wide.u32 %rd2, %r7, 12;
+    add.u64 %rd2, %rd1, %rd2;
+    mul.lo.u32 %r8, %r1, 12;
+    mul.lo.u32 %r9, %r8, %r1;
+    cvt.u64.u32 %rd3, %r8;
+    cvt.u64.u32 %rd4, %r9;
+    add.u64 %rd5, %rd2, 12;
+    add.u64 %rd6, %rd2, %rd3;
+    add.u64 %rd7, %rd6, 12;
+    add.u64 %rd8, %rd2, %rd4;
+    add.u64 %rd9, %rd8, 12;
+    add.u64 %rd10, %rd8, %rd3;
+    add.u64 %rd11, %rd10, 12;
+    ld.f32 %f10, [%rd2];
+    ld.f32 %f11, [%rd5];
+    ld.f32 %f12, [%rd6];
+    ld.f32 %f13, [%rd7];
+    ld.f32 %f14, [%rd8];
+    ld.f32 %f15, [%rd9];
+    ld.f32 %f16, [%rd10];
+    ld.f32 %f17, [%rd11];
+    sub.f32 %f20, %f11, %f10;
+    fma.rn.f32 %f20, %f7, %f20, %f10;
+    sub.f32 %f21, %f13, %f12;
+    fma.rn.f32 %f21, %f7, %f21, %f12;
+    sub.f32 %f22, %f15, %f14;
+    fma.rn.f32 %f22, %f7, %f22, %f14;
+    sub.f32 %f23, %f17, %f16;
+    fma.rn.f32 %f23, %f7, %f23, %f16;
+    sub.f32 %f24, %f21, %f20;
+    fma.rn.f32 %f24, %f6, %f24, %f20;
+    sub.f32 %f25, %f23, %f22;
+    fma.rn.f32 %f25, %f6, %f25, %f22;
+    sub.f32 %f26, %f25, %f24;
+    fma.rn.f32 %f26, %f5, %f26, %f24;
+    mov.f32 out0, %f26;
+    ld.f32 %f10, [%rd2+4];
+    ld.f32 %f11, [%rd5+4];
+    ld.f32 %f12, [%rd6+4];
+    ld.f32 %f13, [%rd7+4];
+    ld.f32 %f14, [%rd8+4];
+    ld.f32 %f15, [%rd9+4];
+    ld.f32 %f16, [%rd10+4];
+    ld.f32 %f17, [%rd11+4];
+    sub.f32 %f20, %f11, %f10;
+    fma.rn.f32 %f20, %f7, %f20, %f10;
+    sub.f32 %f21, %f13, %f12;
+    fma.rn.f32 %f21, %f7, %f21, %f12;
+    sub.f32 %f22, %f15, %f14;
+    fma.rn.f32 %f22, %f7, %f22, %f14;
+    sub.f32 %f23, %f17, %f16;
+    fma.rn.f32 %f23, %f7, %f23, %f16;
+    sub.f32 %f24, %f21, %f20;
+    fma.rn.f32 %f24, %f6, %f24, %f20;
+    sub.f32 %f25, %f23, %f22;
+    fma.rn.f32 %f25, %f6, %f25, %f22;
+    sub.f32 %f26, %f25, %f24;
+    fma.rn.f32 %f26, %f5, %f26, %f24;
+    mov.f32 out1, %f26;
+    ld.f32 %f10, [%rd2+8];
+    ld.f32 %f11, [%rd5+8];
+    ld.f32 %f12, [%rd6+8];
+    ld.f32 %f13, [%rd7+8];
+    ld.f32 %f14, [%rd8+8];
+    ld.f32 %f15, [%rd9+8];
+    ld.f32 %f16, [%rd10+8];
+    ld.f32 %f17, [%rd11+8];
+    sub.f32 %f20, %f11, %f10;
+    fma.rn.f32 %f20, %f7, %f20, %f10;
+    sub.f32 %f21, %f13, %f12;
+    fma.rn.f32 %f21, %f7, %f21, %f12;
+    sub.f32 %f22, %f15, %f14;
+    fma.rn.f32 %f22, %f7, %f22, %f14;
+    sub.f32 %f23, %f17, %f16;
+    fma.rn.f32 %f23, %f7, %f23, %f16;
+    sub.f32 %f24, %f21, %f20;
+    fma.rn.f32 %f24, %f6, %f24, %f20;
+    sub.f32 %f25, %f23, %f22;
+    fma.rn.f32 %f25, %f6, %f25, %f22;
+    sub.f32 %f26, %f25, %f24;
+    fma.rn.f32 %f26, %f5, %f26, %f24;
+    mov.f32 out2, %f26;
+    ret;
+}
+
+// The output's colour at luma position (x, y) of the area: the source's sample at the matrix's position, scaled to
+// grid units and looked up.
+.func (.reg .f32 c0, .reg .f32 c1, .reg .f32 c2) converted(
+    .param .b64 from_p, .param .b32 pitch_p, .param .b64 chroma_p, .param .b32 wide_p, .param .f32 scale_p,
+    .param .b64 table_p, .param .b32 points_p,
+    .param .b32 m00_p, .param .b32 m01_p, .param .b32 o0_p, .param .b32 m10_p, .param .b32 m11_p, .param .b32 o1_p,
+    .param .b32 x_p, .param .b32 y_p)
+{
+    .reg .b32 %r<24>;
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<4>;
+
+    ld.param.u64 %rd1, [from_p];
+    ld.param.u32 %r1, [pitch_p];
+    ld.param.u64 %rd2, [chroma_p];
+    ld.param.u32 %r2, [wide_p];
+    ld.param.f32 %f1, [scale_p];
+    ld.param.u64 %rd3, [table_p];
+    ld.param.u32 %r3, [points_p];
+    ld.param.u32 %r4, [m00_p];
+    ld.param.u32 %r5, [m01_p];
+    ld.param.u32 %r6, [o0_p];
+    ld.param.u32 %r7, [m10_p];
+    ld.param.u32 %r8, [m11_p];
+    ld.param.u32 %r9, [o1_p];
+    ld.param.u32 %r10, [x_p];
+    ld.param.u32 %r11, [y_p];
+    mul.lo.u32 %r12, %r4, %r10;
+    mad.lo.u32 %r12, %r5, %r11, %r12;
+    add.u32 %r12, %r12, %r6;
+    mul.lo.u32 %r13, %r7, %r10;
+    mad.lo.u32 %r13, %r8, %r11, %r13;
+    add.u32 %r13, %r13, %r9;
+    {
+    .param .b64 a0;
+    .param .b32 a1;
+    .param .b64 a2;
+    .param .b32 a3;
+    .param .b32 a4;
+    .param .b32 a5;
+    st.param.b64 [a0], %rd1;
+    st.param.b32 [a1], %r1;
+    st.param.b64 [a2], %rd2;
+    st.param.b32 [a3], %r2;
+    st.param.b32 [a4], %r12;
+    st.param.b32 [a5], %r13;
+    call.uni (%r14, %r15, %r16), sample, (a0, a1, a2, a3, a4, a5);
+    }
+    cvt.rn.f32.u32 %f2, %r14;
+    mul.f32 %f2, %f2, %f1;
+    cvt.rn.f32.u32 %f3, %r15;
+    mul.f32 %f3, %f3, %f1;
+    cvt.rn.f32.u32 %f4, %r16;
+    mul.f32 %f4, %f4, %f1;
+    {
+    .param .b64 b0;
+    .param .b32 b1;
+    .param .f32 b2;
+    .param .f32 b3;
+    .param .f32 b4;
+    st.param.b64 [b0], %rd3;
+    st.param.b32 [b1], %r3;
+    st.param.f32 [b2], %f2;
+    st.param.f32 [b3], %f3;
+    st.param.f32 [b4], %f4;
+    call.uni (%f5, %f6, %f7), lookup, (b0, b1, b2, b3, b4);
+    }
+    mov.f32 c0, %f5;
+    mov.f32 c1, %f6;
+    mov.f32 c2, %f7;
+    ret;
+}
+
+// A converted value as a byte: rounded to the nearest, within 0 and 255.
+.func (.param .b32 out) byte_of(.param .f32 value_p)
+{
+    .reg .b32 %r1;
+    .reg .f32 %f1;
+    ld.param.f32 %f1, [value_p];
+    max.f32 %f1, %f1, 0f00000000;
+    min.f32 %f1, %f1, 0f437F0000;
+    cvt.rni.u32.f32 %r1, %f1;
+    st.param.b32 [out], %r1;
+    ret;
+}
+
+// A picture whose colours the table converts (M12.58): each output luma sample (x, y) of the width x height area at
+// `to` is the table's Y' at the source's sample at the matrix's position (as `turn8`'s) in the scaled picture at `from`
+// (`from_pitch` bytes a row, its interleaved chroma at `chroma`; 16-bit samples when `wide` is not 0), scaled by
+// `scale` into the table's grid (`points` a side).
+.visible .entry table_luma(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 height,
+    .param .u32 m00, .param .u32 m01, .param .u32 o0,
+    .param .u32 m10, .param .u32 m11, .param .u32 o1,
+    .param .u64 chroma, .param .u32 wide, .param .f32 scale,
+    .param .u64 table, .param .u32 points)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<40>;
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [height];
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    ld.param.u64 %rd1, [from];
+    ld.param.u32 %r20, [from_pitch];
+    ld.param.u64 %rd2, [chroma];
+    ld.param.u32 %r21, [wide];
+    ld.param.f32 %f1, [scale];
+    ld.param.u64 %rd3, [table];
+    ld.param.u32 %r22, [points];
+    ld.param.u32 %r23, [m00];
+    ld.param.u32 %r24, [m01];
+    ld.param.u32 %r25, [o0];
+    ld.param.u32 %r26, [m10];
+    ld.param.u32 %r27, [m11];
+    ld.param.u32 %r28, [o1];
+    {
+    .param .b64 a0;
+    .param .b32 a1;
+    .param .b64 a2;
+    .param .b32 a3;
+    .param .f32 a4;
+    .param .b64 a5;
+    .param .b32 a6;
+    .param .b32 a7;
+    .param .b32 a8;
+    .param .b32 a9;
+    .param .b32 a10;
+    .param .b32 a11;
+    .param .b32 a12;
+    .param .b32 a13;
+    .param .b32 a14;
+    st.param.b64 [a0], %rd1;
+    st.param.b32 [a1], %r20;
+    st.param.b64 [a2], %rd2;
+    st.param.b32 [a3], %r21;
+    st.param.f32 [a4], %f1;
+    st.param.b64 [a5], %rd3;
+    st.param.b32 [a6], %r22;
+    st.param.b32 [a7], %r23;
+    st.param.b32 [a8], %r24;
+    st.param.b32 [a9], %r25;
+    st.param.b32 [a10], %r26;
+    st.param.b32 [a11], %r27;
+    st.param.b32 [a12], %r28;
+    st.param.b32 [a13], %r4;
+    st.param.b32 [a14], %r5;
+    call.uni (%f2, %f3, %f4), converted, (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    }
+    {
+    .param .f32 v0;
+    .param .b32 w0;
+    st.param.f32 [v0], %f2;
+    call.uni (w0), byte_of, (v0);
+    ld.param.b32 %r30, [w0];
+    }
+    ld.param.u64 %rd4, [to];
+    ld.param.u32 %r31, [to_pitch];
+    mul.wide.u32 %rd5, %r5, %r31;
+    cvt.u64.u32 %rd6, %r4;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd4, %rd4, %rd5;
+    st.u8 [%rd4], %r30;
+DONE:
+    ret;
+}
+
+// Its chroma: each output pair (x, y) of the width / 2 x height / 2 pairs at `to` is the mean of the table's Cb and Cr
+// at the four luma samples it covers (as the processor's path averages the converted pixels).
+.visible .entry table_chroma(
+    .param .u64 to, .param .u32 to_pitch,
+    .param .u64 from, .param .u32 from_pitch,
+    .param .u32 width, .param .u32 height,
+    .param .u32 m00, .param .u32 m01, .param .u32 o0,
+    .param .u32 m10, .param .u32 m11, .param .u32 o1,
+    .param .u64 chroma, .param .u32 wide, .param .f32 scale,
+    .param .u64 table, .param .u32 points)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<40>;
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<12>;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mov.u32 %r1, %ctaid.y;
+    mov.u32 %r2, %ntid.y;
+    mov.u32 %r3, %tid.y;
+    mad.lo.u32 %r5, %r1, %r2, %r3;
+    ld.param.u32 %r6, [width];
+    ld.param.u32 %r7, [height];
+    shr.u32 %r6, %r6, 1;
+    shr.u32 %r7, %r7, 1;
+    setp.ge.u32 %p1, %r4, %r6;
+    setp.ge.or.u32 %p2, %r5, %r7, %p1;
+    @%p2 bra DONE;
+    ld.param.u64 %rd1, [from];
+    ld.param.u32 %r20, [from_pitch];
+    ld.param.u64 %rd2, [chroma];
+    ld.param.u32 %r21, [wide];
+    ld.param.f32 %f1, [scale];
+    ld.param.u64 %rd3, [table];
+    ld.param.u32 %r22, [points];
+    ld.param.u32 %r23, [m00];
+    ld.param.u32 %r24, [m01];
+    ld.param.u32 %r25, [o0];
+    ld.param.u32 %r26, [m10];
+    ld.param.u32 %r27, [m11];
+    ld.param.u32 %r28, [o1];
+    mov.f32 %f8, 0f00000000;
+    mov.f32 %f9, 0f00000000;
+    mov.u32 %r10, 0;
+CORNER:
+    and.b32 %r11, %r10, 1;
+    shr.u32 %r12, %r10, 1;
+    shl.b32 %r13, %r4, 1;
+    add.u32 %r13, %r13, %r11;
+    shl.b32 %r14, %r5, 1;
+    add.u32 %r14, %r14, %r12;
+    {
+    .param .b64 a0;
+    .param .b32 a1;
+    .param .b64 a2;
+    .param .b32 a3;
+    .param .f32 a4;
+    .param .b64 a5;
+    .param .b32 a6;
+    .param .b32 a7;
+    .param .b32 a8;
+    .param .b32 a9;
+    .param .b32 a10;
+    .param .b32 a11;
+    .param .b32 a12;
+    .param .b32 a13;
+    .param .b32 a14;
+    st.param.b64 [a0], %rd1;
+    st.param.b32 [a1], %r20;
+    st.param.b64 [a2], %rd2;
+    st.param.b32 [a3], %r21;
+    st.param.f32 [a4], %f1;
+    st.param.b64 [a5], %rd3;
+    st.param.b32 [a6], %r22;
+    st.param.b32 [a7], %r23;
+    st.param.b32 [a8], %r24;
+    st.param.b32 [a9], %r25;
+    st.param.b32 [a10], %r26;
+    st.param.b32 [a11], %r27;
+    st.param.b32 [a12], %r28;
+    st.param.b32 [a13], %r13;
+    st.param.b32 [a14], %r14;
+    call.uni (%f2, %f3, %f4), converted, (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    }
+    add.f32 %f8, %f8, %f3;
+    add.f32 %f9, %f9, %f4;
+    add.u32 %r10, %r10, 1;
+    setp.lt.u32 %p3, %r10, 4;
+    @%p3 bra CORNER;
+    mul.f32 %f8, %f8, 0f3E800000;
+    mul.f32 %f9, %f9, 0f3E800000;
+    {
+    .param .f32 v0;
+    .param .b32 w0;
+    st.param.f32 [v0], %f8;
+    call.uni (w0), byte_of, (v0);
+    ld.param.b32 %r30, [w0];
+    }
+    {
+    .param .f32 v0;
+    .param .b32 w0;
+    st.param.f32 [v0], %f9;
+    call.uni (w0), byte_of, (v0);
+    ld.param.b32 %r32, [w0];
+    }
+    shl.b32 %r32, %r32, 8;
+    or.b32 %r30, %r30, %r32;
+    ld.param.u64 %rd4, [to];
+    ld.param.u32 %r31, [to_pitch];
+    mul.wide.u32 %rd5, %r5, %r31;
+    mul.wide.u32 %rd6, %r4, 2;
+    add.u64 %rd5, %rd5, %rd6;
+    add.u64 %rd4, %rd4, %rd5;
+    st.u16 [%rd4], %r30;
+DONE:
+    ret;
+}

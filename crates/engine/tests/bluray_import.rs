@@ -2,15 +2,16 @@
 //! its sound in its language), and a playlist of two play items of parts of that clip becomes two trimmed clips with
 //! the chapters placed by their play items. M6.491: in a Blu-ray project its subtitles come back as a subtitle
 //! track, at their times on the timeline (a subtitle the cut leaves showing carried to the part's start and cleared
-//! at its end), and ffmpeg (the outside oracle) decodes them. The video and sound are made with ffmpeg; without it
-//! the test is skipped.
+//! at its end), and ffmpeg (the outside oracle) decodes them. M6.590: in a DVD project too, and the DVD built of the
+//! timeline has them as a DVD subtitle stream. The video and sound are made with ffmpeg; without it the test is
+//! skipped.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_engine::Session;
 use disccraft_project::{AudioTrack, DiscKind, Link, Project, SubtitleTrack, Tick, TimelineId};
-use disccraft_test_support::ffmpeg;
+use disccraft_test_support::{ffmpeg, ffprobe};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,6 +33,11 @@ fn run(ffmpeg: &Path, args: &[&str], out: &Path) {
 /// A Blu-ray (SD, MPEG-2) of 6 s of video with Japanese sound and subtitles (0.5 to 1.5 s, 2.5 to 3.5 s and 4.5 to
 /// 5.5 s) and chapters at 2 s and 4 s, built into `out`.
 fn built_bluray(ffmpeg: &Path, dir: &Path) -> PathBuf {
+    built_bluray_with(ffmpeg, dir, false)
+}
+
+/// [`built_bluray`], its sound DTS (`dts`, M6.591: ffmpeg's DTS encoder makes the test material) or LPCM.
+fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
     let video = dir.join("video.m2v");
     run(
         ffmpeg,
@@ -63,21 +69,28 @@ fn built_bluray(ffmpeg: &Path, dir: &Path) -> PathBuf {
         ],
         &video,
     );
-    let sound = dir.join("sound.wav");
+    let sound = dir.join(if dts { "sound.dts" } else { "sound.wav" });
+    let codec: &[&str] = if dts {
+        &["-c:a", "dca", "-strict", "-2"]
+    } else {
+        &["-c:a", "pcm_s16le"]
+    };
     run(
         ffmpeg,
         &[
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000",
-            "-t",
-            "6",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_s16le",
-        ],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "6",
+                "-ac",
+                "2",
+            ],
+            codec,
+        ]
+        .concat(),
         &sound,
     );
     let mut project = Project::default();
@@ -276,6 +289,42 @@ fn subtitles_come_in(ffmpeg: &Path, disc: &Path) {
     assert!(disccraft_engine::take_bluray_subtitle(&json!({ "pid": 1 }), &|| true).is_err());
 }
 
+/// M6.590: the DVD built of `session`'s project (in `dir`) has a subtitle stream, which ffprobe reads as a DVD's.
+fn assert_dvd_has_subtitles(session: &Session, dir: &Path) {
+    let Some(ffprobe) = ffprobe() else {
+        return;
+    };
+    let out = dir.join("dvd");
+    build(
+        &session.project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("dvd-cache")),
+            audio_language: Some("ja".to_owned()),
+        },
+    )
+    .unwrap();
+    let vob = out.join("VIDEO_TS").join("VTS_01_1.VOB");
+    let probed = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&vob)
+        .output()
+        .unwrap();
+    let codecs = String::from_utf8_lossy(&probed.stdout);
+    assert!(
+        codecs.lines().any(|line| line.trim() == "dvd_subtitle"),
+        "{codecs}"
+    );
+}
+
 #[test]
 fn a_blu_ray_playlist_becomes_a_timeline() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -316,14 +365,17 @@ fn a_blu_ray_playlist_becomes_a_timeline() {
     assert_eq!(imported["clips"], 1, "{imported}");
     assert_eq!(imported["chapters"], 3, "{imported}");
     assert_eq!(imported["audioTracks"], 1, "{imported}");
-    // A DVD takes no PGS (yet): the subtitles are left out.
-    assert_eq!(imported["subtitleTracks"], 0, "{imported}");
-    assert_eq!(
-        imported["subtitlesLeftOut"],
-        json!(["jpn PG"]),
-        "{imported}"
-    );
+    // M6.590: a DVD takes the subtitles too (its build draws them as subpictures); they were left out.
+    assert_eq!(imported["subtitleTracks"], 1, "{imported}");
+    assert_eq!(imported["subtitlesLeftOut"], json!([]), "{imported}");
     let timeline = imported["timeline"].as_u64().unwrap();
+    {
+        let found = session.project.timeline(TimelineId(timeline)).unwrap();
+        assert_eq!(found.subtitles.len(), 1);
+        assert_eq!(found.subtitles[0].language, "ja");
+    }
+    // The DVD built of it has a subtitle stream, which ffmpeg (the outside oracle) reads as a DVD's.
+    assert_dvd_has_subtitles(&session, &dir);
     assert_eq!(chapter_frames(&session, timeline), [0, 60, 120]);
     let found = session.project.timeline(TimelineId(timeline)).unwrap();
     assert_eq!(found.audio.len(), 1);
@@ -424,5 +476,114 @@ fn a_blu_ray_playlist_becomes_a_timeline() {
         )
         .unwrap_err();
     assert!(error.contains("mounted"), "{error}");
+    if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M6.591: a Blu-ray's DTS sound comes in as an audio track of its core frames, taken out of the clip as they are
+/// (they were left out), and the DVD built of the timeline carries them: ffmpeg (the outside oracle) decodes the DTS of
+/// its VOB.
+#[test]
+fn a_blu_rays_dts_sound_comes_in_as_it_is() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("disccraft-bluray-dts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let disc = built_bluray_with(&ffmpeg, &dir, true);
+
+    // A DVD project.
+    let mut session = Session::new();
+    let listed = session
+        .execute(
+            "bluray.playlists",
+            &json!({ "path": disc.to_string_lossy() }),
+        )
+        .unwrap();
+    let main = listed["main"].as_u64().unwrap();
+    let playlist = listed["playlists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|playlist| playlist["playlist"] == main)
+        .unwrap()
+        .clone();
+    assert_eq!(playlist["audio"][0]["format"], "DTS", "{listed}");
+    assert_eq!(playlist["audio"][0]["readable"], true, "{listed}");
+
+    let imported = session
+        .execute(
+            "timeline.importBluray",
+            &json!({ "path": disc.to_string_lossy() }),
+        )
+        .unwrap();
+    assert_eq!(imported["audioTracks"], 1, "{imported}");
+    assert_eq!(imported["audioLeftOut"], json!([]), "{imported}");
+    let timeline = imported["timeline"].as_u64().unwrap();
+    let found = session.project.timeline(TimelineId(timeline)).unwrap();
+    assert_eq!(found.audio.len(), 1);
+    assert_eq!(found.audio[0].language, "ja");
+    let taken = Path::new(&session.project.assets[&found.audio[0].asset].path).to_path_buf();
+    assert_eq!(taken.extension().and_then(|e| e.to_str()), Some("dts"));
+
+    // The frames are the source's as they are: a run of its frames, about the six seconds of the title.
+    let taken = std::fs::read(&taken).unwrap();
+    let source = std::fs::read(dir.join("sound.dts")).unwrap();
+    let head = &taken[..64];
+    let at = source
+        .windows(head.len())
+        .position(|window| window == head)
+        .expect("the first frame is one of the source's");
+    assert_eq!(&source[at..at + taken.len()], &taken[..]);
+    // 1,884-byte frames of 512 samples at 48 kHz.
+    let seconds = taken.len() as f64 / 1884.0 * 512.0 / 48_000.0;
+    assert!((5.8..=6.1).contains(&seconds), "{seconds} s");
+
+    // The DVD built of it has the DTS, which ffmpeg decodes.
+    let out = dir.join("dvd");
+    build(
+        &session.project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: out.clone(),
+            cache: Some(dir.join("dvd-cache")),
+            audio_language: Some("ja".to_owned()),
+        },
+    )
+    .unwrap();
+    let vob = out.join("VIDEO_TS").join("VTS_01_1.VOB");
+    let decoded = Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&vob)
+        .args(["-map", "0:a:0", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success() && decoded.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    if let Some(ffprobe) = ffprobe() {
+        let probed = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=codec_name",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&vob)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probed.stdout).trim(), "dts");
+    }
+    if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

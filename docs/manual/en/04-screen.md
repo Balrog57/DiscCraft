@@ -94,7 +94,7 @@ By default, panels are arranged as follows.
 
   > **Details**
   >
-  > - The bottom bar has icon buttons (names appear on hover): Magnification, **Correct menu pixels to the TV screen**,
+  > - The bottom bar has icon buttons (names appear on hover): **Magnification**, **Correct menu pixels to the TV screen**,
   >   **Show / Hide Safe Areas**, **Set button routing**, **Show Guides**, **New Guide**, **Standard** / **Selected** /
   >   **Activated** subpictures, Previous / Next page and markers for pages in between (page number in tooltip).
   > - Active buttons appear pressed-in (initially only the first one).

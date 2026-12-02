@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Current central-panel selection.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Selection {
     None,
     Asset(AssetId),
@@ -32,6 +32,22 @@ pub(crate) enum Selection {
     Playlist(u64),
     /// A chapter playlist.
     ChapterPlaylist(u64),
+}
+
+/// M6.593: text typed into a field of the Properties panel and not yet committed, with what it is for. When the
+/// selection moves on before the field commits it (a click on the menu or another item, handled before the panel is
+/// drawn, so the field is not there to commit), it is committed to that target, as Encore keeps a name typed and
+/// left with a click (a tester, 2026-12-02: names and button texts were lost unless Enter was pressed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingText {
+    /// An item's name (the Name row).
+    Name { item: Selection, text: String },
+    /// A button's text.
+    ButtonText {
+        menu: MenuId,
+        button: usize,
+        text: String,
+    },
 }
 
 /// Desktop application state.
@@ -358,6 +374,8 @@ pub struct DiscCraftApp {
     pub(crate) popup_texture: Option<crate::project_preview::PopupTexture>,
     /// メニュービューアで選んでいるボタン（選んだ順。最後が主で、プロパティはそのシートを出す）。
     pub(crate) selected_buttons: Vec<usize>,
+    /// M6.593: what is being typed in a name or button text field, until it is committed ([`PendingText`]).
+    pub(crate) pending_text: Option<PendingText>,
     /// 編集 ▸ コピー / 切り取りしたボタン。
     pub(crate) button_clipboard: Vec<crate::button_edit::ClipButton>,
     /// The graphic layer last copied or cut (Edit ▸ Paste as Subpicture makes it a button's subpicture).
@@ -660,6 +678,7 @@ impl DiscCraftApp {
             menu_texture: None,
             popup_texture: None,
             selected_buttons: Vec::new(),
+            pending_text: None,
             button_clipboard: Vec::new(),
             graphic_clipboard: None,
             pasted_text: None,
@@ -784,6 +803,8 @@ impl DiscCraftApp {
         self.answer_later_launches(ui.ctx());
         // M9.74: the control channel's requests run on this pass, against the project the window shows.
         self.serve_control(ui);
+        // M6.593: text typed for something no longer selected is committed to it.
+        self.commit_pending_text();
         // M15.1: the user manual's screenshot script, when one runs.
         self.play_capture(ui);
 
@@ -1933,6 +1954,48 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.593: commits [`PendingText`] when what it was typed for is no longer what the Properties panel shows.
+    pub(crate) fn commit_pending_text(&mut self) {
+        let Some(pending) = self.pending_text.take() else {
+            return;
+        };
+        match &pending {
+            PendingText::Name { item, text } => {
+                if self.selection == *item {
+                    self.pending_text = Some(pending);
+                    return;
+                }
+                let current = self.name_of(*item);
+                if let Some((kind, id)) = selection_key_of(*item)
+                    && current.is_some_and(|name| name.trim() != text.trim())
+                {
+                    let _ = self
+                        .run_command("project.rename", crate::gui_params::rename(kind, id, text));
+                }
+            }
+            PendingText::ButtonText { menu, button, text } => {
+                if self.selection == Selection::Menu(*menu)
+                    && self.selected_buttons.last() == Some(button)
+                {
+                    self.pending_text = Some(pending);
+                    return;
+                }
+                let current = self
+                    .session
+                    .project
+                    .menu(*menu)
+                    .and_then(|found| found.buttons.get(*button))
+                    .map(|found| found.label.clone());
+                if current.is_some_and(|label| label != *text) {
+                    let _ = self.run_command(
+                        "button.setLabel",
+                        crate::gui_params::button_label(menu.0, *button, text),
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn rename_selection(&mut self, name: &str) {
         let Some((kind, id)) = self.selection_key() else {
             self.status = tl!("Choose an item to rename").to_string();
@@ -2449,6 +2512,163 @@ mod preload_tests {
         };
         assert_eq!(preload_timeline(&project), Some(extra));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dialog_clash_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::{DiscCraftApp, Selection};
+    use crate::actions::Action;
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+
+    /// M6.598: the app's own dialogs open and stay with no widget id used twice in a pass (debug builds painted
+    /// "Second use of widget ID" over them: on the frame a dialog opened, and on every frame in Preferences).
+    #[test]
+    fn the_dialogs_show_with_no_id_clash() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = DiscCraftApp::new(&ctx);
+        app.welcome.open = false;
+        let created = app
+            .run_command("menu.create", json!({ "name": "Menu" }))
+            .unwrap();
+        let menu = MenuId(created["menu"].as_u64().unwrap());
+        app.run_command(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Button" }),
+        );
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let actions = [
+            Action::NewProject,
+            Action::NewPlaylist,
+            Action::ProjectSettings,
+            Action::DiscUserOps,
+            Action::CheckProject,
+            Action::Preferences,
+            Action::About,
+            Action::EditQualityPresets,
+            Action::EditMenuColorSet,
+            Action::SetMenuUserOps,
+            Action::SpecifyLink,
+            Action::DropShadow,
+        ];
+        for action in actions {
+            app.select(Selection::Menu(menu));
+            app.selected_buttons = vec![0];
+            let mut painted = Vec::new();
+            for pass in 0..4 {
+                let events = if pass == 3 {
+                    vec![escape.clone()]
+                } else {
+                    Vec::new()
+                };
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    if pass == 0 {
+                        app.run_action(ui, action);
+                    }
+                    app.ui(ui);
+                });
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .iter()
+                    .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            }
+            let clashes: Vec<_> = painted
+                .iter()
+                .filter(|text| text.contains("use of"))
+                .collect();
+            assert!(clashes.is_empty(), "{action:?}: {clashes:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pending_text_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::{DiscCraftApp, PendingText, Selection};
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    /// M6.593: a name and a button text typed and left by selecting something else are committed to what they were
+    /// typed for, once; while that is still selected they wait (the field commits them itself).
+    #[test]
+    fn typed_text_follows_its_target_when_the_selection_moves() {
+        let mut app = DiscCraftApp::new(&egui::Context::default());
+        let created = app
+            .run_command("menu.create", json!({ "name": "Menu" }))
+            .unwrap();
+        let menu = MenuId(created["menu"].as_u64().unwrap());
+        app.run_command(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Button" }),
+        );
+        let label = |app: &DiscCraftApp| {
+            app.session.project.menu(menu).unwrap().buttons[0]
+                .label
+                .clone()
+        };
+
+        app.select(Selection::Menu(menu));
+        app.selected_buttons = vec![0];
+        app.pending_text = Some(PendingText::ButtonText {
+            menu,
+            button: 0,
+            text: "Play".to_owned(),
+        });
+        app.commit_pending_text();
+        assert_eq!(
+            label(&app),
+            "Button",
+            "committed while the button was still selected"
+        );
+        assert!(app.pending_text.is_some());
+
+        app.selected_buttons.clear();
+        app.commit_pending_text();
+        assert_eq!(label(&app), "Play");
+        assert_eq!(app.pending_text, None);
+
+        app.pending_text = Some(PendingText::Name {
+            item: Selection::Menu(menu),
+            text: "Main".to_owned(),
+        });
+        app.commit_pending_text();
+        assert_eq!(
+            app.session.project.menu(menu).unwrap().name,
+            "Menu",
+            "renamed while still selected"
+        );
+        app.select(Selection::None);
+        app.commit_pending_text();
+        assert_eq!(app.session.project.menu(menu).unwrap().name, "Main");
+        assert_eq!(app.pending_text, None);
+        // One step each, as a commit in the field makes.
+        app.undo();
+        assert_eq!(app.session.project.menu(menu).unwrap().name, "Menu");
+        assert_eq!(label(&app), "Play");
     }
 }
 

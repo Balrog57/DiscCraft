@@ -35,18 +35,18 @@ In development (0.1.0). What works now:
 - The GUI (`cargo run --release -p disccraft`) uses Encore's arrangement and menu bar: the Project / Menu / Timeline / Build tabs,
   the monitor, menu viewer and flowchart, the properties panel, the layers / library panels, and the timeline viewer. Tabs can be
   dragged to reorder, move, split and float, closed with × and reopened from the window menu. Arrangements can be saved and named
-  as workspaces. The Project panel's right-click menu is laid out as Encore's (rows not implemented yet are grey).
+  as workspaces. The Project panel's right-click menu is laid out as Encore's (rows not implemented yet are gray).
 - A video hours long and tens of gigabytes in size can be used right after it is imported: the file is opened in the background,
   and the length and size of an H.264 mkv are read from its header. The monitor's picture is decoded in the background, so the
   window does not stop while the playhead is dragged.
 - Menus: button placement (multi-select, align, distribute, arrange, copy and paste), links (pick whip), default buttons,
-  auto-activate, backgrounds (colour / image / video) and menu audio, end action and duration, chapter index, library presets
+  auto-activate, backgrounds (color / image / video) and menu audio, end action and duration, chapter index, library presets
   (multi-page chapter templates too) and library items from PSD and picture files or folders, image and shape layers (drop
   shadow, flip, rotate), guides, vertical text, creating a text subpicture.
 - Timeline: one title from several video clips butted together (a dropped clip goes after the clips so far with a chapter at the
   join; MPEG-2 that goes on the disc as it is is trimmed at GOP starts, and sources that need converting and HD are joined at
-  build time too and trimmed to the frame), chapter points, audio and subtitle tracks (a timeline's colour set picks the subtitle
-  colours), end actions, remote menu, playback (Space, with audio; the speaker in the track header picks which audio track the
+  build time too and trimmed to the frame), chapter points, audio and subtitle tracks (a timeline's color set picks the subtitle
+  colors), end actions, remote menu, playback (Space, with audio; the speaker in the track header picks which audio track the
   monitor plays. A video whose picture cannot be decoded still plays its sound, and the monitor says why).
 - Navigation: first play, title button, slideshows (a slide's name and description can become a subtitle), playlists, chapter
   playlists. File ▸ Preview lets you try the disc in the project preview window
@@ -77,8 +77,8 @@ What works today:
   vector graphics (SVG, drawn at the displayed size so they never blur), subtitles (SRT / WebVTT / timecode text;
   UTF-8 / UTF-16 / Shift_JIS)
 - Navigation: first play, title button, remote menu, links, flowchart, playlists, slideshows
-- Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters and
-  LPCM / AC-3 sound) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
+- Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters,
+  LPCM / AC-3 / DTS sound and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
   a DVD; `bd-chapters` on the command line prints a Blu-ray's chapters
 - Writing to disc (Windows): the Build panel's "DVD Disc / Blu-ray Disc" output writes to a recorder, with the write speed and the number of copies (erasing rewritable discs too); also `recorders` and `burn` on the command line
 - Transcode: automatic transcoding (audio to Dolby Digital (AC-3) at 192 kbps), bitrate allocation to fit the capacity, caching,
@@ -210,13 +210,13 @@ Reused crates are listed in NOTICE.
 |---|---|
 | filmcraft-time | exact time with integer ticks |
 | filmcraft-geom | coordinates and rectangles |
-| filmcraft-color | colour conversion |
+| filmcraft-color | color conversion |
 | filmcraft-bitstream | bit reading and writing |
 | filmcraft-frame | frame representation |
 | filmcraft-media | reading source media |
 | filmcraft-codecs | decoding MP4 / MOV / MKV / MXF / MPEG-TS / PS and more |
 | filmcraft-text | drawing text in menus |
-| filmcraft-audio-dsp | loudness measurement and normalisation |
+| filmcraft-audio-dsp | loudness measurement and normalization |
 | filmcraft-project, filmcraft-format | reading a FilmCraft project (`.fcproj`): a sequence's markers become chapter points |
 
 FilmCraft's crates build on the craft-libs crates (https://github.com/storytold/craft-libs, MIT OR Apache-2.0) for things such as
@@ -225,10 +225,10 @@ craft-video (the H.264 encoder for Blu-ray video, which used to be FilmCraft's f
 verifying the MPEG-2 encoder's output), craft-media (reading MPEG-2 program and transport streams, Matroska, MP4 and MXF (its DV frames), to take out video and audio that fit the format
 without converting them), craft-ui (panel and workspace docking), craft-captions (subtitle files in ASS / SSA, SCC, MCC, EBU STL,
 TTML / DFXP and SAMI), craft-mcp-server (the MCP server of `disccraft-cli mcp`), craft-mcp (the folders its tools may read and write), craft-theme-store (the interface theme shared with the other Craft apps), craft-sniff (an imported file's kind from its first bytes),
-craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release), craft-color-ui (the colour wells and their colour picker, as the other Craft apps have them), craft-automation (the control channel of `disccraft --control` the Craft apps share: the window driven by `disccraft-cli mcp --bridge`, scripts and tests, with clicks and keys), craft-ipc (a second launch hands its project to the running DiscCraft), craft-platform (autosave and recovering unsaved work, the log file and the crash log), craft-gpu-yuv (pictures scaled and converted on the graphics card) and craft-fonts-build
+craft-settings (the settings file, `config.toml`), craft-dialogs (native file dialogs that never hold up a frame), craft-update (Help ▸ Check for Updates…: finding, downloading and installing a newer release), craft-color-ui (the color wells and their color picker, as the other Craft apps have them), craft-automation (the control channel of `disccraft --control` the Craft apps share: the window driven by `disccraft-cli mcp --bridge`, scripts and tests, with clicks and keys), craft-ipc (a second launch hands its project to the running DiscCraft), craft-platform (autosave and recovering unsaved work, the log file and the crash log), craft-gpu-yuv (pictures scaled and converted on the graphics card) and craft-fonts-build
 (the build embeds craft-fonts' faces, which craft-ui's font stack puts under Encore's), and in tests also craft-psd (writing PSD files
 for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them), and in the build tools craft-design-lint (the Craft apps' design-system lint, `cargo xtask design`). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
-interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their licence.
+interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their license.
 
 ## Trademarks
 

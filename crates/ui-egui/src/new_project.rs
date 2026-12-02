@@ -4,7 +4,7 @@
 //! Location" group and a "Project Settings" group with the authoring mode, the TV standard and a summary of the
 //! transcode settings DiscCraft will use. Only text and standard widgets are used (no images or icons).
 
-use crate::widgets::CraftWidgets as _;
+use crate::widgets::{CraftMenuRows as _, CraftWidgets as _};
 use std::path::{Path, PathBuf};
 
 use crate::i18n::{tl, tlf};
@@ -263,18 +263,21 @@ fn draw_location_field(ui: &mut Ui, form: &mut NewProjectForm) {
     ui.horizontal(|ui| {
         ui.add(crate::widgets::Text::singleline(&mut form.location).desired_width(216.0));
 
-        // The folders used before: a pick goes into the field (the list's face stays empty).
-        let mut history = crate::select::Choice::new(tl!("Location:"), None)
-            .unlisted("")
-            .width(24.0)
-            .list_width(300.0);
-        if form.history.is_empty() {
-            history.add_enabled(None, tl!("No recent folders"), false);
-        }
-        for folder in &form.history {
-            history.add(Some(folder.clone()), folder.clone());
-        }
-        if let Some(folder) = history.show(ui).picked.flatten() {
+        // The folders used before, from the ▾ beside the field: a pick goes into the field. M6.599: a menu, as a
+        // dropdown is at least as wide as its longest row, and a recent folder's path took the row's width and
+        // squeezed Browse… to "…".
+        let mut picked = None;
+        let _ = crate::widgets::menu_button(ui, "▾", |ui| {
+            if form.history.is_empty() {
+                let _ = ui.menu_item_enabled(false, tl!("No recent folders"));
+            }
+            for folder in &form.history {
+                if ui.menu_item(folder.clone()).clicked() {
+                    picked = Some(folder.clone());
+                }
+            }
+        });
+        if let Some(folder) = picked {
             form.location = folder;
         }
 

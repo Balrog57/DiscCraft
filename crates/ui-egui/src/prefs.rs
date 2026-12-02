@@ -15,7 +15,7 @@ use crate::widgets::CraftWidgets as _;
 use craft_theme::ColorToken;
 
 use disccraft_project::VideoStandard;
-use egui::{Id, Ui};
+use egui::Ui;
 
 /// The height of a setting's row.
 const ROW_HEIGHT: f32 = 22.0;
@@ -256,9 +256,11 @@ impl DiscCraftApp {
                 egui::vec2(LIST_WIDTH - 2.0, LIST_ROW),
             );
             top += LIST_ROW;
+            // M6.598: an id of the dialog's scope, as the dialog's measuring run draws the list too (an id of its own
+            // there); a global one was a second use on every frame.
             let response = ui.interact(
                 row,
-                Id::unique(("prefs_category", category as u8)),
+                ui.scope_id().with(("prefs_category", category as u8)),
                 egui::Sense::click(),
             );
             let chosen = self.prefs.category == category;
@@ -1100,5 +1102,47 @@ fn standard_label(standard: VideoStandard) -> &'static str {
     match standard {
         VideoStandard::Ntsc => "NTSC",
         VideoStandard::Pal => "PAL",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::PrefsCategory;
+
+    /// M6.598: the Preferences dialog shows each page with no id used twice (its category list used global ids, which
+    /// the dialog's measuring run used again on every frame).
+    #[test]
+    fn preferences_show_with_no_id_clash() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::app::DiscCraftApp::new(&ctx);
+        app.welcome.open = false;
+        app.prefs.open = true;
+        for category in PrefsCategory::ALL {
+            app.prefs.category = category;
+            let mut painted = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+                output.textures_delta.clear();
+                output
+                    .shapes
+                    .iter()
+                    .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            }
+            let clashes: Vec<_> = painted
+                .iter()
+                .filter(|text| text.contains("use of"))
+                .collect();
+            assert!(clashes.is_empty(), "{category:?}: {clashes:?}");
+        }
     }
 }

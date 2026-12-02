@@ -210,10 +210,18 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
 }
 
 /// The file whose bytes are the video elementary stream of a video that goes on the disc as it is: the file itself,
-/// or for a program stream its video taken out into the cache.
-fn passthrough_video(path: &Path, cache_dir: &Path) -> Result<PathBuf, DvdError> {
+/// or for a program or transport stream its video taken out into the cache. M6.590: a transport stream (a Blu-ray's
+/// `.m2ts` clip, imported trimmed to its play item) was given back as it was, and a timeline of trimmed or joined
+/// clips took its packets for the video ("stream must start with sequence header").
+fn passthrough_video(
+    path: &Path,
+    standard: VideoStandard,
+    cache_dir: &Path,
+) -> Result<PathBuf, DvdError> {
     if is_program_stream_file(path) {
         Ok(demuxed_streams(path, cache_dir)?.0)
+    } else if container_video(path, standard).is_some() {
+        crate::demux::demux_to_cache(path, cache_dir, crate::demux::Part::Video)
     } else {
         Ok(path.to_path_buf())
     }
@@ -822,7 +830,7 @@ fn prepare_title_video(
             None
         };
         return Ok(PreparedTitle {
-            video_path: passthrough_video(input, cache_dir)?,
+            video_path: passthrough_video(input, project.settings.standard, cache_dir)?,
             transcoded_audio,
             transcoded: false,
             soundtrack_delay: 0,
@@ -1830,7 +1838,7 @@ fn joined_clips(
         // its result is joined. Its whole file is transcoded, with closed GOPs starting on the trim's frames
         // ([`asset_gop_starts`]), and the trim is cut out of it as out of a stream used as it is (M6.409).
         let path: PathBuf = if passes_through(project, source) {
-            passthrough_video(source, cache_dir)?
+            passthrough_video(source, project.settings.standard, cache_dir)?
         } else {
             // The clip alone, without the timeline's gaps (M6.409: kept, they made it a joined timeline again, which
             // came back here until the stack ran out).

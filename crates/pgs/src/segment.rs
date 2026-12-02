@@ -15,6 +15,9 @@ const END_TYPE: u8 = 0x80;
 /// its objects at the same size (2026-11-21); at the segment's own limit of 65535, the PES packet did not fit.
 pub(crate) const MAX_SEGMENT_BODY: usize = 65519;
 const MAX_U24: u32 = 0xFF_FFFF;
+/// An object segment's own fields before its data: object id (2), version (1), sequence flags (1) and the object
+/// data length (3).
+const OBJECT_HEADER_LEN: usize = 7;
 /// A segment sequence's first and last fragments (both on a segment that is the whole sequence).
 const FIRST_IN_SEQUENCE: u8 = 0x80;
 const LAST_IN_SEQUENCE: u8 = 0x40;
@@ -194,7 +197,13 @@ pub fn ods(
         return Err(err("object data length exceeds 24 bits"));
     }
 
-    if data_len <= MAX_SEGMENT_BODY {
+    // The segment's body is the object's id, version, sequence flag and data length (7 bytes), then its data
+    // (width, height and run lengths): the data alone fitting is not enough. Until M6.588 an object of 65,509 to
+    // 65,515 run-length bytes made one segment of up to 65,526 bytes, past the PES packet.
+    let single_body = data_len
+        .checked_add(OBJECT_HEADER_LEN)
+        .ok_or_else(|| err("object data length overflow"))?;
+    if single_body <= MAX_SEGMENT_BODY {
         return ods_single(object_id, version, width, height, rle, data_len_u32);
     }
 
@@ -303,8 +312,8 @@ pub fn pcs(c: &Composition) -> Result<Vec<u8>, PgsError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Composition, CompositionObject, PaletteEntry, Window, end, ods, pcs, pds, rgba_to_entry,
-        wds,
+        Composition, CompositionObject, MAX_SEGMENT_BODY, PaletteEntry, Window, end, ods, pcs, pds,
+        rgba_to_entry, wds,
     };
 
     #[test]
@@ -409,6 +418,44 @@ mod tests {
             .filter_map(|segment| segment.get(6).copied())
             .collect();
         assert_eq!(flags, [0x80, 0x00, 0x40]);
+    }
+
+    #[test]
+    fn no_object_segment_passes_the_pes_packet() {
+        // Around the edge where an object stops fitting one segment: the 7 header bytes count too. Before M6.588,
+        // 65,509 to 65,515 bytes of run lengths made one segment whose body was 65,520 to 65,526 bytes.
+        for rle_len in 65_490..65_540 {
+            let segments = ods(1, 0, 8, 8, &vec![0u8; rle_len]).unwrap_or_default();
+            assert!(!segments.is_empty(), "{rle_len}");
+            for segment in &segments {
+                assert!(
+                    segment.len() <= 3 + MAX_SEGMENT_BODY,
+                    "{rle_len}: {}",
+                    segment.len()
+                );
+                let body = usize::from(u16::from_be_bytes([segment[1], segment[2]]));
+                assert_eq!(body + 3, segment.len());
+            }
+            // All the run lengths are there, once.
+            let data: usize = segments
+                .iter()
+                .enumerate()
+                .map(|(i, segment)| segment.len() - 3 - if i == 0 { 11 } else { 4 })
+                .sum();
+            assert_eq!(data, rle_len, "{rle_len}");
+        }
+        assert_eq!(
+            ods(1, 0, 8, 8, &vec![0u8; 65_508])
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+        assert_eq!(
+            ods(1, 0, 8, 8, &vec![0u8; 65_509])
+                .unwrap_or_default()
+                .len(),
+            2
+        );
     }
 
     #[test]

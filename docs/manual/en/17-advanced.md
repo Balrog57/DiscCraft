@@ -94,10 +94,14 @@ automatically (rules are in [Preferences ▸ Menu](18-preferences.md#18-preferen
 routing remains the same regardless of which computer builds it). Draw it manually when button arrangements are unusual,
 when you do not want rows to wrap, or when you want to guide users along a path no one would guess.
 
-Automatic routing follows the same rules as Adobe Encore CS6. Buttons aligned within 9 px of the left (top) edge or
-center form columns (rows), moving up/down (left/right) within them and wrapping at the ends. If slightly offset buttons
-exist (overlapping a row by 10–18 px), that entire row ceases to be treated as a row. The same applies when buttons
-partially overlap each other, or when a button is 10–18 px away from a button in a row (such as the Bottom Band).
+Automatic routing follows the same rules as Adobe Encore CS6. Buttons aligned within 9 px of the left (top) edge, the
+right (bottom) edge or center form columns (rows), moving up/down (left/right) within them and wrapping at the ends. If
+slightly offset buttons exist (overlapping a row by 10–18 px), that entire row ceases to be treated as a row. The same
+applies when buttons partially overlap each other, or when a button is 10–18 px away from a button in a row (such as the
+Bottom Band). When a row drops out because of a thinner button just under it off its center (unless that button is in
+a row of its own with a button centered under a column, as navigation under a grid often is) or because of a button
+between two of its buttons (as in staggered rows), the page has no rows or columns at all, and every button moves to
+the nearest button in each direction as described below.
 Buttons containing others within their bounds (such as bands behind item arrangements) do not join rows or columns but
 move to the contained buttons. For directions with no row or column, it moves to the nearest button in that direction
 (up/down within about 68° of straight, or less than 400 px horizontally); if none exists, it moves to a horizontal

@@ -4,6 +4,64 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.22 (2026-12-03)
+
+### From a tester's report: fields and undo
+
+- The **Name** and **Button text** in Properties are applied with Tab or a click elsewhere, without Enter (until now they were lost unless Enter was pressed). Selecting another button or item at once still gives the text to the one you were typing for
+- Once Enter applies a field, the field lets go of the keyboard and Ctrl+Z undoes the change (until now it only took back the text in the field, and the change could be undone only from the Edit menu). After Tab moves to the next field, Ctrl+Z / Shift+Ctrl+Z are Undo / Redo as long as nothing is typed there. After an undo the Name and Button text fields show the value as it is again
+- With the Japanese input method, the Enter that confirms a conversion does not apply the field (the next Enter does)
+
+### Converting on the graphics card (NVIDIA)
+
+- With **Use the hardware encoder for HD H.264** (Preferences ▸ Memory), an NVIDIA card converts HD H.264 and HEVC (10-bit too) from MP4 / MOV / MKV on the card from decoding to encoding (the pictures do not come back to the processor). Converting 4K HEVC (10-bit) to 1080p goes from about 20 to about 400 frames a second
+- Video of another frame rate, shapes that need black bands, 1080i discs, rotated video from a phone held upright, and HDR (HLG / PQ) and BT.2020 video are converted on the card too
+
+### Importing from Blu-ray
+
+- A Blu-ray's subtitles also come into a DVD project (as the DVD's four-color subpictures on the disc)
+- A Blu-ray's DTS sound (DTS-HD as its core) is imported too and goes onto DVD and Blu-ray as it is
+- A DVD could not be built from titles imported from an SD MPEG-2 Blu-ray: fixed
+
+### Menus and PhotoCraft
+
+- A button made from a PSD and moved, resized, turned or mirrored in DiscCraft takes that place and orientation in the PSD opened in PhotoCraft too (it stays that way when saved and read again)
+
+### Automatic routing
+
+- Encore's automatic routing was measured on 81 new pages (thumbnail grids with navigation, lists, two columns, circles, scattered buttons and more) and matched. The pages measured before (245) all still match. For example, a line put out by another button takes every line of the page with it, a row or column of only two buttons is a line only when one of them also lines up the other way, and a list lined up by its right or bottom edges is a column too
+
+### Disc details
+
+- Four details of the disc image (ISO) standards fixed (the UDF terminating descriptor, ISO 9660 names without an extension, files over 1 GiB, the UDF 2.50 metadata limit)
+- Blu-ray subtitles and menu pictures of certain sizes made a segment over the standard's limit: fixed
+
+### Screen
+
+- The project check's problems are shown in the screen's language (18 kinds came in English)
+- The folders used before for **Location** in New Project are in the **▾** menu beside the field (the list spread across the row and squeezed **Browse…** to "…")
+- Screen readers read a tooltip's text as the description of its control
+
+### Documentation
+
+- The manual carries every word of the screen (buttons, choices, tooltips, messages, the check's problems)
+- Manual (3.7, chapters 9, 19 and 26) and user guide: applying names and button text, Ctrl+Z after a field, turned PSD buttons, the ▾ for Location
+
+### Libraries
+
+- The Craft libraries (craft-libs, FilmCraft, PhotoCraft, EffectCraft, SoundCraft) brought up to their 2026-12-02 versions
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. Dolby TrueHD and DTS-HD LBR sound are not imported
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus of shapes not measured, automatic routing can still go elsewhere than Encore's (the finer choices in circles and scattered layouts, for example)
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+
 ## 0.1.0-alpha.21 (2026-12-02)
 
 ### Blu-ray pop-up menus
@@ -32,8 +90,8 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 ### Interface and themes
 
 - Themes (**Edit ▸ Preferences… ▸ Interface**): the appearance (System / Dark / Light) and a dark and a light theme (DiscCraft (Encore) or the themes the Crafting Apps share). The choice is shared with the other Crafting Apps
-- Every colour on screen follows the theme (timeline headers, the Flowchart, scroll bars and the rest)
-- Drop-down lists, check boxes, radio buttons, buttons, number and text fields, colour wells, tabs, context menus, dialogs and tooltips are now the same components as in the other Crafting Apps. Dialogs take Enter to confirm and Esc to cancel, and keyboard focus stays inside them
+- Every color on screen follows the theme (timeline headers, the Flowchart, scroll bars and the rest)
+- Drop-down lists, check boxes, radio buttons, buttons, number and text fields, color wells, tabs, context menus, dialogs and tooltips are now the same components as in the other Crafting Apps. Dialogs take Enter to confirm and Esc to cancel, and keyboard focus stays inside them
 
 ### Behaving as Encore does (tester reports)
 
@@ -122,7 +180,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 
 ### Libraries
 
-- The list of licences that may be used is now ArtCraft's
+- The list of licenses that may be used is now ArtCraft's
 
 ### Documents
 
@@ -181,7 +239,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 
 ### What can be imported
 
-- Subtitles inside a video: MP4 / MOV text subtitles, and VobSub in MKV and MP4. A VobSub without a colour table gets default colours
+- Subtitles inside a video: MP4 / MOV text subtitles, and VobSub in MKV and MP4. A VobSub without a color table gets default colors
 - Subtitle files: ASS / SSA (Shift_JIS too), SCC, MCC, EBU STL, TTML / DFXP and SAMI
 - Video: FFV1, H.263, Hap, 10-bit RGB (r210 / R10k), Theora (MKV and `.ogv`), PNG frame video and 3GP
 - Sound: Dolby Digital Plus (E-AC-3) `.eac3` / `.ec3`. An `.ac3` that holds E-AC-3 is converted to AC-3 for a DVD
@@ -325,11 +383,11 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 
 ### Conversion speed
 
-- Several clips converted side by side for a DVD no longer hold each other up: each picture's work (scaling, colour conversion, the encoder's slices) runs on one shared set of threads instead of new threads for every picture, and the programs reuse the memory of the pictures. Five clips at once convert 1.8 times as fast (they used about half the processor), one clip alone 1.3 times
+- Several clips converted side by side for a DVD no longer hold each other up: each picture's work (scaling, color conversion, the encoder's slices) runs on one shared set of threads instead of new threads for every picture, and the programs reuse the memory of the pictures. Five clips at once convert 1.8 times as fast (they used about half the processor), one clip alone 1.3 times
 - The clips of a timeline of several clips (a Blu-ray's playlist imported, for one) are converted for a DVD side by side, each on a processor core of its own, before they are joined; they were converted one after another on one core (a playlist of 7 clips took as long as all of them in a row)
 - Two-pass conversion also runs on the GPU (the hardware encoder): one pass, then, only when the size came out more than 2 % off the target, once more with the average corrected, so the size lands within about 1 % of the target. Four to six times as fast as two passes on the processor, at a picture as good or better
 - A 4K or 720p source made into a Blu-ray's 1080p is scaled as it is too, without the round trip through RGB (4K to 1080p about twice as fast)
-- In a Blu-ray's HD conversion, a source already at the disc's size and colours (1080p BT.709, a Blu-ray's own video for example) goes to the encoder as decoded. Encoding on the GPU is nearly twice as fast (114 to 218 frames a second), and on the processor about a fifth faster. The round trip of the colours through RGB is gone, so the picture also stays as it was
+- In a Blu-ray's HD conversion, a source already at the disc's size and colors (1080p BT.709, a Blu-ray's own video for example) goes to the encoder as decoded. Encoding on the GPU is nearly twice as fast (114 to 218 frames a second), and on the processor about a fifth faster. The round trip of the colors through RGB is gone, so the picture also stays as it was
 
 ### Known limitations
 
@@ -390,7 +448,7 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 - All text in Encore's typefaces (Tahoma for Latin letters and digits, MS UI Gothic for Japanese; the Windows fonts are used)
 - Fields, lists, group frames, panel menus (the ≡ at the right end of the tab strip) and the Build panel look like Encore's
 - **Light appearance**: Preferences ▸ Interface ▸ Brightness switches between dark and light
-- Errors, warnings and passes are told apart by a shaped mark as well as by colour, so that every kind of colour vision can tell them apart
+- Errors, warnings and passes are told apart by a shaped mark as well as by color, so that every kind of color vision can tell them apart
 - Progress is added to the upper right tabs
 - Default names such as those of exports follow the display language
 

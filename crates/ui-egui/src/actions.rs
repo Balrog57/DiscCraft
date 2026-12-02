@@ -972,6 +972,8 @@ pub(crate) fn match_order() -> Vec<Action> {
 /// events are left alone). A `Text` trigger matches an `Event::Text(t)` with `t == trigger` (remove that event).
 pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
     let wants_keyboard = ctx.egui_wants_keyboard_input();
+    // M6.596: a field with nothing typed leaves Undo and Redo to the window.
+    let clean_field = wants_keyboard && crate::widgets::clean_field_has_keys(ctx);
     let mut pressed = Vec::new();
 
     for action in match_order() {
@@ -979,7 +981,8 @@ pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
             continue;
         };
 
-        if wants_keyboard && !action.while_typing() {
+        let undo = matches!(action, Action::Undo | Action::Redo);
+        if wants_keyboard && !action.while_typing() && !(clean_field && undo) {
             continue;
         }
 

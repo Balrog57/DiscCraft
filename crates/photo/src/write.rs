@@ -322,6 +322,285 @@ pub struct PsdButtonAddition {
     pub into: Vec<PsdLayer>,
     /// The whole set, for a button the PSD has no set for.
     pub set: PsdLayer,
+    /// Where the set's layers go when the button was moved or resized since (M6.589); `None`: where the PSD has them.
+    pub place: Option<SetPlace>,
+}
+
+/// Where a button set's layers go (M6.589), on the document's canvas, in its pixels, as Encore moves a button set's
+/// layers with its button (they stayed where the PSD had them, and the button went back there when the edited PSD
+/// was read again): the map each of its canvas points takes, `[a, b, c, d, e, f]` taking (x, y) to
+/// (a x + c y + e, b x + d y + f). M6.592: a map that turns or mirrors them too (the button turned in DiscCraft).
+/// Its video frame (its first `(%)` layer) takes `frame` (it can be moved on its own); without it, the set's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SetPlace {
+    /// The map of the set's layers.
+    pub set: [f64; 6],
+    /// The map of its video frame.
+    pub frame: Option<[f64; 6]>,
+}
+
+impl SetPlace {
+    /// The set drawn over `from` (x, y, width, height) moved and scaled to cover `to`, its video frame from
+    /// `frame.0` to `frame.1`; `None` when a box is empty or not finite.
+    #[must_use]
+    pub fn boxes(
+        from: [f64; 4],
+        to: [f64; 4],
+        frame: Option<([f64; 4], [f64; 4])>,
+    ) -> Option<Self> {
+        Some(Self {
+            set: box_map(from, to)?.m,
+            frame: match frame {
+                Some((from, to)) => Some(box_map(from, to)?.m),
+                None => None,
+            },
+        })
+    }
+}
+
+/// `m` as a map, when every number of it is finite and it does not flatten the plane.
+fn finite_map(m: [f64; 6]) -> Option<Affine> {
+    let map = Affine { m };
+    (m.iter().all(|value| value.is_finite()) && map.determinant().abs() > 1e-9).then_some(map)
+}
+
+/// The map of canvas points over `from` onto `to` (scale, then move); `None` when the boxes are empty or not finite.
+fn box_map(from: [f64; 4], to: [f64; 4]) -> Option<Affine> {
+    let [fx, fy, fw, fh] = from;
+    let [tx, ty, tw, th] = to;
+    if fw <= 0.0 || fh <= 0.0 || tw <= 0.0 || th <= 0.0 {
+        return None;
+    }
+    let (sx, sy) = (tw / fw, th / fh);
+    let map = Affine {
+        m: [sx, 0.0, 0.0, sy, tx - fx * sx, ty - fy * sy],
+    };
+    map.m.iter().all(|value| value.is_finite()).then_some(map)
+}
+
+/// Whether `map` leaves every point within a hundredth of a pixel of where it is.
+fn is_identity(map: &Affine) -> bool {
+    let [a, b, c, d, e, f] = map.m;
+    (a - 1.0).abs() < 1e-6
+        && b.abs() < 1e-6
+        && c.abs() < 1e-6
+        && (d - 1.0).abs() < 1e-6
+        && e.abs() < 0.01
+        && f.abs() < 0.01
+}
+
+/// The whole pixels `map` moves by, when it only moves (no scale) by whole pixels.
+fn whole_move(map: &Affine) -> Option<(i32, i32)> {
+    let [a, b, c, d, e, f] = map.m;
+    let unscaled = (a - 1.0).abs() < 1e-9 && b == 0.0 && c == 0.0 && (d - 1.0).abs() < 1e-9;
+    let whole = |value: f64| {
+        let rounded = value.round();
+        // Rounded and bounded by the document's size; `as` is exact there.
+        ((value - rounded).abs() < 1e-6 && rounded.abs() < f64::from(i32::MAX))
+            .then_some(rounded as i32)
+    };
+    if !unscaled {
+        return None;
+    }
+    Some((whole(e)?, whole(f)?))
+}
+
+/// Moves the layers of a button set (`children`, the set's own) by `place` (M6.589).
+fn place_set(children: &mut [Layer], place: &SetPlace) -> Result<(), PhotoError> {
+    let Some(set) = finite_map(place.set) else {
+        return Ok(());
+    };
+    let frame = place.frame.and_then(finite_map);
+    let mut frame_left = true;
+    place_layers(children, &set, frame.as_ref(), &mut frame_left)
+}
+
+/// [`place_set`] for `layers`: the first `(%)` layer (`frame_left` until it is met) by `frame`, the rest by `set`.
+fn place_layers(
+    layers: &mut [Layer],
+    set: &Affine,
+    frame: Option<&Affine>,
+    frame_left: &mut bool,
+) -> Result<(), PhotoError> {
+    for layer in layers {
+        if *frame_left && crate::is_thumbnail_name(&layer.name) {
+            *frame_left = false;
+            place_layer(layer, frame.unwrap_or(set))?;
+            continue;
+        }
+        if let LayerContent::Group(group) = &mut layer.content {
+            place_layers(&mut group.children, set, frame, frame_left)?;
+            place_extras(layer, set)?;
+        } else {
+            place_layer(layer, set)?;
+        }
+    }
+    Ok(())
+}
+
+/// Moves and scales one layer (a group with all it holds) by `map`, as PhotoCraft's Free Transform does: pixels
+/// resampled, type and smart objects by their transform, shapes and vector masks by their paths, linked masks with
+/// the layer.
+fn place_layer(layer: &mut Layer, map: &Affine) -> Result<(), PhotoError> {
+    if is_identity(map) {
+        return Ok(());
+    }
+    match &mut layer.content {
+        LayerContent::Group(group) => {
+            for child in &mut group.children {
+                place_layer(child, map)?;
+            }
+        }
+        LayerContent::Raster(surface) => *surface = warp(surface, map)?,
+        LayerContent::Text(text) => {
+            text.transform = map.mul(&text.transform);
+            if let Some(cache) = &mut text.cache {
+                *cache = warp(cache, map)?;
+            }
+            // PhotoCraft's PSD writer keeps a type layer's own block as it is: its transform moves here.
+            text.psd_raw = text
+                .psd_raw
+                .as_deref()
+                .and_then(|raw| {
+                    let mut block = photocraft_text::psd::parse_tysh(raw)?;
+                    block.transform = map.mul(&block.transform);
+                    photocraft_text::psd::write_tysh(&block)
+                })
+                .map(std::sync::Arc::new);
+        }
+        LayerContent::Shape(shape) => {
+            shape.path = shape.path.transform(map);
+            // The path is the shape now (a live rectangle's own numbers would put it back).
+            shape.live = None;
+            if let Some(cache) = &mut shape.cache {
+                *cache = warp(cache, map)?;
+            }
+        }
+        LayerContent::Smart(smart) => {
+            match smart.perspective {
+                None => smart.transform = map.mul(&smart.transform),
+                Some(_) => {
+                    // A distorted placement is a projective map: moved by `map` from the left.
+                    let [a, b, c, d, e, f] = map.m;
+                    let to = [a, c, e, b, d, f, 0.0, 0.0, 1.0];
+                    smart.perspective = smart.perspective.map(|h| multiply3(&to, &h));
+                }
+            }
+            if let Some(cache) = &mut smart.cache {
+                *cache = warp(cache, map)?;
+            }
+            if let Some(mask) = &mut smart.filter_mask {
+                mask.surface = warp_mask(&mask.surface, map)?;
+            }
+        }
+        LayerContent::Fill(_) | LayerContent::Adjustment(_) => {}
+    }
+    place_extras(layer, map)
+}
+
+/// What moves with any layer: its linked masks, its frame, and a fill's cached picture (dropped: the fill draws
+/// itself again from its model, as PhotoCraft's Free Transform does).
+fn place_extras(layer: &mut Layer, map: &Affine) -> Result<(), PhotoError> {
+    if is_identity(map) {
+        return Ok(());
+    }
+    layer.fill_cache = None;
+    if let Some(mask) = layer.mask.as_mut()
+        && mask.linked
+    {
+        mask.surface = warp_mask(&mask.surface, map)?;
+    }
+    if let Some(mask) = layer.vector_mask.as_mut()
+        && mask.linked
+    {
+        mask.path = mask.path.transform(map);
+    }
+    if let Some(frame) = &mut layer.frame {
+        frame.transform = map.mul(&frame.transform);
+        if !frame.valid() {
+            layer.frame = None;
+        }
+    }
+    Ok(())
+}
+
+/// `a · b` of two row-major 3 x 3 matrices.
+fn multiply3(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
+    let mut out = [0.0; 9];
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row * 3 + col] = (0..3).map(|k| a[row * 3 + k] * b[k * 3 + col]).sum();
+        }
+    }
+    out
+}
+
+/// `map` as the row-major projective matrix of PhotoCraft's warp.
+fn homography(map: &Affine) -> photocraft_algo::transform::Homography {
+    let [a, b, c, d, e, f] = map.m;
+    photocraft_algo::transform::Homography([a, c, e, b, d, f, 0.0, 0.0, 1.0])
+}
+
+/// `surface` moved by `map`: by whole pixels as it is, else resampled (PhotoCraft's bicubic, as its Free Transform).
+fn warp(surface: &Surface, map: &Affine) -> Result<Surface, PhotoError> {
+    if let Some((dx, dy)) = whole_move(map) {
+        return Ok(photocraft_algo::resample::translate_surface(
+            surface, dx, dy,
+        ));
+    }
+    let content = surface.content_bounds();
+    if content.is_empty() {
+        return Ok(surface.clone());
+    }
+    photocraft_algo::transform::warp_surface(
+        surface,
+        content,
+        &homography(map),
+        photocraft_algo::transform::Interp::Bicubic,
+    )
+    .map_err(|error| PhotoError::Invalid(format!("moving a layer: {error}")))
+}
+
+/// A mask (one grey channel whose outside reads as its default value) moved by `map`: its content warped with
+/// alpha, then flattened back onto the default (as PhotoCraft transforms masks).
+fn warp_mask(mask: &Surface, map: &Affine) -> Result<Surface, PhotoError> {
+    if let Some((dx, dy)) = whole_move(map) {
+        return Ok(photocraft_algo::resample::translate_surface(mask, dx, dy));
+    }
+    let failed = |error: photocraft_raster::AllocationError| {
+        PhotoError::Invalid(format!("moving a layer mask: {error}"))
+    };
+    let default = mask.default_pixel().first().copied().unwrap_or(0.0);
+    let format = mask.format();
+    let content = mask.content_bounds();
+    let mut out = Surface::with_default(format, &[default]);
+    if content.is_empty() {
+        return Ok(out);
+    }
+    let values = mask.try_read_region(content).map_err(failed)?;
+    let mut lifted = Surface::new(PixelFormat::new(format.mode, format.sample, true));
+    let pairs: Vec<f32> = values.iter().flat_map(|value| [*value, 1.0]).collect();
+    lifted.try_write_region(content, &pairs).map_err(failed)?;
+    let moved = photocraft_algo::transform::warp_surface(
+        &lifted,
+        content,
+        &homography(map),
+        photocraft_algo::transform::Interp::Bicubic,
+    )
+    .map_err(failed)?;
+    let bounds = moved.content_bounds();
+    if !bounds.is_empty() {
+        let pixels = moved.try_read_region(bounds).map_err(failed)?;
+        let flat: Vec<f32> = pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|[value, alpha]| value * alpha + default * (1.0 - alpha))
+            .collect();
+        out.try_write_region(bounds, &flat).map_err(failed)?;
+    }
+    out.prune();
+    Ok(out)
 }
 
 /// Write the PSD (or PhotoCraft document) at `source` to `path` as a PSD with all its own layers, and each page's
@@ -371,12 +650,13 @@ pub fn write_psd_over(
                 button.name.trim().to_owned(),
                 button.into.iter().map(fit).collect::<Result<Vec<_>, _>>()?,
                 fit(&button.set)?,
+                button.place,
             ));
         }
         if page.page > existing {
             // A page the document has no group for: a new group over the others, with the page's sets.
             let mut children = Vec::new();
-            lay_over(&mut children, &mut top, buttons);
+            lay_over(&mut children, &mut top, buttons)?;
             let name = if page.name.trim().is_empty() {
                 format!("Page {}", page.page)
             } else {
@@ -402,8 +682,8 @@ pub fn write_psd_over(
             Some(Layer {
                 content: LayerContent::Group(group),
                 ..
-            }) => lay_over(&mut group.children, &mut top, buttons),
-            _ => lay_over(target, &mut top, buttons),
+            }) => lay_over(&mut group.children, &mut top, buttons)?,
+            _ => lay_over(target, &mut top, buttons)?,
         }
     }
     save(&doc, path)
@@ -600,16 +880,16 @@ impl Premultiplied<'_> {
     }
 }
 
-/// Lays `buttons` (id, name, layers for its set, the whole set) into their sets in `layers` (a page's), the sets
-/// the page does not have over the page after `top`.
+/// Lays `buttons` (id, name, layers for its set, the whole set, where its set goes) into their sets in `layers` (a
+/// page's), the sets the page does not have over the page after `top`.
 #[allow(clippy::type_complexity)]
 fn lay_over(
     layers: &mut Vec<Layer>,
     top: &mut Vec<Layer>,
-    buttons: Vec<(Option<u32>, String, Vec<Layer>, Layer)>,
-) {
+    buttons: Vec<(Option<u32>, String, Vec<Layer>, Layer, Option<SetPlace>)>,
+) -> Result<(), PhotoError> {
     let mut sets = Vec::new();
-    for (id, name, into, set) in buttons {
+    for (id, name, into, set, place) in buttons {
         let path = id
             .and_then(|id| set_path(layers, &|layer| layer.psd_id == Some(id)))
             .or_else(|| {
@@ -622,12 +902,19 @@ fn lay_over(
                     .flatten()
             });
         match path.and_then(|path| children_at(layers, &path)) {
-            Some(children) => children.extend(into),
+            Some(children) => {
+                // Its layers first go where the button is now (M6.589); its text added since is there already.
+                if let Some(place) = &place {
+                    place_set(children, place)?;
+                }
+                children.extend(into);
+            }
             None => sets.push(set),
         }
     }
     layers.append(top);
     layers.extend(sets);
+    Ok(())
 }
 
 /// Where the first button set `wanted` takes is among `layers` (indexes down the groups), not looking into page
@@ -1555,12 +1842,14 @@ mod tests {
                     name: "Back".to_owned(),
                     into: vec![raster("Back again")],
                     set: set("unused"),
+                    place: None,
                 },
                 PsdButtonAddition {
                     id: None,
                     name: "Extra".to_owned(),
                     into: vec![raster("unused")],
                     set: set("Extra"),
+                    place: None,
                 },
             ],
         };
@@ -1589,6 +1878,7 @@ mod tests {
                 name: "More".to_owned(),
                 into: Vec::new(),
                 set: set("More"),
+                place: None,
             }],
         };
         write_psd_over(&source, &out, (32, 24), &[additions.clone(), added])?;
@@ -1672,5 +1962,230 @@ mod tests {
         let shrunk = super::resample_rgba(&rgba, (4, 4), (2, 2));
         assert_eq!(shrunk.get(3), Some(&1));
         assert_eq!(shrunk.get(7), Some(&0));
+    }
+
+    /// M6.589: a button set whose button was moved and resized in DiscCraft goes there in the written PSD: its
+    /// pixels, its type layer (its transform and Photoshop's own block) and its video frame (moved on its own), so
+    /// the PSD read again has the button where DiscCraft has it. A set given no place stays where it is.
+    #[test]
+    fn a_moved_buttons_set_goes_where_the_button_is() -> Result<(), Box<dyn Error>> {
+        use super::{
+            PsdAdditions, PsdButtonAddition, PsdCharStyle, PsdText, PsdTextAlign, SetPlace,
+        };
+        use photocraft_doc::LayerContent;
+        let dir = std::env::temp_dir().join(format!("disccraft-psd-place-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (w, h) = (720_usize, 480_usize);
+        let filled = |x0: usize, y0: usize, x1: usize, y1: usize, color: [u8; 4]| {
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 4;
+                    rgba[i..i + 4].copy_from_slice(&color);
+                }
+            }
+            rgba
+        };
+        let style = PsdCharStyle {
+            family: "Arial".to_owned(),
+            style: None,
+            postscript: Some("ArialMT".to_owned()),
+            size: 20.0,
+            color: [255, 255, 255],
+            faux_bold: false,
+            faux_italic: false,
+            underline: false,
+            strikethrough: false,
+            caps: Default::default(),
+            script: Default::default(),
+            tracking: 0.0,
+            baseline_shift: 0.0,
+        };
+        let text = PsdText {
+            text: "Play".to_owned(),
+            style,
+            runs: Vec::new(),
+            align: PsdTextAlign::Left,
+            vertical: false,
+            area: Some([0.0, 0.0, 80.0, 24.0]),
+            transform: [1.0, 0.0, 0.0, 1.0, 110.0, 210.0],
+            antialias: Default::default(),
+            shadow: None,
+        };
+        let set = |id: u32, name: &str, x: usize, with_text: bool| {
+            let mut children = vec![
+                PsdLayer::Raster {
+                    name: "(%) video".to_owned(),
+                    rgba: filled(x, 80, x + 200, 200, [128, 128, 128, 255]),
+                    visible: true,
+                },
+                PsdLayer::Raster {
+                    name: format!("{name} bar"),
+                    rgba: filled(x + 20, 240, x + 180, 250, [200, 50, 50, 255]),
+                    visible: true,
+                },
+            ];
+            if with_text {
+                children.push(PsdLayer::Text {
+                    name: name.to_owned(),
+                    rgba: filled(x + 10, 210, x + 90, 234, [255, 255, 255, 255]),
+                    visible: true,
+                    text: Box::new(text.clone()),
+                });
+            }
+            PsdLayer::Group {
+                name: format!("(+) {name}"),
+                id: Some(id),
+                children,
+            }
+        };
+        let source = dir.join("sets.psd");
+        write_layered_psd(
+            &source,
+            w as u32,
+            h as u32,
+            &[
+                PsdLayer::Raster {
+                    name: "Background".to_owned(),
+                    rgba: [20, 20, 60, 255].repeat(w * h),
+                    visible: true,
+                },
+                set(10, "Play", 100, true),
+                set(11, "Stay", 400, false),
+            ],
+        )?;
+        let read = load_psd_menu(&source)?;
+        let play = read.buttons.first().ok_or("button")?;
+        let from = [play.x, play.y, play.width, play.height].map(f64::from);
+        let frame_from = play.thumbnail.ok_or("frame")?.map(f64::from);
+        let stay = read.buttons.get(1).ok_or("button")?.clone();
+
+        // Moved 100 to the right and 20 down and made half as large again; its video frame 30 further right.
+        let to = [
+            from[0] + 100.0,
+            from[1] + 20.0,
+            from[2] * 1.5,
+            from[3] * 1.5,
+        ];
+        let scaled = |x: f64, y: f64| (to[0] + (x - from[0]) * 1.5, to[1] + (y - from[1]) * 1.5);
+        let (fx, fy) = scaled(frame_from[0], frame_from[1]);
+        let frame_to = [fx + 30.0, fy, frame_from[2] * 1.5, frame_from[3] * 1.5];
+        let addition = |id: u32, name: &str, place: Option<SetPlace>| PsdButtonAddition {
+            id: Some(id),
+            name: name.to_owned(),
+            into: Vec::new(),
+            set: PsdLayer::Group {
+                name: format!("(+) {name}"),
+                id: None,
+                children: Vec::new(),
+            },
+            place,
+        };
+        let written = dir.join("written.psd");
+        super::write_psd_over(
+            &source,
+            &written,
+            (w as u32, h as u32),
+            &[PsdAdditions {
+                page: 0,
+                name: String::new(),
+                layers: Vec::new(),
+                buttons: vec![
+                    addition(
+                        10,
+                        "Play",
+                        SetPlace::boxes(from, to, Some((frame_from, frame_to))),
+                    ),
+                    addition(11, "Stay", None),
+                ],
+            }],
+        )?;
+
+        let again = load_psd_menu(&written)?;
+        let moved = again.buttons.first().ok_or("button")?;
+        let near = |a: u32, b: f64| (f64::from(a) - b).abs() <= 2.0;
+        // The set covers its layers where they went: the frame (moved on its own), the text and the bar scaled.
+        let place = |[x0, y0, x1, y1]: [f64; 4]| {
+            let (a, b) = scaled(x0, y0);
+            let (c, d) = scaled(x1, y1);
+            [a, b, c, d]
+        };
+        let text_at = place([110.0, 210.0, 190.0, 234.0]);
+        let bar_at = place([120.0, 240.0, 280.0, 250.0]);
+        let frame_at = [
+            frame_to[0],
+            frame_to[1],
+            frame_to[0] + frame_to[2],
+            frame_to[1] + frame_to[3],
+        ];
+        let union = [text_at, bar_at, frame_at].iter().fold(
+            [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+            |[a, b, c, d], [x0, y0, x1, y1]| [a.min(*x0), b.min(*y0), c.max(*x1), d.max(*y1)],
+        );
+        assert!(
+            near(moved.x, union[0])
+                && near(moved.y, union[1])
+                && near(moved.width, union[2] - union[0])
+                && near(moved.height, union[3] - union[1]),
+            "{moved:?} for {union:?}"
+        );
+        // The bar is drawn where it went, and nothing is left where it was.
+        let image = load_image(&written)?;
+        let pixel = |x: f64, y: f64| {
+            // Inside the 720 x 480 canvas; `as` is exact there.
+            let i = (y as usize * w + x as usize) * 4;
+            [image.rgba[i], image.rgba[i + 1], image.rgba[i + 2]]
+        };
+        let red = pixel((bar_at[0] + bar_at[2]) / 2.0, (bar_at[1] + bar_at[3]) / 2.0);
+        assert!(red[0] > 150 && red[1] < 100, "{red:?}");
+        assert_eq!(pixel(200.0, 245.0), [20, 20, 60], "the bar's old place");
+        let frame = moved.thumbnail.ok_or("frame")?;
+        assert!(
+            frame.iter().zip(frame_to).all(|(a, b)| near(*a, b)),
+            "{frame:?} for {frame_to:?}"
+        );
+        let left = again.buttons.get(1).ok_or("button")?;
+        assert_eq!(
+            (left.x, left.y, left.width, left.height, left.thumbnail),
+            (stay.x, stay.y, stay.width, stay.height, stay.thumbnail),
+            "the set given no place stays"
+        );
+
+        // The type layer: its transform and Photoshop's block both moved and scaled.
+        let doc = photocraft_io::import("written.psd", &std::fs::read(&written)?)?.document;
+        let mut typed = None;
+        fn find(layers: &[photocraft_doc::Layer], out: &mut Option<photocraft_doc::TextLayer>) {
+            for layer in layers {
+                match &layer.content {
+                    LayerContent::Text(text) if out.is_none() => *out = Some(text.clone()),
+                    LayerContent::Group(group) => find(&group.children, out),
+                    _ => {}
+                }
+            }
+        }
+        find(&doc.layers, &mut typed);
+        let typed = typed.ok_or("no type layer")?;
+        let (tx, ty) = scaled(110.0, 210.0);
+        let m = typed.transform.m;
+        assert!(
+            (m[0] - 1.5).abs() < 0.01 && (m[3] - 1.5).abs() < 0.01,
+            "scaled: {m:?}"
+        );
+        assert!(
+            (m[4] - tx).abs() < 0.5 && (m[5] - ty).abs() < 0.5,
+            "moved: {m:?} for ({tx}, {ty})"
+        );
+        let block = typed
+            .psd_raw
+            .as_deref()
+            .and_then(|raw| photocraft_text::psd::parse_tysh(raw))
+            .ok_or("no TySh")?;
+        assert!(
+            (block.transform.m[4] - tx).abs() < 0.5 && (block.transform.m[0] - 1.5).abs() < 0.01,
+            "{:?}",
+            block.transform
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

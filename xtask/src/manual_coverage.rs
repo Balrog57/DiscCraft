@@ -1,81 +1,97 @@
 //! Whether the user manual names everything the window offers (M15.28): `cargo xtask manual` and `ci` fail when a
-//! menu command, a context menu item, a Preferences item, a named field (`…:`) or an item that opens a dialog (`…`)
-//! is nowhere in a language's manual, by the name the window shows in that language.
+//! menu command, a context menu item, a Preferences item, a named field (`…:`), an item that opens a dialog (`…`) or,
+//! since M15.30, any other string of the window (a button, a toggle, a choice, a tip, a message, a problem of the
+//! project check) is nowhere in a language's manual, by the words the window shows in that language.
 //!
 //! The names come from the interface's own source (`crates/ui-egui/src`): the labels of `Action` (the menu bar's
 //! commands, `actions.rs`), the menu bar's submenus and the names it gives commands there (`menubar.rs`), every string
-//! of the context menus (`context_menus.rs`) and of Preferences (`prefs.rs`), and every string of the window that ends
-//! in `:` or `…`. Japanese names are the window's, from its catalogs (`i18n/locales/ja`). Strings that are not things
-//! to look up in a manual (messages, hints, values, progress) are in [`NOT_NAMES`] with why, or are sentences (they end
-//! in `.`, `。`, `?` or `!`).
+//! of the context menus (`context_menus.rs`) and of Preferences (`prefs.rs`), and every other string of the window
+//! (`tl!` and `tlf!`, outside tests). Japanese names are the window's, from its catalogs (`i18n/locales/ja`). A string
+//! filled in with values (`{…}`) is held when each piece of words between its values is (the manual writes the values
+//! as ‹ ›). The chapter that holds most of the window's controls is 26 (Screen Reference), its messages 23.5 and the
+//! project check's problems 12.1.
 
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// Interface strings that are not names a manual should hold, by their English source, and why.
-const NOT_NAMES: &[(&str, &str)] = &[
-    // Messages and prompts the window shows by itself.
-    (
-        "Create a timeline first",
-        "a message in place of a menu item",
-    ),
-    ("Import a video first", "a message in place of a menu item"),
-    (
-        "Enter a name for the playlist:",
-        "the prompt of a name dialog",
-    ),
-    ("No hardware H.264 encoder was found", "a message"),
-    ("This computer has no hardware H.264 encoder", "a message"),
-    ("Unknown", "a value shown when the memory cannot be read"),
-    // What a menu shows in place of its items when there are none, or when nothing can be done.
-    ("(none)", "an empty submenu"),
-    ("The video has no subtitles to take", "an empty submenu"),
-    ("The source has no chapters to add", "an empty submenu"),
-    (
-        "Select a video asset in the Project panel first",
-        "a disabled menu's hint",
-    ),
-    (
-        "Select a timeline in the Project panel first",
-        "a disabled menu's hint",
-    ),
-    ("Can't Undo", "Undo's name when there is nothing to undo"),
-    ("Can't Redo", "Redo's name when there is nothing to redo"),
-    ("Changed in Transcode Settings…", "a hint beside a field"),
-    ("The interface's theme changed", "a status message"),
-    // Progress, shown while something runs.
-    ("Cancelling…", "progress"),
-    ("Preparing…", "progress"),
-    ("Stopping…", "progress"),
-];
-
-/// The strings of `tl!("…")` in `source`, in order.
+/// The strings of `tl!("…")` and `tlf!("…")` in `source`, in order, also when the string starts on the next line;
+/// a line continued with `\` is joined as Rust joins it, and `\n` is a line break.
 fn tl_strings(source: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = source;
-    while let Some(at) = rest.find("tl!(\"") {
-        let after = &rest[at + 5..];
+    while let Some(at) = rest.find("tl") {
+        let after = &rest[at + 2..];
+        let after = after.strip_prefix('f').unwrap_or(after);
+        let Some(after) = after.strip_prefix("!(") else {
+            rest = &rest[at + 2..];
+            continue;
+        };
+        // `tl` inside a longer name (`settle!(`) is not the macro.
+        let named = rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let Some(after) = after.trim_start().strip_prefix('"').filter(|_| !named) else {
+            rest = after;
+            continue;
+        };
         let mut text = String::new();
-        let mut escaped = false;
+        let mut chars = after.char_indices().peekable();
         let mut end = after.len();
-        for (index, c) in after.char_indices() {
-            if escaped {
-                text.push(c);
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                end = index;
-                break;
-            } else {
-                text.push(c);
+        while let Some((index, c)) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some((_, 'n')) => text.push('\n'),
+                    // A continued line: the break and the next line's indent are left out.
+                    Some((_, '\n' | '\r')) => {
+                        while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
+                    }
+                    Some((_, other)) => text.push(other),
+                    None => {}
+                },
+                '"' => {
+                    end = index;
+                    break;
+                }
+                _ => text.push(c),
             }
         }
         found.push(text);
         rest = &after[end.min(after.len())..];
     }
     found
+}
+
+/// The pieces of `name` the manual must hold: the name itself, or for a name filled in with values (`{…}`) each
+/// piece of words between them (of four or more letters; the values are the manual's ‹ ›).
+fn pieces(name: &str) -> Vec<String> {
+    if !name.contains('{') {
+        return vec![name.to_owned()];
+    }
+    let mut pieces = Vec::new();
+    let mut rest = name;
+    loop {
+        let (piece, after) = match rest.find('{') {
+            Some(open) => (
+                &rest[..open],
+                rest[open..]
+                    .find('}')
+                    .map(|close| &rest[open + close + 1..]),
+            ),
+            None => (rest, None),
+        };
+        let piece =
+            piece.trim_matches(|c: char| c.is_whitespace() || " ,.:;()（）、。".contains(c));
+        if piece.chars().count() >= 4 {
+            pieces.push(piece.to_owned());
+        }
+        match after {
+            Some(after) => rest = after,
+            None => break,
+        }
+    }
+    pieces
 }
 
 /// The label of each `Action` variant, from `Action::label`'s arms (`Self::A | Self::B => tl!("…")`).
@@ -175,21 +191,23 @@ fn names(ui: &Path) -> Result<Vec<(String, &'static str)>> {
         .collect();
     files.sort();
     for file in &files {
-        for label in tl_strings(&read(file)?) {
+        let source = read(file)?;
+        // A module's tests name things the window never shows.
+        let window = source
+            .find("#[cfg(test)]")
+            .map_or(source.as_str(), |at| &source[..at]);
+        for label in tl_strings(window) {
             if label.ends_with(':') {
                 names.push((label, "field"));
             } else if label.ends_with('…') {
                 names.push((label, "item that opens a dialog"));
+            } else {
+                names.push((label, "label, tip or message"));
             }
         }
     }
     let mut seen = BTreeSet::new();
-    names.retain(|(label, _)| {
-        let sentence = label.ends_with(['.', '。', '?', '!']);
-        let formatted = label.contains('{');
-        let excluded = NOT_NAMES.iter().any(|(name, _)| name == label);
-        !sentence && !formatted && !excluded && seen.insert(label.clone())
-    });
+    names.retain(|(label, _)| seen.insert(label.clone()));
     Ok(names)
 }
 
@@ -260,11 +278,21 @@ pub(crate) fn missing(root: &Path, lang: &str, texts: &[&str]) -> Result<Vec<Str
             .get(&source)
             .cloned()
             .unwrap_or_else(|| source.clone());
-        let mut wanted = bare(&shown);
-        if lang == "en" {
-            wanted = wanted.to_lowercase();
-        }
-        if wanted.chars().count() < 2 || text.contains(&wanted) {
+        let wanted = bare(&shown);
+        let held = pieces(&wanted).iter().all(|piece| {
+            // As the manual's text is looked at: its lines joined, English in lower case.
+            let piece = if lang == "en" {
+                piece
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            } else {
+                piece.lines().map(str::trim).collect()
+            };
+            piece.chars().count() < 2 || text.contains(&piece)
+        });
+        if held {
             continue;
         }
         problems.push(format!(
@@ -277,7 +305,7 @@ pub(crate) fn missing(root: &Path, lang: &str, texts: &[&str]) -> Result<Vec<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{action_labels, bare, plain, tl_strings};
+    use super::{action_labels, bare, pieces, plain, tl_strings};
 
     #[test]
     fn strings_labels_and_text() {
@@ -285,6 +313,20 @@ mod tests {
             tl_strings(r#"a tl!("One") b tl!("Two \"x\"") c"#),
             ["One", "Two \"x\""]
         );
+        // M15.30: tlf!, a string on the next line, a continued line; not a longer macro's name.
+        assert_eq!(
+            tl_strings(
+                "tlf!(\"{n} items\", n = 1) tl!(\n    \"Long \\\n     line\"\n) settl!(\"no\") tl!(\"A\\nB\")"
+            ),
+            ["{n} items", "Long line", "A\nB"]
+        );
+        assert_eq!(pieces("Saved: {path}"), ["Saved"]);
+        assert_eq!(
+            pieces("Added {n} items to the library; {skipped} files could not be taken"),
+            ["Added", "items to the library", "files could not be taken"]
+        );
+        assert_eq!(pieces("{n}%"), Vec::<String>::new());
+        assert_eq!(pieces("Plain"), ["Plain"]);
         let labels = action_labels(
             "    pub(crate) fn label(self) -> &'static str {\n        match self {\n            Self::A | Self::B => tl!(\"Both\"),\n            Self::C => {\n                tl!(\"Long\")\n            }\n        }\n    }\n",
         );

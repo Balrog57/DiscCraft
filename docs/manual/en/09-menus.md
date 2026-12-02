@@ -104,7 +104,7 @@ the arrows below the viewer.
 - **Object ▸ Align / Distribute / Arrange** (Bring Forward Ctrl+], Bring to Front Shift+Ctrl+], Send Backward Ctrl+[,
   Send to Back Shift+Ctrl+[). Turning on **Align Relative to Safe Area** uses the safe area frame as the reference
 - **Object ▸ Align ▸** **Left Edges** / **Horizontal Centers** / **Right Edges**, **Top Edges** / **Vertical Centers** /
-  **Bottom Edges**: lines the selected buttons up on the edge or centre of all of them together (of the safe area
+  **Bottom Edges**: lines the selected buttons up on the edge or center of all of them together (of the safe area
   frame with **Align Relative to Safe Area** on). Select two or more buttons (one is enough relative to the safe area)
 - **Object ▸ Distribute ▸** **Vertically** / **Horizontally**: makes the gaps between the selected buttons equal. With
   **Distribute Relative to Safe Area** on, they are spread over the whole safe area frame
@@ -344,7 +344,8 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
 ## 9.6 Rebuilding in PSD
 
 - **Edit ▸ Edit Menu in PhotoCraft** (Shift+Ctrl+M): Converts menu to layered PSD and opens in PhotoCraft (or default
-  app if absent). For PSD-created menus without added text, opens the original PSD directly.
+  app if absent). For PSD-created menus with no text, shape or button text added and no button moved, opens the
+  original PSD directly.
 
   > **Details**
   >
@@ -364,7 +365,10 @@ the menu background (Motion Menu). Full details on loops, audio, and hidden laye
   flattened to single image). DiscCraft additions stack on top; new button text goes into that button's `(+)` set; new
   buttons become new sets. In menus with `(#)` pages, additions go into that page's group. Even if original PSD size
   differs from disc screen (e.g., 1920x1080 PSD for PAL DVD project), PSD exported at its size and layers; DiscCraft
-  additions scaled to match
+  additions scaled to match. A button moved or resized in DiscCraft takes its `(+)` set's layers to its place and size
+  in the PSD (its video frame too, when moved on its own), and a button turned or mirrored turns or mirrors them too
+  (the video frame turns by the free angle only), so it stays so when the PSD is read again: the turn is then in the
+  PSD's layers, and DiscCraft no longer turns the button
 - Menus with pages export all pages to one PSD regardless of starting page. First page at top level; subsequent pages in
   `(#) Page 1`, `(#) Page 2`… groups (with their button sets). On reload, each page follows its group; added `(#)`
   groups in editor become new pages. Text and shapes in paged menus are not written to PSD but remain in DiscCraft

@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[CommandSpec {
     label: "Import Blu-ray Menu",
     menu: &["File", "Import"],
     shortcut: None,
-    params: r#"{"path": string, "subtitlesLater"?: bool (true: the subtitles are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}"#,
+    params: r#"{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}"#,
     enabled: always_enabled,
     run: run_import_menu,
     journal: true,
@@ -429,8 +429,10 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     timelines.sort_unstable();
     assets.sort_unstable();
     assets.dedup();
-    let (subtitle_tracks, subtitles_left_out, subtitle_jobs) =
+    let (subtitle_tracks, subtitles_left_out, subtitle_jobs, taken) =
         answer_subtitles(session, later, &subtitle_jobs, subtitles_left_out);
+    // M6.591: DTS sound that could not be taken out.
+    left_out.extend(taken.audio_failed);
     Ok(object(&[
         ("menu", Value::from(menu_id.0)),
         ("buttons", Value::from(kept.len())),

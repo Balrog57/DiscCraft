@@ -10,6 +10,11 @@
 //! stream's settings over it, and each frame goes through an input buffer the encoder allocated, synchronously, into
 //! one bitstream buffer (no B pictures, so each frame's two fields come out at once, both access units in one packet).
 //!
+//! M12.54: also progressive frames already in the graphics card's memory (a CUDA buffer registered with the encoder
+//! and mapped for each picture, the interface's `NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR`), on a CUDA context the
+//! caller made (the GPU transcode's, whose decoder writes the pictures there, [`crate::nvdec`]); M12.56: coded as
+//! their fields too.
+//!
 //! The structures are not transcribed: each is a zeroed block of its size, its fields written at the offsets the
 //! header gives them ([`layout`], generated from the header by `scripts/nvenc/nvenc_layout.c`).
 
@@ -48,6 +53,33 @@ impl NvencEncoder {
         imp::Encoder::open(config, top_first).map(|inner| Self { inner })
     }
 
+    /// M12.54: the encoder on the CUDA context `context` (the caller's, alive as long as this encoder), set up for
+    /// `config` with each frame coded as a progressive frame, or (M12.56) as its two fields when `config` says so, its
+    /// pictures given in that context's memory ([`NvencEncoder::encode_device`]).
+    ///
+    /// # Errors
+    ///
+    /// When there is no NVIDIA encoder, it cannot code the fields asked for, or it refuses the settings.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn open_on_device(
+        config: &HwVideoConfig,
+        context: *mut std::ffi::c_void,
+    ) -> Result<Self, String> {
+        imp::Encoder::open_on_device(config, context).map(|inner| Self { inner })
+    }
+
+    /// M12.54: encodes the NV12 frame at `device` in the context's memory (`pitch` bytes a row, the chroma rows after
+    /// the luma's) shown at `pts` (100 ns): the access units it gives.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn encode_device(
+        &mut self,
+        device: u64,
+        pitch: u32,
+        pts: i64,
+    ) -> Result<Vec<HwPacket>, String> {
+        self.inner.encode_device(device, pitch, pts)
+    }
+
     /// Encodes one NV12 frame shown at `pts` (100 ns), its two fields: the access units it gives (both fields' in one
     /// packet).
     pub(crate) fn encode(&mut self, picture: &[u8], pts: i64) -> Result<Vec<HwPacket>, String> {
@@ -64,25 +96,25 @@ impl NvencEncoder {
 /// header's offsets (little-endian, as on every Windows the encoder runs on). Safe code: the encoder only sees its
 /// address.
 #[cfg_attr(not(windows), allow(dead_code))]
-struct Block {
-    words: Vec<u64>,
+pub(crate) struct Block {
+    pub(crate) words: Vec<u64>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Block {
-    fn new(size: usize) -> Self {
+    pub(crate) fn new(size: usize) -> Self {
         Self {
             words: vec![0; size.div_ceil(8)],
         }
     }
 
-    fn byte(&self, at: usize) -> u8 {
+    pub(crate) fn byte(&self, at: usize) -> u8 {
         self.words.get(at / 8).map_or(0, |word| {
             word.to_le_bytes().get(at % 8).copied().unwrap_or(0)
         })
     }
 
-    fn put_byte(&mut self, at: usize, value: u8) {
+    pub(crate) fn put_byte(&mut self, at: usize, value: u8) {
         if let Some(word) = self.words.get_mut(at / 8) {
             let mut bytes = word.to_le_bytes();
             if let Some(byte) = bytes.get_mut(at % 8) {
@@ -92,37 +124,37 @@ impl Block {
         }
     }
 
-    fn put_bytes(&mut self, at: usize, bytes: &[u8]) {
+    pub(crate) fn put_bytes(&mut self, at: usize, bytes: &[u8]) {
         for (index, byte) in bytes.iter().enumerate() {
             self.put_byte(at.saturating_add(index), *byte);
         }
     }
 
-    fn put_u32(&mut self, at: usize, value: u32) {
+    pub(crate) fn put_u32(&mut self, at: usize, value: u32) {
         self.put_bytes(at, &value.to_le_bytes());
     }
 
-    fn put_u64(&mut self, at: usize, value: u64) {
+    pub(crate) fn put_u64(&mut self, at: usize, value: u64) {
         self.put_bytes(at, &value.to_le_bytes());
     }
 
-    fn u32_at(&self, at: usize) -> u32 {
+    pub(crate) fn u32_at(&self, at: usize) -> u32 {
         u32::from_le_bytes(std::array::from_fn(|index| self.byte(at + index)))
     }
 
-    fn u64_at(&self, at: usize) -> u64 {
+    pub(crate) fn u64_at(&self, at: usize) -> u64 {
         u64::from_le_bytes(std::array::from_fn(|index| self.byte(at + index)))
     }
 
     /// Sets the one-bit field at bit `bit` of the block.
-    fn set_bit(&mut self, bit: usize, on: bool) {
+    pub(crate) fn set_bit(&mut self, bit: usize, on: bool) {
         let at = bit / 8;
         let mask = 1u8 << (bit % 8);
         let byte = self.byte(at);
         self.put_byte(at, if on { byte | mask } else { byte & !mask });
     }
 
-    fn put_guid(&mut self, at: usize, guid: Guid) {
+    pub(crate) fn put_guid(&mut self, at: usize, guid: Guid) {
         self.put_u32(at, guid.data1);
         self.put_bytes(at + 4, &guid.data2.to_le_bytes());
         self.put_bytes(at + 6, &guid.data3.to_le_bytes());
@@ -130,7 +162,7 @@ impl Block {
     }
 
     /// The bytes `at..at + len` (a nested structure, copied out).
-    fn bytes(&self, at: usize, len: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&self, at: usize, len: usize) -> Vec<u8> {
         (at..at.saturating_add(len))
             .map(|index| self.byte(index))
             .collect()
@@ -225,34 +257,45 @@ mod imp {
         NV_ENC_INITIALIZE_PARAMS__FRAME_RATE_NUM, NV_ENC_INITIALIZE_PARAMS__MAX_ENCODE_HEIGHT,
         NV_ENC_INITIALIZE_PARAMS__MAX_ENCODE_WIDTH, NV_ENC_INITIALIZE_PARAMS__PRESET_GUID,
         NV_ENC_INITIALIZE_PARAMS__TUNING_INFO, NV_ENC_INITIALIZE_PARAMS__VERSION,
-        NV_ENC_INITIALIZE_PARAMS_SIZE, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LEVEL_H264_41,
+        NV_ENC_INITIALIZE_PARAMS_SIZE, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE,
+        NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, NV_ENC_LEVEL_H264_41,
         NV_ENC_LOCK_BITSTREAM__BITSTREAM_BUFFER_PTR,
         NV_ENC_LOCK_BITSTREAM__BITSTREAM_SIZE_IN_BYTES, NV_ENC_LOCK_BITSTREAM__OUTPUT_BITSTREAM,
         NV_ENC_LOCK_BITSTREAM__OUTPUT_TIME_STAMP, NV_ENC_LOCK_BITSTREAM__PICTURE_TYPE,
         NV_ENC_LOCK_BITSTREAM__VERSION, NV_ENC_LOCK_BITSTREAM_SIZE, NV_ENC_LOCK_BITSTREAM_VER,
         NV_ENC_LOCK_INPUT_BUFFER__BUFFER_DATA_PTR, NV_ENC_LOCK_INPUT_BUFFER__INPUT_BUFFER,
         NV_ENC_LOCK_INPUT_BUFFER__PITCH, NV_ENC_LOCK_INPUT_BUFFER__VERSION,
-        NV_ENC_LOCK_INPUT_BUFFER_SIZE, NV_ENC_LOCK_INPUT_BUFFER_VER, NV_ENC_MEMORY_HEAP_AUTOSELECT,
+        NV_ENC_LOCK_INPUT_BUFFER_SIZE, NV_ENC_LOCK_INPUT_BUFFER_VER,
+        NV_ENC_MAP_INPUT_RESOURCE__MAPPED_RESOURCE, NV_ENC_MAP_INPUT_RESOURCE__REGISTERED_RESOURCE,
+        NV_ENC_MAP_INPUT_RESOURCE__VERSION, NV_ENC_MAP_INPUT_RESOURCE_SIZE,
+        NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_MEMORY_HEAP_AUTOSELECT,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS__API_VERSION,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS__DEVICE,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS__DEVICE_TYPE,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS__VERSION, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_SIZE,
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD,
-        NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS,
-        NV_ENC_PIC_PARAMS__BUFFER_FMT, NV_ENC_PIC_PARAMS__ENCODE_PIC_FLAGS,
+        NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR,
+        NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS__BUFFER_FMT, NV_ENC_PIC_PARAMS__ENCODE_PIC_FLAGS,
         NV_ENC_PIC_PARAMS__FRAME_IDX, NV_ENC_PIC_PARAMS__INPUT_BUFFER,
         NV_ENC_PIC_PARAMS__INPUT_HEIGHT, NV_ENC_PIC_PARAMS__INPUT_PITCH,
         NV_ENC_PIC_PARAMS__INPUT_TIME_STAMP, NV_ENC_PIC_PARAMS__INPUT_WIDTH,
         NV_ENC_PIC_PARAMS__OUTPUT_BITSTREAM, NV_ENC_PIC_PARAMS__PICTURE_STRUCT,
         NV_ENC_PIC_PARAMS__VERSION, NV_ENC_PIC_PARAMS_SIZE, NV_ENC_PIC_PARAMS_VER,
-        NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG__PRESET_CFG,
-        NV_ENC_PRESET_CONFIG__VERSION, NV_ENC_PRESET_CONFIG_SIZE, NV_ENC_PRESET_CONFIG_VER,
+        NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
+        NV_ENC_PRESET_CONFIG__PRESET_CFG, NV_ENC_PRESET_CONFIG__VERSION, NV_ENC_PRESET_CONFIG_SIZE,
+        NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
         NV_ENC_PRESET_P5_GUID, NV_ENC_RC_PARAMS__AVERAGE_BIT_RATE, NV_ENC_RC_PARAMS__MAX_BIT_RATE,
         NV_ENC_RC_PARAMS__RATE_CONTROL_MODE, NV_ENC_RC_PARAMS__VBV_BUFFER_SIZE,
         NV_ENC_RC_PARAMS__VBV_INITIAL_DELAY, NV_ENC_RC_PARAMS__VERSION, NV_ENC_RC_PARAMS_SIZE,
-        NV_ENC_RC_PARAMS_VER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_HIGH_QUALITY,
-        NV_ENC_VUI_COLOR_PRIMARIES_BT709, NV_ENC_VUI_MATRIX_COEFFS_BT709,
-        NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
+        NV_ENC_RC_PARAMS_VER, NV_ENC_REGISTER_RESOURCE__BUFFER_FORMAT,
+        NV_ENC_REGISTER_RESOURCE__BUFFER_USAGE, NV_ENC_REGISTER_RESOURCE__HEIGHT,
+        NV_ENC_REGISTER_RESOURCE__PITCH, NV_ENC_REGISTER_RESOURCE__REGISTERED_RESOURCE,
+        NV_ENC_REGISTER_RESOURCE__RESOURCE_TO_REGISTER, NV_ENC_REGISTER_RESOURCE__RESOURCE_TYPE,
+        NV_ENC_REGISTER_RESOURCE__VERSION, NV_ENC_REGISTER_RESOURCE__WIDTH,
+        NV_ENC_REGISTER_RESOURCE_SIZE, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SUCCESS,
+        NV_ENC_TUNING_INFO_HIGH_QUALITY, NV_ENC_VUI_COLOR_PRIMARIES_BT709,
+        NV_ENC_VUI_MATRIX_COEFFS_BT709, NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
+        NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_CREATE_BITSTREAM_BUFFER,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_CREATE_INPUT_BUFFER,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_DESTROY_BITSTREAM_BUFFER,
@@ -265,9 +308,13 @@ mod imp {
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_INITIALIZE_ENCODER,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_LOCK_BITSTREAM,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_LOCK_INPUT_BUFFER,
+        NV_ENCODE_API_FUNCTION_LIST__NV_ENC_MAP_INPUT_RESOURCE,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_OPEN_ENCODE_SESSION_EX,
+        NV_ENCODE_API_FUNCTION_LIST__NV_ENC_REGISTER_RESOURCE,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNLOCK_BITSTREAM,
         NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNLOCK_INPUT_BUFFER,
+        NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNMAP_INPUT_RESOURCE,
+        NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNREGISTER_RESOURCE,
         NV_ENCODE_API_FUNCTION_LIST__VERSION, NV_ENCODE_API_FUNCTION_LIST_SIZE,
         NV_ENCODE_API_FUNCTION_LIST_VER, NVENCAPI_VERSION,
     };
@@ -316,6 +363,10 @@ mod imp {
         unlock_bitstream: WithParams,
         lock_input: WithParams,
         unlock_input: WithParams,
+        register: WithParams,
+        unregister: WithParams,
+        map: WithParams,
+        unmap: WithParams,
         destroy: Destroy,
         last_error: LastError,
     }
@@ -392,6 +443,10 @@ mod imp {
         height: u32,
         picture_struct: u32,
         frames: u32,
+        /// M12.54: the pictures come in the context's memory (no input buffer of the encoder's), coded as frames.
+        on_device: bool,
+        /// M12.54: the device buffers registered as inputs (each one's address, pitch and the encoder's handle).
+        registered: Vec<(u64, u32, *mut c_void)>,
         // Dropped last: the functions live in these.
         _nvenc: Library,
         _cuda: Library,
@@ -404,6 +459,28 @@ mod imp {
         }
 
         pub(crate) fn open(config: &HwVideoConfig, top_first: bool) -> Result<Self, String> {
+            Self::open_with(config, Some(top_first), None)
+        }
+
+        /// M12.54: frames (M12.56: or their fields, as `config` says) from the memory of `context` (the caller's; not
+        /// destroyed here).
+        pub(crate) fn open_on_device(
+            config: &HwVideoConfig,
+            context: *mut c_void,
+        ) -> Result<Self, String> {
+            if context.is_null() {
+                return Err("NVENC: no CUDA context".to_string());
+            }
+            Self::open_with(config, config.fields, Some(context))
+        }
+
+        /// The encoder for `config`: each frame as two fields (`fields`, the top one first when it says so) or one
+        /// frame; on a context of its own, or on the caller's `context` with the pictures in its memory.
+        fn open_with(
+            config: &HwVideoConfig,
+            fields: Option<bool>,
+            context: Option<*mut c_void>,
+        ) -> Result<Self, String> {
             let nvenc = Library::load(
                 w!("nvEncodeAPI64.dll"),
                 "nvEncodeAPI64.dll (an NVIDIA driver)",
@@ -515,6 +592,26 @@ mod imp {
                     NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNLOCK_INPUT_BUFFER,
                     "UnlockInputBuffer",
                 )?,
+                register: entry(
+                    &list,
+                    NV_ENCODE_API_FUNCTION_LIST__NV_ENC_REGISTER_RESOURCE,
+                    "RegisterResource",
+                )?,
+                unregister: entry(
+                    &list,
+                    NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNREGISTER_RESOURCE,
+                    "UnregisterResource",
+                )?,
+                map: entry(
+                    &list,
+                    NV_ENCODE_API_FUNCTION_LIST__NV_ENC_MAP_INPUT_RESOURCE,
+                    "MapInputResource",
+                )?,
+                unmap: entry(
+                    &list,
+                    NV_ENCODE_API_FUNCTION_LIST__NV_ENC_UNMAP_INPUT_RESOURCE,
+                    "UnmapInputResource",
+                )?,
                 destroy: entry(
                     &list,
                     NV_ENCODE_API_FUNCTION_LIST__NV_ENC_DESTROY_ENCODER,
@@ -526,18 +623,27 @@ mod imp {
                     "GetLastErrorString",
                 )?,
             };
-            let (context, destroy_context) = cuda_context(&cuda)?;
+            let on_device = context.is_some();
+            let (context, destroy_context) = match context {
+                Some(given) => (given, None),
+                None => {
+                    let (made, destroy) = cuda_context(&cuda)?;
+                    (made, Some(destroy))
+                }
+            };
             let mut encoder = Self {
                 functions,
                 session: std::ptr::null_mut(),
                 input: std::ptr::null_mut(),
                 output: std::ptr::null_mut(),
                 context,
-                destroy_context: Some(destroy_context),
+                destroy_context,
                 width: config.width,
                 height: config.height,
-                picture_struct: picture_struct(top_first),
+                picture_struct: fields.map_or(NV_ENC_PIC_STRUCT_FRAME, picture_struct),
                 frames: 0,
+                on_device,
+                registered: Vec::new(),
                 _nvenc: nvenc,
                 _cuda: cuda,
             };
@@ -575,26 +681,27 @@ mod imp {
             }
             self.session = session;
 
+            let fields = self.picture_struct != NV_ENC_PIC_STRUCT_FRAME;
             let mut caps = Block::new(NV_ENC_CAPS_PARAM_SIZE);
             caps.put_u32(NV_ENC_CAPS_PARAM__VERSION, NV_ENC_CAPS_PARAM_VER);
             caps.put_u32(
                 NV_ENC_CAPS_PARAM__CAPS_TO_QUERY,
                 NV_ENC_CAPS_SUPPORT_FIELD_ENCODING,
             );
-            let mut fields = 0i32;
+            let mut supported_fields = 0i32;
             // SAFETY: a live session, the parameters block the structure's size, a valid out-pointer.
             let status = unsafe {
                 (self.functions.caps)(
                     self.session,
                     NV_ENC_CODEC_H264_GUID,
                     caps.words.as_mut_ptr().cast(),
-                    &raw mut fields,
+                    &raw mut supported_fields,
                 )
             };
             if status != NV_ENC_SUCCESS {
                 return Err(self.error("the encoder's abilities", status));
             }
-            if fields < 1 {
+            if fields && supported_fields < 1 {
                 return Err(
                     "NVENC: this NVIDIA graphics card's encoder does not code fields (NVIDIA offers it on Blackwell \
                      cards)"
@@ -602,6 +709,17 @@ mod imp {
                 );
             }
 
+            // Fields at the slowest preset used (as M12.51 measured them); frames at the speed the preferences ask
+            // for (M12.54; the system encoder takes the same setting through Media Foundation).
+            let preset_guid = if fields {
+                NV_ENC_PRESET_P5_GUID
+            } else {
+                match crate::hw_video::hardware_speed() {
+                    crate::hw_video::HardwareSpeed::Quality => NV_ENC_PRESET_P5_GUID,
+                    crate::hw_video::HardwareSpeed::Balanced => NV_ENC_PRESET_P4_GUID,
+                    crate::hw_video::HardwareSpeed::Speed => NV_ENC_PRESET_P3_GUID,
+                }
+            };
             let mut preset = Block::new(NV_ENC_PRESET_CONFIG_SIZE);
             preset.put_u32(NV_ENC_PRESET_CONFIG__VERSION, NV_ENC_PRESET_CONFIG_VER);
             preset.put_u32(
@@ -613,7 +731,7 @@ mod imp {
                 (self.functions.preset)(
                     self.session,
                     NV_ENC_CODEC_H264_GUID,
-                    NV_ENC_PRESET_P5_GUID,
+                    preset_guid,
                     NV_ENC_TUNING_INFO_HIGH_QUALITY,
                     preset.words.as_mut_ptr().cast(),
                 )
@@ -626,7 +744,7 @@ mod imp {
                 0,
                 &preset.bytes(NV_ENC_PRESET_CONFIG__PRESET_CFG, NV_ENC_CONFIG_SIZE),
             );
-            set_stream(&mut stream, config);
+            set_stream(&mut stream, config, fields);
 
             let (dar_width, dar_height) = display_aspect(config.width, config.height, config.sar);
             let mut init = Block::new(NV_ENC_INITIALIZE_PARAMS_SIZE);
@@ -638,7 +756,7 @@ mod imp {
                 NV_ENC_INITIALIZE_PARAMS__ENCODE_GUID,
                 NV_ENC_CODEC_H264_GUID,
             );
-            init.put_guid(NV_ENC_INITIALIZE_PARAMS__PRESET_GUID, NV_ENC_PRESET_P5_GUID);
+            init.put_guid(NV_ENC_INITIALIZE_PARAMS__PRESET_GUID, preset_guid);
             init.put_u32(NV_ENC_INITIALIZE_PARAMS__ENCODE_WIDTH, config.width);
             init.put_u32(NV_ENC_INITIALIZE_PARAMS__ENCODE_HEIGHT, config.height);
             init.put_u32(NV_ENC_INITIALIZE_PARAMS__DAR_WIDTH, dar_width);
@@ -666,6 +784,14 @@ mod imp {
                 return Err(self.error("the settings", status));
             }
 
+            if !self.on_device {
+                self.create_input(config)?;
+            }
+            self.create_output()
+        }
+
+        /// The encoder's own input buffer (pictures copied from the CPU's memory).
+        fn create_input(&mut self, config: &HwVideoConfig) -> Result<(), String> {
             let mut input = Block::new(NV_ENC_CREATE_INPUT_BUFFER_SIZE);
             input.put_u32(
                 NV_ENC_CREATE_INPUT_BUFFER__VERSION,
@@ -689,7 +815,14 @@ mod imp {
                 return Err(self.error("an input buffer", status));
             }
             self.input = pointer(input.u64_at(NV_ENC_CREATE_INPUT_BUFFER__INPUT_BUFFER));
+            if self.input.is_null() {
+                return Err("NVENC: the encoder gave no input buffer".to_string());
+            }
+            Ok(())
+        }
 
+        /// The buffer the coded pictures come out in.
+        fn create_output(&mut self) -> Result<(), String> {
             let mut output = Block::new(NV_ENC_CREATE_BITSTREAM_BUFFER_SIZE);
             output.put_u32(
                 NV_ENC_CREATE_BITSTREAM_BUFFER__VERSION,
@@ -703,10 +836,101 @@ mod imp {
                 return Err(self.error("a bitstream buffer", status));
             }
             self.output = pointer(output.u64_at(NV_ENC_CREATE_BITSTREAM_BUFFER__BITSTREAM_BUFFER));
-            if self.input.is_null() || self.output.is_null() {
-                return Err("NVENC: the encoder gave no buffers".to_string());
+            if self.output.is_null() {
+                return Err("NVENC: the encoder gave no bitstream buffer".to_string());
             }
             Ok(())
+        }
+
+        /// M12.54: the device buffer `device` (`pitch` bytes a row) registered as an input of the encoder, once (the
+        /// caller codes from a few buffers in turn).
+        fn register(&mut self, device: u64, pitch: u32) -> Result<*mut c_void, String> {
+            if let Some((_, _, handle)) = self
+                .registered
+                .iter()
+                .find(|(address, registered, _)| *address == device && *registered == pitch)
+            {
+                return Ok(*handle);
+            }
+            let mut register = Block::new(NV_ENC_REGISTER_RESOURCE_SIZE);
+            register.put_u32(
+                NV_ENC_REGISTER_RESOURCE__VERSION,
+                NV_ENC_REGISTER_RESOURCE_VER,
+            );
+            register.put_u32(
+                NV_ENC_REGISTER_RESOURCE__RESOURCE_TYPE,
+                NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+            );
+            register.put_u32(NV_ENC_REGISTER_RESOURCE__WIDTH, self.width);
+            register.put_u32(NV_ENC_REGISTER_RESOURCE__HEIGHT, self.height);
+            register.put_u32(NV_ENC_REGISTER_RESOURCE__PITCH, pitch);
+            register.put_u64(NV_ENC_REGISTER_RESOURCE__RESOURCE_TO_REGISTER, device);
+            register.put_u32(
+                NV_ENC_REGISTER_RESOURCE__BUFFER_FORMAT,
+                NV_ENC_BUFFER_FORMAT_NV12,
+            );
+            register.put_u32(NV_ENC_REGISTER_RESOURCE__BUFFER_USAGE, NV_ENC_INPUT_IMAGE);
+            // SAFETY: a live session and a block the structure's size; the device buffer lives in the session's
+            // context until the encoder is dropped (the caller frees its buffers after that).
+            let status = unsafe {
+                (self.functions.register)(self.session, register.words.as_mut_ptr().cast())
+            };
+            if status != NV_ENC_SUCCESS {
+                return Err(self.error("the picture buffer", status));
+            }
+            let handle = pointer(register.u64_at(NV_ENC_REGISTER_RESOURCE__REGISTERED_RESOURCE));
+            if handle.is_null() {
+                return Err("NVENC: the picture buffer was not registered".to_string());
+            }
+            self.registered.push((device, pitch, handle));
+            Ok(handle)
+        }
+
+        /// Takes back the registrations of the device buffers.
+        fn unregister(&mut self) {
+            for (_, _, handle) in std::mem::take(&mut self.registered) {
+                if !self.session.is_null() {
+                    // SAFETY: a handle this session registered, unregistered once and not mapped.
+                    let _ = unsafe { (self.functions.unregister)(self.session, handle) };
+                }
+            }
+        }
+
+        /// M12.54: encodes the NV12 frame in the device buffer `device` (`pitch` bytes a row).
+        pub(crate) fn encode_device(
+            &mut self,
+            device: u64,
+            pitch: u32,
+            pts: i64,
+        ) -> Result<Vec<HwPacket>, String> {
+            if !self.on_device {
+                return Err("NVENC: this encoder takes pictures from the CPU".to_string());
+            }
+            let handle = self.register(device, pitch)?;
+            let mut map = Block::new(NV_ENC_MAP_INPUT_RESOURCE_SIZE);
+            map.put_u32(
+                NV_ENC_MAP_INPUT_RESOURCE__VERSION,
+                NV_ENC_MAP_INPUT_RESOURCE_VER,
+            );
+            map.put_u64(
+                NV_ENC_MAP_INPUT_RESOURCE__REGISTERED_RESOURCE,
+                address_of(handle),
+            );
+            // SAFETY: a live session, its registered buffer, a block the structure's size.
+            let status =
+                unsafe { (self.functions.map)(self.session, map.words.as_mut_ptr().cast()) };
+            if status != NV_ENC_SUCCESS {
+                return Err(self.error("the picture", status));
+            }
+            let mapped = pointer(map.u64_at(NV_ENC_MAP_INPUT_RESOURCE__MAPPED_RESOURCE));
+            let coded = self.encode_input(mapped, pitch, pts);
+            // SAFETY: the resource mapped above, unmapped once after its picture is coded (synchronously).
+            let status = unsafe { (self.functions.unmap)(self.session, mapped) };
+            let packets = coded?;
+            if status != NV_ENC_SUCCESS {
+                return Err(self.error("the picture", status));
+            }
+            Ok(packets)
         }
 
         pub(crate) fn encode(&mut self, picture: &[u8], pts: i64) -> Result<Vec<HwPacket>, String> {
@@ -765,25 +989,32 @@ mod imp {
                 return Err(self.error("the input buffer", status));
             }
 
+            self.encode_input(self.input, u32::try_from(pitch).unwrap_or(self.width), pts)
+        }
+
+        /// Codes the picture in `input` (the encoder's input buffer, or a mapped device buffer), `pitch` bytes a row.
+        fn encode_input(
+            &mut self,
+            input: *mut c_void,
+            pitch: u32,
+            pts: i64,
+        ) -> Result<Vec<HwPacket>, String> {
             let mut params = Block::new(NV_ENC_PIC_PARAMS_SIZE);
             params.put_u32(NV_ENC_PIC_PARAMS__VERSION, NV_ENC_PIC_PARAMS_VER);
             params.put_u32(NV_ENC_PIC_PARAMS__INPUT_WIDTH, self.width);
             params.put_u32(NV_ENC_PIC_PARAMS__INPUT_HEIGHT, self.height);
-            params.put_u32(
-                NV_ENC_PIC_PARAMS__INPUT_PITCH,
-                u32::try_from(pitch).unwrap_or(self.width),
-            );
+            params.put_u32(NV_ENC_PIC_PARAMS__INPUT_PITCH, pitch);
             params.put_u32(NV_ENC_PIC_PARAMS__FRAME_IDX, self.frames);
             params.put_u64(
                 NV_ENC_PIC_PARAMS__INPUT_TIME_STAMP,
                 u64::try_from(pts).unwrap_or(0),
             );
-            params.put_u64(NV_ENC_PIC_PARAMS__INPUT_BUFFER, address_of(self.input));
+            params.put_u64(NV_ENC_PIC_PARAMS__INPUT_BUFFER, address_of(input));
             params.put_u64(NV_ENC_PIC_PARAMS__OUTPUT_BITSTREAM, address_of(self.output));
             params.put_u32(NV_ENC_PIC_PARAMS__BUFFER_FMT, NV_ENC_BUFFER_FORMAT_NV12);
             params.put_u32(NV_ENC_PIC_PARAMS__PICTURE_STRUCT, self.picture_struct);
             self.frames = self.frames.wrapping_add(1);
-            // SAFETY: a live session, its own buffers, a block the structure's size.
+            // SAFETY: a live session, its own (or mapped) buffers, a block the structure's size.
             let status =
                 unsafe { (self.functions.encode)(self.session, params.words.as_mut_ptr().cast()) };
             if status == NV_ENC_ERR_NEED_MORE_INPUT {
@@ -858,6 +1089,7 @@ mod imp {
 
     impl Drop for Encoder {
         fn drop(&mut self) {
+            self.unregister();
             if !self.session.is_null() {
                 if !self.input.is_null() {
                     // SAFETY: the session's own input buffer, destroyed once.
@@ -881,18 +1113,22 @@ mod imp {
     }
 
     /// The stream's settings over the preset's (`stream`, an NV_ENC_CONFIG): High profile at level 4.1 (the
-    /// Blu-ray's), frame and field coding of each frame as two fields, no B pictures, the GOP and its IDR period,
+    /// Blu-ray's), each frame coded as two fields (`fields`) or as a frame (M12.54), no B pictures, the GOP and its IDR period,
     /// the rate (peak-constrained VBR or CBR) and decoder buffer, CABAC, the slices, an access unit delimiter before
     /// each picture, the parameter sets before each IDR, buffering period and picture timing SEI (the HRD a
     /// Blu-ray player checks), and BT.709 marked in the VUI.
-    fn set_stream(stream: &mut Block, config: &HwVideoConfig) {
+    fn set_stream(stream: &mut Block, config: &HwVideoConfig, fields: bool) {
         stream.put_u32(NV_ENC_CONFIG__VERSION, NV_ENC_CONFIG_VER);
         stream.put_guid(NV_ENC_CONFIG__PROFILE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID);
         stream.put_u32(NV_ENC_CONFIG__GOP_LENGTH, config.gop.max(1));
         stream.put_u32(NV_ENC_CONFIG__FRAME_INTERVAL_P, 1);
         stream.put_u32(
             NV_ENC_CONFIG__FRAME_FIELD_MODE,
-            NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD,
+            if fields {
+                NV_ENC_PARAMS_FRAME_FIELD_MODE_FIELD
+            } else {
+                NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME
+            },
         );
         let rate = NV_ENC_CONFIG__RC_PARAMS;
         stream.put_u32(rate + NV_ENC_RC_PARAMS__VERSION, NV_ENC_RC_PARAMS_VER);
@@ -1039,6 +1275,22 @@ mod imp {
 
     impl Encoder {
         pub(crate) fn open(_config: &HwVideoConfig, _top_first: bool) -> Result<Self, String> {
+            Err("NVENC: only on Windows here".to_string())
+        }
+
+        pub(crate) fn open_on_device(
+            _config: &HwVideoConfig,
+            _context: *mut std::ffi::c_void,
+        ) -> Result<Self, String> {
+            Err("NVENC: only on Windows here".to_string())
+        }
+
+        pub(crate) fn encode_device(
+            &mut self,
+            _device: u64,
+            _pitch: u32,
+            _pts: i64,
+        ) -> Result<Vec<HwPacket>, String> {
             Err("NVENC: only on Windows here".to_string())
         }
 

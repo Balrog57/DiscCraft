@@ -307,7 +307,7 @@ impl DiscCraftApp {
                 ));
             ui.add_space(crate::theme::TIGHT_GAP);
             ui.small(tl!(
-                "The playlist's clips are laid out in order with its chapters and the sound DiscCraft reads (LPCM, AC-3). Subtitles are not imported. Encrypted discs cannot be read; a disc image is read once it is mounted as a drive."
+                "The playlist's clips are laid out in order with its chapters, the sound DiscCraft reads (LPCM, AC-3) and its subtitles (PG). Encrypted discs cannot be read; a disc image is read once it is mounted as a drive."
             ));
         });
         match (answer.accepted(), draft.chosen) {
@@ -431,7 +431,7 @@ impl DiscCraftApp {
         let Some(taking) = self.bluray_subtitles.as_mut() else {
             let names: Vec<String> = jobs.iter().map(job_name).collect();
             self.status = tlf!(
-                "{before} Subtitles not taken out: {streams}",
+                "{before} Not taken out of the Blu-ray: {streams}",
                 before = before,
                 streams = names.join(", ")
             );
@@ -485,7 +485,7 @@ impl DiscCraftApp {
         taking.failed.extend(failed);
         if taking.done < taking.total && !gone {
             self.status = tlf!(
-                "{before} Taking the subtitles out of the Blu-ray: {done} of {total}",
+                "{before} Taking the subtitles and sound out of the Blu-ray: {done} of {total}",
                 before = taking.before,
                 done = taking.done,
                 total = taking.total
@@ -503,13 +503,13 @@ impl DiscCraftApp {
         self.bluray_subtitles = None;
         self.status = if failed.is_empty() {
             tlf!(
-                "{before} Subtitle tracks added from the Blu-ray: {count}",
+                "{before} Tracks added from the Blu-ray: {count}",
                 before = before,
                 count = added
             )
         } else {
             tlf!(
-                "{before} Subtitle tracks added from the Blu-ray: {count} (not taken out: {streams})",
+                "{before} Tracks added from the Blu-ray: {count} (not taken out: {streams})",
                 before = before,
                 count = added,
                 streams = failed.join(", ")

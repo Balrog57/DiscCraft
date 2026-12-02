@@ -30,7 +30,11 @@ mod file_chapters;
 pub use file_chapters::file_chapters;
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
+mod bd_dts;
 mod bd_subtitles;
+mod coded_video;
+mod colour_table;
+pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
 mod embedded_subtitles;
 pub use embedded_subtitles::{

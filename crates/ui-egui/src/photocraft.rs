@@ -245,9 +245,8 @@ impl DiscCraftApp {
         }
     }
 
-    /// The PSD a menu already follows (its background, after an earlier edit), to open as it is: when nothing was
-    /// added to it since. A menu of pages (M6.401) needs every page on a page of the PSD and no button text (its
-    /// texts stay in DiscCraft).
+    /// The PSD a menu already follows (its background, after an earlier edit), to open as it is: when it shows the
+    /// menu as it is ([`disccraft_menu::document_shows_menu`]: nothing added and no button moved since).
     fn menu_psd(&self, menu: &Menu) -> Option<PathBuf> {
         let project = &self.session.project;
         // The PSD, also under a motion video (M6.402).
@@ -256,23 +255,7 @@ impl DiscCraftApp {
             .background
             .document()?;
         let path = PathBuf::from(&project.assets.get(&asset)?.path);
-        let pages: Vec<&Menu> = project
-            .menu_pages(menu.id)
-            .into_iter()
-            .filter_map(|id| project.menu(id))
-            .collect();
-        let no_labels = pages
-            .iter()
-            .all(|page| page.buttons.iter().all(|button| button.label.is_empty()));
-        let plain = if pages.len() > 1 {
-            no_labels
-                && pages.iter().all(|page| {
-                    page.psd_page
-                        .is_some_and(|number| number != disccraft_project::NO_PSD_PAGE)
-                })
-        } else {
-            no_labels && menu.texts.is_empty()
-        };
+        let plain = disccraft_menu::document_shows_menu(project, menu);
         (is_psd_path(&path) && plain && path.is_file()).then_some(path)
     }
 

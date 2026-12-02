@@ -10,7 +10,9 @@ The Mac column uses the symbols of the Mac menus: ⌘ is Command (Ctrl on Window
 ⌦ is forward delete (Delete on Windows; fn+delete on a Mac laptop). Depending on the system's settings, the F keys
 are pressed with fn on a Mac. ⌘M (New Menu), ⌘W (Close) and ⌥⌘H (Flip Horizontal), which the Mac uses for itself, are
 DiscCraft's commands; the system's Minimize moves to ⌃⌘M and Hide Others goes without a shortcut. Some shortcuts (such as Ctrl+Z) do not work
-while entering text. DiscCraft has not
+while entering text (Ctrl+Z then takes back typing in the field; once Enter applies the field, the field lets go of
+the keyboard and Ctrl+Z undoes the change. After Tab moves to the next field, Ctrl+Z / Shift+Ctrl+Z are Undo / Redo
+as long as nothing is typed there). DiscCraft has not
 been tried on a Mac yet ([1.1](01-about.md#11-what-you-can-do-with-disccraft)).
 
 ## 19.1 File and Project

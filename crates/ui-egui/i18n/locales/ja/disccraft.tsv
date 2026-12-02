@@ -1009,6 +1009,27 @@
 	Preview playback quality:	プレビューの再生の画質:
 	How large the Monitor plays a title's pictures: High at full size, Draft at half, Automatic at half only for HD larger than 1280 × 720.	モニターでタイトルの映像を再生する大きさです。「高」は実寸、「ドラフト」は半分、「自動」は 1280 × 720 より大きい HD のときだけ半分です。
 	On a DVD, random and shuffle play pick from the first 64 entries only.	DVD では、ランダム再生とシャッフル再生は先頭の 64 エントリーからだけ選びます。
+	The project needs about {needed}, more than the disc holds ({capacity}).	プロジェクトには約 {needed} 必要で、ディスクに入る量 ({capacity}) を超えています。
+	The project does not fit on the disc: {message}	プロジェクトがディスクに収まりません: {message}
+	The disc's size cannot be estimated: {message}	ディスクの使用量を見積もれません: {message}
+	The video's bit rate ({rate}) is below {least}: the picture may be poor. Shorten the titles or choose a larger disc.	ビデオのビットレート ({rate}) が {least} を下回っています。画質が落ちることがあります。タイトルを短くするか、大きいディスクを選んでください。
+	The video's bit rate is low: the picture may be poor.	ビデオのビットレートが低く、画質が落ちることがあります。
+	The menus mix 4:3 and 16:9: the disc shows every menu as {aspect}.	4:3 と 16:9 のメニューが混ざっています。ディスクではすべてのメニューが {aspect} で表示されます。
+	The menus mix 4:3 and 16:9.	4:3 と 16:9 のメニューが混ざっています。
+	The menu's duration must be from 1 to {most} seconds.	メニューの長さは 1〜{most} 秒にしてください。
+	A file it uses is missing, or is not of the kind it needs.	使っているファイルがないか、必要な種類のファイルではありません。
+	A link goes to an item that no longer exists.	リンク先の項目がもうありません。
+	The layer break's timeline no longer exists.	レイヤーブレークのタイムラインがもうありません。
+	The layer break is before the timeline's start.	レイヤーブレークがタイムラインの先頭より前にあります。
+	The manual layer break is used only on a dual-layer DVD (DVD9).	手動のレイヤーブレークは 2 層の DVD (DVD9) でだけ使います。
+	A DVD holds at most 99 titles.	DVD に入るタイトルは 99 個までです。
+	There are more than 99 entries.	エントリーが 99 個を超えています。
+	A slide's duration must be from 0.5 seconds to 1 hour.	スライドの長さは 0.5 秒〜1 時間にしてください。
+	The parental level is out of range.	ペアレンタルレベルが範囲外です。
+	A chapter's parental alternative cannot be used: the chapter must exist, its level be 2 to 8 and the alternative a video, at most {most} in a timeline.	チャプターのペアレンタルの代替を使えません。チャプターがあり、レベルが 2〜8、代わりのものがビデオで、1 つのタイムラインに {most} 個までである必要があります。
+	The DVD region is not one of 1 to 8.	DVD のリージョンが 1〜8 のどれでもありません。
+	The subtitles cannot be used: each must start before it ends and after the one before, and a picture subtitle needs its file and a place in the frame.	字幕を使えません。それぞれが終わる前に、前の字幕より後に始まる必要があり、画像の字幕にはファイルと画面の中の位置が要ります。
+	The project file does not hold together: it was changed outside DiscCraft.	プロジェクトファイルの中身が食い違っています。DiscCraft の外で変更されています。
 	Subtitles are less than 5 frames apart: subtitle track {n}, {a} to {b}	字幕の間隔が 5 フレーム未満です: 字幕トラック {n}、{a}〜{b}
 	Subtitles are less than 5 frames apart.	字幕の間隔が 5 フレーム未満です。
 	Subtitle Clip	字幕クリップ
@@ -1670,13 +1691,13 @@ xmp:tiff	Copyright	著作権
 	{stream} (not read)	{stream} (読み込まない)
 	Clip files are missing	クリップのファイルが見つかりません
 	Show playlists shorter than a minute	1 分未満のプレイリストを表示
-	The playlist's clips are laid out in order with its chapters and the sound DiscCraft reads (LPCM, AC-3). Subtitles are not imported. Encrypted discs cannot be read; a disc image is read once it is mounted as a drive.	プレイリストのクリップを、チャプターと DiscCraft が読める音声 (LPCM、AC-3) と一緒に順に並べます。字幕は読み込みません。暗号化されたディスクは読めません。ディスクイメージはドライブとしてマウントすると読めます。
+	The playlist's clips are laid out in order with its chapters, the sound DiscCraft reads (LPCM, AC-3) and its subtitles (PG). Encrypted discs cannot be read; a disc image is read once it is mounted as a drive.	プレイリストのクリップを、チャプター、DiscCraft が読める音声 (LPCM、AC-3)、字幕 (PG) と一緒に順に並べます。暗号化されたディスクは読めません。ディスクイメージはドライブとしてマウントすると読めます。
 	Imported playlist {playlist} of the Blu-ray: {clips} clips, {chapters} chapters, {tracks} audio tracks	Blu-ray のプレイリスト {playlist} を読み込みました: クリップ {clips} 個、チャプター {chapters} 個、オーディオトラック {tracks} 本
 	Imported playlist {playlist} of the Blu-ray: {clips} clips, {chapters} chapters, {tracks} audio tracks (left out: {streams})	Blu-ray のプレイリスト {playlist} を読み込みました: クリップ {clips} 個、チャプター {chapters} 個、オーディオトラック {tracks} 本 (除外: {streams})
-	{before} Subtitles not taken out: {streams}	{before} 取り出さなかった字幕: {streams}
-	{before} Taking the subtitles out of the Blu-ray: {done} of {total}	{before} Blu-ray から字幕を取り出し中: {done} / {total}
-	{before} Subtitle tracks added from the Blu-ray: {count}	{before} Blu-ray から字幕トラックを追加しました: {count} 本
-	{before} Subtitle tracks added from the Blu-ray: {count} (not taken out: {streams})	{before} Blu-ray から字幕トラックを追加しました: {count} 本 (取り出さなかったもの: {streams})
+	{before} Not taken out of the Blu-ray: {streams}	{before} Blu-ray から取り出さなかったもの: {streams}
+	{before} Taking the subtitles and sound out of the Blu-ray: {done} of {total}	{before} Blu-ray から字幕と音声を取り出し中: {done} / {total}
+	{before} Tracks added from the Blu-ray: {count}	{before} Blu-ray からトラックを追加しました: {count} 本
+	{before} Tracks added from the Blu-ray: {count} (not taken out: {streams})	{before} Blu-ray からトラックを追加しました: {count} 本 (取り出さなかったもの: {streams})
 	the rest	残り
 	The drive does not tell where the dual-layer disc's first layer ends, so the layer break (sector {wanted}) cannot be placed.	ドライブが 2 層ディスクの 1 層目の終わりを教えないので、レイヤーブレーク (セクター {wanted}) を置けません。
 	The disc's first layer is fixed at {disc} sectors, but the image's layer break is at sector {wanted}. Use a blank DVD+R DL.	ディスクの 1 層目は {disc} セクターで決まっていますが、イメージのレイヤーブレークはセクター {wanted} です。空の DVD+R DL を使ってください。

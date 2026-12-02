@@ -444,12 +444,29 @@ fn build_file_extents(size: u64, start_block: u32) -> Result<Vec<udf250::EntryEx
     Ok(extents)
 }
 
+/// The bytes of the metadata file and of its mirror, each one short_ad: its length has 30 bits (ECMA-167 4/14.14.1.1),
+/// so the metadata partition holds at most 2^30 - 2048 bytes, about 520,000 files and folders. A longer one is refused
+/// before anything is written; until M6.587 its length ran into the descriptor's type bits.
+fn metadata_extent_bytes(metadata_blocks: u32) -> Result<u32, UdfError> {
+    let bytes = checked_mul_u64(u64::from(metadata_blocks), SECTOR_SIZE_U64)?;
+    if bytes > udf250::MAX_EXTENT_BYTES {
+        return Err(invalid(
+            "too many files and folders for one image (more than about 520,000)",
+        ));
+    }
+    u32::try_from(bytes).map_err(|_| invalid("metadata too large"))
+}
+
 fn plan_layout(tree: &mut Tree) -> Result<Plan, UdfError> {
     let (dirs, files) = collect_order(tree)?;
 
     let mut block = 2u32;
     for index in &dirs {
         let fid_len = directory_fid_len(tree, *index)?;
+        // Its identifiers are one short_ad, whose length has 30 bits (ECMA-167 4/14.14.1.1).
+        if u64::from(fid_len) > udf250::MAX_EXTENT_BYTES {
+            return Err(invalid("too many entries in one folder"));
+        }
         let fid_blocks = udf250::blocks_for_u32_bytes(fid_len)?;
         let node = tree
             .nodes
@@ -478,6 +495,7 @@ fn plan_layout(tree: &mut Tree) -> Result<Plan, UdfError> {
     }
 
     let metadata_blocks = udf250::round_up_u32(raw_metadata_blocks, 32)?;
+    metadata_extent_bytes(metadata_blocks)?;
     let file_data_start = checked_add_u32(32, metadata_blocks)?
         .checked_add(metadata_blocks)
         .ok_or_else(|| invalid("partition overflow"))?;
@@ -724,9 +742,7 @@ fn write_partition<W: Write>(
     label: &str,
     unix_time: i64,
 ) -> Result<(), UdfError> {
-    let metadata_bytes_u64 = checked_mul_u64(u64::from(plan.metadata_blocks), SECTOR_SIZE_U64)?;
-    let metadata_bytes =
-        u32::try_from(metadata_bytes_u64).map_err(|_| invalid("metadata too large"))?;
+    let metadata_bytes = metadata_extent_bytes(plan.metadata_blocks)?;
     let mirror_block = checked_add_u32(32, plan.metadata_blocks)?;
 
     let meta_extent = [udf250::EntryExtent::Short {
@@ -980,7 +996,15 @@ fn write_file_data<W: Write>(w: &mut W, node: &Node) -> Result<(), UdfError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TreeFile, write_udf250_iso, write_udf250_iso_with_dirs};
+    use super::{TreeFile, metadata_extent_bytes, write_udf250_iso, write_udf250_iso_with_dirs};
+
+    #[test]
+    fn the_metadata_partition_is_at_most_one_extent() {
+        // 524,256 blocks (a multiple of 32) are the most that fit 2^30 - 2048 bytes; 524,288 would set the
+        // short_ad's type bits.
+        assert_eq!(metadata_extent_bytes(524_256).ok(), Some(524_256 * 2048));
+        assert!(metadata_extent_bytes(524_288).is_err());
+    }
 
     fn sector(image: &[u8], n: usize) -> &[u8] {
         &image[n * 2048..(n + 1) * 2048]

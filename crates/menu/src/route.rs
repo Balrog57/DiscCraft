@@ -212,9 +212,10 @@ const BEHIND_ANGLE_CLOCKWISE: f64 = 128.5;
 const BEHIND_ANGLE_ANTICLOCKWISE: f64 = 121.0;
 /// How far behind the centre of the button routed (along the direction) the centre of a button looked round to
 /// may be, clockwise of the direction (M10.58: a thin bar went down to a tile 172 px above its centre and to none
-/// 192 px above; a tall picture button does not reach the row under it). Also for a button that reaches past it
+/// 192 px above; a tall picture button does not reach the row under it; M10.69, docs/encore-behavior.md 9.39: down
+/// from the bottom button of the scatter pages, to none 176 px above). Also for a button that reaches past it
 /// ([`REACH_CLOCKWISE`], M10.62).
-const BEHIND_DEPTH_CLOCKWISE: f64 = 182.0;
+const BEHIND_DEPTH_CLOCKWISE: f64 = 174.0;
 /// [`BEHIND_DEPTH_CLOCKWISE`] the other way round (M10.58: a tile 106 px above the bar's centre was reached, tiles
 /// 156 px above at 104° and 113° were not; M10.62, docs/encore-behavior.md 9.16: left from a tall tile to the bar
 /// under it whose centre was 129 px behind, not 139 px).
@@ -246,6 +247,45 @@ const SCORE_TIE: f64 = 1.16;
 /// 2026-11-22, docs/encore-behavior.md 9.21: down from a tile went to a strip ahead 1.23 times as far as the tile
 /// beside it; up from a tile beside a bar went to the tile beside it 1.55 times as near as the bar behind it).
 const LEVEL_WEIGHT: f64 = 1.4;
+/// Looking round, a button ahead counts this many times as far as it is (M10.67, Encore CS6, 2026-12-02, the rr5
+/// measurement, docs/encore-behavior.md 9.37: down from the bottom right tile of a 3 x 4 grid went to the navigation
+/// button down to the left 1.56 times as far as the tile beside it, and up from a list item to the title bar 1.75
+/// times as far as a tile level with it; M10.69, 9.39: down from a tile to a button 75° off ahead 1.95 times as far as
+/// the tile level with it; not 0.66, where buttons of the old sets stop matching).
+const AHEAD_WEIGHT: f64 = 0.7;
+/// [`AHEAD_WEIGHT`] for a button thinner than [`THIN_AHEAD`] along the direction (M10.69, Encore CS6, docs/encore-behavior.md
+/// 9.39: down from a tile went to the tile level with it 252 px away, not to the 23 px strip ahead 461 px away).
+const THIN_AHEAD_WEIGHT: f64 = 0.78;
+/// See [`THIN_AHEAD_WEIGHT`] (between 23 and 64 px).
+const THIN_AHEAD: i64 = 40;
+/// Looking round, a button behind counts this many times as far as it is (M10.67, as [`AHEAD_WEIGHT`]: up from a list
+/// item went to the title bar ahead 1.31 times as far as a tile just behind it, reaching 10 px past it; M10.69,
+/// docs/encore-behavior.md 9.39: 1.5 to 2.6 fit every measured set, the middle taken: up from a list item to the title
+/// bar ahead rather than to the tile level with it just behind the list, and right in a list of different widths).
+const BEHIND_WEIGHT: f64 = 2.0;
+/// Looking round on the anticlockwise side (up: left, right: up, down: right, left: down), not to a button level with
+/// the one routed or behind it more than this far to the side (px) (M10.67, Encore CS6, 2026-12-02,
+/// docs/encore-behavior.md 9.37 and 9.38: down from the left one of two navigation buttons at the bottom, level, went
+/// to the right one 1,180 px away, not 1,240, 1,300 or 1,440 px away; down from the right one to the left one at any
+/// distance; to a button 1,100 px to the right and 22 px higher; to one 1,225 px to the right and 256 px lower).
+const ANTICLOCKWISE_REACH: f64 = 1210.0;
+/// A button straight ahead hides only the ones that begin more than this far (px) beyond its far edge
+/// ([`Router::ahead_in`]; M10.67, Encore CS6, 2026-12-02, docs/encore-behavior.md 9.37: in a list whose right edges
+/// differ, down from a wide item went past a narrow one under its right end to the wide one straight below, 30 px
+/// beyond it; the reporter's top bar, 667 px beyond the row, stays hidden. The old sets have nothing between).
+const HIDDEN_BEYOND: i64 = 100;
+/// M10.66: left / right go only to buttons within this angle of the direction (degrees), or nearer aside than
+/// [`HORIZONTAL_ASIDE`] (Encore CS6, 2026-12-02, docs/encore-behavior.md 9.36: a button 60 degrees off and 537 px aside
+/// was taken, one 63.8 degrees off and 650 px aside or 65 degrees off and 562 px aside was not; one 63.5 degrees off and
+/// 402 px aside was).
+const HORIZONTAL_CONE: f64 = 62.0;
+/// See [`HORIZONTAL_CONE`] (between 402 and 562 px).
+const HORIZONTAL_ASIDE: i64 = 480;
+/// M10.66: looking round to a button more than this far aside (px), no deeper behind than
+/// [`BEHIND_DEPTH_ANTICLOCKWISE`] on either side (Encore CS6, 2026-12-02, docs/encore-behavior.md 9.36: down from a
+/// button to one 1,012 to 1,149 px aside on its clockwise side, taken 93 and 118 px behind, not 147 or 180; the
+/// clockwise limit holds within 800 px).
+const FAR_ASIDE: f64 = 900.0;
 
 /// Where a button looked round to ([`Router::around`]) is from the one routed, along the direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +315,8 @@ struct Seen {
     angle: f64,
     /// Whether it partly covers the button routed.
     covers: bool,
+    /// Its thickness along the direction (px).
+    depth: i64,
     /// Its index.
     other: usize,
 }
@@ -332,34 +374,50 @@ impl<'a> Router<'a> {
         let row_candidates = candidates(&all_bounds, &all_centres, rects.len(), false);
         // M10.59: each way once on its own, then again knowing the other way's lines (a column of a bar and the
         // narrow tile at the left of a row stands when the row does).
-        let (_, first_columns) = lines(
+        let (_, first_columns, _) = lines(
             &all_bounds,
             &all_centres,
             rects.len(),
             (true, &column_candidates, &row_candidates),
             &[],
         );
-        let (_, first_rows) = lines(
+        let (_, first_rows, _) = lines(
             &all_bounds,
             &all_centres,
             rects.len(),
             (false, &row_candidates, &column_candidates),
             &[],
         );
-        let (column_of, columns) = lines(
+        let (mut column_of, mut columns, columns_given_up) = lines(
             &all_bounds,
             &all_centres,
             rects.len(),
             (true, &column_candidates, &row_candidates),
             &first_rows,
         );
-        let (row_of, rows) = lines(
+        let (mut row_of, mut rows, rows_given_up) = lines(
             &all_bounds,
             &all_centres,
             rects.len(),
             (false, &row_candidates, &column_candidates),
             &first_columns,
         );
+        // M10.64: a line put out by a button facing it, crowding it or between its members gives up every line of the
+        // page, both ways: every button then goes to the nearest one ahead or looks round (Encore CS6, 2026-12-02,
+        // docs/encore-behavior.md 9.35: a 3 x 3 grid over a row of buttons not centred under its columns, staggered
+        // rows, a list beside a list half a line lower: no button wrapped, perfectly aligned rows among them).
+        if columns_given_up || rows_given_up || lines_cross(&all_centres, &columns, &rows) {
+            column_of = vec![None; rects.len()];
+            columns.clear();
+            row_of = vec![None; rects.len()];
+            rows.clear();
+        }
+        // M10.68: a line of two buttons stands only when one of them is also in a line the other way (Encore CS6,
+        // 2026-12-02, docs/encore-behavior.md 9.38: two tiles side by side or two navigation buttons at the bottom
+        // corners, with nothing else lined up, are no row; the rows and columns of a 2 x 2 grid are).
+        let (columns, rows) = paired_lines(columns, rows, &column_of, &row_of);
+        let column_of = members_of(&columns, rects.len());
+        let row_of = members_of(&rows, rects.len());
         Self {
             bounds: all_bounds.into_iter().take(rects.len()).collect(),
             centres: all_centres.into_iter().take(rects.len()).collect(),
@@ -578,10 +636,16 @@ impl<'a> Router<'a> {
     /// the lower number on a tie. When that one is not on the clockwise side, the best on that side within
     /// [`ANGLE_TIE`] and [`SCORE_TIE`] of it is taken instead.
     fn ahead(&self, index: usize, direction: Direction) -> Option<usize> {
+        self.ahead_in(index, direction, true)
+    }
+
+    /// [`Self::ahead`], left / right within [`HORIZONTAL_CONE`] (`cone`) or any way off it.
+    fn ahead_in(&self, index: usize, direction: Direction, cone: bool) -> Option<usize> {
         let from = self.centres.get(index)?;
         // M10.55: a button wholly beyond the first one the line straight ahead from the centre meets is hidden by
         // it (Encore CS6, the reporter's menu: up from a bar under a row of wide buttons goes to the row, not to the
-        // bar at the top straight above it, which scores better).
+        // bar at the top straight above it, which scores better); M10.67: only one more than [`HIDDEN_BEYOND`]
+        // beyond it.
         let line_hit = |b: &Bounds| match direction {
             Direction::Up | Direction::Down => b.left <= from.x && from.x < b.right,
             Direction::Left | Direction::Right => b.top <= from.y && from.y < b.bottom,
@@ -608,11 +672,12 @@ impl<'a> Router<'a> {
                 continue;
             }
             let (step, squared) = direction.step(from, centre);
-            if step <= 0 {
+            // M10.69: left / right, a button within [`LINE_TOLERANCE`] of level is not ahead.
+            if step <= 0 || (!direction.vertical() && step <= i128::from(LINE_TOLERANCE)) {
                 continue;
             }
             if let (Some(limit), Some(b)) = (first_far, self.bounds.get(other))
-                && edges(b).0 >= limit
+                && edges(b).0 >= limit.saturating_add(HIDDEN_BEYOND)
             {
                 continue;
             }
@@ -630,6 +695,13 @@ impl<'a> Router<'a> {
             if direction.vertical()
                 && step < VERTICAL_CONE_COS * distance
                 && (aside.abs() > VERTICAL_ASIDE || angle > VERTICAL_ASIDE_ANGLE)
+            {
+                continue;
+            }
+            if cone
+                && !direction.vertical()
+                && angle > HORIZONTAL_CONE
+                && aside.abs() > HORIZONTAL_ASIDE
             {
                 continue;
             }
@@ -700,6 +772,11 @@ impl<'a> Router<'a> {
                     && !target.reaches_past(source, direction),
                 angle: angle_off(from, centre, direction),
                 covers: target.partly_overlaps(source),
+                depth: if direction.vertical() {
+                    target.bottom - target.top
+                } else {
+                    target.right - target.left
+                },
                 other,
             });
         }
@@ -713,6 +790,24 @@ impl<'a> Router<'a> {
             if side == Side::Behind {
                 prefer(&mut group, |seen| seen.angle <= LOOK_ROUND_FIRST);
                 prefer(&mut group, |seen| !seen.covers);
+            }
+            // M10.69: ahead, with none touching or nearly (within [`LINE_TOLERANCE`]), the best as straight ahead
+            // scores it (distance over the cosine to the power 1.5).
+            if side == Side::Ahead
+                && group
+                    .iter()
+                    .map(|seen| seen.gap)
+                    .min()
+                    .is_some_and(|gap| gap > LINE_TOLERANCE)
+            {
+                let score = |seen: &Seen| {
+                    // `as` is exact enough for pixel distances.
+                    let distance = (seen.squared as f64).sqrt();
+                    distance / seen.angle.to_radians().cos().max(f64::EPSILON).powf(1.5)
+                };
+                return group
+                    .into_iter()
+                    .min_by(|a, b| score(a).total_cmp(&score(b)));
             }
             let least = group.iter().map(|seen| seen.gap).min()?;
             group
@@ -729,11 +824,18 @@ impl<'a> Router<'a> {
             let distance = (seen.squared as f64).sqrt();
             if seen.side == Side::Level {
                 distance * LEVEL_WEIGHT
-            } else {
+            } else if seen.side == Side::Ahead {
                 distance
+                    * if seen.depth < THIN_AHEAD {
+                        THIN_AHEAD_WEIGHT
+                    } else {
+                        AHEAD_WEIGHT
+                    }
+            } else {
+                distance * BEHIND_WEIGHT
             }
         };
-        bests
+        let chosen = bests
             .iter()
             .filter(|seen| {
                 seen.side != Side::Behind || (seen.angle <= LOOK_ROUND_FIRST && !seen.aside)
@@ -744,7 +846,17 @@ impl<'a> Router<'a> {
                     .then(a.other.cmp(&b.other))
             })
             .or_else(|| bests.iter().find(|seen| seen.side == Side::Behind))
-            .map(|seen| seen.other)
+            .copied();
+        // M10.66: a button ahead outside [`HORIZONTAL_CONE`] goes before one behind, not before one level or ahead
+        // (Encore CS6, 2026-11-15 and 2026-12-02, docs/encore-behavior.md 9.36: left from the bottom of three buttons to
+        // the top one 84 degrees off, the middle one behind; not to one 64 to 65 degrees off past a tile just ahead
+        // or level).
+        match chosen {
+            Some(seen) if seen.side != Side::Behind => Some(seen.other),
+            behind => self
+                .ahead_in(index, direction, false)
+                .or(behind.map(|seen| seen.other)),
+        }
     }
 
     /// Whether [`Self::around`] looks as far round as `target` (`step` ahead of `source`'s centre and `distance`
@@ -764,12 +876,19 @@ impl<'a> Router<'a> {
     ) -> bool {
         // `as` is exact enough for pixel distances.
         let step = step as f64;
+        let aside = (distance * distance - step * step).max(0.0).sqrt();
+        // M10.67: on the anticlockwise side, a button level with it or behind no more than [`ANTICLOCKWISE_REACH`]
+        // to the side.
+        if !clockwise && step <= LINE_TOLERANCE as f64 && aside > ANTICLOCKWISE_REACH {
+            return false;
+        }
         if step >= 0.0 {
             return true;
         }
-        let aside = (distance * distance - step * step).max(0.0).sqrt();
-        let (most_angle, most_depth) = if clockwise {
+        let (most_angle, most_depth) = if clockwise && aside <= FAR_ASIDE {
             (BEHIND_ANGLE_CLOCKWISE, BEHIND_DEPTH_CLOCKWISE)
+        } else if clockwise {
+            (BEHIND_ANGLE_CLOCKWISE, BEHIND_DEPTH_ANTICLOCKWISE)
         } else {
             (BEHIND_ANGLE_ANTICLOCKWISE, BEHIND_DEPTH_ANTICLOCKWISE)
         };
@@ -819,7 +938,19 @@ impl<'a> Router<'a> {
                 continue;
             };
             let (dx, dy) = (centre.x - from.x, centre.y - from.y);
-            let direction = if dx.abs() >= dy.abs() {
+            // M10.65: within [`ANGLE_TIE`] of the diagonal, the direction it lies on the clockwise side of (Encore
+            // CS6, 2026-12-02, docs/encore-behavior.md 9.35: a button 1.7 degrees below the diagonal down and right
+            // of its nearest was entered from it going right, not down).
+            // `as` is exact enough for pixel distances.
+            let off_diagonal = ((dy.abs() as f64).atan2(dx.abs() as f64).to_degrees() - 45.0).abs();
+            let direction = if off_diagonal <= ANGLE_TIE {
+                match (dx >= 0, dy >= 0) {
+                    (true, true) => Direction::Right,
+                    (false, true) => Direction::Down,
+                    (false, false) => Direction::Left,
+                    (true, false) => Direction::Up,
+                }
+            } else if dx.abs() >= dy.abs() {
                 if dx >= 0 {
                     Direction::Right
                 } else {
@@ -861,7 +992,10 @@ enum Mark {
 /// centres).
 struct Candidate {
     members: Vec<usize>,
+    /// Lined up by an edge (left / top, or M10.64 right / bottom), else by centres.
     by_edge: bool,
+    /// What lines them up.
+    which: Mark,
 }
 
 /// The candidate columns (`vertical`) or rows of the first `own` buttons of `bounds`: buttons that overlap across the
@@ -896,9 +1030,10 @@ fn candidates(bounds: &[Bounds], centres: &[Centre], own: usize, vertical: bool)
         .filter(|index| container.get(*index) == Some(&false))
         .collect();
 
-    // By left / top edge first, then by centre.
+    // By left / top edge first, then (M10.64, Encore CS6, 2026-12-02: a right-aligned list of buttons of different
+    // widths is a column, wrapping) by right / bottom edge, then by centre.
     let mut candidates: Vec<Candidate> = Vec::new();
-    for which in [Mark::Start, Mark::Centre] {
+    for which in [Mark::Start, Mark::End, Mark::Centre] {
         let mut group: Vec<usize> = (0..own).collect();
         for (place, &a) in members.iter().enumerate() {
             for &b in members.iter().skip(place.saturating_add(1)) {
@@ -925,7 +1060,8 @@ fn candidates(bounds: &[Bounds], centres: &[Centre], own: usize, vertical: bool)
             if line.len() >= 2 && !candidates.iter().any(|known| known.members == line) {
                 candidates.push(Candidate {
                     members: line,
-                    by_edge: matches!(which, Mark::Start),
+                    by_edge: matches!(which, Mark::Start | Mark::End),
+                    which,
                 });
             }
         }
@@ -955,13 +1091,67 @@ fn candidates(bounds: &[Bounds], centres: &[Centre], own: usize, vertical: bool)
 /// - M10.59: neither of the last two puts a line out when that button makes a line of the other way with the line's
 ///   first button (its lowest number: the same rectangles route differently by the buttons' order), or is in a line
 ///   of the other way found in a first pass (`kept`) with one of its members.
+///
+/// M10.64 (Encore CS6, 2026-12-02, docs/encore-behavior.md 9.35, 39 new pages):
+///
+/// - A line by centres that holds every member of a line by edges and more stands instead of it (a column of tiles
+///   by their left edges and the button centred under them).
+/// - Two members miss each other only by what lines them up (a list by its left edges whose centres are 10 to 18 px
+///   apart is a column).
+/// - A strip facing a member does not put the line out when it is in a candidate line of the same way with a button
+///   that lines up the other way with a member (a row of buttons under a grid, one of them centred under a column).
+/// - A button between two members (along the line, touching one across it) puts the line out, unless one member's
+///   span across holds the other's (a column of a full-width bar and a button, a picture between).
+///
+/// Also gives whether a line was put out by a button facing it, crowding it or between members of the same span
+/// across: then no line stands ([`Router::new`]).
+/// M10.68: the lines that stand: every line of three or more, and a line of two whose members are not both outside
+/// every line the other way.
+fn paired_lines(
+    columns: Vec<Vec<usize>>,
+    rows: Vec<Vec<usize>>,
+    column_of: &[Option<usize>],
+    row_of: &[Option<usize>],
+) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let stands = |line: &Vec<usize>, other_of: &[Option<usize>]| {
+        line.len() > 2
+            || line
+                .iter()
+                .any(|member| other_of.get(*member).copied().flatten().is_some())
+    };
+    let columns = columns
+        .iter()
+        .filter(|line| stands(line, row_of))
+        .cloned()
+        .collect();
+    let rows = rows
+        .iter()
+        .filter(|line| stands(line, column_of))
+        .cloned()
+        .collect();
+    (columns, rows)
+}
+
+/// For each of `count` buttons, the line of `lines` it is in.
+fn members_of(lines: &[Vec<usize>], count: usize) -> Vec<Option<usize>> {
+    let mut of = vec![None; count];
+    for (at, line) in lines.iter().enumerate() {
+        for member in line {
+            if let Some(slot) = of.get_mut(*member) {
+                *slot = Some(at);
+            }
+        }
+    }
+    of
+}
+
 fn lines(
     bounds: &[Bounds],
     centres: &[Centre],
     own: usize,
     (vertical, candidates, across): (bool, &[Candidate], &[Candidate]),
     kept: &[Vec<usize>],
-) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
+) -> (Vec<Option<usize>>, Vec<Vec<usize>>, bool) {
     let count = bounds.len();
     let own = own.min(count);
     let span = |index: usize| -> (i64, i64) {
@@ -989,13 +1179,10 @@ fn lines(
         let ((a0, a1), (b0, b1)) = (span(a), span(b));
         a1.min(b1) - a0.max(b0) > SLIGHT_OVERLAP
     };
-    let near_miss = |a: usize, b: usize| {
-        [Mark::Start, Mark::Centre, Mark::End]
-            .into_iter()
-            .any(|which| {
-                let off = (mark(a, which) - mark(b, which)).abs();
-                off > LINE_TOLERANCE && off <= NEAR_MISS
-            })
+    // A miss of 10 to 18 px by what lines a line up (M10.64 / M10.65: not by the other marks).
+    let near_miss = |a: usize, b: usize, which: Mark| {
+        let off = (mark(a, which) - mark(b, which)).abs();
+        off > LINE_TOLERANCE && off <= NEAR_MISS
     };
     let bound = |index: usize| bounds.get(index).copied().unwrap_or_default();
     // Centres within [`LINE_TOLERANCE`] the other way (a column's x for a row), in a candidate line of it.
@@ -1015,24 +1202,38 @@ fn lines(
     // 2026-11-22, docs/encore-behavior.md 9.22: a wide button's column by its left edge with the bar under it stood,
     // and the 15 px strip centred under the button, touching it, was in no column). Candidates of one kind share no
     // button.
+    // M10.64: a line by centres that holds every member of one by edges and more stands instead of it.
+    let holds = |wide: &Candidate, narrow: &Candidate| {
+        wide.members.len() > narrow.members.len()
+            && narrow
+                .members
+                .iter()
+                .all(|member| wide.members.contains(member))
+    };
     let out: Vec<bool> = candidates
         .iter()
         .map(|line| {
-            !line.by_edge
-                && candidates.iter().any(|other| {
-                    other.by_edge
-                        && line
-                            .members
-                            .iter()
-                            .any(|member| other.members.contains(member))
-                })
+            if line.by_edge {
+                return candidates
+                    .iter()
+                    .any(|other| !other.by_edge && holds(other, line));
+            }
+            candidates.iter().any(|other| {
+                other.by_edge
+                    && !holds(line, other)
+                    && line
+                        .members
+                        .iter()
+                        .any(|member| other.members.contains(member))
+            })
         })
         .collect();
 
     let mut found: Vec<Vec<usize>> = Vec::new();
+    let mut given_up = false;
     let mut placed = vec![false; own];
-    for (line, _) in candidates.iter().zip(&out).filter(|(_, out)| !**out) {
-        let line: Vec<usize> = line
+    for (candidate, _) in candidates.iter().zip(&out).filter(|(_, out)| !**out) {
+        let line: Vec<usize> = candidate
             .members
             .iter()
             .copied()
@@ -1041,9 +1242,11 @@ fn lines(
         if line.len() < 2 {
             continue;
         }
-        let members_miss = line
-            .iter()
-            .any(|a| line.iter().any(|b| a != b && near_miss(*a, *b)));
+        // M10.64: by what lines them up.
+        let members_miss = line.iter().any(|a| {
+            line.iter()
+                .any(|b| a != b && near_miss(*a, *b, candidate.which))
+        });
         // A member partly covered by another button, by more than [`SLIGHT_OVERLAP`] each way.
         let partly_covered = line.iter().any(|member| {
             (0..count).any(|other| {
@@ -1054,11 +1257,14 @@ fn lines(
                     && m.bottom.min(o.bottom) - m.top.max(o.top) > SLIGHT_OVERLAP
             })
         });
+        // M10.65: by what lines the line up, as for its members (a row of a large tile and small ones by their top
+        // edges stood though a tile below touched the large one 10 px off its centre).
         let missed = (0..count)
             .filter(|other| !line.contains(other))
             .any(|other| {
-                line.iter()
-                    .any(|member| touch(other, *member) && near_miss(other, *member))
+                line.iter().any(|member| {
+                    touch(other, *member) && near_miss(other, *member, candidate.which)
+                })
             });
         // A member a little apart from a button outside the line (10 to 18 px, facing it), unless the line's
         // centres line up and that button lines up the other way with a member.
@@ -1085,12 +1291,26 @@ fn lines(
                 .filter(|other| !excused(*other))
                 .any(|other| bound(*member).nearly_touches(&bound(other)))
         });
+        // M10.64: a strip in a candidate line of the same way with a button lined up with a member.
+        let in_a_line_lined_up = |other: usize| {
+            candidates.iter().any(|parallel| {
+                parallel.members.contains(&other)
+                    && parallel
+                        .members
+                        .iter()
+                        .any(|facing| line.iter().any(|kept| lined_up(*kept, *facing)))
+            })
+        };
         let faced = line.iter().any(|member| {
             faces_strip_aside(bounds, (&line, *member), vertical, &|other| {
-                line.iter().any(|kept| lined_up(*kept, other)) || excused(other)
+                line.iter().any(|kept| lined_up(*kept, other))
+                    || excused(other)
+                    || in_a_line_lined_up(other)
             })
         });
-        if members_miss || partly_covered || missed || crowded || faced {
+        let skipped = skips_a_button(bounds, &line, vertical, &along);
+        if members_miss || partly_covered || missed || crowded || faced || skipped {
+            given_up |= faced || crowded || skipped;
             continue;
         }
         for member in &line {
@@ -1110,7 +1330,82 @@ fn lines(
             }
         }
     }
-    (of, found)
+    (of, found, given_up)
+}
+
+/// M10.66: whether a column and a row cross between their members, sharing no button: the row's centre line between
+/// two of the column's members next to each other and the column's between two of the row's (Encore CS6, 2026-12-02,
+/// docs/encore-behavior.md 9.36: a 2 x 2 rectangle of buttons with one beside it on each side, their row through the
+/// middle of the rectangle, had no line at all; with one beside it, the lines stood). Then no line stands.
+fn lines_cross(centres: &[Centre], columns: &[Vec<usize>], rows: &[Vec<usize>]) -> bool {
+    let centre = |index: usize, x: bool| {
+        centres
+            .get(index)
+            .map_or(0, |centre| if x { centre.x } else { centre.y })
+    };
+    let mean = |line: &[usize], x: bool| {
+        let sum: i64 = line.iter().map(|member| centre(*member, x)).sum();
+        sum.checked_div(i64::try_from(line.len()).unwrap_or(1).max(1))
+            .unwrap_or(0)
+    };
+    let between = |line: &[usize], at: i64, x: bool| {
+        let mut along: Vec<i64> = line.iter().map(|member| centre(*member, x)).collect();
+        along.sort_unstable();
+        along.windows(2).any(|pair| match pair {
+            [low, high] => *low < at && at < *high,
+            _ => false,
+        })
+    };
+    columns.iter().any(|column| {
+        rows.iter().any(|row| {
+            !column.iter().any(|member| row.contains(member))
+                && between(column, mean(row, false), false)
+                && between(row, mean(column, true), true)
+        })
+    })
+}
+
+/// Whether a button outside `line` (a column for `vertical`, else a row) lies between two of its members next to each
+/// other (its centre between theirs along the line) and overlaps one of them across it (by more than a quarter of the
+/// member's span), neither of the two holding the other's span across nor a member holding it or held by it
+/// (M10.64, Encore CS6, 2026-12-02: staggered rows made no columns of the rows above and below each other, nor any
+/// line at all; a column of a full-width bar and a button with a picture between stood).
+fn skips_a_button(
+    bounds: &[Bounds],
+    line: &[usize],
+    vertical: bool,
+    along: &dyn Fn(usize) -> i64,
+) -> bool {
+    let bound = |index: usize| bounds.get(index).copied().unwrap_or_default();
+    // More than a quarter of the member's span across in common (a button 27 px over a column of 241 px wide
+    // buttons left it whole; staggered tiles 90 to 170 px over 300 px wide ones did not).
+    let touch = |other: Bounds, member: Bounds| {
+        let ((o0, o1), (m0, m1)) = (other.across(vertical), member.across(vertical));
+        4 * (m1.min(o1) - m0.max(o0)) > m1 - m0
+    };
+    let mut sorted = line.to_vec();
+    sorted.sort_by_key(|index| (along(*index), *index));
+    sorted.windows(2).any(|pair| {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            return false;
+        };
+        let ((a0, a1), (b0, b1)) = (bound(a).across(vertical), bound(b).across(vertical));
+        let nested = (a0 <= b0 && b1 <= a1) || (b0 <= a0 && a1 <= b1);
+        if nested && (a0, a1) != (b0, b1) {
+            return false;
+        }
+        let (low, high) = (along(a).min(along(b)), along(a).max(along(b)));
+        (0..bounds.len()).any(|other| {
+            let o = bound(other);
+            !line.contains(&other)
+                && low < along(other)
+                && along(other) < high
+                && (touch(o, bound(a)) || touch(o, bound(b)))
+                && !line
+                    .iter()
+                    .any(|member| o.contains(&bound(*member)) || bound(*member).contains(&o))
+        })
+    })
 }
 
 /// Whether `member` of `line` (a column for `vertical`, else a row) faces a strip that puts the line out (M10.57,
@@ -1165,7 +1460,16 @@ fn faces_strip_aside(
             .filter_map(|(other, o)| gap(o).map(|g| (g, other, o)))
             .min_by_key(|(g, other, _)| (*g, *other))
             .is_some_and(|(_, other, o)| {
-                thickness(o) < thickness(&m)
+                // M10.65: facing at least a fifth of the member along the line (Encore CS6, 2026-12-02,
+                // docs/encore-behavior.md 9.35: a button below facing 10 % of a tile left its row whole, a list
+                // facing 25 % of a button put it out).
+                let (o0, o1, n0, n1) = if vertical {
+                    (o.top, o.bottom, m.top, m.bottom)
+                } else {
+                    (o.left, o.right, m.left, m.right)
+                };
+                5 * (o1.min(n1) - o0.max(n0)) >= n1 - n0
+                    && thickness(o) < thickness(&m)
                     && (centre_along(o) - centre_along(&m)).abs() > 2 * LINE_TOLERANCE
                     && !lined_up(other)
             })
@@ -2367,5 +2671,551 @@ mod tests {
                 "tile A at x {x}"
             );
         }
+    }
+
+    /// The automatic routes of buttons at `rects` (x, y, width, height) with Encore's default options.
+    fn measured(rects: &[(u16, u16, u16, u16)]) -> Vec<(u8, u8, u8, u8)> {
+        let rects: Vec<Rect> = rects
+            .iter()
+            .map(|&(x, y, w, h)| Rect { x, y, w, h })
+            .collect();
+        auto_route_with(&rects, &RouteOptions::default())
+    }
+
+    /// M10.69 (Encore CS6, 2026-12-02, the page `ahead195` of rr7 and the old bar measurement): looking round, a button
+    /// ahead counts 0.7 times as far ([`AHEAD_WEIGHT`]): down from a tile to the button 75° off ahead, 1.95 times as
+    /// far as the tile level with it; but a thin strip 0.78 times ([`THIN_AHEAD_WEIGHT`]): down from a tile to the tile
+    /// beside it 252 px away, not to the 23 px strip under both 461 px away.
+    #[test]
+    fn looking_round_a_thin_strip_ahead_counts_further() {
+        assert_eq!(
+            measured(&[
+                (1350, 315, 300, 170),
+                (950, 315, 300, 170),
+                (627, 570, 240, 64)
+            ]),
+            vec![(2, 3, 2, 1), (1, 3, 3, 1), (2, 3, 3, 2)]
+        );
+        let routes = measured(&[
+            (152, 993, 1768, 23),
+            (214, 783, 258, 173),
+            (472, 783, 246, 173),
+        ]);
+        assert_eq!(routes.get(2).map(|route| route.1), Some(2));
+    }
+
+    /// M10.69 (Encore CS6, 2026-12-02, the page `scatter6` of rr5): down from the bottom button goes nowhere, the one
+    /// above and to the left 176 px behind it being out of reach ([`BEHIND_DEPTH_CLOCKWISE`]).
+    #[test]
+    fn looking_round_behind_reaches_174_px_clockwise() {
+        assert_eq!(
+            measured(&[
+                (1399, 66, 221, 86),
+                (180, 454, 285, 179),
+                (140, 166, 379, 194),
+                (488, 669, 415, 101),
+            ]),
+            vec![(1, 4, 3, 1), (3, 4, 3, 4), (1, 2, 2, 4), (3, 4, 2, 1),]
+        );
+    }
+
+    /// M10.69 (Encore CS6, 2026-12-02, the page `hide60` of rr7): right from an item of a list goes to the item just
+    /// above, the wide item 210 px below and 4 px to the right not being ahead (within [`LINE_TOLERANCE`] of level);
+    /// down from the bottom of the other list looks round to the item ahead that scores best, not to the nearest.
+    #[test]
+    fn sideways_a_button_nearly_level_is_not_ahead() {
+        assert_eq!(
+            measured(&[
+                (180, 160, 481, 60),
+                (180, 250, 330, 60),
+                (180, 340, 269, 60),
+                (180, 430, 371, 60),
+                (1040, 205, 251, 60),
+                (1040, 295, 423, 60),
+                (1040, 385, 446, 60),
+                (1040, 475, 249, 60),
+                (1040, 595, 454, 60),
+                (1040, 685, 427, 60),
+            ]),
+            vec![
+                (5, 2, 2, 5),
+                (1, 3, 3, 1),
+                (2, 4, 2, 4),
+                (3, 10, 3, 8),
+                (1, 6, 1, 6),
+                (5, 7, 5, 7),
+                (6, 9, 8, 6),
+                (6, 9, 4, 7),
+                (7, 10, 8, 10),
+                (9, 10, 8, 9),
+            ]
+        );
+    }
+
+    /// M10.69 (Encore CS6, 2026-12-02, the page `mixed2` of rr5): looking round, a button behind counts twice as far
+    /// ([`BEHIND_WEIGHT`]): up from the top item of the list goes to the title bar, right from the top right tile to
+    /// the tile under it.
+    #[test]
+    fn looking_round_a_button_behind_counts_twice_as_far() {
+        assert_eq!(
+            measured(&[
+                (860, 70, 600, 90),
+                (120, 260, 380, 70),
+                (120, 370, 380, 70),
+                (120, 480, 380, 70),
+                (120, 590, 380, 70),
+                (120, 700, 380, 70),
+                (120, 810, 380, 70),
+                (640, 250, 360, 200),
+                (1050, 250, 360, 200),
+                (640, 510, 360, 200),
+                (1050, 510, 360, 200),
+            ]),
+            vec![
+                (1, 9, 8, 9),
+                (1, 3, 3, 8),
+                (2, 4, 2, 8),
+                (3, 5, 3, 10),
+                (4, 6, 4, 10),
+                (5, 7, 5, 10),
+                (6, 7, 6, 10),
+                (1, 10, 2, 9),
+                (1, 11, 8, 11),
+                (8, 7, 5, 11),
+                (9, 10, 10, 9),
+            ]
+        );
+    }
+
+    /// M10.68 (Encore CS6, 2026-12-02, the page `ahead165` of the rr7 measurement): two tiles side by side with a
+    /// third button lined up with neither are no row: right from the right one goes nowhere, up from each goes to the
+    /// other, down to the third one.
+    #[test]
+    fn two_buttons_lined_up_alone_are_no_line() {
+        assert_eq!(
+            measured(&[
+                (1350, 315, 300, 170),
+                (950, 315, 300, 170),
+                (742, 539, 240, 64)
+            ]),
+            vec![(2, 3, 2, 1), (1, 3, 3, 1), (2, 3, 3, 2)]
+        );
+    }
+
+    /// M10.68 (Encore CS6, 2026-12-02, the pages `scatter6` of rr5 and `s6centred` of rr7): two buttons of different
+    /// sizes, one above the other with their centres 3 to 7 px apart, are no column (nothing else lines up).
+    #[test]
+    fn two_buttons_one_above_the_other_alone_are_no_column() {
+        for left in [180, 184] {
+            let routes = measured(&[
+                (1399, 66, 221, 86),
+                (left, 454, 285, 179),
+                (140, 166, 379, 194),
+                (488, 669, 415, 101),
+            ]);
+            assert_eq!(routes.get(1), Some(&(3, 4, 3, 4)), "{left}");
+            assert_eq!(routes.get(2), Some(&(1, 2, 2, 4)), "{left}");
+        }
+    }
+
+    /// M10.68 (Encore CS6, 2026-12-02, the pages `far1180` and `far1240` of rr7): down from the left one of two
+    /// navigation buttons at the bottom goes to the right one 1,180 px away, not 1,240 px away
+    /// ([`ANTICLOCKWISE_REACH`]); down from the right one goes to the left one either way.
+    #[test]
+    fn the_anticlockwise_reach_level_is_between_1180_and_1240() {
+        for (right, down) in [(1300, 3), (1360, 2)] {
+            let routes = measured(&[
+                (800, 100, 300, 170),
+                (120, 950, 240, 64),
+                (right, 950, 240, 64),
+            ]);
+            assert_eq!(routes.get(1), Some(&(1, down, 2, 3)), "{right}");
+            assert_eq!(routes.get(2), Some(&(1, 2, 2, 3)), "{right}");
+        }
+    }
+
+    /// M10.67 (Encore CS6, 2026-12-02, the page `grid3x4` of the rr5 measurement): down from the bottom right tile of
+    /// a 3 x 4 grid looks round to the navigation button down to the left (1.56 times as far) rather than to the tile
+    /// beside it ([`AHEAD_WEIGHT`]).
+    #[test]
+    fn looking_round_a_button_ahead_counts_less_far() {
+        assert_eq!(
+            measured(&[
+                (270, 100, 300, 168),
+                (630, 100, 300, 168),
+                (990, 100, 300, 168),
+                (1350, 100, 300, 168),
+                (270, 318, 300, 168),
+                (630, 318, 300, 168),
+                (990, 318, 300, 168),
+                (1350, 318, 300, 168),
+                (270, 536, 300, 168),
+                (630, 536, 300, 168),
+                (990, 536, 300, 168),
+                (1350, 536, 300, 168),
+                (140, 774, 160, 60),
+                (390, 774, 160, 60),
+                (640, 774, 160, 60),
+                (890, 774, 160, 60),
+            ]),
+            vec![
+                (2, 5, 5, 2),
+                (3, 6, 1, 3),
+                (4, 7, 2, 4),
+                (3, 8, 3, 8),
+                (1, 9, 13, 6),
+                (2, 10, 5, 7),
+                (3, 11, 6, 8),
+                (4, 12, 7, 12),
+                (5, 14, 13, 10),
+                (6, 15, 9, 11),
+                (7, 16, 10, 12),
+                (8, 16, 11, 8),
+                (9, 14, 13, 14),
+                (9, 13, 13, 15),
+                (10, 14, 14, 16),
+                (11, 15, 15, 11),
+            ]
+        );
+    }
+
+    /// M10.67 (Encore CS6, 2026-12-02, the page `jitter0` of the rr5 measurement): of two navigation buttons in the
+    /// bottom corners, 1,440 px apart, down from the left one goes nowhere (the right one is on the anticlockwise
+    /// side, beyond [`ANTICLOCKWISE_REACH`]), and down from the right one goes to the left one (clockwise).
+    #[test]
+    fn looking_round_the_anticlockwise_side_has_a_reach() {
+        assert_eq!(
+            measured(&[
+                (348, 144, 360, 200),
+                (795, 123, 360, 200),
+                (1221, 137, 360, 200),
+                (335, 392, 360, 200),
+                (769, 405, 360, 200),
+                (1222, 397, 360, 200),
+                (1560, 950, 240, 64),
+                (120, 950, 240, 64),
+            ]),
+            vec![
+                (2, 4, 4, 2),
+                (3, 5, 1, 3),
+                (2, 6, 2, 6),
+                (1, 8, 8, 5),
+                (2, 8, 4, 6),
+                (3, 7, 5, 7),
+                (6, 8, 5, 7),
+                (4, 8, 8, 5),
+            ]
+        );
+    }
+
+    /// M10.67 (Encore CS6, 2026-12-02, the page `mixed1` of the rr5 measurement): up from the top item of a list
+    /// beside a grid of tiles goes to the title bar ahead, 1.31 times as far as the tile just behind it
+    /// ([`BEHIND_WEIGHT`]).
+    #[test]
+    fn looking_round_a_button_behind_counts_further() {
+        let routes = measured(&[
+            (660, 70, 600, 90),
+            (120, 260, 380, 70),
+            (120, 370, 380, 70),
+            (120, 480, 380, 70),
+            (120, 590, 380, 70),
+            (120, 700, 380, 70),
+            (640, 250, 360, 200),
+            (1050, 250, 360, 200),
+            (1460, 250, 360, 200),
+            (640, 510, 360, 200),
+            (1050, 510, 360, 200),
+            (1460, 510, 360, 200),
+        ]);
+        assert_eq!(routes.get(1), Some(&(1, 3, 3, 7)));
+    }
+
+    /// M10.67 (Encore CS6, 2026-12-02, the page `twocol46` of the rr5 measurement): in a list whose items' right
+    /// edges differ, a narrow item under the right end of a wide one does not hide the wide item straight below it,
+    /// 30 px beyond it ([`HIDDEN_BEYOND`]): down from 7 goes to 9, up from 9 to 7, and 8 goes up to 6 and down to 10.
+    #[test]
+    fn a_button_far_off_the_line_ahead_hides_nothing() {
+        let routes = measured(&[
+            (180, 160, 481, 60),
+            (180, 250, 330, 60),
+            (180, 340, 269, 60),
+            (180, 430, 371, 60),
+            (1040, 205, 251, 60),
+            (1040, 295, 423, 60),
+            (1040, 385, 446, 60),
+            (1040, 475, 249, 60),
+            (1040, 565, 454, 60),
+            (1040, 655, 427, 60),
+        ]);
+        let vertical = |button: usize| routes.get(button - 1).map(|route| (route.0, route.1));
+        assert_eq!(vertical(7), Some((6, 9)));
+        assert_eq!(vertical(8), Some((6, 10)));
+        assert_eq!(vertical(9), Some((7, 10)));
+    }
+
+    /// M10.64 (Encore CS6, 2026-12-02, the page `list8right` of the rr5 measurement): a list of buttons of different
+    /// widths lined up by their right edges is a column, wrapping, and left / right stay.
+    #[test]
+    fn a_right_aligned_list_is_a_column() {
+        assert_eq!(
+            measured(&[
+                (1388, 253, 312, 56),
+                (1529, 327, 171, 56),
+                (1356, 401, 344, 56),
+                (1328, 475, 372, 56),
+                (1456, 549, 244, 56),
+                (1466, 623, 234, 56),
+                (1405, 697, 295, 56),
+                (1507, 771, 193, 56),
+            ]),
+            vec![
+                (8, 2, 1, 1),
+                (1, 3, 2, 2),
+                (2, 4, 3, 3),
+                (3, 5, 4, 4),
+                (4, 6, 5, 5),
+                (5, 7, 6, 6),
+                (6, 8, 7, 7),
+                (7, 1, 8, 8),
+            ]
+        );
+    }
+
+    /// M10.64 (Encore CS6, 2026-12-02, the page `list4left` of the rr5 measurement): a list lined up by its left edges
+    /// is a column even where two centres are 10 to 18 px apart.
+    #[test]
+    fn a_left_aligned_list_whose_centres_nearly_miss_is_a_column() {
+        assert_eq!(
+            measured(&[
+                (200, 368, 436, 56),
+                (200, 464, 608, 56),
+                (200, 560, 507, 56),
+                (200, 656, 480, 56),
+            ]),
+            vec![(4, 2, 1, 1), (1, 3, 2, 2), (2, 4, 3, 3), (3, 1, 4, 4),]
+        );
+    }
+
+    /// M10.64 (Encore CS6, 2026-12-02, the page `grid2x3` of the rr5 measurement): a 2 x 3 grid over a row of buttons,
+    /// the middle one centred under the middle column: every row and column stands.
+    #[test]
+    fn a_grid_over_a_row_centred_under_a_column_keeps_its_lines() {
+        assert_eq!(
+            measured(&[
+                (330, 100, 380, 214),
+                (770, 100, 380, 214),
+                (1210, 100, 380, 214),
+                (330, 364, 380, 214),
+                (770, 364, 380, 214),
+                (1210, 364, 380, 214),
+                (600, 648, 180, 60),
+                (870, 648, 180, 60),
+                (1140, 648, 180, 60),
+            ]),
+            vec![
+                (4, 4, 3, 2),
+                (8, 5, 1, 3),
+                (6, 6, 2, 1),
+                (1, 1, 6, 5),
+                (2, 8, 4, 6),
+                (3, 3, 5, 4),
+                (7, 7, 9, 8),
+                (5, 2, 7, 9),
+                (9, 9, 8, 7),
+            ]
+        );
+    }
+
+    /// M10.64 (Encore CS6, 2026-12-02, the page `mixed0` of the rr5 measurement): a title over a list of buttons beside
+    /// a 2 x 2 grid of tiles: no line at all, every button goes ahead or looks round.
+    #[test]
+    fn a_list_beside_a_grid_under_a_title_has_no_lines() {
+        assert_eq!(
+            measured(&[
+                (460, 70, 600, 90),
+                (120, 260, 380, 70),
+                (120, 370, 380, 70),
+                (120, 480, 380, 70),
+                (120, 590, 380, 70),
+                (640, 250, 360, 200),
+                (1050, 250, 360, 200),
+                (640, 510, 360, 200),
+                (1050, 510, 360, 200),
+            ]),
+            vec![
+                (1, 6, 2, 7),
+                (1, 3, 3, 6),
+                (2, 4, 2, 6),
+                (3, 5, 3, 8),
+                (4, 8, 4, 8),
+                (1, 8, 2, 7),
+                (1, 9, 6, 9),
+                (6, 5, 5, 9),
+                (7, 8, 8, 7),
+            ]
+        );
+    }
+
+    /// M10.64 (Encore CS6, 2026-12-02, the page `stagger0` of the rr5 measurement): rows of tiles, the middle one moved
+    /// half a tile: no line at all, though the rows are lined up.
+    #[test]
+    fn staggered_rows_have_no_lines() {
+        assert_eq!(
+            measured(&[
+                (180, 150, 300, 170),
+                (580, 150, 300, 170),
+                (980, 150, 300, 170),
+                (1380, 150, 300, 170),
+                (310, 430, 300, 170),
+                (710, 430, 300, 170),
+                (1110, 430, 300, 170),
+                (1510, 430, 300, 170),
+                (180, 710, 300, 170),
+                (580, 710, 300, 170),
+                (980, 710, 300, 170),
+                (1380, 710, 300, 170),
+            ]),
+            vec![
+                (2, 5, 9, 2),
+                (3, 6, 1, 3),
+                (4, 7, 2, 4),
+                (3, 8, 3, 8),
+                (1, 9, 1, 6),
+                (2, 10, 5, 7),
+                (3, 11, 6, 8),
+                (4, 12, 7, 12),
+                (5, 10, 1, 10),
+                (6, 9, 9, 11),
+                (7, 10, 10, 12),
+                (8, 11, 11, 8),
+            ]
+        );
+    }
+
+    /// M10.65 (Encore CS6, 2026-12-02, the page `bigsmall0` of the rr5 measurement): a large tile beside a 2 x 3 grid
+    /// of small ones, a button far below facing a tenth of one: the row of the large tile and the top small ones (lined
+    /// up by their top edges, though a small tile is 10 px off the large one's centre) and the other rows stand.
+    #[test]
+    fn a_large_tile_beside_small_ones_keeps_its_lines() {
+        assert_eq!(
+            measured(&[
+                (160, 160, 760, 520),
+                (1080, 160, 290, 140),
+                (1410, 160, 290, 140),
+                (1080, 340, 290, 140),
+                (1410, 340, 290, 140),
+                (1080, 520, 290, 140),
+                (1410, 520, 290, 140),
+                (810, 900, 300, 70),
+            ]),
+            vec![
+                (1, 1, 3, 2),
+                (6, 4, 1, 3),
+                (7, 5, 2, 1),
+                (2, 6, 5, 5),
+                (3, 7, 4, 4),
+                (4, 8, 7, 7),
+                (5, 3, 6, 6),
+                (6, 8, 1, 7),
+            ]
+        );
+    }
+
+    /// M10.65 (Encore CS6, 2026-12-02, the page `bigsmall1` of the rr5 measurement): the same mirrored: the button
+    /// below, in no line, lies 1.7 degrees off the diagonal down and right of its nearest tile, which goes right to it
+    /// (not down).
+    #[test]
+    fn a_loose_button_near_the_diagonal_is_entered_clockwise() {
+        assert_eq!(
+            measured(&[
+                (960, 160, 760, 520),
+                (160, 160, 290, 140),
+                (490, 160, 290, 140),
+                (160, 340, 290, 140),
+                (490, 340, 290, 140),
+                (160, 520, 290, 140),
+                (490, 520, 290, 140),
+                (810, 900, 300, 70),
+            ]),
+            vec![
+                (1, 1, 3, 2),
+                (6, 4, 1, 3),
+                (7, 5, 2, 1),
+                (2, 6, 5, 5),
+                (3, 7, 4, 4),
+                (4, 2, 7, 7),
+                (5, 3, 6, 8),
+                (7, 8, 7, 1),
+            ]
+        );
+    }
+
+    /// M10.66 (Encore CS6, 2026-12-02, the page `c6right40` of the rr6 measurement): a 2 x 2 rectangle of buttons with
+    /// one beside it, half way down: its lines stand.
+    #[test]
+    fn a_rectangle_with_one_button_beside_it_keeps_its_lines() {
+        assert_eq!(
+            measured(&[
+                (1088, 819, 220, 100),
+                (613, 819, 220, 100),
+                (612, 161, 220, 100),
+                (1088, 161, 220, 100),
+                (1348, 490, 220, 100),
+            ]),
+            vec![
+                (5, 4, 2, 2),
+                (3, 3, 1, 1),
+                (2, 2, 4, 4),
+                (1, 1, 3, 3),
+                (4, 1, 4, 5),
+            ]
+        );
+    }
+
+    /// M10.66 (Encore CS6, 2026-12-02, the page `left60` of the rr6 measurement): left from a tile with a tile just
+    /// below and ahead and a far button 60 degrees off: the far one.
+    #[test]
+    fn left_goes_to_a_button_sixty_degrees_off() {
+        assert_eq!(
+            measured(&[
+                (800, 200, 300, 170),
+                (780, 450, 300, 170),
+                (520, 790, 240, 64),
+                (1600, 900, 200, 80),
+            ]),
+            vec![(1, 2, 3, 4), (1, 3, 3, 4), (2, 4, 3, 2), (1, 3, 2, 4),]
+        );
+    }
+
+    /// M10.66 (Encore CS6, 2026-12-02, the page `left70` of the rr6 measurement): the same with the far button 70
+    /// degrees off and 580 px aside: the tile just below instead.
+    #[test]
+    fn left_passes_a_button_seventy_degrees_off_for_the_tile_below() {
+        assert_eq!(
+            measured(&[
+                (800, 200, 300, 170),
+                (780, 450, 300, 170),
+                (618, 836, 240, 64),
+                (1600, 900, 200, 80),
+            ]),
+            vec![(1, 2, 2, 4), (1, 3, 3, 4), (2, 4, 3, 4), (1, 3, 3, 4),]
+        );
+    }
+
+    /// M10.66 (Encore CS6, 2026-12-02, the page `c6both40` of the rr6 measurement): the same rectangle with a button
+    /// beside it on each side, their row crossing its columns between their buttons: no line at all, so the rectangle's
+    /// buttons do not wrap (down from the bottom right goes to the bottom left, not back to the top).
+    #[test]
+    fn a_row_crossing_columns_between_their_buttons_leaves_no_line() {
+        let routes = measured(&[
+            (1348, 490, 220, 100),
+            (1088, 819, 220, 100),
+            (613, 819, 220, 100),
+            (353, 490, 220, 100),
+            (612, 161, 220, 100),
+            (1088, 161, 220, 100),
+        ]);
+        assert_eq!(routes[1], (1, 3, 3, 1));
+        assert_eq!(routes[4], (6, 4, 4, 6));
     }
 }

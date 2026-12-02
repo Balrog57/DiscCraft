@@ -24,10 +24,12 @@ impl DiscCraftApp {
             return;
         };
 
-        let current = self.selection_name().unwrap_or_default();
+        let current = self.name_of(self.selection).unwrap_or_default();
 
-        // 選択項目が変わったときだけ入力欄を同期する（入力中の文字を消さない）。
-        if self.rename_key != Some(key) {
+        // 選択項目が変わったとき、何も打っていないときに入力欄を同期する（入力中の文字を消さない）。M6.595: 取り消しなどで
+        // 名前が変わったら欄もそれを見せる（今までは古い名前のままで、次の確定がそれを書き戻した）。
+        let typing = matches!(&self.pending_text, Some(crate::app::PendingText::Name { item, .. }) if *item == self.selection);
+        if self.rename_key != Some(key) || !typing {
             self.rename_key = Some(key);
             self.rename_value.clone_from(&current);
         }
@@ -38,23 +40,38 @@ impl DiscCraftApp {
             .label(tl!("Name:"))
             .desired_width(width)
             .request_focus(self.focus_rename)
+            .edit_target(key)
             .show(ui);
         if response.has_focus() {
             self.focus_rename = false;
         }
 
-        let committed = response.submitted();
+        // M6.593: Enter, Tab or a click elsewhere (a name typed and left with a click was lost).
+        let committed = response.committed();
 
         if committed && self.rename_value.trim() != current.trim() {
             let name = self.rename_value.clone();
             self.rename_selection(&name);
         }
+        // M6.593: what is typed is kept with its item until it is committed, so a click that selects something
+        // else before this field commits it does not lose it.
+        let item = self.selection;
+        let for_this = |pending: &Option<crate::app::PendingText>| matches!(pending, Some(crate::app::PendingText::Name { item: typed, .. }) if *typed == item);
+        if !committed && response.has_focus() && self.rename_value != current {
+            self.pending_text = Some(crate::app::PendingText::Name {
+                item,
+                text: self.rename_value.clone(),
+            });
+        } else if for_this(&self.pending_text) {
+            self.pending_text = None;
+        }
     }
 
-    fn selection_name(&self) -> Option<String> {
+    /// The name of a Project item (the Name row's text).
+    pub(crate) fn name_of(&self, item: Selection) -> Option<String> {
         let project = &self.session.project;
 
-        match self.selection {
+        match item {
             Selection::Asset(id) => project.assets.get(&id).map(|asset| asset.name.clone()),
             Selection::Timeline(id) => project.timeline(id).map(|timeline| timeline.name.clone()),
             Selection::Menu(id) => project.menu(id).map(|menu| menu.name.clone()),

@@ -196,34 +196,29 @@ pub(crate) trait CraftTips: Sized {
 impl CraftTips for egui::Response {
     fn tip(self, text: impl Into<String>) -> Self {
         if self.enabled() {
-            craft_ui::contract::tooltip::attach(
-                &self,
-                &craft_ui::contract::Tooltip::from(text.into()),
-            );
+            let text = text.into();
+            describe(&self, &text);
+            attach_tip(&self, &craft_ui::contract::Tooltip::from(text), false);
         }
         self
     }
 
     fn disabled_tip(self, text: impl Into<String>) -> Self {
         if !self.enabled() {
+            let text = text.into();
+            describe(&self, &text);
             // A disabled widget is never hovered in egui: the pointer over it is.
-            let mut shown = self.clone();
-            if shown.contains_pointer() {
-                shown.flags.insert(egui::response::Flags::HOVERED);
-            }
-            craft_ui::contract::tooltip::attach(
-                &shown,
-                &craft_ui::contract::Tooltip::from(text.into()),
-            );
+            attach_tip(&self, &craft_ui::contract::Tooltip::from(text), true);
         }
         self
     }
 
     fn tip_at_pointer(self, text: impl Into<String>) -> Self {
         use craft_ui::contract::{TooltipAt, TooltipSpec};
-        craft_ui::contract::tooltip::attach(
+        attach_tip(
             &self,
             &TooltipSpec::new(text.into()).at(TooltipAt::Pointer).into(),
+            false,
         );
         self
     }
@@ -231,19 +226,45 @@ impl CraftTips for egui::Response {
     fn tip_now_at_pointer(self, text: impl Into<String>) -> Self {
         use craft_ui::contract::{TooltipAt, TooltipSpec, TooltipWhen};
         // Not hovered in egui while something else is dragged over it: the pointer is over it.
-        let mut shown = self.clone();
-        if shown.contains_pointer() {
-            shown.flags.insert(egui::response::Flags::HOVERED);
-        }
-        craft_ui::contract::tooltip::attach(
-            &shown,
+        attach_tip(
+            &self,
             &TooltipSpec::new(text.into())
                 .at(TooltipAt::Pointer)
                 .when(TooltipWhen::Now)
                 .into(),
+            true,
         );
         self
     }
+}
+
+/// M6.597: the tip is the control's accessible description, read with its name. The tip shows under an id of its own
+/// ([`attach_tip`]), so the tip's text no longer describes the control while it shows; and a description that is
+/// there all the time also reaches a reader that never rests on the control. One the control has already is kept.
+fn describe(response: &egui::Response, text: &str) {
+    let _ = response.ctx.accesskit_node_builder(response.id, |node| {
+        if node.description().is_none() {
+            node.set_description(text);
+        }
+    });
+}
+
+/// Shows `tooltip` for `response` (craft-ui's `tooltip::attach`) under an id of the tip's own. A Craft control keeps
+/// its own tooltip under its id, and a second one there opened the same memory twice in a pass: debug builds stopped
+/// with "an id is the base of two open stages in one pass" as soon as the pointer rested on a Craft button or field
+/// with a tip (M6.594, since the craft-libs of M9.99). The widget's keyboard focus, and the pointer over it when
+/// `pointer_counts` (a disabled widget, or one something is dragged over), count as the hover the tip waits for.
+fn attach_tip(
+    response: &egui::Response,
+    tooltip: &craft_ui::contract::Tooltip,
+    pointer_counts: bool,
+) {
+    let mut tipped = response.clone();
+    tipped.id = response.id.with("disccraft tip");
+    if response.has_focus() || (pointer_counts && response.contains_pointer()) {
+        tipped.flags.insert(egui::response::Flags::HOVERED);
+    }
+    craft_ui::contract::tooltip::attach(&tipped, tooltip);
 }
 
 /// A heading that folds what is under it (craft-ui's `Disclosure` before the heading), in place of egui's
@@ -516,6 +537,18 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         }
         let output = field.show(ui);
         let edit = output.edit;
+        // M6.595: as a text field's ([`Text::show`]).
+        if edit.submitted {
+            release_keyboard(ui.ctx());
+        }
+        let has_focus = craft_ui::runtime::focus::has(ui.ctx(), edit.response.id);
+        note_field(
+            ui.ctx(),
+            edit.response.id,
+            has_focus,
+            edit.value_text.as_deref(),
+            edit.events.committed().is_some(),
+        );
         let mut response = edit.response;
         let next = match edit.events.value().copied() {
             // An emptied automatic field: 0.
@@ -539,6 +572,80 @@ impl<N: egui::emath::Numeric> egui::Widget for Number<'_, N> {
         }
         response
     }
+}
+
+/// M6.595: the field that has the keyboard gives it up (after Enter committed it). Ctrl+Z / Ctrl+Y are the window's
+/// Undo / Redo again, as Encore's panels have them once a field's edit is done: the field kept its own undo of the
+/// typing it had already committed, so Ctrl+Z put the old text back into the field and left the project as it was (a
+/// tester, 2026-12-02: "Ctrl+Z does nothing; Edit ▸ Undo works").
+fn release_keyboard(ctx: &egui::Context) {
+    ctx.memory_mut(|memory| {
+        if let Some(focused) = memory.focused() {
+            memory.surrender_focus(focused);
+        }
+    });
+}
+
+/// M6.596: the field that has the keyboard and the text it showed when it took it or last committed.
+#[derive(Clone, Debug, Default)]
+struct FieldBaseline {
+    id: Option<egui::Id>,
+    text: String,
+}
+
+/// M6.596: in pass `pass`, the field `id` had the keyboard and showed nothing typed since it took it or last
+/// committed ([`clean_field_has_keys`]).
+#[derive(Clone, Copy, Debug)]
+struct CleanField {
+    id: egui::Id,
+    pass: u64,
+}
+
+fn baseline_key() -> egui::Id {
+    egui::Id::unique("disccraft field baseline")
+}
+
+fn clean_key() -> egui::Id {
+    egui::Id::unique("disccraft clean field")
+}
+
+/// M6.596: notes a text or number field's pass: the text it shows (`shown`) against the one it took the keyboard with
+/// or last committed.
+fn note_field(
+    ctx: &egui::Context,
+    id: egui::Id,
+    has_focus: bool,
+    shown: Option<&str>,
+    committed: bool,
+) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| {
+        let base = data.get_temp_mut_or_default::<FieldBaseline>(baseline_key());
+        let Some(shown) = shown.filter(|_| has_focus) else {
+            if base.id == Some(id) {
+                *base = FieldBaseline::default();
+            }
+            return;
+        };
+        if base.id != Some(id) || committed {
+            base.id = Some(id);
+            shown.clone_into(&mut base.text);
+        }
+        if base.text == shown {
+            data.insert_temp(clean_key(), CleanField { id, pass });
+        }
+    });
+}
+
+/// M6.596: whether the keyboard is on a text or number field that holds nothing typed since it took the keyboard or
+/// last committed (a field Tab moved to after committing the one before). Ctrl+Z and Ctrl+Shift+Z are the window's
+/// Undo and Redo then, as in Encore's panels: the field has no typing of its own to take back.
+pub(crate) fn clean_field_has_keys(ctx: &egui::Context) -> bool {
+    let Some(clean) = ctx.data(|data| data.get_temp::<CleanField>(clean_key())) else {
+        return false;
+    };
+    // Noted in this pass or the one before (shortcuts are read before the panels draw).
+    clean.pass + 1 >= ctx.cumulative_pass_nr() && craft_ui::runtime::focus::has(ctx, clean.id)
 }
 
 /// `value` kept to `range`.
@@ -567,6 +674,8 @@ pub(crate) struct Text<'a> {
     focus: Option<craft_ui::runtime::focus::FocusRequest>,
     select_on_focus: bool,
     enabled: bool,
+    /// What the edit is of (M6.593: craft-ui's edit target): a change drops a draft rather than commit it to another.
+    target: Option<egui::IdSalt>,
 }
 
 /// What a shown [`Text`] gives back; it reads as the field's `Response` too.
@@ -577,6 +686,7 @@ pub(crate) struct TextOut {
     lost_focus: bool,
     escaped: bool,
     has_focus: bool,
+    committed: bool,
 }
 
 impl TextOut {
@@ -598,6 +708,14 @@ impl TextOut {
     /// The edit was abandoned with Escape (the text is back as it was).
     pub(crate) fn escaped(&self) -> bool {
         self.escaped
+    }
+
+    /// M6.593: an edit ended with its text this pass: Enter, Tab, a click elsewhere (craft-ui commits a typing run
+    /// in the pass of the click, before the field reports losing the keyboard in the next) or an Escape that keeps
+    /// the text. A field that takes what is typed (a name, a button's text) acts on this, not on Enter alone: a name
+    /// typed and left with a click was lost (a tester, 2026-12-02).
+    pub(crate) fn committed(&self) -> bool {
+        self.committed
     }
 }
 
@@ -623,6 +741,7 @@ impl<'a> Text<'a> {
             focus: None,
             select_on_focus: false,
             enabled: true,
+            target: None,
         }
     }
 
@@ -696,6 +815,13 @@ impl<'a> Text<'a> {
         self
     }
 
+    /// The field edits `key` (an item, a button): when it changes, a draft typed for the one before is dropped,
+    /// never committed to the new one (M6.593, craft-ui's `edit_target`).
+    pub(crate) fn edit_target(mut self, key: impl std::hash::Hash + std::fmt::Debug) -> Self {
+        self.target = Some(egui::IdSalt::new(key));
+        self
+    }
+
     /// Shows the field.
     pub(crate) fn show(self, ui: &mut egui::Ui) -> TextOut {
         use craft_ui::text::TextField;
@@ -733,6 +859,9 @@ impl<'a> Text<'a> {
         if self.select_on_focus {
             field = field.select_on_focus();
         }
+        if let Some(target) = self.target {
+            field = field.edit_target(target);
+        }
         let edit = match self.width {
             Some(width) if width.is_finite() => {
                 let size = egui::vec2(width, ui.spacing().interact_size.y);
@@ -753,13 +882,31 @@ impl<'a> Text<'a> {
             self.value.clone_from(text);
             response.mark_changed();
         }
+        // M6.595: Enter commits a one-line field and hands the keyboard back, so that Ctrl+Z after it undoes the change
+        // and not the typing still held by the field.
+        if edit.submitted && self.lines.is_none() {
+            release_keyboard(ui.ctx());
+        }
         let has_focus = craft_ui::runtime::focus::has(ui.ctx(), response.id);
+        let shown = edit
+            .shown
+            .as_ref()
+            .and_then(|shown| shown.same())
+            .map(|text| text.as_str());
+        note_field(
+            ui.ctx(),
+            response.id,
+            has_focus,
+            shown,
+            edit.events.committed().is_some(),
+        );
         TextOut {
             response,
             submitted: edit.submitted,
             lost_focus: edit.text_lost_focus,
             escaped: edit.escaped,
             has_focus,
+            committed: edit.events.committed().is_some(),
         }
     }
 }
@@ -1025,7 +1172,19 @@ impl<'a> CraftDialog<'a> {
         if modeless {
             shown = shown.modeless();
         }
-        let output = shown.show(ui, |ui, _| body(ui)).output;
+        let output = shown
+            .show(ui, |ui, _| {
+                // M6.598: craft-ui measures the dialog with a run of the body it does not show, and egui counts the
+                // ids of that run too: debug builds marked the dialog's widgets as a second use of their ids on the
+                // frame it opened. The measuring run has ids of its own (a measuring run moves no focus and keeps
+                // nothing, so its widgets' state is of no use to the run that shows).
+                if craft_ui::runtime::measure::active(ui.ctx()) {
+                    ui.push_id("disccraft measuring run", |ui| body(ui));
+                } else {
+                    body(ui);
+                }
+            })
+            .output;
         ui.ctx().data_mut(|data| {
             data.insert_temp(dialog_rect_id(area), output.response.rect);
         });
@@ -1056,9 +1215,278 @@ pub(crate) fn dialog_rect_id(area: &str) -> egui::Id {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
 
-    use super::{CraftWidgets as _, Number, clamp};
+    use super::{CraftTips as _, CraftWidgets as _, Number, button, clamp};
+
+    /// M6.595 with Japanese input: the Enter that confirms a conversion (in the pass of the input method's commit, or
+    /// with none) keeps the field and its keyboard; the next Enter commits it and gives the keyboard back.
+    #[test]
+    fn the_enter_that_confirms_a_conversion_keeps_the_field() {
+        for with_enter in [false, true] {
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            let mut text = String::from("Name");
+            let enter = egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let preedit = |text: &str, range| {
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: text.to_owned(),
+                    active_range_chars: range,
+                })
+            };
+            let mut commit = vec![
+                preedit("", None),
+                egui::Event::Ime(egui::ImeEvent::Commit("テスト".to_owned())),
+            ];
+            if with_enter {
+                commit.push(enter.clone());
+            }
+            let steps = [
+                Vec::new(),
+                vec![preedit("てすと", Some(0..3))],
+                commit,
+                Vec::new(),
+                vec![enter.clone()],
+                Vec::new(),
+            ];
+            for (pass, events) in steps.into_iter().enumerate() {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut submitted = false;
+                let mut output = ctx.run_ui(input, |ui| {
+                    let shown = super::Text::singleline(&mut text)
+                        .request_focus(pass == 0)
+                        .show(ui);
+                    submitted = shown.submitted();
+                });
+                output.textures_delta.clear();
+                let focused = ctx.memory(|memory| memory.focused().is_some());
+                assert_eq!(submitted, pass == 4, "with_enter {with_enter}, pass {pass}");
+                assert_eq!(focused, pass < 4, "with_enter {with_enter}, pass {pass}");
+            }
+            assert_eq!(text, "Nameテスト");
+        }
+    }
+
+    /// M6.595: Enter commits a one-line field and gives the keyboard back, so the window's Ctrl+Z undoes what the
+    /// Enter committed (the field kept the keyboard, and its own undo put the old text back into the field).
+    #[test]
+    fn enter_commits_a_field_and_gives_the_keyboard_back() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut text = String::from("Name");
+        let mut committed = false;
+        let steps: [Vec<egui::Event>; 4] = [
+            Vec::new(),
+            vec![egui::Event::Text("d".to_owned())],
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Vec::new(),
+        ];
+        for (pass, events) in steps.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let shown = super::Text::singleline(&mut text)
+                    .request_focus(pass == 0)
+                    .show(ui);
+                committed |= shown.committed();
+            });
+            output.textures_delta.clear();
+            if pass == 1 {
+                assert!(
+                    ctx.memory(|memory| memory.focused().is_some()),
+                    "the field took the keyboard"
+                );
+            }
+        }
+        assert!(committed, "Enter committed");
+        assert_eq!(text, "Named");
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            None,
+            "the field kept the keyboard"
+        );
+    }
+
+    /// M6.596: a field Tab moved to holds nothing typed, so Ctrl+Z is the window's Undo there; typing in it makes it
+    /// the field's own again.
+    #[test]
+    fn a_field_with_nothing_typed_leaves_undo_to_the_window() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let (mut first, mut second) = (String::from("One"), String::from("Two"));
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = |text: &str| egui::Event::Text(text.to_owned());
+        let steps = [
+            (Vec::new(), true),
+            (vec![text("x")], false),
+            (vec![key(egui::Key::Tab)], true),
+            (Vec::new(), true),
+            (vec![text("y")], false),
+        ];
+        for (pass, (events, clean)) in steps.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let _ = super::Text::singleline(&mut first)
+                    .request_focus(pass == 0)
+                    .show(ui);
+                let _ = super::Text::singleline(&mut second).show(ui);
+            });
+            output.textures_delta.clear();
+            assert_eq!(super::clean_field_has_keys(&ctx), clean, "pass {pass}");
+        }
+        assert_eq!((first.as_str(), second.as_str()), ("Onex", "Twoy"));
+    }
+
+    /// M6.598: a Craft dialog's first frame marks no widget as a second use of its id (craft-ui measures the dialog
+    /// with a run of the body it does not show; debug builds painted the warning on every widget of that frame).
+    #[test]
+    fn a_dialog_opens_with_no_id_clash() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let (mut on, mut name, mut count) = (true, String::from("Name"), 3_u32);
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = super::dialog("clash test", "Dialog")
+                    .button("OK", craft_ui::sections::DialogRole::Accept)
+                    .show(ui, |ui| {
+                        egui::Grid::new("clash test grid").show(ui, |ui| {
+                            ui.label("Name:");
+                            let _ = super::Text::singleline(&mut name).show(ui);
+                            ui.end_row();
+                        });
+                        let _ = ui.check(&mut on, "On");
+                        let _ = ui.add(Number::new(&mut count).range(1..=10));
+                        let _ = ui.add(button("Apply"));
+                    });
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut painted));
+        }
+        let clashes: Vec<_> = painted
+            .iter()
+            .filter(|text| text.contains("use of"))
+            .collect();
+        assert!(clashes.is_empty(), "{clashes:?}");
+    }
+
+    /// M6.597: a tip is the accessible description of the control it is on: a Craft button's and a plain label's.
+    #[test]
+    fn a_tip_describes_its_control_to_assistive_technology() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        let mut ids = Vec::new();
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ids.clear();
+                ids.push(ui.add(button("Delete")).tip("Deletes the selected item").id);
+                ids.push(ui.label("Size").tip("The size on the disc").id);
+            });
+            output.textures_delta.clear();
+            if let Some(update) = output.platform_output.accesskit_update.take() {
+                nodes = update.nodes;
+            }
+        }
+        let description = |id: egui::Id| {
+            nodes
+                .iter()
+                .find(|(node, _)| *node == id.accesskit_id())
+                .and_then(|(_, node)| node.description().map(str::to_owned))
+        };
+        assert_eq!(
+            description(ids[0]).as_deref(),
+            Some("Deletes the selected item")
+        );
+        assert_eq!(description(ids[1]).as_deref(), Some("The size on the disc"));
+    }
+
+    /// M6.594: a tip on a Craft button shows when the pointer rests on it, beside the button's own tooltip memory
+    /// (debug builds stopped there: "an id is the base of two open stages in one pass").
+    #[test]
+    fn a_tip_on_a_craft_control_shows_without_a_clash() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut at = None;
+        let mut text = String::from("Name");
+        for pass in 0..8 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 480.0),
+                )),
+                time: Some(f64::from(pass)),
+                events: at.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let pressed = ui.add(button("Delete")).tip("Deletes the selected item");
+                let field = super::Text::singleline(&mut text).show(ui);
+                let field = field.response.tip("Also the volume label");
+                // The pointer rests on the button, then on the field.
+                at = Some(if pass < 4 {
+                    pressed.rect.center()
+                } else {
+                    field.rect.center()
+                });
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     /// The Craft controls show in a window with the UI runtime and change nothing by themselves.
     #[test]
