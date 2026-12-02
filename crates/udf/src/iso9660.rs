@@ -316,10 +316,14 @@ pub fn directory_record(
     is_dir: bool,
     date: [u8; 7],
 ) -> Vec<u8> {
+    // A file identifier is the name, SEPARATOR 1 (`.`), the extension and SEPARATOR 2 (`;`) with the version; the
+    // full stop is there when the extension is empty (ECMA-119 7.5.1), so `README` is `README.;1` (M6.587).
     let record_name = if is_dir || name.ends_with(";1") {
         String::from(name)
-    } else {
+    } else if name.contains('.') {
         format!("{name};1")
+    } else {
+        format!("{name}.;1")
     };
 
     let mut name_bytes: Vec<u8> = match record_name.as_str() {
@@ -679,6 +683,20 @@ mod tests {
         assert_eq!(rec[32], 14);
         assert_eq!(&rec[33..47], b"VIDEO_TS.IFO;1");
         assert_eq!(rec[47], 0);
+    }
+
+    #[test]
+    fn a_file_without_an_extension_keeps_the_full_stop() {
+        // ECMA-119 7.5.1: SEPARATOR 1 is recorded even when the extension is empty.
+        let date = ecma_date(0);
+        let rec = directory_record("README", 300, 10, false, date);
+        assert_eq!(rec[32], 9);
+        assert_eq!(&rec[33..42], b"README.;1");
+        let with = directory_record("VIDEO_TS.IFO", 262, 1024, false, date);
+        assert_eq!(&with[33..47], b"VIDEO_TS.IFO;1");
+        // Directories have no separators.
+        let dir = directory_record("EXTRAS", 301, 2048, true, date);
+        assert_eq!(&dir[33..39], b"EXTRAS");
     }
 
     #[test]

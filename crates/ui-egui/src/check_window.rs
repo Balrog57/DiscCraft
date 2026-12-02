@@ -449,8 +449,84 @@ fn problem_text(problem: &ProblemView) -> String {
         "playbackType" => {
             tl!("On a DVD, random and shuffle play pick from the first 64 entries only.").to_owned()
         }
+        // M15.30: the engine's other problems in the window's language (they showed its English message).
+        "capacityExceeded" => match numbers(&problem.message)[..] {
+            [needed, capacity] => tlf!(
+                "The project needs about {needed}, more than the disc holds ({capacity}).",
+                needed = crate::build_panel::format_bytes(needed),
+                capacity = crate::build_panel::format_bytes(capacity)
+            ),
+            // The estimate itself failed for want of room: its reason.
+            _ => tlf!(
+                "The project does not fit on the disc: {message}",
+                message = problem.message
+            ),
+        },
+        "unsupportedMedia" => tlf!(
+            "The disc's size cannot be estimated: {message}",
+            message = problem.message
+        ),
+        "lowBitrate" => match numbers(&problem.message)[..] {
+            [rate, least] => tlf!(
+                "The video's bit rate ({rate}) is below {least}: the picture may be poor. Shorten the titles or choose a larger disc.",
+                rate = bits_text(rate),
+                least = bits_text(least)
+            ),
+            _ => tl!("The video's bit rate is low: the picture may be poor.").to_owned(),
+        },
+        "menuAspectMix" => match problem.message.rsplit_once(" as ") {
+            Some((_, aspect)) => tlf!(
+                "The menus mix 4:3 and 16:9: the disc shows every menu as {aspect}.",
+                aspect = aspect
+            ),
+            None => tl!("The menus mix 4:3 and 16:9.").to_owned(),
+        },
+        "menuDuration" => tlf!(
+            "The menu's duration must be from 1 to {most} seconds.",
+            most = disccraft_project::MAX_MENU_SECONDS
+        ),
+        "missingAsset" => tl!("A file it uses is missing, or is not of the kind it needs.").to_owned(),
+        "missingTarget" => tl!("A link goes to an item that no longer exists.").to_owned(),
+        "layerBreakTimeline" => tl!("The layer break's timeline no longer exists.").to_owned(),
+        "layerBreakTime" => tl!("The layer break is before the timeline's start.").to_owned(),
+        "layerBreakUnused" => {
+            tl!("The manual layer break is used only on a dual-layer DVD (DVD9).").to_owned()
+        }
+        "tooManyTitles" => tl!("A DVD holds at most 99 titles.").to_owned(),
+        "tooManyEntries" => tl!("There are more than 99 entries.").to_owned(),
+        "badSlideDuration" => {
+            tl!("A slide's duration must be from 0.5 seconds to 1 hour.").to_owned()
+        }
+        "badParentalLevel" => tl!("The parental level is out of range.").to_owned(),
+        "badParentalChapter" => tlf!(
+            "A chapter's parental alternative cannot be used: the chapter must exist, its level be 2 to 8 and the alternative a video, at most {most} in a timeline.",
+            most = disccraft_project::MAX_PARENTAL_CHAPTERS
+        ),
+        "badRegion" => tl!("The DVD region is not one of 1 to 8.").to_owned(),
+        "subtitleCues" => tl!(
+            "The subtitles cannot be used: each must start before it ends and after the one before, and a picture subtitle needs its file and a place in the frame."
+        )
+        .to_owned(),
+        "idMismatch" | "nextId" => tl!(
+            "The project file does not hold together: it was changed outside DiscCraft."
+        )
+        .to_owned(),
         _ => problem.message.clone(),
     }
+}
+
+/// The whole numbers in an engine message, in order (the bytes and bit rates of the capacity problems).
+fn numbers(message: &str) -> Vec<u64> {
+    message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|digits| digits.parse().ok())
+        .collect()
+}
+
+/// A bit rate in bits per second, as megabits.
+fn bits_text(bits: u64) -> String {
+    let kbps = u32::try_from(bits / 1000).unwrap_or(u32::MAX);
+    crate::transcode_settings::mbps_text(kbps)
 }
 
 /// Encore's wording of a subtitle that overflows its text frame: the subtitle track with the in and out points
@@ -539,6 +615,97 @@ mod tests {
         let text = overflow_text("slideshow 9 subtitle overflow: slide 2");
         assert!(text.contains(" 2") && !text.contains('9'), "{text}");
         assert!(!overflow_text("something else").contains("something"));
+    }
+
+    /// Every problem the engine reports shows in the window's words, not its English message (M15.30); the
+    /// capacity problems keep their sizes.
+    #[test]
+    fn the_engines_problems_are_in_the_windows_words() {
+        set_current(Language::Ja);
+        let view = |code: &str, message: &str| ProblemView {
+            severity: "error".to_owned(),
+            code: code.to_owned(),
+            message: message.to_owned(),
+        };
+        for (code, message) in [
+            (
+                "missingTarget",
+                "menu 1 button 0 targets missing timeline 4",
+            ),
+            (
+                "missingAsset",
+                "timeline 2 references missing video asset 7",
+            ),
+            ("menuDuration", "menu 3 must stay between 1 and 254 seconds"),
+            (
+                "menuAspectMix",
+                "menus mix 4:3 and 16:9; the disc shows every menu as 16:9",
+            ),
+            (
+                "layerBreakTimeline",
+                "the layer break's timeline 5 does not exist",
+            ),
+            (
+                "layerBreakTime",
+                "the layer break time is before the timeline's start",
+            ),
+            (
+                "layerBreakUnused",
+                "the manual layer break is used only for a dual-layer DVD (DVD9)",
+            ),
+            ("tooManyTitles", "DVD supports at most 99 titles, found 120"),
+            (
+                "tooManyEntries",
+                "chapter playlist 1 has more than 99 entries",
+            ),
+            (
+                "badSlideDuration",
+                "slideshow 1 slide 0 duration is outside 0.5s..=1h",
+            ),
+            ("badParentalLevel", "parental level 9 is outside 1..=8"),
+            (
+                "badParentalChapter",
+                "a parental alternative of \"Main\": level 1 is outside 2..=8",
+            ),
+            ("badRegion", "DVD region 9 is outside 1..=8"),
+            (
+                "subtitleCues",
+                "subtitle asset 3: subtitle 2 is out of order",
+            ),
+            ("idMismatch", "asset key 3 does not match id 4"),
+            ("nextId", "menu id 9 is not below next_id 4"),
+            (
+                "capacityExceeded",
+                "estimated 5000000000 bytes exceeds capacity 4700000000 bytes",
+            ),
+            (
+                "lowBitrate",
+                "video bitrate 1500000 is below 2000000 bits per second",
+            ),
+        ] {
+            let text = super::problem_text(&view(code, message));
+            assert!(
+                !text.is_empty() && !text.contains(message) && !text.is_ascii(),
+                "{code}: {text}"
+            );
+        }
+        let text = super::problem_text(&view(
+            "capacityExceeded",
+            "estimated 5000000000 bytes exceeds capacity 4700000000 bytes",
+        ));
+        assert!(
+            text.contains("4.66 GiB") && text.contains("4.38 GiB"),
+            "{text}"
+        );
+        let text = super::problem_text(&view(
+            "lowBitrate",
+            "video bitrate 1500000 is below 2000000 bits per second",
+        ));
+        assert!(
+            text.contains("1.5 Mbps") && text.contains("2 Mbps"),
+            "{text}"
+        );
+        set_current(Language::En);
     }
 
     /// Maps one code for every category and an unknown code.

@@ -843,6 +843,7 @@ fn menu_psd_additions(
                 .map(|text| text_psd_layer(menu, text, width, height, project.words)),
         );
     }
+    let places = set_places(project, menu, page, (width, height));
     let buttons = menu
         .buttons
         .iter()
@@ -860,6 +861,7 @@ fn menu_psd_additions(
                 (width, height),
                 project.words,
             ),
+            place: places.get(index).copied().flatten(),
         })
         .collect();
     disccraft_photo::PsdAdditions {
@@ -867,6 +869,203 @@ fn menu_psd_additions(
         name: project.words.page(page),
         layers,
         buttons,
+    }
+}
+
+/// Where a PSD button set's place on the canvas (`bounds`: x, y, width, height) is in a `frame` the `canvas` is
+/// stretched over: the rectangle of the button made from it (at least 8 pixels a side, inside the frame).
+pub fn psd_rect_in_frame(
+    [x, y, w, h]: [u32; 4],
+    (canvas_w, canvas_h): (u32, u32),
+    (frame_w, frame_h): (u16, u16),
+) -> Rect {
+    let scale = |value: u32, from: u32, to: u16| -> u16 {
+        let scaled = u64::from(value) * u64::from(to) / u64::from(from.max(1));
+        u16::try_from(scaled).unwrap_or(u16::MAX)
+    };
+    let x = scale(x, canvas_w, frame_w).min(frame_w.saturating_sub(8));
+    let y = scale(y, canvas_h, frame_h).min(frame_h.saturating_sub(8));
+    let w = scale(w, canvas_w, frame_w)
+        .max(8)
+        .min(frame_w.saturating_sub(x));
+    let h = scale(h, canvas_h, frame_h)
+        .max(8)
+        .min(frame_h.saturating_sub(y));
+    Rect { x, y, w, h }
+}
+
+/// Whether the layered document `menu` follows (its PSD) shows the menu as DiscCraft has it, so that it can be
+/// opened for editing as it is (else it is written out with [`export_menu_psd`]): no button has text of its own, no
+/// button set was moved or resized since (M6.589), and a menu of one page has no texts or graphics added (they are
+/// written into its PSD, and taking the PSD in again lets it show them: M6.589, the graphics of a menu opened as its
+/// PSD were lost); every page of a menu of pages shows a page of the PSD (its texts and graphics stay in DiscCraft).
+pub fn document_shows_menu(project: &Project, menu: &Menu) -> bool {
+    let pages: Vec<&Menu> = project
+        .menu_pages(menu.id)
+        .into_iter()
+        .filter_map(|id| project.menu(id))
+        .collect();
+    let frame = frame_size(&project.settings);
+    let labelled = pages
+        .iter()
+        .any(|page| page.buttons.iter().any(|button| !button.label.is_empty()));
+    let moved = pages.iter().any(|page| {
+        let number = page
+            .psd_page
+            .filter(|number| *number != disccraft_project::NO_PSD_PAGE)
+            .map_or(0, usize::from);
+        set_places(project, page, number, frame)
+            .iter()
+            .any(Option::is_some)
+    });
+    let added = if pages.len() > 1 {
+        !pages.iter().all(|page| {
+            page.psd_page
+                .is_some_and(|number| number != disccraft_project::NO_PSD_PAGE)
+        })
+    } else {
+        !menu.texts.is_empty() || !menu.graphics.is_empty()
+    };
+    !labelled && !moved && !added
+}
+
+/// Where the button sets of a page of the menu's PSD (`page`, as [`menu_psd_additions`] numbers it) go, by button
+/// (M6.589): a set whose button was moved or resized since it was made from the PSD (or whose video frame was moved
+/// on its own) goes where DiscCraft draws it, its content box and its video frame's place; `None` for the others,
+/// and for a copy of a button (M6.579), whose set stays with the button it was copied from. A button's turn and
+/// mirror stay DiscCraft's: an edited PSD read again keeps them (it takes the button's place from the PSD).
+fn set_places(
+    project: &Project,
+    menu: &Menu,
+    page: usize,
+    frame: (u16, u16),
+) -> Vec<Option<disccraft_photo::SetPlace>> {
+    let mut places = vec![None; menu.buttons.len()];
+    let Ok(Some(pages)) = draw::document_pages(project, menu) else {
+        return places;
+    };
+    let Some(sets) = pages.buttons.get(page) else {
+        return places;
+    };
+    let canvas = (pages.shared.width, pages.shared.height);
+    for set in sets {
+        let Some(button) = draw::set_buttons(menu, set).into_iter().next() else {
+            continue;
+        };
+        let Some(index) = menu
+            .buttons
+            .iter()
+            .position(|other| std::ptr::eq(other, button))
+        else {
+            continue;
+        };
+        if let Some(slot) = places.get_mut(index) {
+            *slot = set_place(set, button, canvas, frame);
+        }
+    }
+    places
+}
+
+/// [`set_places`] for one set and its button: its layers moved and scaled into the button's content box (M6.589),
+/// mirrored and turned as the button is (M6.592: as the menu draws it, `graphic::blend_oriented_into`), its video
+/// frame to its own place, turned by the button's free angle about the content's centre (as the menu draws the
+/// video).
+fn set_place(
+    set: &disccraft_photo::PsdButtonPicture,
+    button: &disccraft_project::Button,
+    canvas: (u32, u32),
+    frame: (u16, u16),
+) -> Option<disccraft_photo::SetPlace> {
+    let content = button.content_box();
+    let orientation = button.orientation;
+    let moved = content != psd_rect_in_frame(set.bounds, canvas, frame);
+    let frame_moved = button.thumbnail_offset != [0, 0];
+    if !moved && !frame_moved && orientation.is_identity() {
+        return None;
+    }
+    // Canvas pixels to frame pixels and back.
+    let (kx, ky) = (
+        f64::from(canvas.0) / f64::from(frame.0.max(1)),
+        f64::from(canvas.1) / f64::from(frame.1.max(1)),
+    );
+    let to_canvas = [kx, 0.0, 0.0, ky, 0.0, 0.0];
+    let from = set.bounds.map(f64::from);
+    let (w, h) = (f64::from(content.w), f64::from(content.h));
+    let (cx, cy) = (
+        f64::from(content.x) + w * 0.5,
+        f64::from(content.y) + h * 0.5,
+    );
+    // The free turn, clockwise on screen, about the content's centre (frame pixels).
+    let (sin, cos) = f64::from(orientation.angle_radians()).sin_cos();
+    let free_turn = [
+        cos,
+        sin,
+        -sin,
+        cos,
+        cx - cos * cx + sin * cy,
+        cy - sin * cx - cos * cy,
+    ];
+    // The set upright in the content box's own pixels (its sides swapped when it lies on its side), then mirrored
+    // and given its quarter turns there, each taking (x, y) of a W x H picture to (H - y, x) of an H x W one.
+    let (mut box_w, mut box_h) = if orientation.swaps_sides() {
+        (h, w)
+    } else {
+        (w, h)
+    };
+    let mut upright = maps::boxes(from, [0.0, 0.0, box_w, box_h])?;
+    if orientation.flip {
+        upright = maps::then([-1.0, 0.0, 0.0, 1.0, box_w, 0.0], upright);
+    }
+    for _ in 0..orientation.turns % 4 {
+        upright = maps::then([0.0, 1.0, -1.0, 0.0, box_h, 0.0], upright);
+        (box_w, box_h) = (box_h, box_w);
+    }
+    let into_box = maps::then([1.0, 0.0, 0.0, 1.0, cx - w * 0.5, cy - h * 0.5], upright);
+    let set_map = maps::then(to_canvas, maps::then(free_turn, into_box));
+    let frame_map = match (set.frame.as_ref(), button.thumbnail_placed()) {
+        (Some((bounds, _)), Some(place)) => {
+            let to = [
+                f64::from(place.x),
+                f64::from(place.y),
+                f64::from(place.w),
+                f64::from(place.h),
+            ];
+            let placed = maps::boxes(bounds.map(f64::from), to)?;
+            Some(maps::then(to_canvas, maps::then(free_turn, placed)))
+        }
+        _ => None,
+    };
+    Some(disccraft_photo::SetPlace {
+        set: set_map,
+        frame: frame_map,
+    })
+}
+
+/// Plane maps as `[a, b, c, d, e, f]`, taking (x, y) to (a x + c y + e, b x + d y + f) (PhotoCraft's).
+mod maps {
+    /// `outer` after `inner`.
+    pub(super) fn then(outer: [f64; 6], inner: [f64; 6]) -> [f64; 6] {
+        let [a, b, c, d, e, f] = outer;
+        let [ia, ib, ic, id, ie, iff] = inner;
+        [
+            a * ia + c * ib,
+            b * ia + d * ib,
+            a * ic + c * id,
+            b * ic + d * id,
+            a * ie + c * iff + e,
+            b * ie + d * iff + f,
+        ]
+    }
+
+    /// The map of the box `from` (x, y, width, height) onto `to`; `None` for an empty box.
+    pub(super) fn boxes(from: [f64; 4], to: [f64; 4]) -> Option<[f64; 6]> {
+        let [fx, fy, fw, fh] = from;
+        let [tx, ty, tw, th] = to;
+        if fw <= 0.0 || fh <= 0.0 || tw <= 0.0 || th <= 0.0 {
+            return None;
+        }
+        let (sx, sy) = (tw / fw, th / fh);
+        Some([sx, 0.0, 0.0, sy, tx - fx * sx, ty - fy * sy])
     }
 }
 

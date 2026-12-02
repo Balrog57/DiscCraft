@@ -80,7 +80,7 @@ H.264 in an `.m2ts` / `.mkv` / `.mp4` / `.mov` that a Blu-ray can carry goes on 
 The Welcome screen opens at startup.
 
 - **Recent Projects**: files you have opened (up to 10). Click a row to open it.
-  **Remove from List** in the right-click menu takes it off the list (the file stays). A file that is gone is grey
+  **Remove from List** in the right-click menu takes it off the list (the file stays). A file that is gone is gray
   and cannot be opened
 - **New Project**: opens the New Project dialog
 - **Open Project…**: choose a `.dcproj`
@@ -182,7 +182,7 @@ The default workspace is laid out as in Encore.
 | Place | Tabs |
 |---|---|
 | Left | Project / Menus / Timelines / Build |
-| Centre | Monitor / Menu Viewer / Flowchart |
+| Center | Monitor / Menu Viewer / Flowchart |
 | Upper right | Properties / Disc / Character / Metadata / Progress |
 | Lower right | Library / Layers |
 | Bottom | Timeline Viewer / Slideshow Viewer |
@@ -216,7 +216,9 @@ The default workspace is laid out as in Encore.
   buttons go one at a time: the one pressed shows that state's subpicture on every button of the menu, and pressing
   it again shows none. Buttons are added with **Menu ▸ Add Button**
 - **Flowchart**: a diagram of the items and their links. Nodes can be dragged
-- **Properties**: the sheet of the selected item. With nothing selected, the disc's settings
+- **Properties**: the sheet of the selected item. With nothing selected, the disc's settings. A field such as a name or
+  a button's text is applied with Enter, Tab or a click elsewhere (selecting another item at once still gives the text
+  to the one you were typing for)
 - **Disc**: the disc's name, description, aspect ratio, audio / subtitle, user operations
 - **Layers**: the menu's layers (eye and lock, `(+)` button sets, `(=1)`–`(=3)` highlights, T for text, % for shapes;
   the background is fixed)
@@ -237,7 +239,7 @@ The default workspace is laid out as in Encore.
   track shown in the monitor), then the name, and at its right **◂ ▸** (**Previous Clip** / **Next Clip**): the
   playhead goes to the start of the clip before / after it on that track and chooses that clip; past the last
   clip, **▸** goes to its end. An arrow with nowhere to go (◂ at the head of the timeline) is dim, as in Encore.
-  The header rows are a lighter grey than the timeline. The orange times (here and in the Monitor) are Encore's hot
+  The header rows are a lighter gray than the timeline. The orange times (here and in the Monitor) are Encore's hot
   text: drag one sideways to move the playhead a frame a point, or click it and type a timecode (Enter goes there,
   Esc leaves it)
 - **Slideshow Viewer**: the list of slides and their order, scaling and transitions
@@ -278,11 +280,12 @@ switches as well.
   menus. Choose the disc's drive, its folder (the one holding `BDMV`), or the drive of a disc image mounted in
   Explorer; the dialog lists its playlists (length, chapters, clips, sound) with the main one, the longest, chosen.
   The playlist's clips are laid out in order, trimmed as it plays them, with its chapter points and an audio track
-  for each sound stream DiscCraft reads (LPCM, AC-3) in the disc's language; DTS and Dolby TrueHD streams are
-  named as left out in the status bar. In a Blu-ray project its subtitles (PG) come in too, as subtitle tracks in the
-  disc's languages: they are taken out of the disc after the timeline is made, while you go on working (the status bar
-  shows how far; the first time, reading a disc in a drive through takes some minutes). In a DVD project they are
-  named as left out, for now. Encrypted discs cannot be read. The timeline shows at once; the clips are opened in the
+  for each sound stream DiscCraft reads (LPCM, AC-3) in the disc's language. DTS sound (of DTS-HD, its core) is
+  taken out of the disc with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (it
+  does not play in the monitor); Dolby TrueHD and DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
+  they are taken out of the disc after the timeline is made, while you go on working (the status bar shows how far;
+  the first time, reading a disc in a drive through takes some minutes). In a DVD project the build turns them into
+  DVD subtitles (four-color pictures). Encrypted discs cannot be read. The timeline shows at once; the clips are opened in the
   background, so their pictures may take a minute to appear.
   With **Make the disc's menu a menu too** (on at first), the first menu the disc shows becomes a motion menu of
   the project: its picture is the first 30 seconds of the disc's menu video, with its music, and each of its
@@ -338,7 +341,7 @@ pictures show and convert as above, chapter thumbnails included.
   29.97 / 25 fps for 1080i 59.94 / 50; progressive for 1080p 23.976 / 24 and 720p). The 1080-line formats also take
   the 1440×1080 of camcorders (HDV / AVCHD)
 - High or Main profile, up to level 4.1, 4:2:0 at 8 bits, and no more than 40 Mbps averaged over the whole file
-- In the disc's colours (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
+- In the disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
 - It starts with a key frame (IDR)
 - For 1080i, it is the timeline's only clip
 
@@ -385,10 +388,10 @@ a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it take
 bit rate, and Check Project warns when it and a video used as it is pass the limit together). A 20-bit WAV goes on
 as 24-bit.
 On a Blu-ray a WAV of 16, 20 or 24 bits at 48, 96 or 192 kHz is LPCM as it is, up to eight channels and 27.648 Mbps
-(24-bit 192 kHz up to 5.1), on its speakers: mono, stereo, front left and right with a centre and/or surrounds (one
-back centre, or a pair of back or side ones), 5.1, 7.0 and 7.1. Speakers a Blu-ray has no layout for, such as 2.1,
+(24-bit 192 kHz up to 5.1), on its speakers: mono, stereo, front left and right with a center and/or surrounds (one
+back center, or a pair of back or side ones), 5.1, 7.0 and 7.1. Speakers a Blu-ray has no layout for, such as 2.1,
 3.1 and 4.1, go on the 5.1 layout (missing speakers silent, a single surround in both surrounds 3 dB down), and 6.1 (and
-seven channels that name none) on the 7.1 layout (the back centre in both back speakers 3 dB down). The more the sound takes, the lower the video's peak bit rate (the stream
+seven channels that name none) on the 7.1 layout (the back center in both back speakers 3 dB down). The more the sound takes, the lower the video's peak bit rate (the stream
 carries 48 Mbps).
 On a PAL DVD a 48 kHz MPEG-1 Layer II file (`.mp2`, `.mpa`) goes on the disc as it is too (on an NTSC DVD and on a
 Blu-ray it is converted: an NTSC player need not play MPEG audio).
@@ -448,7 +451,7 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
 - **Window ▸ Metadata** shows and edits the XMP metadata of the selected asset's file (of a timeline: its video's),
   laid out as in Encore. At the top the search field, then a row with the file's name and **Reload**. Below, the 12
   schemas are always listed (Dublin Core, Basic, Rights Management, Media Management, Basic Job Ticket, Paged-Text,
-  Dynamic Media, Adobe PDF, Photoshop and the three EXIF schemas; greyed while no asset is selected), and each lists
+  Dynamic Media, Adobe PDF, Photoshop and the three EXIF schemas; grayed while no asset is selected), and each lists
   every one of its standard properties when opened, whether the file has a value or not (Dublin Core's 14, from
   Contributor to Type). The properties Encore edits have an edit box (lists such as Creator or Subject separated by ;,
   the rating chosen from a list, Marked a check box), the others show their value (dates as "11/10/26, 21:44:09"), and
@@ -475,21 +478,21 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   and the presets in the list are that format's in that codec. **Use Project Settings** in the preset list puts the
   video back to the project's format and codec at the automatic rate. A video that goes on the
   disc in the chosen format as it is shows **Don't Transcode**. An SD Blu-ray's titles are all the project's format,
-  so the rows are greyed there (**Transcode Defaults…** on the right opens the project settings where it is
+  so the rows are grayed there (**Transcode Defaults…** on the right opens the project settings where it is
   chosen). On the right are **OK**,
   **Cancel**, **Edit Quality Presets…**, **Transcode Defaults…** and two checkboxes for how the video's conversions
   (for either kind of disc) make their pictures. **Use Maximum Render Quality** scales with a filter: a picture made
   smaller averages the pixels each new one covers, so fine detail (thin lines, a fine pattern) turns into its
-  average instead of shimmering, and a picture made larger blends between pixel centres; it is slower. **Use Frame
+  average instead of shimmering, and a picture made larger blends between pixel centers; it is slower. **Use Frame
   Blending**: when the disc's frame rate differs from the video's (24 fps on a 29.97 DVD, say), a picture that falls
   between two of the video's frames mixes them by how near it is to each, instead of showing the one before it
   again. Both are off at first, and changing one makes a new conversion. The same two preset lists are combos in
-  the Properties panel when a video asset is selected, with the two checkboxes under them shown grey as in Encore
+  the Properties panel when a video asset is selected, with the two checkboxes under them shown gray as in Encore
   (they are changed here, in Transcode Settings), and the Transcode Settings columns show the preset's name. The
   Properties panel's **Blu-ray Transcode** combo is Encore's whole list, as in Encore: every Blu-ray preset of the TV
   standard's formats in both codecs, the DVD presets and SD's, by name, then **Automatic: <format>** for each format
   and codec, and **Automatic** (the project's format and codec) at the end; picking one sets the video's format,
-  codec and rate together. What the project cannot make is grey, with the reason on it (SD titles on an HD Blu-ray
+  codec and rate together. What the project cannot make is gray, with the reason on it (SD titles on an HD Blu-ray
   or HD ones on an SD Blu-ray, an SD Blu-ray in the other codec, a DVD preset but on an SD Blu-ray in MPEG-2, film)
 - A DVD's quality presets are Encore's for the TV standard: on an NTSC project first the film ones, **NTSC DV 23.976
   High quality 4Mb VBR 2 Pass**, **7Mb VBR 2 Pass**, **8Mb CBR 1 Pass** and **NTSC DV 23.976 Low quality 4Mb CBR 1
@@ -544,8 +547,8 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   but goes on saying its timeline's shape: on a 16:9 timeline a file that says 4:3 is marked 16:9 on the disc (and
   the reverse), only those few bits of its headers changed in a copy in the build's cache
 - For a picture, **Interpret Footage…** offers **Ignore alpha channel**: a picture with transparent parts (a PNG,
-  say) is drawn in its own colours without its transparency (in a menu the background does not show through it; as
-  a slide it is not laid over black). Use it for a picture whose alpha is broken or hides its colours. A picture's
+  say) is drawn in its own colors without its transparency (in a menu the background does not show through it; as
+  a slide it is not laid over black). Use it for a picture whose alpha is broken or hides its colors. A picture's
   pixel aspect ratio can be chosen too, as a video's. Of its own, a picture the size of a DVD frame (720×480, 720×486,
   720×576) has SD pixels, as in Encore ("SD NTSC (0.9091)"): as a slide it fills a 4:3 DVD frame pixel for pixel; any
   other picture has square pixels unless its file says otherwise. The preview shows slides in the same shape
@@ -585,7 +588,7 @@ the disc as it is, the cut snaps to the start of a GOP.
   encoded to H.264 and joined at IDR pictures, so it is trimmed to the very frame
 - The first clip can be removed too (the second becomes the new first)
 - Drag a clip's body left or right to move it. The gap this leaves in front of it plays black on the disc
-  (playback in the Monitor skips gaps). Clips cannot be put over their neighbours
+  (playback in the Monitor skips gaps). Clips cannot be put over their neighbors
 - Right-click a clip: **Clear Video Clip** removes it and leaves its place empty (the clips after it stay where they
   are, and their chapters with them); **Ripple Delete** removes it and moves the clips after it up into its place. A
   title's only clip stays
@@ -640,7 +643,7 @@ Here ▸** and a sound file of the project, or drag a sound file from the Projec
 it is dropped on the row, it is butted on to the end of the track's last clip, and a line marks that place; dropped
 anywhere else it becomes a new track). Each clip shows its own
 file's waveform. Clips do not go over one another: a clip that would is refused, a clip
-dragged along the track stops at its neighbours, and an edge does not pass the clip next to it. **Clear Audio Clip**
+dragged along the track stops at its neighbors, and an edge does not pass the clip next to it. **Clear Audio Clip**
 (right-click a clip of a track that has several) takes one off. On the disc the track is one stream: each clip's
 part of its file where the clip is, silence between; PCM when every clip is a WAV; Dolby Digital clips of one form
 (the same bit rate and channels) are joined by their own frames, not re-encoded (each placed to the nearest 32 ms);
@@ -682,7 +685,7 @@ the first image, with the default slide length of 6 seconds).
 | Transition | None / Cross Dissolve / Dip to Black / Wipe. 0.1 to 10 seconds long (2 seconds by default). Each slide can have its own |
 | Manual advance | When on, each slide waits until the viewer moves on with the remote control. The same check box in a selected slide's sheet holds that slide only |
 | Pan & Zoom | With **Pan & Zoom** on in a slide's properties, the picture moves slowly while the slide is up (Pan: None / Pan Left / Pan Right / Pan Up / Pan Down; Zoom: Zoom In / Zoom Out / None). The slideshow's **Random Pan & Zoom** gives a motion to every slide that has no setting of its own |
-| Create Subtitle | Makes subtitles from each slide's name and description (**Include** also takes the next slide's name). Each slide can choose its highlight (group), stroke and alignment; the colours come from the slideshow's colour set |
+| Create Subtitle | Makes subtitles from each slide's name and description (**Include** also takes the next slide's name). Each slide can choose its highlight (group), stroke and alignment; the colors come from the slideshow's color set |
 
 Drag slides to reorder them; **Edit ▸ Clear** (Delete) removes them. Adding audio lets you fit the length to it (drag the circle below the audio list, the pick whip, onto audio in the Project panel to add it).
 Write a slide's name and description in its properties (as subtitles they also become the disc's chapter names).
@@ -743,10 +746,10 @@ The first menu made becomes **First Play** and the **Title Button** automaticall
 
 The rules for PSD layer names: a group starting with `(+)` is a button (so are the `(+#)` chapter, `(+>)` next page
 and `(+<)` previous page buttons of a chapter index Encore made, which come in with those kinds); `(=1)` / `(=2)` / `(=3)` are the button's
-highlight (subpicture), drawn in colours 1 / 2 / 3 of the menu's colour set; `(%)` is a video thumbnail button; `(^)`
-is auto activate. With the colour set on **Automatic**, the colours come from the layers, as in Encore: the first
-button's layer colours (each layer's last opaque pixel) become highlight group 1 and the next button with different
-colours group 2; buttons with the same colours share that group, and any others use group 1. A colour a button has
+highlight (subpicture), drawn in colors 1 / 2 / 3 of the menu's color set; `(%)` is a video thumbnail button; `(^)`
+is auto activate. With the color set on **Automatic**, the colors come from the layers, as in Encore: the first
+button's layer colors (each layer's last opaque pixel) become highlight group 1 and the next button with different
+colors group 2; buttons with the same colors share that group, and any others use group 1. A color a button has
 no layer for is a light tint at 47 %. As in Encore, a button covers all the layers of its set, hidden ones too, and
 shows only its own highlight layers when it is selected: a set without them (a picture laid out as a button) shows no
 highlight. (A button made in DiscCraft without a subpicture or text highlight gets a frame instead.) Moving, resizing,
@@ -768,11 +771,11 @@ buttons are shown on every page. If no buttons are outside the page groups, the 
 Layer styles in the PSD (a stroke, glows, shadows and the rest) are in the menu's picture as they look in the PSD.
 
 With **Export Highlights in Rich Color** (the menu's **Basic** properties) on, a Blu-ray shows those layers in their
-own colours instead — gradients and soft edges as they are, as Encore does. A button with only a `(=1)` layer shows
+own colors instead — gradients and soft edges as they are, as Encore does. A button with only a `(=1)` layer shows
 it when selected and when activated; a button with `(=2)` or `(=3)` layers shows `(=1)` in the normal state, `(=2)`
 when selected and `(=3)` when activated (nothing in a state whose layer it lacks). The Menu Viewer's **Normal** /
-**Selected** / **Activated** buttons show them the same way; the Project Preview keeps the colour set's colours, as Encore's
-preview does. A DVD's highlights stay in the colour set's colours.
+**Selected** / **Activated** buttons show them the same way; the Project Preview keeps the color set's colors, as Encore's
+preview does. A DVD's highlights stay in the color set's colors.
 
 ### 8.2 Buttons
 
@@ -794,11 +797,11 @@ preview does. A DVD's highlights stay in the colour set's colours.
 - **Object ▸ Convert to Object** turns a button back into text
 - **Object ▸ Convert to Replacement Layer** (Ctrl+J) makes the selected image or shape a replacement layer, shown
   as **(!)** in the Layers panel. A still dragged from the Project panel onto it takes its place, scaled to fit the
-  layer with its own shape and centred, keeping the layer's opacity, shadow and turn (anywhere else a still becomes
+  layer with its own shape and centered, keeping the layer's opacity, shadow and turn (anywhere else a still becomes
   a new layer). **Convert to Object** makes it an ordinary layer again
 - **Window ▸ Character** (F3) shows the character settings of the selected text or button on their own (the same rows
   as in the Properties). With nothing selected it shows those of the next text you type (as in Encore): its size,
-  colour, font, style and format; a text then made with the Text tool gets them (in the one undo step that adds it).
+  color, font, style and format; a text then made with the Text tool gets them (in the one undo step that adds it).
   **Reset** puts them back to the defaults. **Kerning** is **Metrics** (the font's own pairs) or, as in Encore, a
   number from the list (−100 to 200) or typed (−1000 to 1000, in 1/1000 em) that changes the room between every two
   characters. **Tsume** (0 to 100 %) takes that share of the blank around Japanese characters out, as each glyph
@@ -834,8 +837,8 @@ preview does. A DVD's highlights stay in the colour set's colours.
   text's columns are spread down to the box's height in the same way (the last column starts at the top)
 - **Window ▸ Styles** (Ctrl+F2) puts a predefined look on text: choose a set (**General**, built in, or **User**,
   your own), select a text object or buttons in the Menu Viewer, and press **Apply** (or double-click the style). A
-  style is a font, size, colour, character formatting and drop shadow; on a button it changes the formatting and the
-  shadow of its text (the size, colour and font of button text are the menu's). **New** keeps the look of the
+  style is a font, size, color, character formatting and drop shadow; on a button it changes the formatting and the
+  shadow of its text (the size, color and font of button text are the menu's). **New** keeps the look of the
   selected text or button as a style of the User set, **Delete** removes one. The **Image** / **Text** / **Shape**
   buttons choose which styles are listed, as in Encore. An image or shape style is layer effects and a drop shadow
   (DiscCraft's own: **No Effects**, **White Edge**, **Dark Edge**, **Soft Glow**, **Raised**, **Raised with Shadow**,
@@ -848,7 +851,7 @@ preview does. A DVD's highlights stay in the colour set's colours.
   text on the button's **Character** tab; the effects go with the text when it becomes a button (**Convert to
   Button**) and back
 - **Object ▸ Create Subpicture** (Alt+Ctrl+B) gives the selected buttons a subpicture of their own (shown as **(=1)
-  Subpicture** in the Layers panel), drawn in colour 1 of the colour set instead of their text or frame highlight.
+  Subpicture** in the Layers panel), drawn in color 1 of the color set instead of their text or frame highlight.
   A button of a menu made from a PSD takes the shape of its artwork (what the button's `(+)` layer set shows),
   found by its place, or by its name when it was moved or resized since, and stretched over the button as it is
   now. Any other button (made in DiscCraft, or one without artwork) takes the shape of its own text and video
@@ -856,9 +859,9 @@ preview does. A DVD's highlights stay in the colour set's colours.
   is opened in PhotoCraft (**Edit Menu in PhotoCraft**), the subpicture is in the PSD as a hidden `(=1)` layer of the
   button's set, as Encore keeps it
 - **Edit ▸ Paste as Subpicture** (Shift+Ctrl+V) works on any button: select an image or shape layer and **Copy** (or
-  **Cut**) it, select one button, then paste. The layer's shape becomes colour 1 of the button's subpicture (shown
+  **Cut**) it, select one button, then paste. The layer's shape becomes color 1 of the button's subpicture (shown
   as **(=1) Subpicture** in the Layers panel), added to what it had; the button is then highlighted in that shape
-  instead of its text or frame. The layer's colour and opacity do not matter, only its shape. A layer that reaches
+  instead of its text or frame. The layer's color and opacity do not matter, only its shape. A layer that reaches
   past the button widens the button to take it in, as in Encore (its text and video thumbnail stay where they were;
   the part outside the frame is left out); the highlight and the remote use the wider button. A turned button
   widens the same way, turned with it. Taking the subpicture away fits the button to its content again
@@ -883,11 +886,11 @@ right, how to wrap, whether to leave out "Next" and "Previous" buttons) and the 
 ### 8.3 Text and shapes
 
 - Click with the **Text tool** (T) or the **Vertical Text tool** (Y) and type. Font, font style, size, leading,
-  tracking, baseline, superscript / subscript, colour and anti-aliasing can be set. **Leading** is Encore's:
+  tracking, baseline, superscript / subscript, color and anti-aliasing can be set. **Leading** is Encore's:
   **Automatic** sets the lines 120 % of the size apart; a number (typed, or picked from the **▾** list of 6 to 72) is
   the distance between the lines' baselines (between the columns of a vertical text) in pixels
 - **Formatting some of the characters**: select characters in the text's **Text** field in the Properties, and the
-  character rows there and in the Character panel (F3) show and set theirs alone — size, colour, font, font style,
+  character rows there and in the Character panel (F3) show and set theirs alone — size, color, font, font style,
   bold, italic, underline, strikethrough, caps, tracking and baseline — as Encore's Character panel does for
   characters selected with the text tool. A **Characters** row says which ones are selected; **Whole text** lets go of
   them, and a setting then applies to every character. The alignment, leading and the other paragraph settings are
@@ -895,7 +898,7 @@ right, how to wrap, whether to leave out "Next" and "Previous" buttons) and the 
   they are set (in vertical text, a column by its characters' lengths). Typed characters take the formatting of the
   character before them
 - Put **Images** and **Shapes** (rectangle / rounded rectangle / ellipse) from the **Library** on the menu with
-  **Place**, or by dragging them from the Library into the menu viewer: a button lands centred where it is dropped,
+  **Place**, or by dragging them from the Library into the menu viewer: a button lands centered where it is dropped,
   an image or a shape with its corner there (moved in to stay in the frame), and a background becomes the menu's.
   The **Layers** panel handles their order and the eye / lock (the background cannot be moved)
 - **Text items** (Encore's): select a text object in the menu viewer and press **Add Item** in the Library: it is
@@ -935,22 +938,22 @@ right, how to wrap, whether to leave out "Next" and "Previous" buttons) and the 
 - **Guides**: **View ▸ New Guide…** (Shift+Alt+Ctrl+:) sets one at a position you type; **Show Guides** (Ctrl+:),
   **Snap to Guides** (Shift+Ctrl+:), **Lock Guides** (Alt+Ctrl+:) and **Clear Guides** handle them
 
-### 8.4 Colours and highlights
+### 8.4 Colors and highlights
 
-**Menu ▸ Edit Menu Color Set…** sets the normal / selected / activated colours
+**Menu ▸ Edit Menu Color Set…** sets the normal / selected / activated colors
 (highlight frames, text and subpictures). **Highlight groups** let several buttons light up together.
 Type a **Name** and press **New** to keep the set in the project; it is then listed under **Color Set** for any
-menu, and **Delete** removes the chosen one (menus that took it keep their colours). **Export…** writes the set
+menu, and **Delete** removes the chosen one (menus that took it keep their colors). **Export…** writes the set
 to a file (`.dcmenucolors`) and **Import…** reads one into the dialog, for another menu or project.
 **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture** (Ctrl+3 / Ctrl+4 / Ctrl+5) compare them on the canvas.
 For choosing the groups button by button, and for invisible highlights, see
-[highlight colours, button by button](#145-highlight-colours-button-by-button).
+[highlight colors, button by button](#145-highlight-colors-button-by-button).
 
 ### 8.5 Background and motion menus
 
 Set in the menu's sheet of the Properties panel (**Basic / Motion / Pop-up**).
 
-- The background is a colour / an image / a video asset (not a timeline). With video it becomes a motion menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
+- The background is a color / an image / a video asset (not a timeline). With video it becomes a motion menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
 - Given a video, a menu made from a PSD keeps its PSD, as in Encore: the video takes the place of the PSD's bottom
   layer (its background), and the other layers (buttons, texts, decorations) stay over the video. Setting the
   Motion tab's video back to **None** brings the PSD's background back. Editing in PhotoCraft and saving to a file
@@ -967,7 +970,8 @@ is the whole job, including the loop, the audio and what to hide afterwards.
 ### 8.6 Reworking in a PSD
 
 - **Edit ▸ Edit Menu in PhotoCraft** (Shift+Ctrl+M): turns the menu into a layered PSD and opens it in PhotoCraft
-  (or the default application); a menu made from a PSD, with no text added, opens that PSD as it is. It is read
+  (or the default application); a menu made from a PSD, with no text, shape or button text added and no button
+  moved, opens that PSD as it is. It is read
   again automatically when you save. The PSD is kept in `<project>.menus/`. When it is read again, each `(+)`
   group finds its button by name (a renamed group by its layer id, which Photoshop keeps; in a PSD without layer
   ids, a renamed group that overlaps its button; a copied group is a new button) and the buttons take the PSD's
@@ -976,7 +980,7 @@ is the whole job, including the loop, the audio and what to hide afterwards.
   pages reads every page again
 - **Menu ▸ Save Menu as File…**: writes the menu as a PSD
 - In the PSD (both commands above), the texts and the buttons' texts are editable type layers, as Encore writes
-  them: in Photoshop they can be retyped with the Type tool and keep their font, size, colour, alignment, paragraph
+  them: in Photoshop they can be retyped with the Type tool and keep their font, size, color, alignment, paragraph
   box and angle, and a drop shadow is a layer style. Until a text is retyped, the layer shows the text as DiscCraft
   draws it (Photoshop lays text over the picture with its text gamma, so the soft edges look a little brighter). A
   text with other layer effects (stroke, glow, bevel, overlay) is written as pixels
@@ -984,7 +988,11 @@ is the whole job, including the loop, the audio and what to hide afterwards.
   commands' PSD (they are not flattened into one picture): what was added in DiscCraft since goes over them, a
   button's new text into its `(+)` set, and a new button as a new set. On a menu with `(#)` pages, the additions go
   into the page's group. When the PSD is not the size of the disc's frame (a 1920x1080 PSD in a PAL DVD project,
-  for example), it is written at its own size with its layers, and what was added in DiscCraft is scaled to it
+  for example), it is written at its own size with its layers, and what was added in DiscCraft is scaled to it. A
+  button moved or resized in DiscCraft takes its `(+)` set's layers to its place and size in the PSD (its video
+  frame too, when that was moved on its own), so it stays there when the PSD is read again. A button turned or mirrored
+  in DiscCraft has its set turned or mirrored in the PSD too (read again, the turn is in the PSD's layers and the button's
+  own turn goes back to none)
 - A menu with pages is written whole into one PSD, from whichever page: the first page at the top level, the later
   pages as the groups `(#) ページ 1`, `(#) ページ 2`… (each with its buttons' sets). When it is read again, each page
   follows its own group, and a `(#)` group added in the editor becomes a new page. The texts and shapes of a menu
@@ -1017,7 +1025,7 @@ the Flowchart, you can also drag the disc onto the item's box.
   line turns back. Each box is placed so its link comes in level with the button or end action it leaves from, or
   below the box before it when there is no room
 - A box is the item's picture (a timeline's first chapter's poster frame, a chapter playlist's first entry's, a
-  playlist's first item's), in an edge of its kind's colour, with the mark of its kind at the top left and, at the
+  playlist's first item's), in an edge of its kind's color, with the mark of its kind at the top left and, at the
   top right, **where its link goes in**: **C** the chapter (the picture is that chapter's frame), **B** the button a menu is entered at (its default
   button when the link names none), **A** /
   **S** the audio track and subtitle the link selects. A menu lists its buttons under it page by page
@@ -1078,8 +1086,8 @@ For reading a whole disc off the page — First Play, menus that lead back up, w
   (`file start end left top right bottom`) and asks for the folder of its pictures; an image script starts with
   `Display_Area (left top right bottom)` and `Directory <folder>`, then `number start end file`. In **Map
   Colors**, click the first picture to pick its **Background** (transparent), **Fill / Color 1** (drawn in the
-  colour group's fill) and **Outline / Color 2** (the group's stroke); any other colour is transparent, so pictures
-  with sharp edges and three colours look best. **Relative** moves every subtitle by the timecode given (`-` in
+  color group's fill) and **Outline / Color 2** (the group's stroke); any other color is transparent, so pictures
+  with sharp edges and three colors look best. **Relative** moves every subtitle by the timecode given (`-` in
   front for earlier). Picture subtitles show their file name on the timeline and cannot have their text edited;
   they can be moved and trimmed like other subtitles
 - Or import a subtitle file as an asset and drop it on the Timeline Viewer to make the clips
@@ -1088,10 +1096,10 @@ For reading a whole disc off the page — First Play, menus that lead back up, w
   tracks (up to 32). Text subtitles (SRT, WebVTT, ASS / SSA, MP4 / MOV text (tx3g)) are taken out as `.srt`, a Blu-ray's PGS as `.sup`
   and a DVD's subtitles (VobSub) as `.idx` and `.sub`,
   into a `<project name>.subtitles` folder beside the project (a temporary folder before the project is saved), and
-  become ordinary subtitle assets (editable too). ASS styling (placement and colour tags, drawings) is dropped and the
-  text kept. Each track takes the language the file names. A VobSub without a palette (such as an MKV made from a VOB alone) is taken out with a default palette that shows white letters with a black edge. In a Blu-ray project each VobSub picture becomes a PGS subtitle (its colours and transparency as they are, enlarged to the Blu-ray's frame). In a DVD project, PGS pictures are turned into the DVD's
-  four subtitle colours (transparent and three colours chosen from the whole track; white letters with a black edge
-  become white, black and the grey between). Forced subtitles (shown even with subtitles turned off) stay forced either way. To add them later: **Timeline ▸ Import Subtitles ▸ Subtitles in the Video** (DiscCraft's own)
+  become ordinary subtitle assets (editable too). ASS styling (placement and color tags, drawings) is dropped and the
+  text kept. Each track takes the language the file names. A VobSub without a palette (such as an MKV made from a VOB alone) is taken out with a default palette that shows white letters with a black edge. In a Blu-ray project each VobSub picture becomes a PGS subtitle (its colors and transparency as they are, enlarged to the Blu-ray's frame). In a DVD project, PGS pictures are turned into the DVD's
+  four subtitle colors (transparent and three colors chosen from the whole track; white letters with a black edge
+  become white, black and the gray between). Forced subtitles (shown even with subtitles turned off) stay forced either way. To add them later: **Timeline ▸ Import Subtitles ▸ Subtitles in the Video** (DiscCraft's own)
 - Text scripts written by Encore (UTF-16 LE) can be read too. **Timeline ▸ Export Subtitles ▸
   Subtitle Track** writes SRT / text scripts
 - **Create Subtitle** of a slideshow makes subtitles from the slides' names and descriptions
@@ -1118,22 +1126,22 @@ Select a subtitle clip and the Properties panel shows the **Subtitle Clip** shee
 | Field | Contents |
 |---|---|
 | Text / Duration / In point / Out point | The text and the times |
-| Highlight | Group 1 to 3 (a set of colours). **Track Setting** follows the track's group |
+| Highlight | Group 1 to 3 (a set of colors). **Track Setting** follows the track's group |
 | Stroke | None / Thin / Medium / Thick / Extra Thick |
 | Align | The vertical place (100 % is the bottom) |
-| Justify | Left / Center / Right (centre by default; left and right stand on the title-safe edges) |
+| Justify | Left / Center / Right (center by default; left and right stand on the title-safe edges) |
 
-The colours are set under **Color Set** in the properties of the timeline (for slide subtitles, of the slideshow).
+The colors are set under **Color Set** in the properties of the timeline (for slide subtitles, of the slideshow).
 
-- Each of groups 1 to 3 has a colour and an opacity for the fill, the stroke and the anti-alias. The default
-  colours are Encore's
-- With **Create anti-alias color from fill and stroke** on, the anti-alias colour (the one that softens the edge of
+- Each of groups 1 to 3 has a color and an opacity for the fill, the stroke and the anti-alias. The default
+  colors are Encore's
+- With **Create anti-alias color from fill and stroke** on, the anti-alias color (the one that softens the edge of
   the letters) is halfway between the fill and the stroke. Turn it off to choose your own
-- Type a **Name** and press **New** to save the current colours as a colour set of the project. Saved sets can be
-  chosen in the **Color Set** list and removed with **Delete** (a timeline holds a copy of the colours, so changing
+- Type a **Name** and press **New** to save the current colors as a color set of the project. Saved sets can be
+  chosen in the **Color Set** list and removed with **Delete** (a timeline holds a copy of the colors, so changing
   a set later does not change it)
-- **Export… / Import…** exchange a colour set as a file (`.dccolors`). **Reset to Default** brings back the original
-  colours
+- **Export… / Import…** exchange a color set as a file (`.dccolors`). **Reset to Default** brings back the original
+  colors
 
 Keep subtitle text inside the title-safe area (80 % of the frame). **View ▸ Show Safe Areas** (Ctrl+6) shows it.
 Subtitles that do not fit are reported by the [project check](#11-checking-the-project).
@@ -1144,7 +1152,7 @@ Subtitles that do not fit are reported by the [project check](#11-checking-the-p
 or F4. In the check window, tick the items under **Check** and press **Start**; the results come out by item in two
 columns, **Name** and **Problem** (an item with several problems is folded into "{n} errors"; the wording follows
 Encore). An error has a cross in a circle and a warning an exclamation mark in a triangle before it, so they can be
-told apart without the colours; the colours themselves are chosen to stay apart for every kind of colour vision. The
+told apart without the colors; the colors themselves are chosen to stay apart for every kind of color vision. The
 Build panel's check list, its result and the layer break check (a tick for a good place) mark their lines the same way.
 
 | Category | What it looks at |
@@ -1217,7 +1225,7 @@ and plays it. The remote control's arrow keys, Title / Menu, chapters and audio 
 A Blu-ray's playlist shows its items in turn, each as its own title (a timeline, a slideshow or a chapter playlist).
 The remote's chapter keys go through a timeline's chapters and on from its last chapter to the next item.
 Before building, it shows the picture and sound of the selected timeline as they are (Space to play, with sound;
-subtitles appear in the colours of the colour set).
+subtitles appear in the colors of the color set).
 DTS tracks are silent.
 
 ## 13. Building
@@ -1317,7 +1325,7 @@ says why in a dialog (**Copy** puts the error on the clipboard); the error also 
   label made elsewhere), **Unlink** (the file stays where it is). A label made beside the project before labels were
   linked is offered there (**Link This File**). Making another label links the new one instead; the earlier file
   stays.
-  Print it with DesignCraft's **File ▸ Print**: the printer's CD/DVD paper, at 100 % (not scaled to fit), centred,
+  Print it with DesignCraft's **File ▸ Print**: the printer's CD/DVD paper, at 100 % (not scaled to fit), centered,
   with the printer's disc settings (inner and outer diameter) as the package says too. Without DesignCraft, the
   label is a PSD for PhotoCraft (300 or 600 dpi, the ring as a layer mask on the group of the picture and the
   texts, the guides a hidden layer), opened in PhotoCraft. On the command line: `disccraft-cli disc-label
@@ -1331,11 +1339,8 @@ says why in a dialog (**Copy** puts the error on the clipboard); the error also 
 
 The chapters before this one go in the order the work does. This chapter is the part that makes a disc
 feel authored: scene-selection menus with pictures in the buttons, menus built out of the Library, routes
-you set by hand, hidden buttons, highlight colours chosen button by button, motion menus with sound, and
+you set by hand, hidden buttons, highlight colors chosen button by button, motion menus with sound, and
 reading the disc's size as you work. Each section is steps you can follow, with the limits next to them.
-
-> Screenshots are placeholders for now. They are to be added under `docs/images/user-guide/`; until they
-> are there, the picture shows as a broken link and the words below are all there is.
 
 ### 14.1 A scene-selection menu with pictures
 
@@ -1376,7 +1381,7 @@ Things to know:
 - With **Motion Buttons** on, a thumbnail button plays its video instead of holding one picture, from the
   linked chapter's start or its poster frame.
 
-![Timeline Viewer with chapter points and poster frames](images/user-guide/chapter-poster.png)
+![The Timeline Viewer with chapter points](manual/images/en/timelines/timeline.png)
 
 ### 14.2 Building a menu out of the Library
 
@@ -1387,7 +1392,7 @@ into it. A menu made this way is an ordinary menu afterwards; nothing marks wher
    (**General**, or **User** for your own), select a preset and press **New Menu** (the picture button with
    a **+** under the list). It opens in the Menu Viewer and appears in the Project
    and Menus panels.
-2. Name it (**Alt+Ctrl+R**) — "Menu #1", "Scene Selection", whatever you will recognise next month.
+2. Name it (**Alt+Ctrl+R**) — "Menu #1", "Scene Selection", whatever you will recognize next month.
 3. Click the kind toggle for buttons (the second picture), select one and press **Place** (the arrow
    going into a frame) once for every timeline the menu is to offer. The
    buttons land on the canvas.
@@ -1399,7 +1404,7 @@ into it. A menu made this way is an ordinary menu afterwards; nothing marks wher
    the same face. Retype it with the **Text tool** (T). Copy and paste between menus the same way to carry
    the look along.
 6. Select the title and choose **Object ▸ Drop Shadow…** (Shift+Ctrl+O). Tick **Drop Shadow** and
-   **Preview**, set colour, opacity, angle, distance, size and spread, and press **OK**. The same dialog
+   **Preview**, set color, opacity, angle, distance, size and spread, and press **OK**. The same dialog
    works on a button, an image or a shape.
 7. For a way back, paste the text again, change it to "Main Menu" and press **Ctrl+B**
    (**Object ▸ Convert to Button**). This is how a button is made out of nothing.
@@ -1412,7 +1417,7 @@ A background can be changed at any time: select a background in the Library and 
 **Set Background**. **Replace** swaps the open menu's design for another preset's and keeps the links by
 button number.
 
-![The Library panel and a menu built from its buttons](images/user-guide/library-menu.png)
+![The Library panel](manual/images/en/screen/library.png)
 
 ### 14.3 Routing and numbering by hand
 
@@ -1421,7 +1426,7 @@ sensible path for you (the rules are in [Preferences ▸ Menus](#15-preferences)
 project, so the disc routes the same wherever it is built). Set it by hand when the buttons are arranged
 oddly, when a row should not wrap, or when a route should lead somewhere nobody would think to look.
 
-The automatic routing follows Adobe Encore CS6's rules. Buttons whose left (top) edges or centres line up
+The automatic routing follows Adobe Encore CS6's rules. Buttons whose left (top) edges or centers line up
 within 9 px form a column (row): up and down (left and right) walk along it and wrap at the ends. A button
 just out of line (overlapping the row but 10 to 18 px off) breaks the whole row, and so do buttons that partly
 overlap each other and a button 10 to 18 px from one of the row's (a bar just below it). A bar that contains other buttons (a strip behind a row of items) is in no row and steps
@@ -1441,7 +1446,7 @@ out, the leftmost button goes up and left to "Previous" and the rightmost down a
    over empty canvas clears that route. The directions you have not touched stay automatic.
 5. Turn the routing display off and try it: **File ▸ Preview** (Alt+Ctrl+Space) and the arrow keys.
 
-![The button routing cross](images/user-guide/routing.png)
+![The button routing cross](manual/images/en/advanced/routing.png)
 
 ### 14.4 A hidden button and an Easter egg
 
@@ -1465,9 +1470,9 @@ Make one like this:
 5. Select those two buttons and set **Highlight** to **Group 2**. Leave the visible button and the image
    button on **Group 1**.
 6. **Menu ▸ Edit Menu Color Set…**, choose **Menu Default**, tick **Preview**, and set every opacity in
-   Highlight Group 2 to 0 % — colours 1, 2 and 3, in both the selected and the activated column. The group 2
+   Highlight Group 2 to 0 % — colors 1, 2 and 3, in both the selected and the activated column. The group 2
    buttons vanish completely.
-7. In the same dialog, give Highlight Group 1 a colour you will notice (bright green is the classic) —
+7. In the same dialog, give Highlight Group 1 a color you will notice (bright green is the classic) —
    that is the sign that the viewer has arrived. If the egg should stay dark even when it is found, set
    its opacity to 0 as well and the button is invisible even when selected.
 8. Turn the routing display on and number the buttons: the visible one 1, the invisible ones 2 and 3, the
@@ -1487,33 +1492,31 @@ Notes:
 - The other trick worth knowing: a button can link to a menu **with a button chosen**, so the menu opens
   with that button already highlighted.
 
-![A menu with invisible buttons and the route between them](images/user-guide/hidden-button.png)
-
-### 14.5 Highlight colours, button by button
+### 14.5 Highlight colors, button by button
 
 A menu's highlights are subpictures: overlay pictures drawn on or around a button when the cursor arrives
-(selected) and when the button is pressed (activated). A menu has a colour set — a normal group and three
-highlight groups, and each group has three colours, each with a selected and an activated colour and
+(selected) and when the button is pressed (activated). A menu has a color set — a normal group and three
+highlight groups, and each group has three colors, each with a selected and an activated color and
 opacity. Every button says which group it uses.
 
 1. Select the menu and choose **Menu Default** in **Color Set** instead of **Automatic**. Automatic
-   invents colours for each menu, which is fine when there is one menu and messy when there are six.
+   invents colors for each menu, which is fine when there is one menu and messy when there are six.
 2. **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
    (Ctrl+3 / Ctrl+4 / Ctrl+5) shows each state on every button of the canvas (the same again hides it).
 3. Select a button (click inside its border, off the routing cross) and change **Highlight** to another
    group. Buttons in the same group are highlighted together, which is what makes a row of "Chapter 1 / 2 / 3"
    buttons read as one group.
-4. **Menu ▸ Edit Menu Color Set…** is where the colours are. Tick **Preview** and move the dialog aside so
-   some buttons are still visible: change a colour or an opacity and the menu changes with it. **Use
+4. **Menu ▸ Edit Menu Color Set…** is where the colors are. Tick **Preview** and move the dialog aside so
+   some buttons are still visible: change a color or an opacity and the menu changes with it. **Use
    Selected Colors as Activated Colors** makes pressing a button look like arriving at it.
-5. Most discs use one colour scheme throughout. Change Menu Default once and every menu that uses it
+5. Most discs use one color scheme throughout. Change Menu Default once and every menu that uses it
    follows.
 
-To carry colours into another project, save the menu as a template (Ctrl+Alt+M) and open that template
-there; a menu's colour set has no file of its own. Subtitle colour sets do (`.dccolors`,
+To carry colors into another project, save the menu as a template (Ctrl+Alt+M) and open that template
+there; a menu's color set has no file of its own. Subtitle color sets do (`.dccolors`,
 [10.3](#103-appearance)).
 
-![The Menu Color Set dialog](images/user-guide/color-set.png)
+![The Menu Color Set dialog](manual/images/en/advanced/color-set.png)
 
 ### 14.6 Motion menus, with sound and movement
 
@@ -1555,8 +1558,6 @@ rate, and it is the kind of motion menu that older players mind most, so try it 
 of discs. After **File ▸ Render ▸ Motion Menu** the Project Preview plays the buttons' video; a button linked to a
 slideshow shows its first slide, still, as in Encore.
 
-![The Motion tab of a menu](images/user-guide/motion-tab.png)
-
 ### 14.7 Five ways to link a button
 
 | Way | How | Use it when |
@@ -1593,7 +1594,7 @@ the right as a tree of boxes, each link a line into a box of its own.
 A disc that plays badly is usually one with a missing end action or an orphan. The check finds both
 ([11](#11-checking-the-project)), and the Flowchart shows them as boxes with no line into them.
 
-![The Flowchart with linked menus and timelines](images/user-guide/flowchart.png)
+![The Flowchart with linked menus and timelines](manual/images/en/navigation/flowchart.png)
 
 ### 14.9 Reading the disc's size as you work
 
@@ -1663,12 +1664,12 @@ So that you are not looking for it:
 | Preview | The player the Project Preview and the Monitor stand for. **TV mode**: 16:9 Widescreen, 4:3 Letterbox (a 16:9 title is shown with bars above and below, on a 4:3 screen), or 4:3 Pan & Scan (the middle of a 16:9 title fills the 4:3 screen, its sides cut). **Player region code**: All regions, or one of 1 to 8 — a DVD limited to other regions does not open in the preview (the status bar says why). **Audio language**: when the disc chooses no audio track itself, a title's first track in this language is heard. **Subtitle language**: when no subtitles are shown, a title's first subtitle track in this language is shown. A built Blu-ray opened in the preview picks its first audio and subtitle streams in these languages too, as a player does, while the disc has chosen none. **Player parental level**: None, or 1 to 8 — a disc whose parental level (Build panel) is higher does not play, as on a locked player (the preview has no password to give). The defaults (widescreen, all regions, no language, no level) play every disc as it is. **Preview playback quality**: the same choice for the Project Preview's titles (High by default). Kept in `config.toml` |
 | Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes are in the build's destination and are not touched). Nothing is ever written into or beside your media files |
 | Menus | Button routing (movement up, down, left and right, how and by which rule to wrap, leaving out "Next" and "Previous" buttons), the default for syncing button names. **Kept in the project** (the routing is the same whichever computer builds it) |
-| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colours goes to the encoder as it was decoded, with nothing converted. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
-| Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Appearance**: **System** (follows the OS's dark or light), **Dark** (the default) or **Light**. **Dark Theme** / **Light Theme**: the theme for each appearance (**DiscCraft (Encore)**, the default, DiscCraft's colours after Encore's; the built-in themes the other Craft apps have; or a theme in the Craft theme library). They change at once and are kept for the next start. The appearance and the themes are shared with the other Craft apps |
+| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colors goes to the encoder as it was decoded, with nothing converted. On an NVIDIA card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file, in BT.709 or in HDR (HLG, PQ) and BT.2020 (its colors converted as the processor converts them), is decoded and encoded inside the card (4K 10-bit HEVC goes from 20 frames a second to about 400), also at another frame rate, with black bars for another shape, turned upright as its file says (as a phone's often is), and as fields on a 1080i disc. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
+| Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Appearance**: **System** (follows the OS's dark or light), **Dark** (the default) or **Light**. **Dark Theme** / **Light Theme**: the theme for each appearance (**DiscCraft (Encore)**, the default, DiscCraft's colors after Encore's; the built-in themes the other Craft apps have; or a theme in the Craft theme library). They change at once and are kept for the next start. The appearance and the themes are shared with the other Craft apps |
 
 ## 16. Keyboard shortcuts
 
-`Ctrl` is `Cmd` on macOS. Some (Ctrl+Z and others) do not act while you type text.
+`Ctrl` is `Cmd` on macOS. Some (Ctrl+Z and others) do not act while you type text (Ctrl+Z then takes back typing in the field; once Enter applies the field, the field lets go of the keyboard and Ctrl+Z undoes the change. After Tab moves to the next field, Ctrl+Z / Shift+Ctrl+Z are Undo / Redo as long as nothing is typed there).
 
 ### 16.1 Files and projects
 

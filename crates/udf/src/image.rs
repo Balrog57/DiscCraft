@@ -294,6 +294,13 @@ fn prepare_files(video_ts: &[ImageFile]) -> Result<Vec<FileMeta>, UdfError> {
 
     for item in video_ts {
         let size = file_size(&item.source)?;
+        // An ISO 9660 directory record holds a 32-bit length: a longer file would be cut short there.
+        if size > u64::from(u32::MAX) {
+            return Err(invalid(format!(
+                "{}: a file of 4 GiB or more cannot be in the image",
+                item.name
+            )));
+        }
         let iso_name = iso9660::sanitize_file_name(&item.name);
         metas.push(FileMeta {
             name: item.name.clone(),
@@ -1000,18 +1007,19 @@ fn directory_entry_bytes(
     ))
 }
 
+/// A video file's entry. Its data is one allocation descriptor for every 2^30 - 2048 bytes: a short_ad's length has
+/// 30 bits and its top two bits are the extent's type (ECMA-167 4/14.14.1.1), so a longer extent read as an
+/// unrecorded one (M6.587; DiscCraft's own VOBs stop at 524,287 sectors, exactly one extent).
 fn file_entry_bytes(meta: &FileMeta, unique_id: u64, unix_time: i64) -> Result<Vec<u8>, UdfError> {
     let lbn = meta.fe_lbn;
-    let extent_len = if meta.size == 0 {
-        SECTOR_SIZE_U32
+    let extents = if meta.size == 0 {
+        vec![Extent {
+            lbn: meta.data_lbn,
+            len: SECTOR_SIZE_U32,
+        }]
     } else {
-        u32::try_from(meta.size).map_err(|_| invalid("file extent too large"))?
+        crate::rom::file_extents(meta.data_lbn, meta.size)?
     };
-
-    let extents = vec![Extent {
-        lbn: meta.data_lbn,
-        len: extent_len,
-    }];
 
     Ok(desc::file_entry(
         lbn, false, meta.size, &extents, unique_id, unix_time, 1,
@@ -1284,6 +1292,34 @@ mod tests {
             "_____2026"
         );
         assert_eq!(iso_volume_label("夏", Path::new("夏.iso")), "_");
+    }
+
+    #[test]
+    fn a_video_file_over_one_extent_gets_two_allocation_descriptors() {
+        // A short_ad's length has 30 bits (ECMA-167 4/14.14.1.1): 0x40000800 bytes in one would read as an
+        // extent of another type. Until M6.587 the video files were always one extent.
+        let meta = super::FileMeta {
+            name: String::from("VTS_01_1.VOB"),
+            iso_name: String::from("VTS_01_1.VOB"),
+            source: PathBuf::new(),
+            size: 0x3FFF_F800 + 4096,
+            fe_lbn: 40,
+            data_lbn: 100,
+            data_sectors: 0x8_0001,
+            iso_extent: 0,
+            gap_before: 0,
+        };
+        let fe = super::file_entry_bytes(&meta, 16, 0).unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(fe[at..at + 4].try_into().unwrap());
+        let lea = usize::try_from(u32_at(168)).unwrap();
+        assert_eq!(u32_at(172), 16, "two short_ads");
+        let ads = 176 + lea;
+        assert_eq!((u32_at(ads), u32_at(ads + 4)), (0x3FFF_F800, 100));
+        assert_eq!((u32_at(ads + 8), u32_at(ads + 12)), (4096, 100 + 0x7_FFFF));
+        assert_eq!(
+            u64::from_le_bytes(fe[56..64].try_into().unwrap()),
+            0x3FFF_F800 + 4096
+        );
     }
 
     #[test]

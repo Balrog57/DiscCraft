@@ -112,7 +112,7 @@ fn chapter(lang: &str) -> String {
     if lang == "ja" {
         out.push_str(
             "# 25. コマンドの一覧\n\n\
-             [目次](README.md) ・ 前の章: [24. 用語集](24-glossary.md#24-用語集)\n\n\
+             [目次](README.md) ・ 前の章: [24. 用語集](24-glossary.md#24-用語集) ・ 次の章: [26. 画面の項目の一覧](26-screen-reference.md#26-画面の項目の一覧)\n\n\
              > **この章でできること**\n\
              >\n\
              > - DiscCraft のすべてのコマンドと、そのパラメーターを調べる\n\n\
@@ -128,7 +128,7 @@ fn chapter(lang: &str) -> String {
     } else {
         out.push_str(
             "# 25. Command Reference\n\n\
-             [Contents](README.md) · Previous: [24. Glossary](24-glossary.md#24-glossary)\n\n\
+             [Contents](README.md) · Previous: [24. Glossary](24-glossary.md#24-glossary) · Next: [26. Screen Reference](26-screen-reference.md#26-screen-reference)\n\n\
              > **In this chapter**\n\
              >\n\
              > - Look up every DiscCraft command and its parameters\n\n\

@@ -113,7 +113,13 @@ which computer builds it).
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by
   default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. 1080i H.264 is encoded by
   hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50
-  series).
+  series). On an NVIDIA graphics card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file
+  (4K or 1440p sources, for example; HDR in HLG or PQ and BT.2020 too, its colors converted as the processor
+  converts them), is decoded and encoded inside the card, without pictures coming back to
+  the processor, also at another frame rate than the disc's (each frame shows the picture of its time), with black
+  bars beside or above and below a picture of another shape, turned upright as its file says (as a phone's often
+  is), and as fields on a 1080i disc: 4K 10-bit HEVC to 1080p goes from 20 frames a second to about 400. Other video
+  (interlaced, or in a transport stream) goes the usual way.
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,
@@ -141,7 +147,7 @@ which computer builds it).
 - **Language**: English / 日本語. On macOS it can also be switched in the app menu's **Language**. Until you choose manually, it follows the
   OS display language on each launch (Japanese for Japanese OS, English otherwise).
 - **Appearance**: **System** (follows the OS's dark or light), **Dark** (default) or **Light**.
-- **Dark Theme** / **Light Theme**: the theme for each appearance: **DiscCraft (Encore)** (default; DiscCraft's colours,
+- **Dark Theme** / **Light Theme**: the theme for each appearance: **DiscCraft (Encore)** (default; DiscCraft's colors,
   after Encore's), the built-in themes the other Craft apps have, or a theme in the Craft theme library.
 - They switch at once and persist to the next launch. The appearance and the themes are shared with the other Craft
   apps (PhotoCraft and the rest): changing them in one changes them in the others (DiscCraft (Encore) is DiscCraft's

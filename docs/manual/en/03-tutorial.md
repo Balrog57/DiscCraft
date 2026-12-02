@@ -115,7 +115,9 @@ remote, and also enables creating a chapter menu.
 1. In the **Library** panel, select **Plain Dark** and press **New Menu** at the bottom. A menu with four buttons is
    created.
 2. Click a button to select it and change the text in **Button text** in the Properties ("Play Movie", "Chapters",
-   "Photos", "Making Of"). You can also access this field by selecting a button and choosing **Edit ▸ Rename…**.
+   "Photos", "Making Of"). You can also access this field by selecting a button and choosing **Edit ▸ Rename…**. The
+   text is applied with Enter, Tab or a click elsewhere (selecting another button at once still gives the text to the
+   button you were typing for; an item's **Name** field works the same way).
 
    ![Menu Viewer with Main Menu open](../images/en/menus/menu-viewer.png)
 

@@ -13,6 +13,8 @@ photocraft-doc.workspace = true
 photocraft-compose.workspace = true
 photocraft-geom.workspace = true
 photocraft-raster.workspace = true
+photocraft-algo.workspace = true
+photocraft-text.workspace = true
 resvg.workspace = true
 thiserror.workspace = true
 

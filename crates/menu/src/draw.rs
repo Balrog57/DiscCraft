@@ -224,7 +224,10 @@ fn button_page(menu: &Menu, pages: &disccraft_photo::PsdPages) -> Option<usize> 
 
 /// The buttons a PSD's button set is: those with its layer id (the button made from it and its copies, M6.579),
 /// else (a button from before the ids were kept, M10.49) the only one without an id that has its name.
-fn set_buttons<'m>(menu: &'m Menu, set: &disccraft_photo::PsdButtonPicture) -> Vec<&'m Button> {
+pub(crate) fn set_buttons<'m>(
+    menu: &'m Menu,
+    set: &disccraft_photo::PsdButtonPicture,
+) -> Vec<&'m Button> {
     if let Some(id) = set.layer_id {
         let with_id: Vec<&Button> = menu
             .buttons
@@ -397,7 +400,7 @@ fn psd_pages(
 /// The pictures by page of the menu's layered document (a PSD background, or the layers over a motion video without
 /// their bottom layer, M6.402); kept for the last few files (a menu is drawn again and again as it is edited, and a
 /// motion menu frame by frame).
-fn document_pages(
+pub(crate) fn document_pages(
     project: &Project,
     menu: &Menu,
 ) -> Result<Option<Arc<disccraft_photo::PsdPages>>, MenuError> {

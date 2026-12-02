@@ -1,6 +1,6 @@
 # 25. コマンドの一覧
 
-[目次](README.md) ・ 前の章: [24. 用語集](24-glossary.md#24-用語集)
+[目次](README.md) ・ 前の章: [24. 用語集](24-glossary.md#24-用語集) ・ 次の章: [26. 画面の項目の一覧](26-screen-reference.md#26-画面の項目の一覧)
 
 > **この章でできること**
 >
@@ -177,9 +177,9 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.removeAudioTrack` — オーディオトラックを削除（タイムライン）  
   `{"timeline": id, "track": index}`
 - `timeline.importBluray` — Blu-ray から読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
+  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
 - `timeline.addBluraySubtitle` — Blu-ray の字幕を字幕トラックに（タイムライン）  
-  `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track"}`
+  `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track", "kind": "subtitle" | "audio"}`
 
 ## 25.6 字幕 (`subtitle`)
 
@@ -299,7 +299,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.11 メニュー (`menu`)
 
 - `menu.importBluray` — Blu-ray のメニューを読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "subtitlesLater"?: bool (true: the subtitles are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
+  `{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
 - `menu.setAspect` — メニューの縦横比を設定（メニュー）  
   `{"menu": id, "aspect": "4:3" | "16:9"}`
 - `menu.setRichHighlights` — リッチカラーのハイライトを変更（メニュー）  
@@ -365,7 +365,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `menu.placeText` — テキストを配置（メニュー）  
   `{"menu": id, "text": MenuText (a text object as a project keeps it: a Library text item), "x"?: n, "y"?: n (its top left corner; else its own)}`
 - `menu.setText` — テキストを変更（メニュー）  
-  `{"menu": id, "index": n, "text"?: string, "x"?: n, "y"?: n, "size"?: 8..200, "color"?: "#RRGGBB" | null, "font"?: string | null, "fontStyle"?: string | null, "bold"?: bool, "italic"?: bool, "underline"?: bool, "strikethrough"?: bool, "caps"?: "normal" | "all" | "small", "align"?: "left" | "center" | "right" | "justify", "tracking"?: -1000..1000, "linePitch"?: 1..1000 | null (auto, 120 % of the size), "leading"?: -100..200, "kerning"?: true (metrics) | false | -1000..1000 (1/1000 em), "baseline"?: -100..100, "verticalScale"?: 1..1000, "horizontalScale"?: 1..1000, "script"?: "normal" | "superscript" | "subscript", "antialias"?: "none" | "crisp" | "strong" | "smooth" | "sharp", "tsume"?: 0..100, "mojikumi"?: "none" | "punctuationHalf" | "lineEndHalf" | "lineEndFull" | "punctuationFull", "kinsoku"?: "none" | "weak" | "strong", "kinsokuMethod"?: "pushInFirst" | "pushOutFirst" | "pushOutOnly", "hangingPunctuation"?: bool, "vertical"?: bool, "boxWidth"?: 16..4096 | null, "boxHeight"?: 16..4096 | null (a paragraph text's height: the lines past it are not drawn), "from"?: n, "to"?: n (M6.389: characters from..to of the text, counted in characters: size, color, font, fontStyle, bold, italic, underline, strikethrough, caps, tracking and baseline are set for them alone, null going back to the text's; the other fields for the whole text. Without them those fields are set for every character)}`
+  `{"menu": id, "index": n, "text"?: string, "x"?: n, "y"?: n, "size"?: 8..200, "color"?: "#RRGGBB" | null, "font"?: string | null, "fontStyle"?: string | null, "bold"?: bool, "italic"?: bool, "underline"?: bool, "strikethrough"?: bool, "caps"?: "normal" | "all" | "small", "align"?: "left" | "center" | "right" | "justify", "tracking"?: -1000..1000, "linePitch"?: 1..1000 | null (auto, 120 % of the size), "leading"?: -100..200, "kerning"?: true (metrics) | false | -1000..1000 (1/1000 em), "baseline"?: -100..100, "verticalScale"?: 1..1000, "horizontalScale"?: 1..1000, "script"?: "normal" | "superscript" | "subscript", "antialias"?: "none" | "crisp" | "strong" | "smooth" | "sharp", "tsume"?: 0..100, "mojikumi"?: "none" | "punctuationHalf" | "lineEndHalf" | "lineEndFull" | "punctuationFull", "kinsoku"?: "none" | "weak" | "strong", "kinsokuMethod"?: "pushInFirst" | "pushOutFirst" | "pushOutOnly", "hangingPunctuation"?: bool, "vertical"?: bool, "boxWidth"?: 16..4096 | null, "boxHeight"?: 16..4096 | null (a paragraph text's height: the lines past it are not drawn), "from"?: n, "to"?: n (characters from..to of the text, counted in characters: size, color, font, fontStyle, bold, italic, underline, strikethrough, caps, tracking and baseline are set for them alone, null going back to the text's; the other fields for the whole text. Without them those fields are set for every character)}`
 - `menu.setLabelFont` — ボタンのテキストのフォントを設定（メニュー）  
   `{"menu": id, "font": string | null}`
 - `menu.removeText` — テキストを削除（メニュー）  
@@ -564,7 +564,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.20 プロジェクトプレビュー (`preview`)
 
 - `preview.open` — プレビューを開く（プレビュー）。取り消せない  
-  `{"path"?: "a VIDEO_TS folder (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13, M6.543), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
+  `{"path"?: "a VIDEO_TS folder (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — リモコンのキー（プレビュー）。取り消せない  
   `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"}`
 - `preview.chapter` — チャプターへ移動（プレビュー）。取り消せない  

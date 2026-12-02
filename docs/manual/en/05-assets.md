@@ -21,11 +21,12 @@
   > **Details**
   >
   > - Clips are cut to the played range and arranged in order, with chapter points and audio tracks for each audio
-  >   format (LPCM, AC-3). Languages match those on the disc. DTS and Dolby TrueHD are not imported; their names appear
-  >   in the status bar.
-  > - Subtitles (PG) are imported as subtitle tracks in Blu-ray projects. They are extracted in the background after the
-  >   timeline is created and while you continue working (this can take a few minutes for discs in a drive). They are
-  >   not yet imported for DVD projects.
+  >   format (LPCM, AC-3). Languages match those on the disc. DTS sound (of DTS-HD, its core) is taken out of the disc
+  >   with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (DiscCraft does not play
+  >   it in the monitor). Dolby TrueHD and DTS-HD LBR are not imported; their names appear in the status bar.
+  > - Subtitles (PG) are imported as subtitle tracks. They are extracted in the background after the timeline is
+  >   created and while you continue working (this can take a few minutes for discs in a drive). In a DVD project the
+  >   build turns them into DVD subtitles (four-color pictures).
   > - Encrypted discs cannot be read. Clips open in the background, so it may take about a minute for the picture to
   >   appear.
   > - **Make the disc's menu a menu too** (on by default): Uses the first menu displayed by the disc as a draft for the

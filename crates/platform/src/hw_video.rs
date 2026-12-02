@@ -151,6 +151,94 @@ pub fn hardware_speed() -> HardwareSpeed {
 pub fn use_for_transcodes(on: bool) {
     let factory: disccraft_transcode::hd::HardwareFactory = transcode_factory;
     disccraft_transcode::hd::set_hardware_encoder(on.then_some(factory));
+    // M12.55: and NVIDIA's decoder and encoder together for the sources they take (`DISCCRAFT_GPU_DECODE=0` leaves
+    // them to the encoder alone, to compare).
+    let gpu: disccraft_transcode::hd::GpuFactory = gpu_transcode_factory;
+    let wanted = on && std::env::var_os("DISCCRAFT_GPU_DECODE").is_none_or(|value| value != "0");
+    disccraft_transcode::hd::set_gpu_transcoder(wanted.then_some(gpu));
+}
+
+/// How many HD transcodes [`gpu_transcode_factory`] started on the graphics card (for a test to tell which way a
+/// transcode went).
+static GPU_TRANSCODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many HD transcodes ran on the graphics card ([`gpu_transcode_factory`]) in this process.
+#[must_use]
+pub fn gpu_transcodes() -> usize {
+    GPU_TRANSCODES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// M12.55: the HD transcode on the graphics card ([`crate::nvdec::GpuTranscoder`]) for `source`, set up for an HD
+/// transcode's stream (M12.56: its pictures in their place in the frame, the frames coded as fields when `config`
+/// says so).
+///
+/// # Errors
+///
+/// When there is no NVIDIA card, or its decoder or encoder refuses.
+pub fn gpu_transcode_factory(
+    source: &disccraft_transcode::hd::GpuSource,
+    config: &disccraft_transcode::hd::HardwareConfig,
+) -> Result<Box<dyn disccraft_transcode::hd::GpuVideo>, String> {
+    let codec = match source.codec {
+        disccraft_transcode::hd::GpuSourceCodec::H264 => crate::nvdec::GpuSourceCodec::H264,
+        disccraft_transcode::hd::GpuSourceCodec::Hevc => crate::nvdec::GpuSourceCodec::Hevc,
+    };
+    let transcoder = crate::nvdec::GpuTranscoder::open(
+        codec,
+        &HwVideoConfig {
+            codec: HwCodec::H264,
+            width: config.width,
+            height: config.height,
+            fps_num: config.fps_num,
+            fps_den: config.fps_den,
+            bitrate: config.bitrate,
+            max_bitrate: config.max_bitrate,
+            // One second at the peak rate.
+            buffer_bits: config.max_bitrate,
+            gop: config.gop,
+            b_frames: 0,
+            slices: config.slices,
+            sar: config.sar,
+            cbr: config.cbr,
+            fields: config.fields,
+        },
+        &crate::nvdec::GpuPlace {
+            shown: Some(source.shown),
+            area: source.area,
+            turn: source.turn,
+            colours: source
+                .colours
+                .as_ref()
+                .map(|colours| crate::nvdec::GpuColours {
+                    bits: colours.bits,
+                    points: colours.points,
+                    table: colours.table.clone(),
+                }),
+        },
+    )?;
+    GPU_TRANSCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Box::new(GpuForTranscodes(transcoder)))
+}
+
+/// A [`crate::nvdec::GpuTranscoder`] as the transcodes take one.
+struct GpuForTranscodes(crate::nvdec::GpuTranscoder);
+
+impl disccraft_transcode::hd::GpuVideo for GpuForTranscodes {
+    fn push(
+        &mut self,
+        unit: &[u8],
+        pts: i64,
+        times: &mut disccraft_transcode::hd::GpuTimes<'_>,
+    ) -> Result<Vec<disccraft_transcode::hd::HardwarePacket>, String> {
+        self.0.push(unit, Some(pts), times).map(for_transcodes)
+    }
+
+    fn finish(
+        &mut self,
+        times: &mut disccraft_transcode::hd::GpuTimes<'_>,
+    ) -> Result<Vec<disccraft_transcode::hd::HardwarePacket>, String> {
+        self.0.finish(times).map(for_transcodes)
+    }
 }
 
 /// The system's first hardware encoder for the codec asked, set up for an HD transcode's stream.

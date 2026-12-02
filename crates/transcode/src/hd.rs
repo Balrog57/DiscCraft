@@ -14,7 +14,7 @@ use craft_video::h264::{
     Encoder, EncoderConfig, Packet, PacketFormat, Pass, PassStats, Preset, Profile, RateControl,
     YuvFrame,
 };
-use filmcraft_frame::VideoFrame;
+use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::Tick;
 
 use crate::plane_colour::{PlanePicture, colour_map, plane_picture};
@@ -181,6 +181,96 @@ pub fn set_hardware_encoder(factory: Option<HardwareFactory>) {
 
 fn hardware_encoder() -> Option<HardwareFactory> {
     HARDWARE.read().ok().and_then(|slot| *slot)
+}
+
+/// The times (100 ns) at which a [`GpuVideo`] codes a picture shown at the first time, the next picture shown at the
+/// second (`None`: it is the last): none, one or several (M12.56: another frame rate).
+pub type GpuTimes<'a> = dyn FnMut(i64, Option<i64>) -> Vec<i64> + 'a;
+
+/// M12.55: a transcode kept on the graphics card, from outside this crate (the platform's: NVIDIA's decoder scales the
+/// source's pictures there and its encoder codes them, no picture coming back to the processor). It takes the
+/// source's coded access units with their times (100 ns), asks `times` at what times (100 ns) to code each picture it
+/// decodes, once the next one's time is known, and gives the access units it coded, as a [`HardwareVideo`] does.
+pub trait GpuVideo {
+    /// Takes one access unit (Annex B) shown at `pts`.
+    ///
+    /// # Errors
+    ///
+    /// When the decoder or the encoder fails.
+    fn push(
+        &mut self,
+        unit: &[u8],
+        pts: i64,
+        times: &mut GpuTimes<'_>,
+    ) -> Result<Vec<HardwarePacket>, String>;
+
+    /// The pictures held back (the last one's times asked with no next picture) and the last access units, at the
+    /// end.
+    ///
+    /// # Errors
+    ///
+    /// When the decoder or the encoder fails.
+    fn finish(&mut self, times: &mut GpuTimes<'_>) -> Result<Vec<HardwarePacket>, String>;
+}
+
+/// The coding of the source a [`GpuVideo`] decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuSourceCodec {
+    /// H.264.
+    H264,
+    /// HEVC.
+    Hevc,
+}
+
+/// M12.58: a source's colours as a table the card interpolates (the processor's path's conversion through RGB at a
+/// grid of Y'CbCr code values, `crate::colour_table`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuColours {
+    /// The source's bits a sample (8 to 10).
+    pub bits: u32,
+    /// The grid's points along each axis.
+    pub points: u32,
+    /// For each point (Y' slowest, Cr fastest), its BT.709 Y'CbCr at 16–235: `points`³ x 3 values.
+    pub table: Vec<f32>,
+}
+
+/// What a [`GpuVideo`] decodes and where its pictures go in the stream's frame (M12.56).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GpuSource {
+    /// The source's coding.
+    pub codec: GpuSourceCodec,
+    /// The size its pictures are shown at, as the other paths take them (turned, when they are): a stream whose
+    /// decoder shows another size (cropped otherwise) is refused.
+    pub shown: (u32, u32),
+    /// The rectangle of the frame its pictures are scaled into: left, top, width and height, each even; the rest is
+    /// black (the bands of a picture of another shape).
+    pub area: [u32; 4],
+    /// M12.57: how its pictures are turned to be shown: a, b, c, d of the matrix taking a coded sample (x, y) to
+    /// (a x + c y, b x + d y), each -1, 0 or 1 (an MP4 track's; `[1, 0, 0, 1]`: not turned).
+    pub turn: [i32; 4],
+    /// M12.58: the table that converts its colours (HDR, BT.2020), or none (already BT.709 at 16–235).
+    pub colours: Option<GpuColours>,
+}
+
+/// Makes a [`GpuVideo`] for a source and an HD stream (H.264, as frames or, M12.56, as fields), or says why it
+/// cannot.
+pub type GpuFactory = fn(&GpuSource, &HardwareConfig) -> Result<Box<dyn GpuVideo>, String>;
+
+static GPU: std::sync::RwLock<Option<GpuFactory>> = std::sync::RwLock::new(None);
+
+/// M12.55: makes the HD H.264 of the sources it takes on the graphics card with `factory`, or not (`None`, the
+/// default): H.264 or HEVC in an MP4 / QuickTime or Matroska file, progressive, its pictures BT.709 at 16–235
+/// ([`gpu_pass`]); M12.56: at another frame rate too, of another shape (with black bands), into an interlaced format
+/// (each frame as its two fields). Any other source, or one whose transcode there cannot start or fails, goes the
+/// hardware encoder's way ([`set_hardware_encoder`]) or the CPU's.
+pub fn set_gpu_transcoder(factory: Option<GpuFactory>) {
+    if let Ok(mut slot) = GPU.write() {
+        *slot = factory;
+    }
+}
+
+fn gpu_transcoder() -> Option<GpuFactory> {
+    GPU.read().ok().and_then(|slot| *slot)
 }
 
 /// M12.47: the average a hardware encoder's second pass asks for, or none (the first pass is kept). A hardware
@@ -1044,6 +1134,34 @@ pub fn transcode_h264_range(
     // ([`second_pass_mean`]).
     let hardware_two_pass =
         options.mode == crate::RateMode::Vbr2Pass && options.codec == HdCodec::H264 && frames > 1;
+    // M12.55: on the graphics card first, for the sources it takes; one that it cannot make (but for a stop) goes on.
+    if (options.mode != crate::RateMode::Vbr2Pass || hardware_two_pass) && kept.is_none() {
+        let first_span = if hardware_two_pass { 0.5 } else { 1.0 };
+        match gpu_pass(
+            (&source, range_start, frames),
+            options,
+            None,
+            (es_out, index_out),
+            &mut |fraction| progress(fraction * first_span),
+        ) {
+            Ok(Some(written)) => {
+                if hardware_two_pass {
+                    second_gpu_pass(
+                        (&source, range_start, frames),
+                        options,
+                        written,
+                        (es_out, index_out),
+                        &mut |fraction| progress(0.5 + fraction * 0.5),
+                    )?;
+                }
+                progress(1.0);
+                return Ok(frames);
+            }
+            Ok(None) => {}
+            Err(error) if crate::stop_requested() => return Err(error),
+            Err(_) => {}
+        }
+    }
     if (options.mode != crate::RateMode::Vbr2Pass
         || options.codec == HdCodec::Hevc
         || hardware_two_pass)
@@ -1190,6 +1308,290 @@ fn second_hardware_pass(
     }
     // The index first: if it cannot be put in place, the first pass is still whole; once it is, the stream must
     // follow (an error otherwise, rather than an index of one pass beside the stream of the other).
+    if fs::rename(&index_second, index_out).is_err() {
+        let _ = fs::remove_file(&es_second);
+        let _ = fs::remove_file(&index_second);
+        return Ok(());
+    }
+    fs::rename(&es_second, es_out).map_err(|error| io_error(es_out, error))
+}
+
+/// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or the
+/// second pass's `mean`.
+fn gpu_config(options: &HdOptions, mean: Option<u32>) -> HardwareConfig {
+    let mut config = hardware_config(options, HardwareCodec::H264, None);
+    if options.mode != crate::RateMode::Cbr {
+        config.bitrate = mean.unwrap_or_else(|| options.target_kbps.saturating_mul(1000));
+    }
+    config
+}
+
+/// `ticks` as 100 ns units.
+fn ticks_to_100ns(ticks: Tick) -> i64 {
+    i64::try_from(i128::from(ticks.0) * 10_000_000 / i128::from(TICKS_PER_SECOND))
+        .unwrap_or(i64::MAX)
+}
+
+/// How much earlier than its time a picture counts as shown (100 ns): a millisecond, for times rounded in the file
+/// (Matroska's are milliseconds).
+const GPU_TIME_SLACK: i64 = 10_000;
+
+/// M12.56: where a picture of `geometry` goes in a frame of `width` x `height` on the graphics card: its rectangle with
+/// each edge on an even pixel (the chroma's), within the frame.
+fn gpu_area(geometry: Geometry, width: u32, height: u32) -> [u32; 4] {
+    let even = |value: u32| value & !1;
+    let (x, y) = (even(geometry.x), even(geometry.y));
+    let right = even(geometry.x.saturating_add(geometry.width).saturating_add(1)).min(even(width));
+    let bottom =
+        even(geometry.y.saturating_add(geometry.height).saturating_add(1)).min(even(height));
+    [
+        x,
+        y,
+        right.saturating_sub(x).max(2),
+        bottom.saturating_sub(y).max(2),
+    ]
+}
+
+/// M12.56: the stream's frames a picture is coded as, on the graphics card: as on the CPU's path, each frame shows
+/// the source's picture at its time (the last one shown by then, [`GPU_TIME_SLACK`] early), so a picture is each frame
+/// from its own time to the next picture's (none, one or several, at another frame rate), the first picture also the
+/// frames before it and the last one every frame left.
+struct GpuFrames {
+    /// The stream's first frame's time in the source (100 ns).
+    start: i64,
+    frames: u64,
+    /// The frame rate, a frame being `den / num` seconds.
+    rate: (u32, u32),
+    /// A frame in whole 100 ns units: frame `n` is coded at `n` of them (the packets' times are divided by it again).
+    frame: i64,
+    /// The frames given a picture so far.
+    produced: u64,
+}
+
+impl GpuFrames {
+    /// Frame `index`'s time in the source (100 ns).
+    fn time(&self, index: u64) -> i64 {
+        let offset = i128::from(index) * i128::from(self.rate.1) * 10_000_000
+            / i128::from(self.rate.0.max(1));
+        i64::try_from(i128::from(self.start) + offset).unwrap_or(i64::MAX)
+    }
+
+    /// The frames (their times in the stream, in [`GpuFrames::frame`]s) a picture is coded as, the next one shown at
+    /// `next`.
+    fn times(&mut self, next: Option<i64>) -> Vec<i64> {
+        let mut times = Vec::new();
+        while self.produced < self.frames
+            && next
+                .is_none_or(|next| self.time(self.produced).saturating_add(GPU_TIME_SLACK) < next)
+        {
+            times.push(
+                i64::try_from(self.produced)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(self.frame),
+            );
+            self.produced += 1;
+        }
+        times
+    }
+}
+
+/// M12.55: `frames` pictures of `source` from `range_start` made on the graphics card ([`set_gpu_transcoder`]) into
+/// `es_out` and its index, when the source goes there: H.264 or HEVC in an MP4 / QuickTime or Matroska file
+/// ([`crate::coded_video`]; M12.57: turned as its file says, by the card), progressive, its first picture BT.709 at
+/// 16–235 (the decoder scales, nothing else is done to the pictures; M12.58: or in colours the processor's path
+/// renders through RGB, converted by a table of that conversion). M12.56: scaled into its place in the frame, the
+/// rest black, as [`target_geometry`] fits it; each frame the source's picture shown at its time ([`GpuFrames`]:
+/// another frame rate, but for mixed pictures, `frame_blend`); an interlaced format's frames coded as their two fields
+/// (top first, as the CPU's path codes a progressive source). Gives the bytes written; `Ok(None)`: not a source for it. An error (the decoder or the
+/// encoder failing) leaves the video to the other paths.
+fn gpu_pass(
+    (source, range_start, frames): (&Source, Tick, u64),
+    options: &HdOptions,
+    mean: Option<u32>,
+    (es_out, index_out): (&Path, &Path),
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<u64>, TranscodeError> {
+    let Some(factory) = gpu_transcoder() else {
+        return Ok(None);
+    };
+    if options.codec != HdCodec::H264 || frames == 0 {
+        return Ok(None);
+    }
+    let Some(rate) = source.info().video.as_ref().map(|video| video.frame_rate) else {
+        return Ok(None);
+    };
+    let same_rate = rate.den != 0
+        && i128::from(rate.num) * i128::from(options.fps_den)
+            == i128::from(options.fps_num) * i128::from(rate.den);
+    // Pictures mixed between two of the source's (Encore's frame blending) are made on the CPU.
+    if !same_rate && options.rendering.frame_blend {
+        return Ok(None);
+    }
+    // The first picture says the colours and the shape. M12.58: colours the processor's path renders through RGB
+    // (HDR, BT.2020) go by a table of that conversion; those it converts in the planes stay there.
+    let first = source.video_frame(range_start)?;
+    let colours = match colour_map(first.color) {
+        Some(None) => None,
+        Some(Some(_)) => return Ok(None),
+        None => {
+            let bits = match &first.data {
+                PixelData::Yuv8 {
+                    chroma: Chroma::C420,
+                    alpha: None,
+                    ..
+                } => 8,
+                PixelData::Yuv16 {
+                    chroma: Chroma::C420,
+                    alpha: None,
+                    bits,
+                    ..
+                } => *bits,
+                _ => return Ok(None),
+            };
+            let Some(table) = crate::colour_table::colour_table(first.color, bits) else {
+                return Ok(None);
+            };
+            Some(GpuColours {
+                bits,
+                points: crate::colour_table::TABLE_POINTS,
+                table,
+            })
+        }
+    };
+    let Some(geometry) = target_geometry(
+        first.width,
+        first.height,
+        first.par,
+        options.width,
+        (options.height, options.wide),
+    ) else {
+        return Ok(None);
+    };
+    let Some(mut coded) = crate::coded_video::CodedVideo::open(source.path()) else {
+        return Ok(None);
+    };
+    let place = GpuSource {
+        codec: match coded.codec {
+            crate::coded_video::CodedCodec::H264 => GpuSourceCodec::H264,
+            crate::coded_video::CodedCodec::Hevc => GpuSourceCodec::Hevc,
+        },
+        shown: (first.width, first.height),
+        area: gpu_area(geometry, options.width, options.height),
+        turn: coded.turn,
+        colours,
+    };
+    let Ok(mut gpu) = factory(&place, &gpu_config(options, mean)) else {
+        return Ok(None);
+    };
+    let frame =
+        (i64::from(options.fps_den) * 10_000_000 / i64::from(options.fps_num.max(1))).max(1);
+    let start = ticks_to_100ns(range_start);
+    let mut planned = GpuFrames {
+        start,
+        frames,
+        rate: (options.fps_num, options.fps_den),
+        frame,
+        produced: 0,
+    };
+    let end = planned.time(frames);
+    let mut times = |_: i64, next: Option<i64>| planned.times(next);
+    let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
+    let mut writer = BufWriter::new(file);
+    let mut packets = PacketWriter::new(&mut writer, es_out);
+    let failed = |error: String| TranscodeError::Encode(format!("GPU transcode: {error}"));
+    // The frames coded so far: one access unit each (no B pictures; a frame's two fields come in one).
+    let written = |packets: &PacketWriter<'_, BufWriter<File>>| {
+        u64::try_from(packets.units().len()).unwrap_or(u64::MAX)
+    };
+    let write = |made: Vec<HardwarePacket>,
+                 packets: &mut PacketWriter<'_, BufWriter<File>>|
+     -> Result<(), TranscodeError> {
+        for packet in made {
+            let pts = packet.pts.saturating_add(frame / 2) / frame;
+            packets.write_packet(
+                &Coded {
+                    data: packet.data,
+                    pts,
+                    dts: pts,
+                    keyframe: packet.key,
+                },
+                options,
+            )?;
+        }
+        Ok(())
+    };
+    // Past the last frame's time, with a second for the pictures decoded ahead of their showing.
+    let stop = end.saturating_add(10_000_000);
+    while written(&packets) < frames {
+        let Some((unit, time)) = coded.next().map_err(failed)? else {
+            break;
+        };
+        if time > stop {
+            break;
+        }
+        let made = gpu.push(&unit, time, &mut times).map_err(failed)?;
+        write(made, &mut packets)?;
+        report_progress(progress, written(&packets), frames);
+        crate::check_stop()?;
+    }
+    let made = gpu.finish(&mut times).map_err(failed)?;
+    write(made, &mut packets)?;
+    if written(&packets) != frames {
+        return Err(failed(format!(
+            "{} of {frames} pictures",
+            written(&packets)
+        )));
+    }
+    packets.flush()?;
+    write_h264_index(index_out, packets.units())?;
+    Ok(Some(
+        packets.units().iter().map(|unit| u64::from(unit.len)).sum(),
+    ))
+}
+
+/// M12.55: [`second_hardware_pass`] on the graphics card: once more at a corrected average when the first pass's
+/// `written` bytes came out off the target, put in its place when it is done.
+fn second_gpu_pass(
+    (source, range_start, frames): (&Source, Tick, u64),
+    options: &HdOptions,
+    written: u64,
+    (es_out, index_out): (&Path, &Path),
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let target =
+        u128::from(frames) * u128::from(options.target_kbps) * 1000 * u128::from(options.fps_den)
+            / u128::from(options.fps_num.max(1))
+            / 8;
+    let first = gpu_config(options, None);
+    let Some(mean) = second_pass_mean(
+        first.bitrate,
+        first.max_bitrate,
+        u64::try_from(target).unwrap_or(u64::MAX),
+        written,
+    ) else {
+        return Ok(());
+    };
+    let with = |path: &Path, ending: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(ending);
+        std::path::PathBuf::from(name)
+    };
+    let (es_second, index_second) = (with(es_out, ".second"), with(index_out, ".second"));
+    let made = gpu_pass(
+        (source, range_start, frames),
+        options,
+        Some(mean),
+        (&es_second, &index_second),
+        progress,
+    );
+    if !matches!(made, Ok(Some(_))) {
+        let _ = fs::remove_file(&es_second);
+        let _ = fs::remove_file(&index_second);
+        return match made {
+            Err(error) if crate::stop_requested() => Err(error),
+            _ => Ok(()),
+        };
+    }
     if fs::rename(&index_second, index_out).is_err() {
         let _ = fs::remove_file(&es_second);
         let _ = fs::remove_file(&index_second);

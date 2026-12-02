@@ -482,6 +482,12 @@ impl IsoReader<'_> {
             if let Some(stripped) = name.strip_suffix(";1") {
                 name = stripped.to_string();
             }
+            // A file without an extension is recorded `NAME.;1` (ECMA-119 7.5.1): list it as `NAME`.
+            if flags & 0x02 == 0
+                && let Some(stripped) = name.strip_suffix('.')
+            {
+                name = stripped.to_string();
+            }
             let name = safe_path_name(&name);
             if name.is_empty() {
                 off = rec_end;

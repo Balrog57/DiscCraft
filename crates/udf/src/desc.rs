@@ -326,11 +326,10 @@ pub fn unallocated_space_descriptor(location: u32) -> [u8; 2048] {
     out
 }
 
-/// Build a terminating descriptor sector.
+/// Build a terminating descriptor sector: the tag, then 496 reserved bytes of zero (ECMA-167 3/10.9). Until M6.587
+/// the first four reserved bytes carried a stray 5.
 pub fn terminating_descriptor(location: u32) -> [u8; 2048] {
     let mut out = [0u8; 2048];
-
-    put_u32(&mut out, 16, 5);
 
     finish_tag(&mut out, 8, location, 496);
     out
@@ -987,7 +986,8 @@ mod tests {
 
         assert_eq!(le16(&t, 0), 8);
         assert_eq!(le16(&t, 10), 496);
-        assert_eq!(le32(&t, 16), 5);
+        // ECMA-167 3/10.9: everything after the tag is reserved and zero.
+        assert!(t[16..].iter().all(|byte| *byte == 0));
         assert_eq!(le16(&t, 8), crc_itu(&t[16..512]));
     }
 

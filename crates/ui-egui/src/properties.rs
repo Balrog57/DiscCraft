@@ -768,9 +768,10 @@ impl DiscCraftApp {
             let response = crate::widgets::Text::singleline(&mut self.chapter_name_value)
                 .label(tl!("Name:"))
                 .id_salt(name_id)
+                .edit_target((id.0, index))
                 .desired_width(200.0)
                 .show(ui);
-            if response.submitted() && self.chapter_name_value.trim() != name.trim() {
+            if response.committed() && self.chapter_name_value.trim() != name.trim() {
                 let typed = self.chapter_name_value.clone();
                 let _ = self.run_command(
                     "timeline.renameChapter",
@@ -794,9 +795,10 @@ impl DiscCraftApp {
                 let response = crate::widgets::Text::singleline(&mut self.chapter_in_value)
                     .label(tl!("In:"))
                     .id_salt(in_id)
+                    .edit_target((id.0, index))
                     .desired_width(FIELD_WIDTH)
                     .show(ui);
-                if response.submitted() && self.chapter_in_value.trim() != in_point {
+                if response.committed() && self.chapter_in_value.trim() != in_point {
                     let typed = self.chapter_in_value.trim().to_owned();
                     let moved = self.run_command(
                         "timeline.moveChapter",
@@ -821,10 +823,11 @@ impl DiscCraftApp {
             let response = crate::widgets::Text::singleline(&mut self.chapter_poster_value)
                 .label(tl!("Poster Frame:"))
                 .id_salt(poster_id)
+                .edit_target((id.0, index))
                 .desired_width(FIELD_WIDTH)
                 .hint_text(in_point.as_str())
                 .show(ui);
-            if response.submitted() && self.chapter_poster_value.trim() != poster {
+            if response.committed() && self.chapter_poster_value.trim() != poster {
                 let typed = self.chapter_poster_value.trim().to_owned();
                 let params = if typed.is_empty() {
                     json!({"timeline": id.0, "chapter": index, "time": serde_json::Value::Null})
@@ -1830,6 +1833,12 @@ impl DiscCraftApp {
             );
         }
         self.sync_button_label(id, index, &button.label);
+        // M6.595: while nothing is typed, the field shows the button's text as it is now (after an undo too).
+        let typing = matches!(&self.pending_text, Some(crate::app::PendingText::ButtonText { menu, button: typed, .. })
+            if *menu == id && *typed == index);
+        if !typing {
+            self.button_label.clone_from(&button.label);
+        }
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Button text:"));
             // 編集 ▸ 名前の変更… とキャンバスの右クリックの「名前の変更…」はここに来る。
@@ -1837,12 +1846,28 @@ impl DiscCraftApp {
                 .label(tl!("Button text:"))
                 .desired_width(200.0)
                 .request_focus(self.focus_rename)
+                .edit_target((id.0, index))
                 .show(ui);
             if response.has_focus() {
                 self.focus_rename = false;
             }
-            if response.submitted() && self.button_label != button.label {
+            // M6.593: Enter, Tab or a click elsewhere (a text typed and left with a click was lost).
+            if response.committed() && self.button_label != button.label {
                 self.set_button_label(id, index);
+            }
+            // M6.593: kept with its button until it is committed (a click that deselects the button runs first).
+            let for_this = |pending: &Option<crate::app::PendingText>| {
+                matches!(pending, Some(crate::app::PendingText::ButtonText { menu, button, .. })
+                    if *menu == id && *button == index)
+            };
+            if !response.committed() && response.has_focus() && self.button_label != button.label {
+                self.pending_text = Some(crate::app::PendingText::ButtonText {
+                    menu: id,
+                    button: index,
+                    text: self.button_label.clone(),
+                });
+            } else if for_this(&self.pending_text) {
+                self.pending_text = None;
             }
         });
         self.number_row(ui, id, index);
@@ -3650,7 +3675,9 @@ pub(crate) fn committed_text_focused(
         .desired_width(width)
         .request_focus(focus)
         .show(ui);
-    let committed = (shown.lost_focus() && buffer != current).then(|| buffer.clone());
+    // M6.593: when craft-ui commits the typing run (Enter, Tab, a click elsewhere: the click's pass commits, the
+    // keyboard is reported lost only in the next, so the two never met for a click).
+    let committed = (shown.committed() && buffer != current).then(|| buffer.clone());
     (shown.response, committed)
 }
 

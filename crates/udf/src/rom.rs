@@ -588,8 +588,8 @@ impl RomTree {
 }
 
 /// The allocation descriptors of `size` bytes from block `lbn`: one for every 2^30 - 2048 bytes (an empty file
-/// has none).
-fn file_extents(lbn: u32, size: u64) -> Result<Vec<Extent>, UdfError> {
+/// has none). Also the video files' (M6.587).
+pub(crate) fn file_extents(lbn: u32, size: u64) -> Result<Vec<Extent>, UdfError> {
     let mut extents = Vec::new();
     let mut lbn = lbn;
     let mut left = size;

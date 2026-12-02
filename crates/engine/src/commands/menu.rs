@@ -2098,6 +2098,9 @@ fn apply_psd_page(
         button.body = None;
         button.label_offset = [0, 0];
         button.thumbnail_offset = [0, 0];
+        // M6.592: so is how it was mirrored and turned (the PSD written for PhotoCraft turns the set's layers):
+        // kept, it was turned again.
+        button.orientation = disccraft_project::Orientation::default();
         button.highlight_group = groups.groups.get(index).copied().unwrap_or(1);
         button.label.clear();
         button.psd_layer = found.layer_id;
@@ -2382,15 +2385,13 @@ fn psd_buttons(
         u16::try_from(scaled).unwrap_or(u16::MAX)
     };
     let convert = |button: &disccraft_photo::PsdButton| {
-        let x = scale(button.x, psd.width, frame_w).min(frame_w.saturating_sub(8));
-        let y = scale(button.y, psd.height, frame_h).min(frame_h.saturating_sub(8));
-        let w = scale(button.width, psd.width, frame_w)
-            .max(8)
-            .min(frame_w.saturating_sub(x));
-        let h = scale(button.height, psd.height, frame_h)
-            .max(8)
-            .min(frame_h.saturating_sub(y));
-        let rect = Rect { x, y, w, h };
+        // The same place the menu's PSD writer compares the button with (M6.589: a set whose button is elsewhere
+        // moves there).
+        let rect = disccraft_menu::psd_rect_in_frame(
+            [button.x, button.y, button.width, button.height],
+            (psd.width, psd.height),
+            (frame_w, frame_h),
+        );
         let thumbnail = button.thumbnail.and_then(|[tx, ty, tw, th]| {
             let area = Rect {
                 x: scale(tx, psd.width, frame_w),
@@ -3734,6 +3735,7 @@ mod tests {
                             visible: true,
                         }],
                     },
+                    place: None,
                 }],
             }],
         )?;
@@ -4729,6 +4731,174 @@ mod tests {
             grey(at(&session, cx, cy)?),
             "the scaled frame reaches its new corner"
         );
+        Ok(())
+    }
+
+    /// M6.589: a PSD button moved and resized in DiscCraft is there in the PSD written for PhotoCraft, so the PSD
+    /// taken in again (as saved by PhotoCraft) keeps it there; it went back to where the PSD first had it.
+    #[test]
+    fn a_moved_psd_button_stays_moved_through_photocraft() -> Result<(), Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!("disccraft-set-trip-{}", std::process::id()));
+        let (mut session, menu) = menu_of_one_psd_set(&dir)?;
+        let rect = session.project.menu(menu).ok_or("menu")?.buttons[0].rect;
+        let wanted = disccraft_project::Rect {
+            x: rect.x + 300,
+            y: rect.y + 40,
+            w: rect.w * 3 / 2,
+            h: rect.h * 3 / 2,
+        };
+        session.execute(
+            "button.setRect",
+            &serde_json::json!({"menu": menu.0, "button": 0,
+                "rect": {"x": wanted.x, "y": wanted.y, "w": wanted.w, "h": wanted.h}}),
+        )?;
+        let frame_before = session.project.menu(menu).ok_or("menu")?.buttons[0]
+            .thumbnail_placed()
+            .ok_or("no frame")?;
+        let shown = |session: &Session| -> Result<Vec<[u8; 3]>, Box<dyn Error>> {
+            [(520, 160), (560, 300), (200, 140)]
+                .iter()
+                .map(|(x, y)| drawn_pixel(session, menu, *x, *y))
+                .collect()
+        };
+        let before = shown(&session)?;
+
+        let written = dir.join("For PhotoCraft.psd");
+        let page = session.project.menu(menu).ok_or("menu")?.clone();
+        disccraft_menu::export_menu_psd(&session.project, &page, None, &written)?;
+        session.execute(
+            "menu.applyPsd",
+            &serde_json::json!({ "menu": menu.0, "path": written.to_string_lossy() }),
+        )?;
+        let button = &session.project.menu(menu).ok_or("menu")?.buttons[0];
+        let near = |a: u16, b: u16| a.abs_diff(b) <= 2;
+        assert!(
+            near(button.rect.x, wanted.x)
+                && near(button.rect.y, wanted.y)
+                && near(button.rect.w, wanted.w)
+                && near(button.rect.h, wanted.h),
+            "{:?} for {wanted:?}",
+            button.rect
+        );
+        let frame = button.thumbnail_placed().ok_or("no frame")?;
+        assert!(
+            near(frame.x, frame_before.x)
+                && near(frame.y, frame_before.y)
+                && near(frame.w, frame_before.w)
+                && near(frame.h, frame_before.h),
+            "{frame:?} for {frame_before:?}"
+        );
+        // Drawn as before: the frame and the text at the new place, nothing at the old one.
+        let after = shown(&session)?;
+        for (a, b) in after.iter().zip(&before) {
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 24),
+                "{after:?} for {before:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.592: a PSD button turned or mirrored in DiscCraft (a quarter turn; a mirror and a free angle; half a turn and
+    /// a free angle the other way) is turned in the PSD written for PhotoCraft too: taken in again, the button is no
+    /// longer turned by DiscCraft (the PSD's layers are) and the menu looks as it did (the PSD had the set upright, so
+    /// PhotoCraft showed it so).
+    #[test]
+    fn a_turned_psd_button_stays_turned_through_photocraft() -> Result<(), Box<dyn Error>> {
+        let turns: [&[(&str, Value)]; 3] = [
+            &[("menu.orient", serde_json::json!({"rotate": 90}))],
+            &[
+                ("menu.orient", serde_json::json!({"flip": "horizontal"})),
+                ("menu.setAngle", serde_json::json!({"degrees": 20})),
+            ],
+            &[
+                ("menu.orient", serde_json::json!({"rotate": 180})),
+                ("menu.setAngle", serde_json::json!({"degrees": -15})),
+            ],
+        ];
+        for (at, steps) in turns.iter().enumerate() {
+            let dir = std::env::temp_dir()
+                .join(format!("disccraft-set-turn-{}-{at}", std::process::id()));
+            let (mut session, menu) = menu_of_one_psd_set(&dir)?;
+            for (command, extra) in *steps {
+                let mut params = serde_json::json!({"menu": menu.0, "buttons": [0]});
+                if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                    params.extend(extra.clone());
+                }
+                session.execute(command, &params)?;
+            }
+            let drawn = |session: &Session| -> Result<Vec<u8>, Box<dyn Error>> {
+                Ok(disccraft_menu::render_menu(
+                    &session.project,
+                    session.project.menu(menu).ok_or("menu")?,
+                )?
+                .rgb)
+            };
+            let before = drawn(&session)?;
+            let page = session.project.menu(menu).ok_or("menu")?.clone();
+            assert!(
+                !disccraft_menu::document_shows_menu(&session.project, &page),
+                "{steps:?}: the PSD as it is shows the set upright"
+            );
+            let written = dir.join("For PhotoCraft.psd");
+            disccraft_menu::export_menu_psd(&session.project, &page, None, &written)?;
+            session.execute(
+                "menu.applyPsd",
+                &serde_json::json!({ "menu": menu.0, "path": written.to_string_lossy() }),
+            )?;
+            let button = &session.project.menu(menu).ok_or("menu")?.buttons[0];
+            assert!(button.orientation.is_identity(), "{steps:?}");
+            // Drawn as before, from the PSD's own (turned) layers: all but a few edge pixels the same.
+            let after = drawn(&session)?;
+            let differing = after
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(before.as_chunks::<3>().0)
+                .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 40))
+                .count();
+            let pixels = before.len() / 3;
+            assert!(
+                differing * 200 < pixels,
+                "{steps:?}: {differing} of {pixels} pixels differ"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// M6.589: a menu's PSD is opened in PhotoCraft as it is only while it shows the menu: a button moved, a
+    /// graphic or a text added since, and it is written out instead (a graphic was lost: the PSD opened as it was
+    /// did not have it, and the menu taken in again let the PSD show its graphics).
+    #[test]
+    fn a_psd_is_opened_as_it_is_only_while_it_shows_the_menu() -> Result<(), Box<dyn Error>> {
+        let shows = |session: &Session, menu: MenuId| -> Result<bool, Box<dyn Error>> {
+            let page = session.project.menu(menu).ok_or("menu")?;
+            Ok(disccraft_menu::document_shows_menu(&session.project, page))
+        };
+        let dir = std::env::temp_dir().join(format!("disccraft-set-shows-{}", std::process::id()));
+        let (mut session, menu) = menu_of_one_psd_set(&dir)?;
+        assert!(shows(&session, menu)?, "as it was made");
+        let rect = session.project.menu(menu).ok_or("menu")?.buttons[0].rect;
+        session.execute(
+            "button.setRect",
+            &serde_json::json!({"menu": menu.0, "button": 0,
+                "rect": {"x": rect.x + 10, "y": rect.y, "w": rect.w, "h": rect.h}}),
+        )?;
+        assert!(!shows(&session, menu)?, "a button moved");
+        session.execute(
+            "button.setRect",
+            &serde_json::json!({"menu": menu.0, "button": 0,
+                "rect": {"x": rect.x, "y": rect.y, "w": rect.w, "h": rect.h}}),
+        )?;
+        assert!(shows(&session, menu)?, "moved back");
+        session.execute(
+            "menu.addShape",
+            &serde_json::json!({ "menu": menu.0, "shape": "rectangle", "x": 10, "y": 10, "w": 40, "h": 40 }),
+        )?;
+        assert!(!shows(&session, menu)?, "a graphic added");
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 

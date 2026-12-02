@@ -11,6 +11,7 @@
 )]
 
 pub mod burn;
+mod cuda;
 pub mod default_app;
 pub mod displays;
 pub mod foreground;
@@ -18,6 +19,7 @@ pub mod gpu_convert;
 pub mod hw_video;
 pub mod memory;
 pub mod mmc;
+pub mod nvdec;
 mod nvenc;
 pub mod taskbar;
 
@@ -27,7 +29,9 @@ pub use displays::{Display, displays, keep_on_top};
 pub use foreground::allow_foreground;
 pub use gpu_convert::{gpu_adapter, use_gpu_conversion};
 pub use hw_video::{
-    HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, hardware_encoders,
-    hardware_h264_encoders, hardware_speed, set_hardware_speed, use_for_transcodes,
+    HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, gpu_transcode_factory,
+    gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed, set_hardware_speed,
+    use_for_transcodes,
 };
 pub use memory::installed_memory_bytes;
+pub use nvdec::{GpuColours, GpuPlace, GpuSourceCodec, GpuTimes, GpuTranscoder};

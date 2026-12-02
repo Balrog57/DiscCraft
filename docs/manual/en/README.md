@@ -35,3 +35,4 @@ Names of commands and panels are the ones the English interface shows (**Edit â–
 | [23. Troubleshooting](23-troubleshooting.md#23-troubleshooting) | The screen and assets, menus and disc behavior, building and discs, reporting |
 | [24. Glossary](24-glossary.md#24-glossary) | Index and explanations of the words on the screen and in this manual (with their Japanese names) |
 | [25. Command Reference](25-commands.md#25-command-reference) | Every command and its parameters (for the command line, scripts and MCP) |
+| [26. Screen Reference](26-screen-reference.md#26-screen-reference) | Every control of each panel and dialog: its choices, its tips, and the names given to items without one |
