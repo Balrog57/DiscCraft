@@ -161,7 +161,9 @@ impl DiscCraftApp {
             background: first_menu(project),
             title,
             chapters: !named_chapters(project).is_empty(),
-            designcraft: disccraft_menu::label::designcraft::find_cli(),
+            designcraft: crate::sandbox::allows("look for DesignCraft")
+                .then(disccraft_menu::label::designcraft::find_cli)
+                .flatten(),
             found: if project.settings.disc_label.is_none() {
                 self.session.path.as_deref().and_then(label_beside)
             } else {

@@ -39,6 +39,7 @@ The **New Project** dialog has two tabs: **Basic** and **Advanced**.
 | Advanced | Aspect ratio (4:3 / 16:9), Disc capacity (DVD5 / DVD9, BD25 / BD50 / BD100 / BD128) |
 
 - If you leave Location empty, you will be asked for a location when saving.
+- If Location is a relative path such as "discs" (one that does not start with a drive or /), that folder is made inside your Documents folder.
 - The default TV standard can be changed in [Preferences](18-preferences.md#18-preferences).
 - New Blu-ray projects are HD (NTSC is 1920 x 1080 at 23.976 fps, PAL is H.264 1080i at 25 fps. Both match the New
   Project dialog in Encore). Files that match the format are placed on the disc as is; files that do not match are

@@ -545,4 +545,147 @@ mod tests {
         assert!(listed[1].problem.is_some());
         assert_eq!(listed[2].problem.as_deref(), Some("truncated at byte 12"));
     }
+
+    /// The texts painted in a frame and where.
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+
+    /// M6.615: the dialog lists the playlists (a short one only when asked, one that cannot be read marked), a
+    /// click chooses one, and Import with a disc that is not there says why in the status bar and closes the dialog
+    /// (the disc's menu too). The coverage had never reached the dialog: the sweep has no Blu-ray.
+    #[test]
+    fn the_dialog_lists_chooses_and_imports_a_playlist() {
+        use super::{BlurayDraft, Row};
+        use crate::i18n::{tl, tlf};
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let missing =
+            std::env::temp_dir().join(format!("disccraft-no-bluray-{}", std::process::id()));
+        let row = |playlist: u32, seconds: f64, problem: Option<&str>| Row {
+            playlist,
+            seconds,
+            chapters: 3,
+            clips: 1,
+            audio: "jpn LPCM".to_owned(),
+            problem: problem.map(str::to_owned),
+        };
+        app.bluray_dialog = Some(BlurayDraft {
+            path: missing.to_string_lossy().into_owned(),
+            title: Some("Disc Title".to_owned()),
+            rows: vec![
+                row(1, 7_200.0, None),
+                row(2, 30.0, None),
+                row(3, 600.0, Some("truncated at byte 12")),
+            ],
+            chosen: Some(1),
+            show_short: false,
+            with_menu: true,
+        });
+        let time = std::cell::Cell::new(0.0);
+        let frame = |app: &mut crate::DiscCraftApp, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.1);
+            let input = egui::RawInput {
+                events,
+                time: Some(time.get()),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.bluray_import_window(ui));
+            output.textures_delta.clear();
+            let mut painted = Vec::new();
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            painted
+        };
+        let press = |at: egui::Pos2, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = |app: &mut crate::DiscCraftApp, shown: &[(String, egui::Rect)], text: &str| {
+            let at = shown
+                .iter()
+                .find(|(painted, _)| painted == text)
+                .map(|(_, rect)| rect.center());
+            assert!(at.is_some(), "no {text} in {shown:?}");
+            let at = at.unwrap_or_default();
+            let _ = frame(app, vec![egui::Event::PointerMoved(at), press(at, true)]);
+            let _ = frame(app, vec![press(at, false)]);
+            frame(app, Vec::new())
+        };
+        let _ = frame(&mut app, Vec::new());
+        let shown = frame(&mut app, Vec::new());
+        let has = |shown: &[(String, egui::Rect)], text: &str| {
+            shown.iter().any(|(painted, _)| painted == text)
+        };
+        assert!(has(&shown, "Disc Title"), "{shown:?}");
+        assert!(has(&shown, "00001") && has(&shown, "00003"), "{shown:?}");
+        assert!(has(&shown, "truncated at byte 12"), "{shown:?}");
+        assert!(
+            !has(&shown, "00002"),
+            "the short playlist is hidden: {shown:?}"
+        );
+        let shown = click(
+            &mut app,
+            &shown,
+            tl!("Show playlists shorter than a minute"),
+        );
+        assert!(has(&shown, "00002"), "{shown:?}");
+        let shown = click(&mut app, &shown, "00002");
+        assert_eq!(
+            app.bluray_dialog.as_ref().and_then(|draft| draft.chosen),
+            Some(2)
+        );
+        let _ = click(&mut app, &shown, tl!("Import"));
+        assert!(app.bluray_dialog.is_none());
+        // The status says why (the words around the reason, in whichever language).
+        let said = tlf!("The disc's menu was not made: {reason}", reason = "\u{1}");
+        for part in said
+            .split('\u{1}')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            assert!(app.status.contains(part), "{part:?} in {}", app.status);
+        }
+    }
+
+    /// M6.615: the subtitle streams are taken out on a thread of their own; one that cannot be taken out is named in
+    /// the status bar when they are all done, and the thread's state is let go.
+    #[test]
+    fn a_subtitle_stream_not_taken_out_is_named() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        app.status = "Imported.".to_owned();
+        app.take_subtitles_later(&json!({ "subtitleJobs": [{ "name": "jpn PG" }] }));
+        assert!(app.bluray_subtitles.is_some());
+        let started = std::time::Instant::now();
+        while app.bluray_subtitles.is_some()
+            && started.elapsed() < std::time::Duration::from_secs(30)
+        {
+            app.poll_bluray_subtitles(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.bluray_subtitles.is_none(), "{}", app.status);
+        assert!(app.status.starts_with("Imported."), "{}", app.status);
+        assert!(app.status.contains("jpn PG"), "{}", app.status);
+        // No jobs: nothing starts.
+        app.take_subtitles_later(&json!({ "subtitleJobs": [] }));
+        assert!(app.bluray_subtitles.is_none());
+    }
 }

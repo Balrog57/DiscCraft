@@ -143,14 +143,24 @@ impl NewProjectForm {
 
     /// The project file path, `location/name.dcproj`, or `None` when the location is empty. The name is trimmed;
     /// characters not allowed in Windows file names (`<>:"/\|?*`) are replaced with `_`.
+    ///
+    /// M6.608: a location that is not a whole path ("discs", "-1") is a folder in the Documents folder, where the
+    /// dialog starts: not in the folder DiscCraft happened to be started from (System32, Program Files, a test's
+    /// crate). `None` when there is no Documents folder to put it in.
     pub(crate) fn project_path(&self) -> Option<PathBuf> {
         let location = self.location.trim();
         if location.is_empty() {
             return None;
         }
+        let location = PathBuf::from(location);
+        let location = if location.is_absolute() {
+            location
+        } else {
+            PathBuf::from(documents_dir()?).join(location)
+        };
 
         let name = sanitize_file_name(self.name.trim());
-        Some(PathBuf::from(location).join(format!("{name}.dcproj")))
+        Some(location.join(format!("{name}.dcproj")))
     }
 
     /// Whether OK may be pressed: the trimmed name is not empty.
@@ -499,8 +509,27 @@ pub(crate) fn location_history(recent: &[PathBuf]) -> Vec<String> {
     folders
 }
 
-/// The user's Documents folder, if it can be found.
+/// The user's Documents folder, if it can be found. (In tests a folder of the test run's in the temporary folder: a
+/// test that makes a project never writes into the user's Documents, M6.608.)
 fn documents_dir() -> Option<String> {
+    #[cfg(test)]
+    {
+        Some(
+            std::env::temp_dir()
+                .join(format!("disccraft-test-documents-{}", std::process::id()))
+                .display()
+                .to_string(),
+        )
+    }
+    #[cfg(not(test))]
+    {
+        user_documents_dir()
+    }
+}
+
+/// The user's Documents folder (`Documents` in the home folder), else the home folder.
+#[cfg(not(test))]
+fn user_documents_dir() -> Option<String> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE");
     #[cfg(not(windows))]
@@ -579,6 +608,21 @@ mod tests {
                 .and_then(|path| path.parent().map(PathBuf::from)),
             Some(PathBuf::from("C:/work"))
         );
+    }
+
+    #[test]
+    fn a_location_that_is_not_a_whole_path_is_in_documents() {
+        // M6.608: the UI sweep typed "-1" as the name and the location; the project was made in the folder the test
+        // ran in (crates/ui-egui).
+        let form = NewProjectForm {
+            name: "-1".to_owned(),
+            location: "-1".to_owned(),
+            ..NewProjectForm::default()
+        };
+        let path = form.project_path().unwrap_or_default();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+        assert!(path.ends_with("-1/-1.dcproj"), "{}", path.display());
     }
 
     #[test]

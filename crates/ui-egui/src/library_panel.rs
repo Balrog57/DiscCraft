@@ -695,7 +695,7 @@ impl DiscCraftApp {
 
     /// `graphics` as a Library item: each image's file kept, so it is found or imported where it is placed; one
     /// replacement layer is a replacement layer item.
-    fn layer_item(&self, graphics: Vec<MenuGraphic>) -> LayerItem {
+    pub(crate) fn layer_item(&self, graphics: Vec<MenuGraphic>) -> LayerItem {
         let images = graphics
             .iter()
             .map(|graphic| match graphic.kind {

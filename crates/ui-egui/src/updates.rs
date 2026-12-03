@@ -89,8 +89,11 @@ impl DiscCraftApp {
         let clean = !self.session.dirty && !self.disc.is_writing();
         let updates = &mut self.updates;
         if std::mem::take(&mut updates.check_requested) {
-            updates.updater.check_now();
-        } else if updates.startup_check {
+            if crate::sandbox::allows("ask GitHub for updates") {
+                updates.updater.check_now();
+            }
+        } else if updates.startup_check && !cfg!(test) {
+            // M6.602: tests ask GitHub nothing (the app they make reads the test settings, where the check is on).
             updates.updater.check_at_start();
         }
         updates.updater.tick(&ctx);

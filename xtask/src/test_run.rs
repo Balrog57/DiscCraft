@@ -230,6 +230,10 @@ fn run_one(binary: &TestBinary, timeout: Duration, logs: &Path) -> Outcome {
         match child.try_wait() {
             Ok(Some(status)) => {
                 outcome.passed = status.success();
+                if !outcome.passed {
+                    // A binary that stops without a word (a crash, an abort) leaves its exit code at least.
+                    note_exit(&log, &format!("{status}"));
+                }
                 break;
             }
             Ok(None) if started.elapsed() > timeout => {
@@ -244,6 +248,14 @@ fn run_one(binary: &TestBinary, timeout: Duration, logs: &Path) -> Outcome {
     }
     outcome.seconds = started.elapsed().as_secs_f64();
     outcome
+}
+
+/// Adds how the binary ended (`exit code: 0xc0000005`) to the end of its log.
+fn note_exit(log: &Path, status: &str) {
+    use std::io::Write as _;
+    if let Ok(mut file) = fs::OpenOptions::new().append(true).open(log) {
+        let _ = writeln!(file, "\nxtask: the test binary ended with {status}");
+    }
 }
 
 /// Passed and failed tests in a test binary's log (its `test result:` lines).

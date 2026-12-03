@@ -37,6 +37,7 @@ If empty, files are created in the location indicated by faint text: `<Project N
 > - For folders and DDP images, if you specify an existing folder, they are created in a `<Disc Name>` folder inside it
 >   (if that location already contains `VIDEO_TS` / `BDMV`, or `DDPID` for a DDP image, it rebuilds there)
 > - You cannot specify a folder for images
+> - A relative path such as "discs" (one that does not start with a drive or /) is made inside the folder of the faint-text location (next to the project)
 
 ## 14.3 Disc Info
 

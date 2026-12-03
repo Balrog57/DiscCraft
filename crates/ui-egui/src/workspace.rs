@@ -791,9 +791,10 @@ pub(crate) fn library_dir() -> Option<PathBuf> {
     chosen_dir(load_settings().library_dir).or_else(default_library_dir)
 }
 
-/// The library's folder when none is chosen.
+/// The library's folder when none is chosen: the settings' folder (M6.602: in the tests, theirs, so a test that
+/// adds to the library never writes the user's `library.json`).
 pub(crate) fn default_library_dir() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("disccraft"))
+    settings_dir()
 }
 
 /// The folder what is remembered of media files is kept in: the one chosen in Preferences ▸ Media, else
@@ -802,9 +803,9 @@ pub(crate) fn media_cache_dir() -> Option<PathBuf> {
     chosen_dir(load_settings().media_cache_dir).or_else(default_media_cache_dir)
 }
 
-/// The media cache's folder when none is chosen.
+/// The media cache's folder when none is chosen (beside the settings, as [`default_library_dir`]).
 pub(crate) fn default_media_cache_dir() -> Option<PathBuf> {
-    config_dir().map(|dir| dir.join("disccraft").join("media-cache"))
+    settings_dir().map(|dir| dir.join("media-cache"))
 }
 
 /// A chosen folder that can be used: a full path (a relative one would move with the working directory).
@@ -1848,6 +1849,19 @@ mod tests {
             "{:?}",
             super::settings_dir()
         );
+        // M6.602: the library, the media cache and the logs too (a test that adds to the library wrote the user's).
+        for (what, folder) in [
+            ("library", super::default_library_dir()),
+            ("media cache", super::default_media_cache_dir()),
+            ("logs", crate::help::logs_dir()),
+        ] {
+            assert!(
+                folder
+                    .as_deref()
+                    .is_some_and(|folder| folder.starts_with(std::env::temp_dir())),
+                "{what}: {folder:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

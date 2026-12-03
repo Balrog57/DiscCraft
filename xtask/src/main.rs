@@ -14,6 +14,7 @@ use std::process::Command;
 
 mod assets;
 mod cargo_json;
+mod coverage;
 mod design;
 mod icons;
 mod layers;
@@ -49,6 +50,7 @@ fn main() {
         Some("manual") => manual::run(&root, args.get(1..).unwrap_or_default()),
         Some("ci") => run_ci(&root),
         Some("sweep") => sweep::run(&root, args.get(1).is_some_and(|arg| arg == "--dry-run")),
+        Some("coverage") => coverage::run(&root, args.get(1..).unwrap_or_default()),
         Some(_) | None => Err(usage()),
     };
 
@@ -59,7 +61,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>]|ci|sweep [--dry-run]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
         .to_string()
 }
 
