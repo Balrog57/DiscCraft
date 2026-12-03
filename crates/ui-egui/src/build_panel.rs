@@ -461,14 +461,9 @@ impl DiscCraftApp {
     /// The options a render into the build's cache would use now: the Location as the build panel has it (its
     /// default when empty). `None` when that is not a valid path.
     pub(crate) fn cache_options(&self) -> Option<BuildOptions> {
-        let path = if self.build_path.trim().is_empty() {
-            self.default_build_path().to_string_lossy().into_owned()
-        } else {
-            self.build_path.trim().to_owned()
-        };
         let target = build_target(
             self.build_output,
-            Path::new(&path),
+            &self.build_location(),
             &self.session.project.settings.name,
         )?;
         Some(BuildOptions {
@@ -481,6 +476,22 @@ impl DiscCraftApp {
 
     pub(crate) fn default_build_path(&self) -> PathBuf {
         self.default_build_path_for(self.build_output)
+    }
+
+    /// The build's Location: the box's path, or the default when it is empty. M6.608: a path that is not a whole one
+    /// ("discs", "-1") is in the folder builds go to by default (beside the project), not in the folder DiscCraft
+    /// happened to be started from.
+    pub(crate) fn build_location(&self) -> PathBuf {
+        let typed = self.build_path.trim();
+        let default = self.default_build_path();
+        if typed.is_empty() {
+            return default;
+        }
+        let typed = PathBuf::from(typed);
+        match default.parent() {
+            Some(folder) if !typed.is_absolute() => folder.join(typed),
+            _ => typed,
+        }
     }
 
     /// Where a build of `output` goes when Location is empty: beside the saved project (else in the home folder),
@@ -498,11 +509,7 @@ impl DiscCraftApp {
             .and_then(Path::parent)
             .filter(|parent| !parent.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(PathBuf::from)
-            })
+            .or_else(home_dir)
             .unwrap_or_else(|| PathBuf::from("."));
         let kind = match self.session.project.settings.kind {
             disccraft_project::DiscKind::Dvd => "DVD",
@@ -668,10 +675,9 @@ impl DiscCraftApp {
             if self.build_path.trim().is_empty() {
                 self.build_path = self.default_build_path().to_string_lossy().into_owned();
             }
-            let path = self.build_path.trim().to_owned();
             let Some(target) = build_target(
                 self.build_output,
-                Path::new(&path),
+                &self.build_location(),
                 &self.session.project.settings.name,
             ) else {
                 // Encore: an image needs a file to write, not a folder.
@@ -1008,6 +1014,21 @@ pub(crate) fn build_target(
     }
 }
 
+/// The user's home folder, where an unsaved project builds. (In tests a folder of the test run's in the temporary
+/// folder: a test that builds never writes into the user's home, M6.608.)
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("disccraft-test-home-{}", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+}
+
 /// `name` with the characters a file name cannot hold replaced by "_".
 fn file_safe(name: &str) -> String {
     name.trim()
@@ -1122,5 +1143,41 @@ mod build_target_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use std::path::PathBuf;
+
+    /// M6.608: a Location that is not a whole path is beside the project (where builds go by default), and an
+    /// unsaved project's default is in the home folder (a temporary one in the tests), never in the folder
+    /// DiscCraft was started from.
+    #[test]
+    fn a_location_that_is_not_a_whole_path_is_beside_the_project() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let unsaved = app.build_location();
+        assert!(unsaved.is_absolute(), "{}", unsaved.display());
+        assert!(
+            unsaved.starts_with(std::env::temp_dir()),
+            "{}",
+            unsaved.display()
+        );
+        let project = std::env::temp_dir()
+            .join("disccraft-build-location")
+            .join("movie.dcproj");
+        app.session.path = Some(project.clone());
+        app.build_path = "-1".to_owned();
+        assert_eq!(
+            app.build_location(),
+            project
+                .parent()
+                .map_or_else(PathBuf::new, |folder| folder.join("-1"))
+        );
+        let whole = std::env::temp_dir().join("elsewhere");
+        app.build_path = whole.display().to_string();
+        assert_eq!(app.build_location(), whole);
     }
 }

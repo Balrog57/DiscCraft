@@ -47,6 +47,9 @@ impl AudioDevice {
     /// 既定の出力デバイスとその既定の形式。環境設定で選んだデバイスがあればそれを使い、なくなっていれば（抜かれた
     /// など）既定のデバイスに戻る。
     pub(crate) fn open_default() -> Result<Self, String> {
+        if !crate::sandbox::allows("play sound") {
+            return Err("no sound in the UI sweep".to_owned());
+        }
         let host = cpal::default_host();
         let chosen = CHOSEN
             .lock()

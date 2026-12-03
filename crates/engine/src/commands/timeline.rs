@@ -1623,7 +1623,11 @@ fn run_set_parental_chapter(session: &mut Session, params: &Value) -> CommandRes
         return Err(format!("timeline {} does not exist", timeline.0));
     };
     if chapter >= found.chapters.len() {
-        return Err(format!("chapter {} does not exist", chapter + 1));
+        // M6.604: the number shown counts from 1; a huge one stays itself (it added past the largest number).
+        return Err(format!(
+            "chapter {} does not exist",
+            chapter.saturating_add(1)
+        ));
     }
     found
         .parental_chapters

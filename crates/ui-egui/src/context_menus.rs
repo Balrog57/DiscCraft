@@ -761,6 +761,9 @@ impl DiscCraftApp {
 
     /// Show a file in the system's file manager (Explorer selects it; elsewhere its folder opens).
     pub(crate) fn reveal_in_file_manager(&mut self, path: &std::path::Path) {
+        if !crate::sandbox::allows("show a file in the file manager") {
+            return;
+        }
         #[cfg(windows)]
         let result = std::process::Command::new("explorer")
             .arg(format!("/select,{}", path.display()))

@@ -4,6 +4,37 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.23 (2026-12-03)
+
+### From a tester's report: a crash
+
+- In the results of **Check Project**, opening the "n errors" of an item with two or more problems crashed DiscCraft (0.1.0-alpha.21 and alpha.22). Fixed
+
+### Locations
+
+- A relative path such as "discs" in a new project's **Location** was made in the folder DiscCraft was started from (such as a shortcut's working folder). It is now made inside your Documents folder
+- The same happened with a relative path in the Build panel's **Destination**. It is now made inside the folder of the faint-text location (next to the project)
+
+### Screen
+
+- With the Disc and Properties panels' columns collapsed to icons and both opened, their two First Play pick whips were taken as one control. Fixed
+
+### Quality
+
+- New tests operate every control of the window by themselves, for each of 8 kinds of selection (a PSD menu with pages among them): click, double-click, right-click, drag, keys and the wheel. Others give every automation command hostile values. The location and pick whip problems above were found by these tests
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. Dolby TrueHD and DTS-HD LBR sound are not imported
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus of shapes not measured, automatic routing can still go elsewhere than Encore's (the finer choices in circles and scattered layouts, for example)
+- Importing a PSD while a build or a transcode runs in the background can take a few seconds (PhotoCraft's reading of a PSD slows down on a busy machine; reported to PhotoCraft)
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+
 ## 0.1.0-alpha.22 (2026-12-03)
 
 ### From a tester's report: fields and undo

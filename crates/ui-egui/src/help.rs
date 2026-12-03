@@ -69,7 +69,7 @@ pub(crate) fn log(text: &str) {
 /// The folder of the logs: `disccraft.log` of this run, `disccraft.1.log` and `.2.log` of the two before, and
 /// `crash-<day>.log` with what went wrong when DiscCraft ended unexpectedly.
 pub(crate) fn logs_dir() -> Option<PathBuf> {
-    crate::workspace::config_dir().map(|dir| dir.join("disccraft").join("logs"))
+    crate::workspace::settings_dir().map(|dir| dir.join("logs"))
 }
 
 /// Keeps what media files were found to be (length, picture size, thumbnails) between runs, in a folder beside
@@ -137,7 +137,7 @@ pub(crate) fn system_report(language: Language) -> Vec<(&'static str, String)> {
         (tl!("Display language"), language.name().to_owned()),
         (
             tl!("Settings folder"),
-            folder(crate::workspace::config_dir().map(|dir| dir.join("disccraft"))),
+            folder(crate::workspace::settings_dir()),
         ),
         (tl!("Log folder"), folder(logs_dir())),
         (

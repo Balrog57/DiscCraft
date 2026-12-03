@@ -98,6 +98,9 @@ pub(crate) struct ExternalEdit {
 
 /// A Craft app's program: its environment variable, the usual install folders (`ArtCraft\<App>`), or the PATH.
 pub(crate) fn find_app(app: CraftApp) -> Option<PathBuf> {
+    if !crate::sandbox::allows("look for a Craft app") {
+        return None;
+    }
     if let Some(path) = std::env::var_os(app.variable()).map(PathBuf::from)
         && path.is_file()
     {
@@ -119,6 +122,9 @@ pub(crate) fn find_cli(app: CraftApp) -> Option<PathBuf> {
 }
 
 fn find_program(app: CraftApp, program: &str) -> Option<PathBuf> {
+    if !crate::sandbox::allows("look for a Craft app's program") {
+        return None;
+    }
     let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
@@ -554,6 +560,9 @@ fn build_effectcraft_project(
 
 /// Opens a file in the system's default app for it (M6.578: through the platform crate, without a command shell).
 pub(crate) fn open_with_default_app(path: &Path) -> std::io::Result<()> {
+    if !crate::sandbox::allows("open a file in its default app") {
+        return Err(std::io::Error::other("not opened in the UI sweep"));
+    }
     disccraft_platform::open_with_default_app(path)
 }
 

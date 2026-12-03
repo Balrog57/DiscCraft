@@ -330,7 +330,11 @@ impl DiscCraftApp {
     /// Looks for the recorders again (Encore's Refresh), keeps the one chosen when it is still there, else takes the
     /// first, and looks at its disc.
     pub(crate) fn refresh_recorders(&mut self) {
-        let found = burn::recorders().unwrap_or_default();
+        let found = if crate::sandbox::allows("look for disc recorders") {
+            burn::recorders().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let keep = self
             .disc
             .recorder
@@ -485,6 +489,10 @@ impl DiscCraftApp {
     /// Starts writing the session's image to the disc in the chosen recorder: copy `self.disc.copy` of
     /// `self.disc.copies`.
     pub(crate) fn start_writing(&mut self) {
+        if !crate::sandbox::allows("write a disc") {
+            self.end_writing("not written in the UI sweep".to_owned());
+            return;
+        }
         let (Some(image), Some(recorder)) = (self.disc.image.clone(), self.disc.recorder.clone())
         else {
             self.end_writing(tl!("No recorder").to_owned());

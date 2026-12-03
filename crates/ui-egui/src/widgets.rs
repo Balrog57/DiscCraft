@@ -278,8 +278,26 @@ pub(crate) fn fold<R>(
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id_salt).with("fold");
-    let mut shown = forced.unwrap_or_else(|| ui.data_mut(|data| *data.get_temp_mut_or(id, open)));
     let heading: egui::WidgetText = heading.into();
+    if ui.layout().is_vertical() {
+        fold_column(ui, id, heading, (open, forced), body)
+    } else {
+        // M6.601: a row (a cell of a table lays out across) gets a column for the heading and the body under it;
+        // egui indents only a column, and panicked here ("You can only indent vertical layouts").
+        ui.vertical(|ui| fold_column(ui, id, heading, (open, forced), body))
+            .inner
+    }
+}
+
+/// [`fold`] in a column.
+fn fold_column<R>(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    heading: egui::WidgetText,
+    (open, forced): (bool, Option<bool>),
+    body: impl FnOnce(&mut egui::Ui) -> R,
+) -> Option<R> {
+    let mut shown = forced.unwrap_or_else(|| ui.data_mut(|data| *data.get_temp_mut_or(id, open)));
     let name = heading.text().to_owned();
     ui.horizontal(|ui| {
         let _ = craft_ui::controls::disclosure::Disclosure::new(Bind::bound(&mut shown))
@@ -1453,6 +1471,48 @@ mod tests {
             Some("Deletes the selected item")
         );
         assert_eq!(description(ids[1]).as_deref(), Some("The size on the disc"));
+    }
+
+    /// M6.601: a fold opened in a row (a table's cell lays out across) shows its body under the heading. It panicked:
+    /// egui indents only a column ("You can only indent vertical layouts").
+    #[test]
+    fn a_fold_open_in_a_row_shows_its_body() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut painted = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.horizontal(|ui| {
+                let _ = super::fold(ui, "row fold", "2 errors", (false, Some(true)), |ui| {
+                    ui.label("first");
+                    ui.label("second");
+                });
+            });
+            egui::Grid::new("fold grid").show(ui, |ui| {
+                ui.label("Menu 1");
+                let _ = super::fold(ui, "cell fold", "3 errors", (false, Some(true)), |ui| {
+                    ui.label("third");
+                });
+                ui.end_row();
+            });
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .for_each(|clipped| texts(&clipped.shape, &mut painted));
+        for text in ["2 errors", "first", "second", "3 errors", "third"] {
+            assert!(
+                painted.iter().any(|shown| shown == text),
+                "{text} in {painted:?}"
+            );
+        }
     }
 
     /// M6.594: a tip on a Craft button shows when the pointer rests on it, beside the button's own tooltip memory

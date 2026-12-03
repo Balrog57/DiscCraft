@@ -862,6 +862,72 @@ mod tests {
         Ok(())
     }
 
+    /// M6.601 (a tester's crash): clicking "n errors" in the results opens the item's problems under it. It panicked:
+    /// the fold sits in a cell of the table, which lays out across, and egui indents only a column.
+    #[test]
+    fn opening_an_items_problems_shows_them() {
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let rows = [super::CheckRow {
+            name: "Menu 1".to_owned(),
+            problems: vec![
+                ("error".to_owned(), "first problem".to_owned()),
+                ("warning".to_owned(), "second problem".to_owned()),
+            ],
+        }];
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let frame = |events: Vec<egui::Event>, time: f64| {
+            let input = egui::RawInput {
+                events,
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                crate::DiscCraftApp::draw_results_grid(ui, &rows);
+            });
+            output.textures_delta.clear();
+            let mut painted = Vec::new();
+            output
+                .shapes
+                .iter()
+                .for_each(|clipped| texts(&clipped.shape, &mut painted));
+            painted
+        };
+        let closed = frame(Vec::new(), 0.0);
+        assert!(!closed.iter().any(|(text, _)| text == "first problem"));
+        // The fold's heading: the one text with the count (the name has a 1, the problems are hidden).
+        let heading = closed
+            .iter()
+            .find(|(text, _)| text.contains('2'))
+            .map(|(_, rect)| rect.center());
+        assert!(heading.is_some(), "no heading in {closed:?}");
+        let at = heading.unwrap_or_default();
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![egui::Event::PointerMoved(at), press(true)], 0.1);
+        let _ = frame(vec![press(false)], 0.2);
+        let open = frame(Vec::new(), 0.3);
+        for text in ["first problem", "second problem"] {
+            assert!(
+                open.iter().any(|(shown, _)| shown == text),
+                "{text} in {open:?}"
+            );
+        }
+    }
+
     /// The item is read from the head of the engine's message.
     #[test]
     fn the_subject_is_read_from_the_message() {

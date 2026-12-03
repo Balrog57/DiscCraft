@@ -78,6 +78,7 @@ mod project_preview;
 mod properties;
 mod recovery;
 mod route_drag;
+mod sandbox;
 mod scroll_bars;
 mod select;
 mod shadow_dialog;
@@ -106,6 +107,9 @@ pub use fonts::install_fonts;
 pub use help::{enable_media_cache, install_crash_log};
 pub use theme::apply_theme;
 pub use updates::UPDATE_APP;
+
+#[cfg(test)]
+mod sweep_tests;
 
 #[cfg(test)]
 mod tests {

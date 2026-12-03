@@ -34,6 +34,15 @@ pub struct Build {
 /// Runs `cargo <args> --message-format=json-render-diagnostics` in `root` and reads what it built. An error when cargo
 /// fails (the diagnostics are on the terminal).
 pub fn build(root: &Path, args: &[&str]) -> Result<Build> {
+    build_with_env(root, args, &[])
+}
+
+/// [`build`] with `envs` set for cargo (`RUSTFLAGS`, `CARGO_TARGET_DIR`).
+pub fn build_with_env(
+    root: &Path,
+    args: &[&str],
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> Result<Build> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut all: Vec<&str> = args.to_vec();
     // The message format goes before a `--` that passes arguments on (clippy's `-D warnings`).
@@ -42,6 +51,7 @@ pub fn build(root: &Path, args: &[&str]) -> Result<Build> {
     let command = format!("cargo {}", args.join(" "));
     let output = crate::without_xtask_env(&mut Command::new(cargo))
         .args(&all)
+        .envs(envs.iter().copied())
         .current_dir(root)
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())

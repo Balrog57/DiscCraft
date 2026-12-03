@@ -192,7 +192,10 @@ fn whip_handle<P>(ui: &mut Ui, payload: P) -> Response
 where
     P: std::any::Any + Send + Sync + Copy + PartialEq + std::fmt::Debug,
 {
-    let id = Id::unique(("pickwhip", format!("{payload:?}")));
+    // M6.605: its id is the place it is drawn in, not only what it carries. Two panels show the same pick whip (the
+    // Disc panel's First Play and the Properties panel's, with the disc in it); in flyouts of a column collapsed to
+    // icons they are drawn in two layers in one pass, and one id for both stopped debug builds.
+    let id = ui.scope_id().with(("pickwhip", format!("{payload:?}")));
     let size = 14.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
     let response = ui.interact(rect, id, Sense::drag());
@@ -515,9 +518,34 @@ pub(crate) fn link_for_drop(
 
 #[cfg(test)]
 mod tests {
-    use super::{Link, NodeId, Port, link_for_drop};
+    use super::{Link, NodeId, PickWhip, Port, link_for_drop, whip_handle};
     use disccraft_project::{MenuId, TimelineId};
     use serde_json::Value;
+
+    /// M6.605 (found by the UI sweep): two panels that show the same pick whip (the Disc panel's and the Properties
+    /// panel's First Play), each in a flyout of a column collapsed to icons, in one pass. Debug builds stopped there:
+    /// "Widget … changed layer_id during the frame" (the handle's id was the same wherever it was drawn).
+    #[test]
+    fn the_same_pick_whip_in_two_layers_in_one_pass() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            ids.clear();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (n, x) in [(0, 10.0), (1, 300.0)] {
+                    let _ = egui::Area::new(egui::Id::unique(("flyout", n)))
+                        .fixed_pos(egui::pos2(x, 10.0))
+                        .show(ui.ctx(), |ui| {
+                            ids.push(whip_handle(ui, PickWhip(Port::FirstPlay)).id);
+                        });
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids.first(), ids.get(1));
+    }
 
     #[test]
     fn button_drop_on_timeline_creates_button_link() {
