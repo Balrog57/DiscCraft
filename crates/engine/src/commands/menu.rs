@@ -4679,7 +4679,7 @@ mod tests {
 
     #[test]
     fn a_psd_button_sets_layers_move_and_scale_with_the_button() -> Result<(), Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!("disccraft-set-moves-{}", std::process::id()));
+        let dir = disccraft_test_support::TempDir::new("set-moves")?;
         let (mut session, menu) = menu_of_one_psd_set(&dir)?;
         let at = |session: &Session, x: usize, y: usize| drawn_pixel(session, menu, x, y);
         let grey = |c: [u8; 3]| c.iter().all(|v| (100..=160).contains(v));
@@ -4906,7 +4906,7 @@ mod tests {
     /// from keeps its own.
     #[test]
     fn a_pasted_psd_button_draws_its_set() -> Result<(), Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!("disccraft-set-pasted-{}", std::process::id()));
+        let dir = disccraft_test_support::TempDir::new("set-pasted")?;
         let (mut session, menu) = menu_of_one_psd_set(&dir)?;
         let at = |session: &Session, x: usize, y: usize| drawn_pixel(session, menu, x, y);
         let grey = |c: [u8; 3]| c.iter().all(|v| (100..=160).contains(v));
@@ -5067,9 +5067,7 @@ mod tests {
     fn a_psd_taken_in_again_places_the_video_frame_where_its_layer_is() -> Result<(), Box<dyn Error>>
     {
         use disccraft_photo::PsdLayer;
-        let dir =
-            std::env::temp_dir().join(format!("disccraft-apply-frame-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("apply-frame")?;
         let (w, h) = (720u32, 480u32);
         let filled = |x0: u32, y0: u32, x1: u32, y1: u32, color: [u8; 4]| {
             let mut rgba = vec![0u8; (w * h * 4) as usize];

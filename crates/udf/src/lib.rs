@@ -8,6 +8,7 @@
     clippy::unreachable
 )]
 
+pub mod browse;
 pub mod desc;
 
 use std::sync::atomic::{AtomicBool, Ordering};

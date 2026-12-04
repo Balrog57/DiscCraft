@@ -11,6 +11,7 @@ use egui::{self, Context, Ui};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+#[derive(Clone)]
 pub(crate) struct MenuTexture {
     pub(crate) hash: u64,
     pub(crate) handle: egui::TextureHandle,
@@ -1539,7 +1540,7 @@ fn colour_state_textures(
 
 /// Colour `n` (1 to 3) of the highlight layer as a white mask the size of the frame (`None` for colours 2 and 3
 /// when the layer has none).
-fn highlight_mask(
+pub(crate) fn highlight_mask(
     layer: &disccraft_menu::HighlightLayer,
     width: usize,
     height: usize,

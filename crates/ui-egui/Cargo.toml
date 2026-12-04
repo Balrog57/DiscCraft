@@ -58,5 +58,8 @@ craft-ipc.workspace = true
 # M9.66: the craft-fonts faces of a build with CRAFT_FONTS_DIR; the CJK interface faces cut to the catalogs' characters.
 craft-fonts-build = { workspace = true, features = ["subset"] }
 
+[dev-dependencies]
+disccraft-test-support.workspace = true
+
 [lints]
 workspace = true

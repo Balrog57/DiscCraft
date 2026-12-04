@@ -376,3 +376,99 @@ fn opacity_value(ui: &mut Ui, opacity: &mut u8) {
     );
     *opacity = u8::try_from(value).unwrap_or(100);
 }
+
+#[cfg(test)]
+mod dialog_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::i18n::tl;
+    use craft_dialogs::{Answer, Kind, Request};
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    /// M6.623: the Menu Color Set dialog (Encore's): Menu Default and New keep the draft in the project under the
+    /// name typed; Export writes it to a file and Import reads one back; Delete takes the named set away; OK gives
+    /// the menu its own set, Automatic and OK takes it away again.
+    #[test]
+    fn color_sets_are_kept_exported_imported_deleted_and_given_to_the_menu() {
+        let dir = std::env::temp_dir().join(format!("disccraft-color-sets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("colors.dcmenucolors");
+        let mut window = crate::ui_test::Window::new();
+        let answer = file.clone();
+        window.answer_dialogs(move |request: &Request| match request {
+            Request::File(dialog) if matches!(dialog.kind, Kind::Save) => Answer::Saved {
+                path: answer.clone(),
+                filter: None,
+            },
+            Request::File(_) => Answer::Paths(vec![answer.clone()]),
+            Request::Message(_) => Answer::Cancelled,
+        });
+        let made = window.run("menu.create", json!({ "name": "Coloured" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+
+        let _ = window.click(tl!("Automatic"));
+        let _ = window.click(tl!("Menu Default"));
+        assert!(window.app.color_set_dialog.as_ref().unwrap().own);
+        window.app.color_set_dialog.as_mut().unwrap().new_name = "Studio".to_owned();
+        let _ = window.settle();
+        let _ = window.click(tl!("New"));
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .menu_color_sets
+                .contains_key("Studio")
+        );
+        let _ = window.click(tl!("Delete"));
+        let sets = &window.app.session.project.menu_color_sets;
+        assert!(!sets.contains_key("Studio"), "{sets:?}");
+
+        let _ = window.click(tl!("Export…"));
+        let _ = window.settle();
+        assert!(file.is_file(), "{}", window.app.status);
+        let _ = window.click(tl!("Import…"));
+        let _ = window.settle();
+        let state = window.app.color_set_dialog.as_ref().unwrap();
+        assert!(
+            state.own && state.named.is_none(),
+            "an imported set is the menu's own"
+        );
+
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.color_set_dialog.is_none());
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .menu(menu)
+                .unwrap()
+                .color_set
+                .is_some()
+        );
+
+        window.app.open_color_set_dialog();
+        let _ = window.settle();
+        let _ = window.click(tl!("Menu Default"));
+        let _ = window.click(tl!("Automatic"));
+        let _ = window.click(tl!("OK"));
+        assert!(
+            window
+                .app
+                .session
+                .project
+                .menu(menu)
+                .unwrap()
+                .color_set
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

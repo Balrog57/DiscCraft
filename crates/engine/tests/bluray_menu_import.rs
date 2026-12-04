@@ -145,6 +145,7 @@ fn a_blu_rays_menu_becomes_a_dvd_menu() {
             path: disc.clone(),
             cache: Some(dir.join("cache")),
             audio_language: None,
+            project_cache: None,
         },
     )
     .unwrap();

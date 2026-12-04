@@ -369,6 +369,59 @@ fn snap_delta(edges: &[i32], guides: &[i32], threshold: i32) -> Option<i32> {
 mod tests {
     use super::{snap_delta, snap_threshold};
 
+    /// M6.623: with the guides shown and Snap to Guides on, a button dragged with the move tool to a few pixels from
+    /// a guide lands on it; with snapping off, where it was dragged.
+    #[test]
+    fn a_dragged_button_snaps_to_a_guide_when_snapping_is_on() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::menu_text::Tool;
+        use disccraft_project::MenuId;
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", json!({ "name": "Guided" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Snapped", "rect": { "x": 200, "y": 200, "w": 160, "h": 40 } }),
+        );
+        let index = window.app.session.project.menu(menu).unwrap().buttons.len() - 1;
+        let _ = window.run(
+            "menu.addGuide",
+            json!({ "menu": menu.0, "orientation": "vertical", "position": 300 }),
+        );
+        window.app.select(Selection::Menu(menu));
+        window.app.selected_buttons = vec![index];
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        window.app.tool = Tool::Move;
+        window.app.show_guides = true;
+        let x = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().buttons[index]
+                .rect
+                .x
+        };
+        // Dragged to 297 (3 frame pixels short of the guide).
+        let drag_by = |window: &mut crate::ui_test::Window, frame_dx: f32| {
+            let _ = window.settle();
+            let button = window.app.session.project.menu(menu).unwrap().buttons[index].rect;
+            let on_screen = window.on_menu_canvas(button);
+            let scale = on_screen.width() / f32::from(button.w);
+            let from = on_screen.center();
+            let _ = window.drag(from, from + egui::vec2(frame_dx * scale, 0.0));
+        };
+
+        window.app.snap_to_guides = false;
+        drag_by(&mut window, 97.0);
+        let unsnapped = x(&window);
+        assert!((296..=298).contains(&unsnapped), "{unsnapped}");
+        let _ = window.app.run_command_for("edit.undo", json!({}));
+        assert_eq!(x(&window), 200);
+
+        window.app.snap_to_guides = true;
+        drag_by(&mut window, 97.0);
+        assert_eq!(x(&window), 300, "on the guide");
+    }
+
     #[test]
     fn the_nearest_guide_within_reach_wins() {
         assert_eq!(snap_delta(&[100, 200], &[104, 196], 6), Some(4));

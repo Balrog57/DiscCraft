@@ -40,6 +40,7 @@ fn a_transport_stream_is_indexed_once_for_a_build() {
         path: dir.join("disc"),
         cache: Some(dir.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
     let report = build(&project, &options).unwrap();
     assert_eq!(report.titles, 1);

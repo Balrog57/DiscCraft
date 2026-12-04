@@ -34,6 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         path: out.join("disc"),
         cache: Some(out.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
     let started = std::time::Instant::now();
     let report = build(&project, &options)?;

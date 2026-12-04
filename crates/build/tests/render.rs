@@ -81,6 +81,7 @@ fn rendered_menus_and_slideshows_are_taken_by_the_build() {
         path: dir.join(name),
         cache: Some(dir.join(cache)),
         audio_language: None,
+        project_cache: None,
     };
 
     // Render the motion menu and the slideshow into the cache.
@@ -219,6 +220,7 @@ fn an_hd_blu_ray_motion_menu_is_rendered_before_the_build() {
         path: dir.join(name),
         cache: Some(dir.join(cache)),
         audio_language: None,
+        project_cache: None,
     };
 
     let rendered = options("rendered", "cache");

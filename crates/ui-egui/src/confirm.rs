@@ -150,3 +150,137 @@ enum Choice {
     /// 中止。
     Cancel,
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::PendingAction;
+    use crate::i18n::{tl, tlf};
+    use crate::ui_test::Window;
+    use craft_dialogs::{Answer, Request};
+    use craft_ui::shell::embed::CloseDecision;
+    use disccraft_test_support::TempDir;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// A folder of its own for test `name`, removed with the value (M6.629).
+    fn folder(name: &str) -> TempDir {
+        TempDir::new(&format!("confirm-{name}")).unwrap()
+    }
+
+    /// A window with an unsaved change (a timeline made), its project saved at `path` first when given.
+    fn changed(path: Option<&Path>) -> Window {
+        let mut window = Window::new();
+        if let Some(path) = path {
+            let _ = window.run("file.saveAs", json!({ "path": path }));
+        }
+        let _ = window.run("timeline.create", json!({ "name": "Changed" }));
+        assert!(window.app.session.dirty);
+        window
+    }
+
+    /// Asks before `action` and shows the question.
+    fn ask(window: &mut Window, action: PendingAction, name: &str) {
+        let ctx = window.ctx.clone();
+        window.app.confirm_or_run(&ctx, action);
+        let _ = window.settle();
+        let question = tlf!("Save changes to {name}?", name = name);
+        assert!(window.shows(&question), "{question}: {:?}", window.shown);
+    }
+
+    /// M6.618: No closes the project without saving it; Cancel keeps it as it is.
+    #[test]
+    fn no_closes_without_saving_and_cancel_keeps_the_project() {
+        let mut window = changed(None);
+        ask(&mut window, PendingAction::CloseProject, tl!("Untitled"));
+        let _ = window.click(tl!("Cancel"));
+        assert!(window.app.pending_action.is_none());
+        assert!(window.app.session.dirty);
+        assert_eq!(window.app.session.project.timelines.len(), 1);
+
+        ask(&mut window, PendingAction::CloseProject, tl!("Untitled"));
+        let _ = window.click(tl!("No"));
+        assert!(window.app.pending_action.is_none());
+        assert!(!window.app.session.dirty);
+        assert!(window.app.session.project.timelines.is_empty());
+    }
+
+    /// M6.618: Yes saves a saved project where it is, then closes it.
+    #[test]
+    fn yes_saves_then_closes() {
+        let dir = folder("yes");
+        let path = dir.join("Kept.dcproj");
+        let mut window = changed(Some(&path));
+        ask(&mut window, PendingAction::CloseProject, "Kept.dcproj");
+        let _ = window.click(tl!("Yes"));
+        assert!(window.app.pending_action.is_none());
+        assert!(window.app.session.project.timelines.is_empty(), "closed");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("Changed"), "the change was saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.618: Yes on a project never saved asks where (the Save dialog answers on a later pass), saves there, then
+    /// goes on; with the Save dialog cancelled, nothing is closed.
+    #[test]
+    fn yes_on_a_new_project_asks_where_then_goes_on() {
+        let dir = folder("new");
+        let path = dir.join("Asked.dcproj");
+        let mut window = changed(None);
+        window.answer_dialogs(|_request: &Request| Answer::Cancelled);
+        ask(&mut window, PendingAction::CloseProject, tl!("Untitled"));
+        let _ = window.click(tl!("Yes"));
+        let _ = window.settle();
+        assert!(
+            window.app.session.dirty,
+            "the Save dialog was cancelled: nothing closed"
+        );
+        assert_eq!(window.app.session.project.timelines.len(), 1);
+
+        let answer = path.clone();
+        window.answer_dialogs(move |_request: &Request| Answer::Saved {
+            path: answer.clone(),
+            filter: None,
+        });
+        ask(&mut window, PendingAction::CloseProject, tl!("Untitled"));
+        let _ = window.click(tl!("Yes"));
+        let _ = window.settle();
+        assert!(path.is_file(), "saved where the dialog said");
+        assert!(
+            window.app.session.project.timelines.is_empty(),
+            "closed once saved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.618: the window's ×: a clean project closes at once; a changed one is held and asks (No lets it close);
+    /// once allowed it closes.
+    #[test]
+    fn the_windows_close_asks_about_changes() {
+        let mut clean = Window::new();
+        assert!(matches!(clean.app.close_decision(), CloseDecision::Close));
+
+        let mut window = changed(None);
+        assert!(matches!(window.app.close_decision(), CloseDecision::Hold));
+        assert_eq!(window.app.pending_action, Some(PendingAction::Exit));
+        let _ = window.settle();
+        let _ = window.click(tl!("No"));
+        assert!(window.app.allow_close, "No lets the window close");
+        assert!(matches!(window.app.close_decision(), CloseDecision::Close));
+    }
+
+    /// M6.618: a recent project that is gone says so in the status bar (with nothing to save, at once).
+    #[test]
+    fn a_recent_project_that_is_gone_says_so() {
+        let mut window = Window::new();
+        // The folder goes with the value at the end of the line: the project is gone.
+        let gone = folder("gone").join("Gone.dcproj");
+        let ctx = window.ctx.clone();
+        window
+            .app
+            .confirm_or_run(&ctx, PendingAction::OpenRecent(gone.clone()));
+        assert!(window.app.pending_action.is_none());
+        assert!(!window.app.status.is_empty(), "the status says why");
+    }
+}

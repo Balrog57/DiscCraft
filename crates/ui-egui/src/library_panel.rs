@@ -183,7 +183,6 @@ fn kinds_after_click(show: [bool; GROUPS], index: usize, add: bool) -> [bool; GR
 impl DiscCraftApp {
     /// ライブラリのタブ。
     pub(crate) fn library_tab(&mut self, ui: &mut Ui) {
-        self.poll_library_import(ui.ctx());
         ui.horizontal(|ui| {
             ui.label(tl!("Set:"));
             let mut sets = vec![
@@ -1867,6 +1866,120 @@ fn label_text(label: &str) -> String {
 mod tests {
     use super::{GROUPS, item_name, kinds_after_click, label_text};
     use disccraft_project::LIBRARY;
+
+    /// M6.620: files added to the Library (Encore's Add Item…, copied in on a thread of their own; M6.621: taken in with
+    /// the Library's tab out of sight too) are used as Encore uses them: a picture placed on the open menu as an image layer, a menu PSD made a new menu or put in place of
+    /// the open one; with no menu open, placing says to open one first.
+    #[test]
+    fn the_librarys_own_files_are_placed_made_menus_and_replace_a_menu() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+        use super::LibraryAction;
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use crate::user_library::{FileKind, UserItemKind};
+        use disccraft_project::MenuId;
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!(
+            "disccraft-library-panel-files-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let picture = dir.join("Star.png");
+        {
+            let file = std::fs::File::create(&picture).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 32, 24);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[200_u8; 32 * 24 * 4]).unwrap();
+        }
+        let mut window = crate::ui_test::Window::new();
+        window.app.user_library = crate::user_library::UserLibrary::default();
+        // With another tab of the Library's dock in front: the files are still taken in (they were only while the
+        // Library's tab was drawn).
+        window.app.show_panel(crate::workspace::Panel::Layers);
+        let _ = window.settle();
+        window.app.library_add_paths(vec![picture, psd]);
+        let started = std::time::Instant::now();
+        while window.app.library_import.is_some() {
+            assert!(started.elapsed().as_secs() < 30, "{}", window.app.status);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let file_of = |window: &crate::ui_test::Window, wanted: FileKind| {
+            window
+                .app
+                .user_library
+                .items
+                .iter()
+                .position(
+                    |item| matches!(&item.kind, UserItemKind::File(file) if file.kind == wanted),
+                )
+                .unwrap_or_else(|| panic!("no {wanted:?} item: {}", window.app.status))
+        };
+        let image = file_of(&window, FileKind::Image);
+        let menu_file = file_of(&window, FileKind::Menu);
+
+        window.app.select(Selection::None);
+        window.app.last_menu = None;
+        window.app.run_user_action(image, LibraryAction::Place);
+        assert_eq!(window.app.status, tl!("Open a menu first"));
+
+        let made = window.run("menu.create", json!({ "name": "Target" }));
+        let target = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(target));
+        let graphics = window
+            .app
+            .session
+            .project
+            .menu(target)
+            .unwrap()
+            .graphics
+            .len();
+        window.app.run_user_action(image, LibraryAction::Place);
+        assert_eq!(
+            window
+                .app
+                .session
+                .project
+                .menu(target)
+                .unwrap()
+                .graphics
+                .len(),
+            graphics + 1,
+            "{}",
+            window.app.status
+        );
+
+        let menus = window.app.session.project.menus.len();
+        window
+            .app
+            .run_user_action(menu_file, LibraryAction::NewMenu);
+        assert!(
+            window.app.session.project.menus.len() > menus,
+            "{}",
+            window.app.status
+        );
+        assert_ne!(
+            window.app.selection,
+            Selection::Menu(target),
+            "the new menu is selected"
+        );
+
+        // Replace keeps the menu's links by its buttons (a menu with none is refused).
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": target.0, "label": "Linked" }),
+        );
+        window.app.select(Selection::Menu(target));
+        window
+            .app
+            .run_user_action(menu_file, LibraryAction::Replace);
+        assert_eq!(window.app.status, tl!("Replaced the menu"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Encore's kind toggles (M6.485): a click shows that kind alone, a Ctrl+click shows or hides it beside the
     /// others; a click on the only kind shown shows them all again.

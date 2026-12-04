@@ -1,5 +1,6 @@
 //! What DiscCraft's tests that compare with ffmpeg share (AGENTS.md rule 9, M9.67): where ffmpeg and ffprobe are, and
-//! where the fixtures they make are kept. A dev-dependency only; nothing in the product uses it.
+//! where the fixtures they make are kept; and a folder of the temporary folder that goes when the test ends
+//! ([`TempDir`], M6.629). A dev-dependency only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -19,6 +20,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// ffmpeg, when there is one that runs (found once for the test program).
 pub fn ffmpeg() -> Option<PathBuf> {
@@ -46,6 +48,58 @@ pub fn fixtures() -> PathBuf {
 /// its muxer from it): a fixture is made there and then moved to `out`, so a test never reads one another test is
 /// still writing (craft-media-testkit's).
 pub use craft_media_testkit::temp_path;
+
+/// A new, empty folder of the temporary folder for a test (`disccraft-<name>-<process>-<n>`), removed with what is in
+/// it when the value is dropped: at the end of the test, and when it fails as well (M6.629: the tests used to leave
+/// thousands of folders behind). It reads as the folder's path (`dir.join("a.mp4")`, `&dir` where a `&Path` is
+/// asked for).
+#[derive(Debug)]
+pub struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    /// Makes the folder (what an earlier run of the same process number left there goes first).
+    ///
+    /// # Errors
+    ///
+    /// When the folder cannot be made.
+    pub fn new(name: &str) -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("disccraft-{name}-{}-{number}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    /// The folder.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// `explicit` (the DISCCRAFT_ variable) when it is set, else the tool craft-libs' search finds, else `name` for the
 /// system to look up; `None` when that does not answer `-version`.
@@ -98,6 +152,26 @@ mod tests {
         );
         // An empty variable counts as not set.
         assert!(find(Some(OsString::new()), "ffmpeg").is_some());
+    }
+
+    #[test]
+    fn a_temp_dir_goes_when_dropped_even_after_a_panic() {
+        let dir = TempDir::new("temp-dir").unwrap();
+        let other = TempDir::new("temp-dir").unwrap();
+        assert_ne!(dir.path(), other.path());
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        let path = dir.path().to_path_buf();
+        assert!(path.join("a.txt").is_file());
+        drop(dir);
+        assert!(!path.exists());
+        // A test that fails unwinds through its values.
+        let failed = other.path().to_path_buf();
+        let result = std::panic::catch_unwind(move || {
+            let _kept = other;
+            panic!("the test fails");
+        });
+        assert!(result.is_err());
+        assert!(!failed.exists());
     }
 
     #[test]

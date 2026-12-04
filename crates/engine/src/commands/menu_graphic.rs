@@ -1102,14 +1102,7 @@ mod tests {
 
     #[test]
     fn graphics_are_added_changed_reordered_and_undone() -> Result<(), Box<dyn Error>> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-menu-graphic-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("menu-graphic")?;
         let logo = dir.join("logo.png");
         std::fs::File::create(&logo)?;
         let mut session = Session::new();

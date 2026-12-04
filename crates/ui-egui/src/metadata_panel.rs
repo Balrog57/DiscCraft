@@ -433,6 +433,60 @@ mod tests {
     use super::{display_date, rating_label};
     use disccraft_engine::xmp_schemas::SCHEMAS;
 
+    /// M6.623: a value typed into a property of the Metadata panel is written to the asset's file (or its sidecar)
+    /// when the field is left, says where, and reads back.
+    #[test]
+    fn a_typed_property_is_written_and_reads_back() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::i18n::{tl, tlf};
+        use disccraft_project::AssetId;
+        let dir = std::env::temp_dir().join(format!("disccraft-metadata-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = crate::sweep_tests::write_files(&dir, false);
+        let picture = files[2].clone();
+        let mut window = crate::ui_test::Window::new();
+        let imported = window.run("asset.import", serde_json::json!({ "path": picture }));
+        let asset = AssetId(imported["asset"].as_u64().unwrap());
+        let dc = SCHEMAS.iter().find(|schema| schema.prefix == "dc").unwrap();
+        let title = dc
+            .properties
+            .iter()
+            .find(|property| property.local == "title")
+            .unwrap();
+        let name = super::property_name(dc, title);
+        window.app.select(Selection::Asset(asset));
+        // A search opens the schemas it finds the property in.
+        window.app.metadata_search = name.to_owned();
+        window.app.show_panel(crate::workspace::Panel::Metadata);
+        let _ = window.settle();
+        let row = window.text_at(name);
+        // The field is the grid's second column, beside the name.
+        let field = row + egui::vec2(140.0, 0.0);
+        let _ = window.click_at(field, egui::PointerButton::Primary);
+        let _ = window.pass(vec![egui::Event::Text("Holiday Disc".to_owned())]);
+        let _ = window.press(egui::Key::Enter, egui::Modifiers::NONE);
+        let sidecar = picture.with_extension("xmp");
+        let said = if sidecar.is_file() {
+            tlf!(
+                "Wrote the metadata to the sidecar {name}",
+                name = "picture.xmp"
+            )
+        } else {
+            tl!("Wrote the metadata into the file").to_owned()
+        };
+        assert_eq!(window.app.status, said);
+        let values = disccraft_engine::metadata_edit::editable_values(&picture);
+        assert!(
+            values
+                .iter()
+                .any(|(property, value)| property.key() == "dc:title"
+                    && value.contains("Holiday Disc")),
+            "{values:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Every schema's name and every property's name has a Japanese name in the catalog (Encore's).
     #[test]
     fn every_schema_and_property_has_its_japanese_name() {

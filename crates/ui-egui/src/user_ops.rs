@@ -184,6 +184,57 @@ mod tests {
     use super::{op_label, summary};
     use disccraft_project::UserOp;
 
+    /// M6.623: the User Operations dialog: an operation unchecked and OK prohibits it on the timeline; Allow All
+    /// and OK allows them all again; Cancel changes nothing.
+    #[test]
+    fn the_dialog_prohibits_what_is_unchecked_and_allow_all_clears_it() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use super::{UserOpsDialog, UserOpsTarget};
+        use crate::i18n::tl;
+        use disccraft_project::TimelineId;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", serde_json::json!({ "name": "Guarded" }));
+        let timeline = TimelineId(made["timeline"].as_u64().unwrap());
+        let prohibited = |window: &crate::ui_test::Window| {
+            window
+                .app
+                .session
+                .project
+                .timeline(timeline)
+                .unwrap()
+                .prohibited_ops
+                .clone()
+        };
+        let open = |window: &mut crate::ui_test::Window| {
+            let current = prohibited(window);
+            window.app.user_ops_dialog = Some(UserOpsDialog {
+                target: UserOpsTarget::Timeline(timeline),
+                prohibited: current,
+            });
+            let _ = window.settle();
+        };
+        let first = UserOp::ALL[0];
+
+        open(&mut window);
+        let _ = window.click(op_label(first));
+        let _ = window.click(tl!("Cancel"));
+        assert!(prohibited(&window).is_empty(), "Cancel changes nothing");
+
+        open(&mut window);
+        let _ = window.click(op_label(first));
+        let _ = window.click(tl!("OK"));
+        assert!(
+            prohibited(&window).contains(&first),
+            "{:?}",
+            prohibited(&window)
+        );
+
+        open(&mut window);
+        let _ = window.click(tl!("Allow All"));
+        let _ = window.click(tl!("OK"));
+        assert!(prohibited(&window).is_empty());
+    }
+
     #[test]
     fn every_operation_has_a_label_and_the_summary_counts() {
         for op in UserOp::ALL {

@@ -305,3 +305,75 @@ impl DiscCraftApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::TrackKind;
+    use crate::app::Selection;
+    use crate::i18n::tl;
+    use disccraft_project::{AssetId, TimelineId};
+    use serde_json::json;
+
+    /// M6.623: Project panel rows dropped on the Timeline Viewer (Encore): a sound becomes an audio track, subtitles
+    /// a subtitle track, a picture says what can be dropped there; the Add Track dialog's OK adds the track it shows.
+    #[test]
+    fn items_dropped_on_a_timeline_become_tracks() {
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-timeline-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = crate::sweep_tests::write_files(&dir, false);
+        let mut window = crate::ui_test::Window::new();
+        let mut import = |path: &std::path::Path| {
+            AssetId(
+                window.run("asset.import", json!({ "path": path }))["asset"]
+                    .as_u64()
+                    .unwrap(),
+            )
+        };
+        let sound = import(&files[1]);
+        let _ = import(&files[2]);
+        let _ = import(&files[3]);
+        let made = window.run("timeline.create", json!({ "name": "Feature Film" }));
+        let timeline = TimelineId(made["timeline"].as_u64().unwrap());
+        window.app.select(Selection::Timeline(timeline));
+        window
+            .app
+            .show_panel(crate::workspace::Panel::TimelineViewer);
+        window.app.show_panel(crate::workspace::Panel::Project);
+        let _ = window.settle_media();
+        let tracks = |window: &crate::ui_test::Window| {
+            let found = window.app.session.project.timeline(timeline).unwrap();
+            (found.audio.len(), found.subtitles.len())
+        };
+        let (audio, subtitles) = tracks(&window);
+        // A point in the viewer (its ruler; the ruler's times change once a track makes the timeline longer).
+        let onto = window.text_at("00;00;27;22");
+        let drop_on_viewer = |window: &mut crate::ui_test::Window, row: &str| {
+            let from = window.text_at(row);
+            let _ = window.drag(from, onto);
+            let _ = window.settle_media();
+        };
+
+        drop_on_viewer(&mut window, "sound.wav");
+        assert_eq!(tracks(&window).0, audio + 1, "{}", window.app.status);
+        drop_on_viewer(&mut window, "subtitles.srt");
+        assert_eq!(tracks(&window).1, subtitles + 1, "{}", window.app.status);
+        let from = window.text_at("picture.png");
+        let _ = window.drag(from, onto);
+        assert_eq!(
+            window.app.status,
+            tl!("Drop audio, a video with sound or subtitles onto a timeline")
+        );
+
+        window
+            .app
+            .open_track_dialog_with(timeline, TrackKind::Audio, sound, "en".to_owned());
+        let _ = window.settle();
+        let _ = window.click(tl!("OK"));
+        assert!(window.app.track_dialog.is_none());
+        assert_eq!(tracks(&window).0, audio + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

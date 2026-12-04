@@ -69,6 +69,7 @@ fn a_chosen_pixel_aspect_ratio_is_how_the_build_sees_the_pictures() {
                 path: out.clone(),
                 cache: Some(cache.clone()),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();
@@ -135,6 +136,7 @@ fn a_chosen_pixel_aspect_ratio_is_how_the_build_sees_the_pictures() {
                 path: out.clone(),
                 cache: Some(cache.clone()),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

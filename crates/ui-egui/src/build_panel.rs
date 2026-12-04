@@ -471,6 +471,15 @@ impl DiscCraftApp {
             path: target,
             cache: None,
             audio_language: Some(crate::i18n::current().code().to_owned()),
+            project_cache: self.project_cache(),
+        })
+    }
+
+    /// M6.633: the cache of the project when it is saved (beside its file), for the build's transcodes; `None` for a
+    /// project not saved yet (its cache is beside the output).
+    pub(crate) fn project_cache(&self) -> Option<PathBuf> {
+        self.session.path.as_deref().map(|file| {
+            disccraft_build::project_cache_dir(file, self.session.project.settings.kind)
         })
     }
 
@@ -698,6 +707,7 @@ impl DiscCraftApp {
             cache: None,
             // Audio without a language of its own is in DiscCraft's display language (unless the disc says).
             audio_language: Some(crate::i18n::current().code().to_owned()),
+            project_cache: self.project_cache(),
         };
 
         self.build_job
@@ -776,6 +786,7 @@ impl DiscCraftApp {
             path: target,
             cache: None,
             audio_language: Some(crate::i18n::current().code().to_owned()),
+            project_cache: self.project_cache(),
         };
         let runner = move |project: &Project,
                            options: &BuildOptions,
@@ -832,6 +843,7 @@ impl DiscCraftApp {
             path: target,
             cache: None,
             audio_language: None,
+            project_cache: self.project_cache(),
         };
         self.status =
             match disccraft_build::revert_to_original(&self.session.project, &options, asset) {

@@ -19,6 +19,7 @@ resvg.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+disccraft-test-support.workspace = true
 craft-psd.workspace = true
 
 [lints]

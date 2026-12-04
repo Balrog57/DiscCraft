@@ -1222,7 +1222,7 @@ it does.
 ### 12.2 Monitor (playing the build result)
 
 **Window ▸ Monitor** (F9). **Open Build Output** in the Monitor reads the `VIDEO_TS` / `BDMV` of the written folder
-and plays it. The remote control's arrow keys, Title / Menu, chapters and audio / subtitle work.
+and plays it. An ISO image or a DDP image is read in place, without taking its files out. The remote control's arrow keys, Title / Menu, chapters and audio / subtitle work.
 A Blu-ray's playlist shows its items in turn, each as its own title (a timeline, a slideshow or a chapter playlist).
 The remote's chapter keys go through a timeline's chapters and on from its last chapter to the next item.
 Before building, it shows the picture and sound of the selected timeline as they are (Space to play, with sound;
@@ -1254,9 +1254,15 @@ next build. The window can still be minimized: on Windows its taskbar button sho
 runs, red when it failed, and lights up when the build ends while the window is not in front. A build that fails
 says why in a dialog (**Copy** puts the error on the clipboard); the error also stays under Result.
 
-- Converted media stays in `disccraft-cache` at the output (the next build skips the conversion). `--cache` on the
-  command line keeps it elsewhere to share it
-- An ISO is UDF + ISO 9660. On Windows a double click in Explorer mounts it
+- Converted media stays in `<project name>.cache` beside the project file (a folder each for DVD and Blu-ray; the next
+  build skips the conversion, and folder and ISO builds use the same media). The output gets only the disc, and the
+  `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps it in `disccraft-cache` at
+  the output. When a build goes through, what it did not use (conversions made before a setting changed, conversions
+  of media taken out of the project) is removed from there. `--cache` on the command line keeps it elsewhere to share
+  it (nothing is removed from a shared cache)
+- An ISO is UDF + ISO 9660. On Windows a double click in Explorer mounts it. The disc folder is built beside it
+  (`<name>.files`), made into the image and removed once the image is written (it would be as large as the ISO; for a
+  project not saved yet, the converted media in `disccraft-cache` stays there). The Monitor plays a built image by reading inside it
 - A DVD-9 image with a layer break leaves a note in `<name>.layerbreak.txt` at the same place. The image puts the
   break at the start of a 16-sector block, as a dual-layer disc needs: when the break's cell starts elsewhere, its
   title set is moved a few sectors later in the image (the VIDEO_TS folder build is not moved). The project keeps
@@ -1266,7 +1272,7 @@ says why in a dialog (**Copy** puts the error on the clipboard); the error also 
 - A **DDP Image** (DVD only, as in Encore) is what a replication plant takes in place of a master disc: a folder
   holding `MAIN.DAT` (the disc image), `CONTROL.DAT` (the disc's control data: its size and layout) and `DDPID`
   (which says what the two files are and where they go on the disc). These are the same files Encore CS6 writes
-  for the same image. The `VIDEO_TS` folder is built beside it (`<name>.files`). A dual-layer (DVD-9) disc's DDP
+  for the same image. The `VIDEO_TS` folder is built beside it (`<name>.files`) and removed once the image is written. A dual-layer (DVD-9) disc's DDP
   image has a folder for each layer, as Encore writes it: `Layer 1` (layer 0's part of the image, `CONTROL.DAT`,
   `DDPID`) and `Layer 2` (the rest of the image and its own `DDPID`)
 - With the output set to **DVD Disc** / **Blu-ray Disc**, the destination becomes **Recorder** (the drives that

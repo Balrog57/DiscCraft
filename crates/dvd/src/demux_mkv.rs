@@ -502,9 +502,9 @@ pub(crate) fn demux_pictures(
 ) -> Result<Option<H264Samples>, DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
-    let index_path = cache_dir.join(format!("{key}.passthrough.src"));
+    let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.src"));
     // What a file that was read and found unfit leaves, so it is not read through again.
-    let refused = cache_dir.join(format!("{key}.passthrough.no"));
+    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no"));
     if let Some(known) = H264Samples::load(&index_path, path) {
         return Ok(Some(known));
     }
@@ -583,7 +583,7 @@ pub(crate) fn demux_pictures(
         fs::write(&refused, b"no").map_err(|err| crate::io_error(&refused, err))?;
         return Ok(None);
     };
-    let part = cache_dir.join(format!("{key}.{}.src.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.{}.src.part", part_number()));
     if let Err(err) = samples.store(&part) {
         fs::remove_file(&part).unwrap_or(());
         return Err(crate::io_error(&part, err));
@@ -591,7 +591,11 @@ pub(crate) fn demux_pictures(
     fs::rename(&part, &index_path).map_err(|err| crate::io_error(&part, err))?;
     // The copy of the video an earlier version kept here is not read any more.
     for old in ["h264", "idx", "ok"] {
-        fs::remove_file(cache_dir.join(format!("{key}.passthrough.{old}"))).unwrap_or(());
+        fs::remove_file(crate::cache::file(
+            cache_dir,
+            &format!("{key}.passthrough.{old}"),
+        ))
+        .unwrap_or(());
     }
     progress(1.0);
     Ok(Some(samples))

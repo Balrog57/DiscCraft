@@ -671,6 +671,11 @@ pub(crate) fn subtitle_track(timeline: &Timeline, stream: Option<u8>) -> Option<
 }
 
 impl DiscCraftApp {
+    /// The timeline of the title playing in the preview (`None` for a slideshow, a menu, nothing).
+    pub(crate) fn preview_playback_timeline(&self) -> Option<TimelineId> {
+        self.preview_playback.as_ref()?.timeline
+    }
+
     /// 描くたびに呼ぶ: VM の場所に合わせてタイトルの再生を始め / 止め、新しいフレームを取り、終わったらタイトルを
     /// 終える。
     pub(crate) fn poll_preview_playback(&mut self, ctx: &egui::Context) {
@@ -2174,4 +2179,70 @@ mod picture_time_tests {
         // Never before the encode's start.
         assert_eq!(picture_times(3.0, offset, Some(4.0)).0, 0.0);
     }
+}
+
+/// M6.624: a tester saw the title stop for a moment when the Blu-ray pop-up opened in the preview (the first time:
+/// its page was drawn on the window's thread, 1.8 s on the tester's PSD pop-up). Once a title with a pop-up plays,
+/// its page is made on a thread of its own before Pop-up Menu is pressed, and the pass that opens it draws it at
+/// once. Skipped without the tests' video (made by the tests that use ffmpeg).
+#[cfg(test)]
+#[test]
+fn a_titles_popup_is_ready_before_it_is_opened() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use serde_json::json;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/fixtures/ntsc_bars.m2v");
+    if !fixture.is_file() {
+        return;
+    }
+    let mut window = crate::ui_test::Window::new();
+    let _ = window.run("disc.setKind", json!({ "kind": "bluRay" }));
+    let asset = window.run("asset.import", json!({ "path": fixture }))["asset"]
+        .as_u64()
+        .unwrap();
+    let timeline = window.run(
+        "timeline.create",
+        json!({ "asset": asset, "name": "Feature" }),
+    )["timeline"]
+        .as_u64()
+        .unwrap();
+    let menu = window.run("menu.create", json!({ "name": "Pop-up" }))["menu"]
+        .as_u64()
+        .unwrap();
+    let _ = window.run(
+        "menu.addButton",
+        json!({ "menu": menu, "label": "Chapter 1", "target": { "timeline": timeline, "chapter": 0 } }),
+    );
+    let _ = window.run("menu.setPopup", json!({ "menu": menu, "on": true }));
+    let _ = window.run(
+        "timeline.setPopupMenu",
+        json!({ "timeline": timeline, "menu": menu }),
+    );
+    window
+        .app
+        .preview_from(crate::app::Selection::Timeline(TimelineId(timeline)));
+    let page = window
+        .app
+        .session
+        .project
+        .menu(disccraft_project::MenuId(menu))
+        .cloned()
+        .unwrap();
+    let hash = window.app.picture_hash(&page);
+    // The title plays; its pop-up is made meanwhile, without being asked for.
+    let started = std::time::Instant::now();
+    while !window.app.popup_pages.is_ready(&window.ctx, hash) {
+        assert!(started.elapsed().as_secs() < 30, "the pop-up was not made");
+        let _ = window.pass(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(window.app.preview.popup.is_none(), "not opened yet");
+    window.app.send_remote(crate::monitor::RemoteKey::Popup);
+    let _ = window.pass(Vec::new());
+    assert!(window.app.preview.popup.is_some());
+    assert_eq!(
+        window.app.menu_texture.as_ref().map(|cached| cached.hash),
+        Some(!hash),
+        "the pass that opened the pop-up drew it"
+    );
 }

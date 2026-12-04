@@ -915,6 +915,75 @@ fn same_target(a: &disccraft_project::Link, b: &disccraft_project::Link) -> bool
 mod tests {
     use super::interval_times;
 
+    /// M6.622: the right-click menus of the lower tables (Encore's, M6.338): a button's in the Menus panel opens its
+    /// link (the timeline at its chapter) and the button in the Menu Viewer, and clears it; a chapter's in the
+    /// Timelines panel opens it and clears it (not the first).
+    #[test]
+    fn the_lower_tables_right_click_menus_open_and_clear() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use crate::workspace::Panel;
+        use disccraft_project::{MenuId, TimelineId};
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", json!({ "name": "Feature" }));
+        let timeline = TimelineId(made["timeline"].as_u64().unwrap());
+        let _ = window.run(
+            "timeline.renameChapter",
+            json!({ "timeline": timeline.0, "chapter": 0, "name": "Opening Scene" }),
+        );
+        let made = window.run("menu.create", json!({ "name": "Main" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Play Feature", "target": { "timeline": timeline.0, "chapter": 0 } }),
+        );
+        let _ = window.run(
+            "menu.addButton",
+            json!({ "menu": menu.0, "label": "Spare Button" }),
+        );
+
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::Menus);
+        let _ = window.settle();
+        let _ = window.right_click("Play Feature");
+        let _ = window.click(tl!("Open Link"));
+        assert_eq!(window.app.chapter_focus.map(|(id, _)| id), Some(timeline));
+
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::Menus);
+        let _ = window.settle();
+        let _ = window.right_click("Spare Button");
+        let _ = window.click(tl!("Open in Menu Viewer"));
+        let spare = window.app.session.project.menu(menu).unwrap().buttons.len() - 1;
+        assert_eq!(window.app.selection, Selection::Menu(menu));
+        assert_eq!(window.app.selected_buttons, vec![spare]);
+
+        window.app.show_panel(Panel::Menus);
+        let _ = window.settle();
+        let _ = window.right_click_first("Spare Button");
+        let _ = window.click(tl!("Clear"));
+        let labels: Vec<String> = window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .buttons
+            .iter()
+            .map(|button| button.label.clone())
+            .collect();
+        assert!(!labels.contains(&"Spare Button".to_owned()), "{labels:?}");
+
+        window.app.select(Selection::Timeline(timeline));
+        window.app.show_panel(Panel::Timelines);
+        let _ = window.settle();
+        let _ = window.right_click("Opening Scene");
+        let _ = window.click(tl!("Open"));
+        assert_eq!(window.app.chapter_focus.map(|(id, _)| id), Some(timeline));
+    }
+
     #[test]
     fn interval_times_skip_the_start_and_end() {
         assert_eq!(interval_times(600.0, 5.0), vec![300.0]);

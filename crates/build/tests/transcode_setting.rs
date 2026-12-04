@@ -81,6 +81,7 @@ fn an_assets_bit_rate_is_what_it_is_encoded_at() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();
@@ -316,6 +317,7 @@ fn a_preset_transcodes(vob: bool) {
                 path: out.clone(),
                 cache: Some(cache.clone()),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

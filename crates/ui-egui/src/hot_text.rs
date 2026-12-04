@@ -114,6 +114,11 @@ pub(crate) fn hot_timecode(
         });
         if !fresh && (field.lost_focus() || escape || !field.has_focus()) {
             ui.data_mut(|data| data.remove::<(String, bool)>(editing_key));
+            if enter {
+                // M6.618: the Enter that ends the typing is this field's alone (not an open preview's remote's).
+                let _ = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
             if enter && !escape {
                 return HotChange::Typed(typed);
             }

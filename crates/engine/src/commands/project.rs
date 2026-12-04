@@ -366,7 +366,6 @@ mod tests {
     use serde_json::{Map, Value, json};
     use std::error::Error;
     use std::fs;
-    use std::path::PathBuf;
 
     /// Encore's Copy and Paste of a project item: the copy has a name of its own, and one undo takes it away.
     #[test]
@@ -498,11 +497,11 @@ with four buttons"
         Value::Object(map)
     }
 
-    fn temp_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let mut path = std::env::temp_dir();
-        path.push(format!("disccraft-engine-{}-{name}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(path)
+    /// A folder of the test's own, removed with the value (M6.629).
+    fn temp_dir(name: &str) -> Result<disccraft_test_support::TempDir, Box<dyn Error>> {
+        Ok(disccraft_test_support::TempDir::new(&format!(
+            "engine-{name}"
+        ))?)
     }
 
     #[test]

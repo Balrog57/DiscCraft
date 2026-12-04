@@ -80,6 +80,7 @@ fn an_mp2_file_is_passed_through_on_a_pal_dvd() {
                 path: out.clone(),
                 cache: None,
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

@@ -268,9 +268,6 @@ pub(crate) fn build_navigation_with_top(
         override_objects: BTreeMap::new(),
         menu_buttons,
         menu_pages: menus.iter().map(|menu| menu.pages.clone()).collect(),
-        resumes: menus
-            .iter()
-            .any(|menu| menu.end_action == Link::Resume || menu.buttons.contains(&Link::Resume)),
         menu_base: counts.menu_base,
         dispatcher: counts.dispatcher,
         refused: Vec::new(),
@@ -358,9 +355,6 @@ struct NavBuilder<'a> {
     menu_pages: Vec<Option<MenuPages>>,
     menu_base: u16,
     dispatcher: Option<u16>,
-    /// Whether a menu resumes (M6.528): the titles' movie objects then have the resume intention, so that the Top
-    /// Menu key suspends a title for Branch_Resume to go back to.
-    resumes: bool,
     /// M6.543: the movie objects that play in a title's place on a player below its parental level, by link.
     refused: Vec<(Link, u16)>,
     /// M6.548: the movie objects of titles' parental versions, by title, version and chapter.
@@ -389,7 +383,7 @@ impl<'a> NavBuilder<'a> {
 
         let index = self.extra.len();
         self.extra.push(MovieObject {
-            resume_intention: false,
+            resume_intention: true,
             menu_call_mask: false,
             title_search_mask: false,
             commands: Vec::new(),
@@ -493,7 +487,7 @@ impl<'a> NavBuilder<'a> {
             .push(((title_index, version, chapter), object_number));
         let index = self.extra.len();
         self.extra.push(MovieObject {
-            resume_intention: self.resumes,
+            resume_intention: true,
             menu_call_mask: false,
             title_search_mask: false,
             commands: Vec::new(),
@@ -561,7 +555,7 @@ impl<'a> NavBuilder<'a> {
         self.refused.push((link.clone(), object_number));
         let index = self.extra.len();
         self.extra.push(MovieObject {
-            resume_intention: false,
+            resume_intention: true,
             menu_call_mask: false,
             title_search_mask: false,
             commands: Vec::new(),
@@ -786,18 +780,15 @@ fn title_object(
         let mut commands = builder.sequence_commands(&title.items)?;
         commands
             .extend(builder.title_end_commands(&title.end_action, title.end_override.as_ref())?);
-        let mut object = finish_object(commands);
-        object.resume_intention = builder.resumes;
-        return Ok(object);
+        return Ok(finish_object(commands));
     }
     // M6.543: a title asks its parental level before it plays (as a DVD's does); M6.548: then plays the version of
     // its parental chapters for the player's age.
     let mut commands = builder.parental_guard(title.parental.as_ref())?;
     commands.extend(builder.version_commands(index, 0, None)?);
-    let mut object = finish_object(commands);
-    // M6.528: with a menu that resumes, the Top Menu key suspends the title instead of ending it.
-    object.resume_intention = builder.resumes;
-    Ok(object)
+    // M6.528: the Top Menu key suspends the title instead of ending it (M6.628: every movie object has the resume
+    // intention, as Encore's do).
+    Ok(finish_object(commands))
 }
 
 fn link_commands(link: &Link, builder: &mut NavBuilder<'_>) -> Result<Vec<NavCommand>, BdError> {
@@ -1180,7 +1171,7 @@ fn finish_object(commands: Vec<NavCommand>) -> MovieObject {
     };
 
     MovieObject {
-        resume_intention: false,
+        resume_intention: true,
         menu_call_mask: false,
         title_search_mask: false,
         commands,
@@ -2029,11 +2020,12 @@ mod tests {
             chapter: 0,
         }])];
         let navigation = build_navigation(&Link::Stop, &titles, &plain, &map)?;
+        // M6.628: every movie object has it, as Encore's do (until then only a project with a menu that resumes).
         assert!(
             navigation
                 .objects
                 .iter()
-                .all(|object| !object.resume_intention)
+                .all(|object| object.resume_intention)
         );
         Ok(())
     }

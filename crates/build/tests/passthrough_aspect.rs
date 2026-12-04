@@ -76,6 +76,7 @@ fn passed_through_video_says_the_titles_shape() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

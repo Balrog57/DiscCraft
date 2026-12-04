@@ -12,6 +12,25 @@ use disccraft_test_support::{ffmpeg, fixtures};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The image's `VIDEO_TS` files, taken out into `to` (M6.632: the folder the image was made from goes with the
+/// build).
+fn taken_out(iso: &Path, to: &Path) -> PathBuf {
+    use disccraft_udf::browse::{ImageSource, list_files};
+    let image = ImageSource::open(&[iso.to_path_buf()]).unwrap();
+    let video_ts = to.join("VIDEO_TS");
+    std::fs::create_dir_all(&video_ts).unwrap();
+    for file in list_files(&image).unwrap() {
+        if let Some(name) = file.path.strip_prefix("VIDEO_TS/") {
+            std::fs::write(
+                video_ts.join(name),
+                file.read_all(&image, u64::MAX).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    video_ts
+}
+
 /// Ticks of one NTSC frame (1001/30000 s).
 const FRAME_TICKS: i64 = 8_475_667_200;
 /// 90 kHz ticks of one NTSC frame.
@@ -75,6 +94,7 @@ fn build_iso(project: &Project, name: &str) -> (Result<BuildReport, String>, Pat
             path: dir.join("disc.iso"),
             cache: Some(fixtures().join("layer-break-cache")),
             audio_language: Some("en".to_owned()),
+            project_cache: None,
         },
     );
     (result, dir)
@@ -107,7 +127,10 @@ fn a_manual_layer_break_lands_on_its_frame() {
     let report = result.unwrap();
     // The break is no chapter: still two.
     assert_eq!(report.chapters, 2);
-    let (lengths, programs, seamless) = cells(&dir.join("disc.files").join("VIDEO_TS"));
+    // M6.632: the folder the image was made from goes (the cache is the fixtures'): nothing is left beside it.
+    assert!(!dir.join("disc.files").exists());
+    let (lengths, programs, seamless) =
+        cells(&taken_out(&dir.join("disc.iso"), &dir.join("taken")));
     assert_eq!(
         lengths,
         vec![37, 8, 14],

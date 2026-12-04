@@ -4,6 +4,54 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.24 (2026-12-04)
+
+### From a tester's report: Blu-ray pop-up menus
+
+- The first time a Blu-ray pop-up was opened in the Project Preview, the picture stopped for almost 2 seconds. Fixed (the pop-up's pages are made ready ahead, apart from the screen)
+- After a report that opening the pop-up in PowerDVD, playing the ISO, stopped the video for a moment, a Blu-ray is now made as Encore CS6 makes it: the playlist's audio mixing flag, `id.bdmv` in the `CERTIFICATE` folder, the button chosen when a pop-up turns its page, the menus' language, the clips' times (starting at 600 seconds), the clip information's empty extension data, the video fields of `index.bdmv`, and the resume flag of every movie object
+- In titles longer than 99 minutes, the video clock (PCR) went back to 0 partway. Fixed (it could disturb the playback of long films)
+
+### Build intermediate data
+
+- For a saved project, converted assets are kept beside the project file in `<project name>.cache` (a folder each for DVD and Blu-ray). The destination gets only the disc, and folder and ISO builds use the same conversions. An existing project converts again at its first build (a project not saved yet keeps them in `disccraft-cache` at the destination, as before)
+- When a build goes through, the conversions it did not use (made before a setting changed, or of assets taken out of the project) are removed from the cache. Nothing is removed from a shared cache named with `--cache`
+- Once an ISO or DDP image is written, the `BDMV` / `VIDEO_TS` folder it was made from (as large as the image) is removed
+- The Monitor's **Open Build Output** plays an ISO or DDP image by reading inside it
+- Small caches kept in the temporary folder lose what has not been used for a month
+
+### Screen
+
+- While the Monitor did not show a timeline, every Enter that committed a field and every arrow key pressed outside one put "preview.key: preview is not open" in the status bar. Fixed. With the preview open, too, the Enter that commits a field no longer reaches the remote
+- Each new window of a PSD menu read the PSD's layers again, which took several seconds or more for a large PSD. They are read once and kept
+- Library ▸ **Add Items from Files…** did not turn the files into items while the Library tab was hidden behind another tab of its dock, until the tab was brought back. They are taken in while it is hidden
+
+### Quality
+
+- The tests that operate the window by themselves reach further (text and pictures of a menu selected, dragging the menu tools and routes, dropping files, confirmation dialogs, writing metadata and more). The three screen problems above were found by them
+- The tests no longer leave anything in the temporary folder
+
+### Documentation
+
+- Manual (13.2, 14.6, chapter 25) and user guide: previewing a built image, where converted assets are kept and how they are tidied, the folder next to an image
+
+### Dependencies
+
+- craft-libs to its version of 2026-12-04 (it includes a fix to the end code of program streams), and egui with it
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. Dolby TrueHD and DTS-HD LBR sound are not imported
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- Writing to a rewritable Blu-ray (BD-RE) that holds data can stop with "not enough space" instead of erasing it first (a tester's report; to be fixed in the next version)
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either). DVCPRO HD cannot be read
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus of shapes not measured, automatic routing can still go elsewhere than Encore's (the finer choices in circles and scattered layouts, for example)
+- Importing a PSD while a build or a transcode runs in the background can take a few seconds (PhotoCraft's reading of a PSD slows down on a busy machine; reported to PhotoCraft)
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+
 ## 0.1.0-alpha.23 (2026-12-03)
 
 ### From a tester's report: a crash

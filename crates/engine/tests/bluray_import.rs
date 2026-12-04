@@ -142,6 +142,7 @@ fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
             path: out.clone(),
             cache: Some(dir.join("cache")),
             audio_language: Some("ja".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();
@@ -302,6 +303,7 @@ fn assert_dvd_has_subtitles(session: &Session, dir: &Path) {
             path: out.clone(),
             cache: Some(dir.join("dvd-cache")),
             audio_language: Some("ja".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();
@@ -551,6 +553,7 @@ fn a_blu_rays_dts_sound_comes_in_as_it_is() {
             path: out.clone(),
             cache: Some(dir.join("dvd-cache")),
             audio_language: Some("ja".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();

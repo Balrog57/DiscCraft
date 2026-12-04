@@ -88,6 +88,9 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let _ = std::fs::remove_dir_all(&logs);
     std::fs::create_dir_all(&logs)
         .map_err(|error| format!("cannot create {}: {error}", logs.display()))?;
+    // M6.629: the tests' temporary files go to a folder of the run's, removed afterwards.
+    let temp = target.join("xtask-test-tmp");
+    crate::test_temp::prepare(&temp)?;
     let mut failed = Vec::new();
     for (executable, filter, package_dir) in &runs {
         let name = executable
@@ -95,7 +98,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
         println!("coverage: running {name} {}", filter.join(" "));
         let mut command = Command::new(executable);
-        let _ = crate::without_xtask_env(&mut command)
+        let _ = crate::test_temp::apply(crate::without_xtask_env(&mut command), &temp)
             .args(filter)
             .env(
                 "LLVM_PROFILE_FILE",
@@ -130,6 +133,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             failed.push(format!("{name} (output in {})", log.display()));
         }
     }
+    crate::test_temp::remove(&temp);
 
     let merged = target.join("sweeps.profdata");
     let raw: Vec<PathBuf> = std::fs::read_dir(&profiles)

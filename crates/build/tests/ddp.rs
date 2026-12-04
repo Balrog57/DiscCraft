@@ -54,6 +54,7 @@ fn options(dir: &Path) -> BuildOptions {
         path: dir.join("Movie"),
         cache: Some(fixtures().join("ddp-cache")),
         audio_language: Some("en".to_owned()),
+        project_cache: None,
     }
 }
 
@@ -69,7 +70,8 @@ fn a_dvd_ddp_image_is_its_image_with_the_control_data_and_the_id() {
     let report = build(&project(&video), &options(&dir)).unwrap();
     let ddp = dir.join("Movie");
     assert_eq!(report.output, ddp);
-    assert!(dir.join("Movie.files").join("VIDEO_TS").is_dir());
+    // M6.632: the folder the image was made from goes once the image is written.
+    assert!(!dir.join("Movie.files").join("VIDEO_TS").exists());
     assert!(report.layer_break.is_none());
 
     let main = std::fs::read(ddp.join("MAIN.DAT")).unwrap();

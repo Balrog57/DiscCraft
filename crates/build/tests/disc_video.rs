@@ -95,6 +95,7 @@ fn dvd_project(
         path: dir.join("disc"),
         cache: None,
         audio_language: None,
+        project_cache: None,
     };
     (project, timeline, options, source)
 }

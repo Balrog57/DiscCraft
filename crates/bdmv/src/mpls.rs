@@ -189,6 +189,14 @@ fn write_header(buf: &mut Vec<u8>) -> Result<(), BdmvError> {
     Ok(())
 }
 
+/// The AppInfoPlayList's flags (random access, audio mix application, lossless may bypass mixer; the BluRay wiki's
+/// MPLS page): the audio mix application flag set, as Encore writes it on every playlist (M6.625). It says the
+/// playlist's sound is meant to have the menus' sounds mixed into it. A tester saw a title stop for a moment in
+/// PowerDVD when its pop-up menu opened, where Encore's disc of the same project plays on; the pop-up itself (its IG
+/// clip, sub-path and composition) is built as Encore's, and this flag was the difference left (a player told nothing
+/// may change its sound's way out when a menu comes up over the title).
+pub const APP_INFO_FLAGS: u16 = 0x4000;
+
 fn write_app_info(buf: &mut Vec<u8>, uo_mask: u64, playback: Playback) -> Result<(), BdmvError> {
     let (kind, count) = playback.fields();
     let mut body = Vec::new();
@@ -196,7 +204,7 @@ fn write_app_info(buf: &mut Vec<u8>, uo_mask: u64, playback: Playback) -> Result
     body.push(kind);
     body.extend_from_slice(&count.to_be_bytes());
     body.extend_from_slice(&uo_mask.to_be_bytes());
-    body.extend_from_slice(&[0; 2]);
+    body.extend_from_slice(&APP_INFO_FLAGS.to_be_bytes());
 
     let len = len_u32(body.len())?;
     buf.extend_from_slice(&len.to_be_bytes());
@@ -781,6 +789,17 @@ mod tests {
             uo_mask: (1 << 63) | (1 << 61),
             playback: Playback::Shuffle { count: 1 },
         }
+    }
+
+    /// M6.625: every playlist's AppInfoPlayList has the audio mix application flag set, as Encore's do: after the
+    /// header (40 bytes), the AppInfo's length (4), a reserved byte, the playback type, the count (2) and the UO
+    /// mask (8).
+    #[test]
+    fn the_app_info_says_the_sound_is_mixed_with_menu_sounds() {
+        let bytes = write_mpls(&sample_playlist()).unwrap();
+        let flags = 40 + 4 + 1 + 1 + 2 + 8;
+        assert_eq!(&bytes[flags..flags + 2], &[0x40, 0x00]);
+        assert_eq!(APP_INFO_FLAGS, 0x4000);
     }
 
     #[test]

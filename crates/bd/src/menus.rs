@@ -24,7 +24,8 @@ use crate::{BdError, frame_rate, invalid, io_error};
 
 const QUANTISER_SCALE_CODE: u8 = 4;
 const MAX_STILL_BYTES: usize = 1024 * 1024;
-const START_DTS_27MHZ: i64 = 8_100_000;
+/// Where a menu clip's video starts (27 MHz): 600 s, as Encore's clips do (M6.627; 0.3 s before).
+const START_DTS_27MHZ: i64 = 16_200_000_000;
 const SEQUENCE_END: [u8; 4] = [0x00, 0x00, 0x01, 0xB7];
 /// PlayItem still mode: none (the playlist ends after its last picture).
 const STILL_MODE_NONE: u8 = 0;
@@ -498,9 +499,25 @@ fn menu_streams(project: &Project) -> MenuStreams {
         audio: None,
         ig: Stream {
             pid: IG_PID,
-            coding: StreamCoding::Igs { language: *b"und" },
+            coding: StreamCoding::Igs {
+                language: menu_language(project),
+            },
         },
     }
+}
+
+/// The language the menus' and pop-ups' IG streams are named with (M6.626): the disc's language (the one audio
+/// without its own is named with: the project's, else the display language the build is told, M13.8). Encore names
+/// them with its own language (`eng` from a tester's English Encore, `jpn` from the Japanese one here), where
+/// DiscCraft wrote `und`. `und` when there is none.
+pub(crate) fn menu_language(project: &Project) -> [u8; 3] {
+    let language = project
+        .settings
+        .audio_language
+        .as_deref()
+        .and_then(disccraft_bdmv::iso639_1)
+        .and_then(|code| <[u8; 2]>::try_from(code.as_bytes()).ok());
+    disccraft_bdmv::iso639_2(language)
 }
 
 /// A menu clip's video coding: SD MPEG-2, or the disc's HD format's (H.264, or MPEG-2 for 1080i).
@@ -978,7 +995,13 @@ fn pages_composition(
         page.buttons.splice(0..0, picture_buttons);
         page.id = page_number;
         page.palette_id = palette_id;
-        page.default_selected = default_selected(menu.default_button, menu.buttons.len())?;
+        // M6.626: a pop-up's later pages select no button of their own (0xFFFF), as Encore's: the button that turns to
+        // one names the button to select with the page (`popup_commands`).
+        page.default_selected = if dispatcher.is_none() && index > 0 {
+            NO_DEFAULT_BUTTON
+        } else {
+            default_selected(menu.default_button, menu.buttons.len())?
+        };
         palettes.push((palette_id, palette));
         pages.push(page);
     }
@@ -1990,7 +2013,7 @@ fn neighbour(value: u8, index: usize) -> Result<u16, BdError> {
     u16::try_from(number).map_err(|_| invalid("too many buttons"))
 }
 
-fn default_selected(default: u32, count: usize) -> Result<u16, BdError> {
+pub(crate) fn default_selected(default: u32, count: usize) -> Result<u16, BdError> {
     let last_index = count
         .checked_sub(1)
         .ok_or_else(|| invalid("menu has no buttons"))?;

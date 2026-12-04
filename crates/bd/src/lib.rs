@@ -359,7 +359,7 @@ pub fn build_bdmv_with(
         (next_playlist, cache_dir),
     )?;
     write_popup_titles(project, &dirs, &mut output, &navigation, pending)?;
-    write_navigation(project, &dirs, &mut output, navigation)?;
+    write_navigation(&dirs, &mut output, navigation)?;
     copy_backups(&dirs, &mut output)?;
 
     Ok(BdBuildReport {
@@ -375,6 +375,8 @@ struct Directories {
     clipinf: PathBuf,
     stream: PathBuf,
     backup: PathBuf,
+    /// `CERTIFICATE` beside `BDMV`.
+    certificate: PathBuf,
 }
 
 #[derive(Default)]
@@ -410,7 +412,8 @@ fn prepare_directories(out_dir: &Path) -> Result<Directories, BdError> {
     let backup_playlist = backup.join("PLAYLIST");
     let backup_clipinf = backup.join("CLIPINF");
     let backup_bdjo = backup.join("BDJO");
-    // Beside BDMV: the certificate directory of a disc (empty on an unprotected one), which players look for.
+    // Beside BDMV: the certificate directory of a disc, which players look for (on an unprotected disc only its
+    // `id.bdmv` and the copy in BACKUP, as Encore writes them: M6.626).
     let certificate = out_dir.join("CERTIFICATE");
     let certificate_backup = certificate.join("BACKUP");
 
@@ -440,6 +443,7 @@ fn prepare_directories(out_dir: &Path) -> Result<Directories, BdError> {
         clipinf,
         stream,
         backup,
+        certificate,
     })
 }
 
@@ -605,10 +609,8 @@ fn popup_commands(
                     let Some(page) = page_of(*id) else {
                         return own();
                     };
-                    let count = pages
-                        .get(page)
-                        .and_then(|index| menus.get(*index))
-                        .map_or(0, |menu| menu.buttons.len());
+                    let target = pages.get(page).and_then(|index| menus.get(*index));
+                    let count = target.map_or(0, |menu| menu.buttons.len());
                     let page = u16::try_from(page).map_err(|_| invalid("too many pages"))?;
                     let turn = match wanted
                         .and_then(|wanted| usize::try_from(wanted).ok())
@@ -618,7 +620,15 @@ fn popup_commands(
                             u16::try_from(wanted).map_err(|_| invalid("too many buttons"))?,
                             page,
                         ),
-                        None => mobj::NavCommand::set_page(page),
+                        // M6.626: the page with its default button named, as Encore turns a pop-up's page (its
+                        // later pages select none of their own).
+                        None => match target.filter(|_| count > 0) {
+                            Some(menu) => mobj::NavCommand::set_button_page(
+                                menus::default_selected(menu.default_button, count)?,
+                                page,
+                            ),
+                            None => mobj::NavCommand::set_page(page),
+                        },
                     };
                     Ok(stream_command(button.audio, button.subtitle)
                         .into_iter()
@@ -674,8 +684,8 @@ fn record_title_files(
     Ok(())
 }
 
-/// The start of a pop-up menu's clip of its own (45 kHz), as the other clips start (0.3 s).
-const POPUP_CLIP_START: u32 = 13_500;
+/// The start of a pop-up menu's clip of its own (45 kHz), as the other clips start (600 s, as Encore's: M6.627).
+const POPUP_CLIP_START: u32 = clip::CLIP_START_45K;
 
 /// Writes the pop-up menus' clips and the playlists of the titles they pop up over (M6.585, as Encore writes a
 /// pop-up): each pop-up's IG stream (its buttons' commands from the navigation), out of the multiplex, in a clip of
@@ -1548,7 +1558,6 @@ fn add_menu_backups(
 }
 
 fn write_navigation(
-    project: &Project,
     dirs: &Directories,
     output: &mut BuildOutput,
     navigation: nav::Navigation,
@@ -1558,8 +1567,10 @@ fn write_navigation(
         first_playback: navigation.first_playback,
         top_menu: navigation.top_menu,
         titles: navigation.titles,
-        video_format: video_format(project.settings.standard),
-        frame_rate: frame_rate(project.settings.standard),
+        // M6.628: 0 and 0, as Encore writes them (the AppInfoBDMV's format is for 3D content, which a disc without
+        // it leaves unset). DiscCraft wrote the disc's SD standard (576i / 25 Hz, 480i / 29.97 Hz), HD discs too.
+        video_format: 0,
+        frame_rate: 0,
     };
     let index_bytes =
         index::write_index(&index_table).map_err(|error| BdError::Bdmv(error.to_string()))?;
@@ -1577,6 +1588,16 @@ fn write_navigation(
     output
         .backup_files
         .push((object_path, PathBuf::from("MovieObject.bdmv"), object_size));
+
+    // M6.626: CERTIFICATE/id.bdmv and its copy in CERTIFICATE/BACKUP, as Encore writes them.
+    let id_bytes = disccraft_bdmv::id::write_id();
+    for path in [
+        dirs.certificate.join("id.bdmv"),
+        dirs.certificate.join("BACKUP").join("id.bdmv"),
+    ] {
+        let size = write_bytes(&path, &id_bytes)?;
+        add_total(output, size)?;
+    }
 
     Ok(())
 }
@@ -1672,6 +1693,75 @@ mod tests {
         assert_eq!(buttons.first(), Some(&vec![NavCommand::popup_off()]));
         assert_eq!(buttons.get(1), own.get(1));
         Ok(())
+    }
+
+    /// M6.626: a pop-up's button that turns to another of its pages names that page's default button with it, as
+    /// Encore's do (its later pages select none of their own).
+    #[test]
+    fn a_popups_page_turn_names_the_button() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_bdmv::mobj::NavCommand;
+        use disccraft_project::{Link, Project};
+        let mut project = Project::default();
+        let first = project.add_menu(Some("Pop".to_string()))?;
+        let second = project.add_menu(Some("Chapters".to_string()))?;
+        project.add_button(
+            first,
+            "Chapters".to_string(),
+            None,
+            Link::Menu {
+                id: second,
+                button: None,
+            },
+        )?;
+        project.add_button(second, "One".to_string(), None, Link::Stop)?;
+        project.add_button(
+            second,
+            "Back".to_string(),
+            None,
+            Link::Menu {
+                id: first,
+                button: None,
+            },
+        )?;
+        let menus = [
+            project.menu(first).ok_or("no menu")?,
+            project.menu(second).ok_or("no menu")?,
+        ];
+        let navigation = super::nav::Navigation {
+            first_playback: 0,
+            top_menu: 1,
+            titles: Vec::new(),
+            objects: Vec::new(),
+            button_commands: vec![
+                vec![vec![NavCommand::nop()]],
+                vec![vec![NavCommand::nop()], vec![NavCommand::nop()]],
+            ],
+        };
+        let commands = super::popup_commands(&menus, &[0, 1], &navigation)?;
+        let first_page = commands.first().ok_or("no page")?;
+        let second_page = commands.get(1).ok_or("no page")?;
+        let default_of_second = super::menus::default_selected(menus[1].default_button, 2)?;
+        assert_eq!(
+            first_page.first(),
+            Some(&vec![NavCommand::set_button_page(default_of_second, 1)])
+        );
+        let default_of_first = super::menus::default_selected(menus[0].default_button, 1)?;
+        assert_eq!(
+            second_page.get(1),
+            Some(&vec![NavCommand::set_button_page(default_of_first, 0)])
+        );
+        Ok(())
+    }
+
+    /// M6.626: the menus' IG is named with the disc's language, as Encore names it with its own; `und` without one.
+    #[test]
+    fn menus_ig_is_named_with_the_discs_language() {
+        let mut project = disccraft_project::Project::default();
+        assert_eq!(super::menus::menu_language(&project), *b"und");
+        project.settings.audio_language = Some("en".to_owned());
+        assert_eq!(super::menus::menu_language(&project), *b"eng");
+        project.settings.audio_language = Some("ja".to_owned());
+        assert_eq!(super::menus::menu_language(&project), *b"jpn");
     }
 
     #[test]

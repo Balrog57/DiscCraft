@@ -1379,9 +1379,12 @@ fn file_frames(
     Ok((probe.seconds * session.project.settings.frame_rate().as_f64()).round() as i64)
 }
 
-/// Where the small indexes of files asked for their cut points are kept (a build keeps its own in its cache).
+/// Where the small indexes of files asked for their cut points are kept (a build keeps its own in its cache); what
+/// has not been changed for a month goes (M6.630).
 fn cut_index_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("disccraft-cut-index")
+    let dir = std::env::temp_dir().join("disccraft-cut-index");
+    disccraft_transcode::temp_cache::tidy(&dir);
+    dir
 }
 
 /// The clips of the video track, in order: `{"clips": [{"asset", "start", "duration", "sourceStart"}],
@@ -3745,11 +3748,11 @@ mod tests {
         Ok(())
     }
 
-    fn temp_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let mut path = std::env::temp_dir();
-        path.push(format!("disccraft-engine-{}-{name}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(path)
+    /// A folder of the test's own, removed with the value (M6.629).
+    fn temp_dir(name: &str) -> Result<disccraft_test_support::TempDir, Box<dyn Error>> {
+        Ok(disccraft_test_support::TempDir::new(&format!(
+            "engine-{name}"
+        ))?)
     }
 
     fn string_value(path: &Path) -> Value {

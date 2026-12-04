@@ -138,10 +138,12 @@ pub use layer::{
 pub enum OutputKind {
     /// Disc folder: `VIDEO_TS` for a DVD project, `BDMV` for a Blu-ray project.
     Folder,
-    /// Disc image. DVD: UDF 1.02 + ISO 9660 bridge; the folder is built next to it (`<name>.files`).
+    /// Disc image. DVD: UDF 1.02 + ISO 9660 bridge; the folder is built next to it (`<name>.files`) and goes once
+    /// the image is written (M6.632: the transcode cache stays there).
     Iso,
     /// DDP image of a DVD, for replication (Encore's DDP Image): a folder holding the image as `MAIN.DAT` with
-    /// `CONTROL.DAT` and `DDPID` (`disccraft_ddp`); the VIDEO_TS folder is built next to it (`<name>.files`).
+    /// `CONTROL.DAT` and `DDPID` (`disccraft_ddp`); the VIDEO_TS folder is built next to it (`<name>.files`) and
+    /// goes once the image is written.
     /// Encore makes none for a Blu-ray.
     Ddp,
 }
@@ -153,13 +155,16 @@ pub struct BuildOptions {
     pub output: OutputKind,
     /// Output directory.
     pub path: PathBuf,
-    /// Where transcoded media is kept between builds; `None` for `disccraft-cache` next to the output (see
-    /// [`cache_dir`]). A cache of its own lets a folder and an image of the same project, or builds into a fresh
-    /// output, share their transcodes.
+    /// A cache named for builds to share (the command line's `--cache`): transcoded media is kept there between
+    /// builds and nothing is removed from it (see [`cache_dir`]).
     pub cache: Option<PathBuf>,
     /// DiscCraft's display language (ISO 639-1): the language of audio without its own when the project names
     /// none (`DiscSettings::audio_language`). `None` leaves such audio without a language.
     pub audio_language: Option<String>,
+    /// M6.633: the cache of a saved project, beside its file ([`project_cache_dir`]): the transcodes stay with the
+    /// project, and the output gets only the disc. Without it (a project not saved yet) the cache is beside the
+    /// output.
+    pub project_cache: Option<PathBuf>,
 }
 
 /// Build result.
@@ -208,13 +213,37 @@ pub fn set_parallel_transcodes(most: usize) {
     disccraft_dvd::set_parallel_transcodes(most);
 }
 
-/// The transcode cache a build with `options` uses: `disccraft-cache` inside the disc folder (for an image,
-/// inside the `<name>.files` folder built next to it).
+/// The transcode cache a build with `options` uses: the cache named for builds to share; else the project's
+/// ([`BuildOptions::project_cache`], M6.633); else `disccraft-cache` inside the disc folder (for an image, inside
+/// the `<name>.files` folder built next to it).
 #[must_use]
 pub fn cache_dir(options: &BuildOptions) -> PathBuf {
-    if let Some(cache) = &options.cache {
+    if let Some(cache) = options.cache.as_ref().or(options.project_cache.as_ref()) {
         return cache.clone();
     }
+    output_cache_dir(options)
+}
+
+/// M6.633: where a saved project's transcodes are kept: `<name>.cache` beside the project file, a folder for each
+/// kind of disc (a build keeps only what it uses, M6.630, so a DVD's and a Blu-ray's are kept apart).
+#[must_use]
+pub fn project_cache_dir(project_file: &Path, kind: DiscKind) -> PathBuf {
+    let stem = project_file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("project");
+    project_file
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join(format!("{stem}.cache"))
+        .join(match kind {
+            DiscKind::Dvd => "DVD",
+            DiscKind::BluRay => "Blu-ray",
+        })
+}
+
+/// The cache beside the output: `disccraft-cache` inside the disc folder, or inside `<name>.files` beside an image.
+fn output_cache_dir(options: &BuildOptions) -> PathBuf {
     let folder = match options.output {
         OutputKind::Folder => options.path.clone(),
         OutputKind::Iso => {
@@ -373,7 +402,47 @@ pub fn build_with_progress(
     let project = &expanded;
 
     let cache = cache_dir(options);
-    let at = (cache.as_path(), started);
+    // M6.630: the build's own cache (not one named for builds to share) keeps only what this build uses.
+    let tracking = options
+        .cache
+        .is_none()
+        .then(|| disccraft_dvd::cache::track(&cache));
+    let built = build_output(project, options, (cache.as_path(), started), progress);
+    if built.is_ok()
+        && let Some(tracking) = tracking
+    {
+        let _ = tracking.prune();
+        if options.project_cache.is_some() {
+            remove_output_cache(options);
+        }
+    }
+    built
+}
+
+/// M6.633: a build whose cache is its project's leaves nothing beside the output: the cache earlier builds kept
+/// there (`disccraft-cache` in the disc folder, or in `<name>.files` beside an image) goes, and so does a
+/// `<name>.files` left empty.
+fn remove_output_cache(options: &BuildOptions) {
+    let old = output_cache_dir(options);
+    if old == cache_dir(options) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    if !matches!(options.output, OutputKind::Folder)
+        && let Some(files) = old.parent()
+        && std::fs::read_dir(files).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        let _ = std::fs::remove_dir(files);
+    }
+}
+
+/// The build of [`build_with_progress`] after its preparation: the output `options` asks for.
+fn build_output(
+    project: &Project,
+    options: &BuildOptions,
+    at: (&Path, Instant),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<BuildReport, String> {
     // The ROM content is read before the long part of the build, so a folder that is gone is said at once.
     let rom = rom_tree(project)?;
     match (project.settings.kind, options.output) {
@@ -420,6 +489,18 @@ fn ddp_name(dir: &Path) -> &str {
 /// Where a DDP image's VIDEO_TS folder is built: `<name>.files` beside the DDP folder.
 fn work_folder(dir: &Path) -> PathBuf {
     dir.with_file_name(format!("{}.files", ddp_name(dir)))
+}
+
+/// M6.632: once the image is written, the disc folder it was made from (`own`: `VIDEO_TS` / `BDMV`, as large as the
+/// image) goes from `folder` (`<name>.files`); the build's transcode cache stays there for the next build, and the
+/// folder goes when nothing is left in it (a cache of its own elsewhere). The preview reads the image itself.
+fn remove_disc_folder(folder: &Path, own: &[&str]) {
+    for name in own {
+        let _ = std::fs::remove_dir_all(folder.join(name));
+    }
+    if std::fs::read_dir(folder).is_ok_and(|mut entries| entries.next().is_none()) {
+        let _ = std::fs::remove_dir(folder);
+    }
 }
 
 /// The names in the root of a Blu-ray disc that ROM content may not use.
@@ -543,6 +624,7 @@ fn build_bd_iso(
         let _ = std::fs::remove_file(iso);
     })?;
     progress(STEP_IMAGE, 1.0);
+    remove_disc_folder(&folder, &BD_ROOT_NAMES);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(iso_report.sectors) * 2048;
     report.seconds = started.elapsed().as_secs_f64();
@@ -681,6 +763,7 @@ fn build_dvd_iso(
         &iso.with_extension("layerbreak.txt"),
     )?;
     progress(STEP_IMAGE, 1.0);
+    remove_disc_folder(&folder, &DVD_ROOT_NAMES);
     report.output = iso.to_path_buf();
     report.total_bytes = u64::from(sectors) * 2048;
     report.layer_break = layer_break;
@@ -818,6 +901,7 @@ fn build_dvd_ddp(
         .map_err(|error| error.to_string())
         .inspect_err(|_| remove_all())?;
     progress(STEP_IMAGE, 1.0);
+    remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
     report.output = dir.to_path_buf();
     report.total_bytes = u64::from(main_sectors) * disccraft_ddp::SECTOR_BYTES;
     report.layer_break = layer_break;
@@ -844,7 +928,7 @@ fn dvd_error_message(_project: &Project, err: &DvdError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildOptions, OutputKind, build, cache_dir, disc_label};
+    use super::{BuildOptions, OutputKind, build, cache_dir, disc_label, project_cache_dir};
     use disccraft_project::{DiscKind, Project};
     use std::error::Error;
     use std::path::{Path, PathBuf};
@@ -874,6 +958,7 @@ mod tests {
             path: PathBuf::from("out"),
             cache: None,
             audio_language: None,
+            project_cache: None,
         };
         assert_eq!(cache_dir(&folder), Path::new("out").join("disccraft-cache"));
         let iso = BuildOptions {
@@ -881,6 +966,7 @@ mod tests {
             path: Path::new("out").join("movie.iso"),
             cache: None,
             audio_language: None,
+            project_cache: None,
         };
         // A cache of its own (shared by builds).
         let shared = BuildOptions {
@@ -892,6 +978,24 @@ mod tests {
             cache_dir(&iso),
             Path::new("out").join("movie.files").join("disccraft-cache")
         );
+        // M6.633: a saved project's own, beside its file, a folder for each kind of disc; a shared one still wins.
+        let file = Path::new("work").join("Trip.dcproj");
+        let own = project_cache_dir(&file, DiscKind::BluRay);
+        assert_eq!(own, Path::new("work").join("Trip.cache").join("Blu-ray"));
+        assert_eq!(
+            project_cache_dir(&file, DiscKind::Dvd),
+            Path::new("work").join("Trip.cache").join("DVD")
+        );
+        let saved = BuildOptions {
+            project_cache: Some(own.clone()),
+            ..iso.clone()
+        };
+        assert_eq!(cache_dir(&saved), own);
+        let both = BuildOptions {
+            cache: Some(PathBuf::from("cache")),
+            ..saved
+        };
+        assert_eq!(cache_dir(&both), Path::new("cache"));
     }
 
     #[test]
@@ -904,6 +1008,7 @@ mod tests {
             path: dir.clone(),
             cache: None,
             audio_language: None,
+            project_cache: None,
         };
         let result = build(&project, &options);
         let _ = std::fs::remove_dir_all(&dir);

@@ -161,6 +161,27 @@ fn popup_reads_back(out: &Path, main: &disccraft_bdmv::mpls::PlayList) {
     assert!(!page.buttons.first().unwrap().commands.is_empty());
 }
 
+/// M6.626: CERTIFICATE/id.bdmv and its backup, as Encore writes them. M6.628: the index's AppInfoBDMV format 0 and
+/// 0, and every movie object with the resume intention, as Encore's.
+fn certificate_is_encores(out: &Path) {
+    for file in ["CERTIFICATE/id.bdmv", "CERTIFICATE/BACKUP/id.bdmv"] {
+        assert_eq!(
+            std::fs::read(out.join(file)).unwrap(),
+            disccraft_bdmv::id::write_id(),
+            "{file}"
+        );
+    }
+    let index =
+        disccraft_bdmv::index::read_index(&std::fs::read(out.join("BDMV/index.bdmv")).unwrap())
+            .unwrap();
+    assert_eq!((index.video_format, index.frame_rate), (0, 0));
+    let objects = disccraft_bdmv::mobj::read_movie_objects(
+        &std::fs::read(out.join("BDMV/MovieObject.bdmv")).unwrap(),
+    )
+    .unwrap();
+    assert!(objects.iter().all(|object| object.resume_intention));
+}
+
 #[test]
 fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
     let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
@@ -183,6 +204,7 @@ fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
     ] {
         assert!(out.join("BDMV").join(file).is_file(), "missing {file}");
     }
+    certificate_is_encores(&out);
 
     // The chapter playlist's PlayList: two PlayItems over clip 00001, the last chapter then the first, and a
     // mark at the start of each.
@@ -197,6 +219,8 @@ fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
     )
     .unwrap();
     let main_item = main.items.first().unwrap();
+    // M6.627: the title's clip is presented from 600 s, as Encore's clips are.
+    assert_eq!(main_item.in_time, 27_000_000);
     // The title's UO mask: menu call (the disc's) and skip to the next point (the timeline's).
     assert_eq!(main.uo_mask, (1 << 63) | (1 << 59));
     // A chapter playlist keeps the disc's.

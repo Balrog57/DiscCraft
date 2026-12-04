@@ -103,6 +103,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();
@@ -176,6 +177,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
             path: out.clone(),
             cache: Some(dir.join("cache")),
             audio_language: None,
+            project_cache: None,
         },
     )
     .unwrap();
@@ -224,6 +226,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();
@@ -260,6 +263,7 @@ fn a_trimmed_audio_clip_is_that_part_of_its_file() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

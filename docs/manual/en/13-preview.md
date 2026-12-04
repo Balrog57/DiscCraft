@@ -72,7 +72,7 @@ The control bar at the bottom contains the following items, from left to right.
 ## 13.2 Monitor (Playing Build Output)
 
 Choose **Window ▸ Monitor** (F9). In the Monitor, use **Open Build Output** to read and play the `VIDEO_TS` / `BDMV`
-folder from your exported directory. You can use the remote control's directional keys, Title / Menu, Chapters, and
+folder from your exported directory. An ISO image or a DDP image is read in place, without taking its files out. You can use the remote control's directional keys, Title / Menu, Chapters, and
 Audio / Subtitles. A Blu-ray's playlist shows its items in turn, each as its own title (a timeline, a slideshow or a
 chapter playlist). The remote's chapter keys go through a timeline's chapters and on from its last chapter to the
 next item. If you have not built the project, it displays the video and audio of the selected timeline directly

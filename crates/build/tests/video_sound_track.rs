@@ -95,6 +95,7 @@ fn the_videos_own_sound_as_audio_1_builds_like_the_implicit_soundtrack() {
                 // One cache: the second build reuses the picture's transcode.
                 cache: Some(dir.join("cache")),
                 audio_language: Some("en".to_owned()),
+                project_cache: None,
             },
         )
         .unwrap();
@@ -156,6 +157,7 @@ fn a_title_of_two_clips_without_tracks_has_their_sound() {
         path: dir.join("disc"),
         cache: Some(dir.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
     build(&project, &options).unwrap();
     let vob = dir.join("disc/VIDEO_TS/VTS_01_1.VOB");

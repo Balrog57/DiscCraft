@@ -35,9 +35,9 @@ impl HdMotionCache {
     /// The files of the play named `key` in `cache_dir`.
     pub(super) fn new(cache_dir: &Path, key: &str) -> Self {
         Self {
-            stream: cache_dir.join(format!("{key}.m2ts")),
-            index: cache_dir.join(format!("{key}.idx")),
-            marker: cache_dir.join(format!("{key}.ok")),
+            stream: crate::cache::file(cache_dir, &format!("{key}.m2ts")),
+            index: crate::cache::file(cache_dir, &format!("{key}.idx")),
+            marker: crate::cache::file(cache_dir, &format!("{key}.ok")),
         }
     }
 

@@ -92,10 +92,14 @@ pub(crate) fn extracted(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Where taken-out sound is kept: the probe cache's folder, else a folder of the temporary one.
+/// Where taken-out sound is kept: the probe cache's folder, else a folder of the temporary one (what has not been
+/// changed for a month goes from it, M6.630).
 fn cache_dir() -> Option<PathBuf> {
-    let dir = crate::media_cache::probe_cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("disccraft-ts-audio"));
+    let dir = crate::media_cache::probe_cache_dir().unwrap_or_else(|| {
+        let dir = std::env::temp_dir().join("disccraft-ts-audio");
+        crate::temp_cache::tidy(&dir);
+        dir
+    });
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }

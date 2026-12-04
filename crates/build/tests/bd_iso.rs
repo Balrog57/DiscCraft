@@ -59,11 +59,26 @@ fn blu_ray_iso_opens_in_libbluray() {
             path: iso.clone(),
             cache: None,
             audio_language: None,
+            project_cache: None,
         },
     )
     .unwrap();
     assert_eq!(report.titles, 1);
     assert_eq!(report.total_bytes % 2048, 0);
+    // M6.632: the folder the image was made from goes once the image is written; only the transcode cache stays
+    // beside it.
+    let left: Vec<String> = std::fs::read_dir(fixtures().join("bd_iso.files"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        left.iter().all(|name| name == "disccraft-cache"),
+        "{left:?}"
+    );
 
     let input = format!("bluray:{}", iso.display()).replace('\\', "/");
     let probe = Command::new(&ffprobe)

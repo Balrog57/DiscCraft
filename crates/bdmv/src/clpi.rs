@@ -66,6 +66,12 @@ pub fn write_clpi(clip: &ClipInfo) -> Result<Vec<u8>, BdmvError> {
     patch_u32(&mut buf, positions.mark, mark_addr)?;
     write_clip_mark(&mut buf)?;
 
+    // M6.628: an empty ExtensionData after the ClipMark (its length, 0), its start in the header, as Encore writes
+    // every CLPI (DiscCraft gave no extension, start 0).
+    let ext_addr = len_u32(buf.len())?;
+    patch_u32(&mut buf, positions.ext, ext_addr)?;
+    buf.extend_from_slice(&0u32.to_be_bytes());
+
     Ok(buf)
 }
 
@@ -81,9 +87,12 @@ pub fn read_clpi(data: &[u8]) -> Result<ClipInfo, BdmvError> {
     let prog_addr = r.u32()?;
     let cpi_addr = r.u32()?;
     let mark_addr = r.u32()?;
-    let _ext_addr = r.u32()?;
+    let ext_addr = r.u32()?;
     r.skip(12)?;
     check_block(data, mark_addr)?;
+    if ext_addr != 0 {
+        check_block(data, ext_addr)?;
+    }
 
     let (ts_recording_rate, source_packets, application_type) = read_clip_info(&mut r)?;
     let (pcr_pid, presentation_start, presentation_end) = read_sequence_info(data, seq_addr)?;
@@ -117,6 +126,8 @@ struct HeaderPositions {
     prog: usize,
     cpi: usize,
     mark: usize,
+    /// ExtensionData_start_address.
+    ext: usize,
 }
 
 struct CoarseGroup {
@@ -260,7 +271,7 @@ fn write_header(buf: &mut Vec<u8>) -> Result<HeaderPositions, BdmvError> {
     buf.extend_from_slice(&[0; 4]);
     let mark = buf.len();
     buf.extend_from_slice(&[0; 4]);
-
+    let ext = buf.len();
     buf.extend_from_slice(&[0; 4]);
     buf.extend_from_slice(&[0; 12]);
 
@@ -269,6 +280,7 @@ fn write_header(buf: &mut Vec<u8>) -> Result<HeaderPositions, BdmvError> {
         prog,
         cpi,
         mark,
+        ext,
     })
 }
 
@@ -927,6 +939,20 @@ mod tests {
         let clip = sample_clip();
         let bytes = write_clpi(&clip).unwrap();
         assert_eq!(read_clpi(&bytes).unwrap(), clip);
+    }
+
+    /// M6.628: an empty ExtensionData (length 0) ends the file after the ClipMark, and the header names it, as
+    /// Encore's CLPI files do.
+    #[test]
+    fn an_empty_extension_ends_the_file() {
+        let bytes = write_clpi(&sample_clip()).unwrap();
+        let address = |at: usize| {
+            usize::try_from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())).unwrap()
+        };
+        let (mark, ext) = (address(20), address(24));
+        assert_eq!(ext, mark + 4);
+        assert_eq!(bytes.len(), ext + 4);
+        assert_eq!(&bytes[mark..], &[0; 8]);
     }
 
     /// M6.348: a DTS stream's attributes (coding type 0x82, multi-channel, 48 kHz) read back.

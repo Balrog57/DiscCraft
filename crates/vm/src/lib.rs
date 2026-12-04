@@ -20,13 +20,18 @@ use thiserror::Error;
 mod bd;
 mod exec;
 mod explore;
+mod files;
 mod model;
 
-pub use bd::{BdDisc, BdLocation, BdMenu, BdMenuView, BdPlaylist, BdState, BdVm, load_bdmv};
+pub use bd::{
+    BdDisc, BdLocation, BdMenu, BdMenuView, BdPlaylist, BdState, BdVm, load_bdmv, load_bdmv_from,
+};
 pub use exec::{Key, Location, Registers, Vm};
 pub use explore::{Report, explore};
+pub use files::DiscFiles;
 pub use model::{
     ButtonModel, Cmd, DiscModel, MenuPgcModel, ParentalModel, TitleModel, load_video_ts,
+    load_video_ts_from,
 };
 
 /// Errors returned by the DVD VM simulator.

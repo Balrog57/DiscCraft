@@ -60,6 +60,7 @@ fn transcode_now_fills_the_builds_cache() {
         path: dir.join("disc"),
         cache: None,
         audio_language: None,
+        project_cache: None,
     };
     let cache = cache_dir(&options);
     let status = |project: &Project| {

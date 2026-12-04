@@ -21,11 +21,14 @@ use disccraft_bdmv::outline::read_outline;
 use disccraft_pgs::PaletteEntry;
 use disccraft_pgs::ig::{IgObject, IgPage};
 
+use crate::files::DiscFiles;
 use crate::{Key, VmError};
 
 /// How much of a clip the loader reads for its interactive graphics: a menu clip is short, and a title's pop-up
 /// menu is multiplexed at its start.
-const IG_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+const IG_SCAN_BYTES: usize = 16 * 1024 * 1024;
+/// The most bytes of a navigation file (index, movie objects, a playlist).
+const MAX_NAVIGATION_BYTES: u64 = 16 * 1024 * 1024;
 /// How many commands one key press may run before the navigation counts as looping.
 const MAX_STEPS: usize = 100_000;
 /// How many auto-action buttons may run one after another as menus and pages come up before the navigation counts
@@ -144,36 +147,46 @@ pub struct BdState {
 ///
 /// A missing or unreadable `index.bdmv` or `MovieObject.bdmv`, or a playlist or clip that cannot be read.
 pub fn load_bdmv(dir: &Path) -> Result<BdDisc, VmError> {
-    let bdmv = if dir.join("index.bdmv").is_file() {
-        dir.to_path_buf()
+    load_bdmv_from(&DiscFiles::folder(dir))
+}
+
+/// [`load_bdmv`] from `files`: the `BDMV` folder's, or those of the folder or disc image that holds it (M6.631).
+///
+/// # Errors
+///
+/// As [`load_bdmv`].
+pub fn load_bdmv_from(files: &DiscFiles) -> Result<BdDisc, VmError> {
+    let bdmv = if files.has("index.bdmv") {
+        files.clone()
     } else {
-        dir.join("BDMV")
+        files.sub("BDMV")
     };
-    let index = read_index(&std::fs::read(bdmv.join("index.bdmv"))?)
+    let index = read_index(&bdmv.read("index.bdmv", MAX_NAVIGATION_BYTES)?)
         .map_err(|error| VmError::Invalid(format!("index.bdmv: {}", error.0)))?;
-    let objects = read_movie_objects(&std::fs::read(bdmv.join("MovieObject.bdmv"))?)
+    let objects = read_movie_objects(&bdmv.read("MovieObject.bdmv", MAX_NAVIGATION_BYTES)?)
         .map_err(|error| VmError::Invalid(format!("MovieObject.bdmv: {}", error.0)))?;
     let mut playlists = BTreeMap::new();
-    for entry in std::fs::read_dir(bdmv.join("PLAYLIST"))? {
-        let path = entry?.path();
-        let Some(number) = path
+    for name in bdmv.names("PLAYLIST") {
+        let file = Path::new(&name);
+        let Some(number) = file
             .file_stem()
             .and_then(|stem| stem.to_str())
             .and_then(|stem| stem.parse::<u32>().ok())
             .filter(|_| {
-                path.extension()
+                file.extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("mpls"))
             })
         else {
             continue;
         };
+        let path = format!("PLAYLIST/{name}");
         // Any authoring tool's playlist (M6.430): the outline steps over sub-paths, angles and link points.
-        let playlist = read_outline(&std::fs::read(&path)?)
-            .map_err(|error| VmError::Invalid(format!("{}: {}", path.display(), error.0)))?;
+        let playlist = read_outline(&bdmv.read(&path, MAX_NAVIGATION_BYTES)?)
+            .map_err(|error| VmError::Invalid(format!("{}: {}", bdmv.describe(&path), error.0)))?;
         let marks = u32::try_from(playlist.marks.len()).unwrap_or(u32::MAX);
         // The interactive graphics: in the first play item's clip, or (another tool's menus) in a sub-path's clip of
         // its own (sub-path type 3).
-        let clip_of = |clip: &str| bdmv.join("STREAM").join(format!("{clip}.m2ts"));
+        let clip_of = |clip: &str| format!("STREAM/{clip}.m2ts");
         let mut menu = None;
         let sources = playlist
             .sub_paths
@@ -183,8 +196,8 @@ pub fn load_bdmv(dir: &Path) -> Result<BdDisc, VmError> {
             .chain(playlist.items.first().map(|item| item.clip.clone()));
         for clip in sources {
             let file = clip_of(&clip);
-            if file.is_file()
-                && let Some(found) = clip_menu(&file)?
+            if bdmv.has(&file)
+                && let Some(found) = clip_menu(&bdmv, &file)?
             {
                 menu = Some(found);
                 break;
@@ -224,21 +237,18 @@ pub fn load_bdmv(dir: &Path) -> Result<BdDisc, VmError> {
 /// The first interactive composition of a clip's IG stream, read from its start.
 /// The interactive graphics of the clip at `path`: its first composition, with the objects and palettes of the
 /// stream. The IG streams of a clip are on PIDs 0x1400 to 0x141F (DiscCraft writes the first).
-fn clip_menu(path: &Path) -> Result<Option<BdMenu>, VmError> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    let _ = std::fs::File::open(path)?
-        .take(IG_SCAN_BYTES)
-        .read_to_end(&mut head)?;
+fn clip_menu(files: &DiscFiles, name: &str) -> Result<Option<BdMenu>, VmError> {
+    let head = files.read_at(name, 0, IG_SCAN_BYTES)?;
+    let path = files.describe(name);
     for pid in disccraft_m2tsmux::IG_PID..disccraft_m2tsmux::IG_PID + 0x20 {
         let payloads = disccraft_m2tsmux::pes_payloads(&head, pid)
-            .map_err(|error| VmError::Invalid(format!("{}: {}", path.display(), error.0)))?;
+            .map_err(|error| VmError::Invalid(format!("{path}: {}", error.0)))?;
         if payloads.is_empty() {
             continue;
         }
         let stream = payloads.concat();
         let compositions = disccraft_pgs::read::interactive_compositions(&stream)
-            .map_err(|error| VmError::Invalid(format!("{}: {}", path.display(), error.0)))?;
+            .map_err(|error| VmError::Invalid(format!("{path}: {}", error.0)))?;
         if let Some(composition) = compositions.into_iter().next() {
             return Ok(Some(BdMenu {
                 popup: composition.popup,

@@ -62,6 +62,10 @@ enum Pick {
     Menu,
     /// The menu made from a layered PSD with a page (its Layers panel lists the PSD's layer tree).
     PsdMenu,
+    /// The main menu's text object (its sheet in Properties, the Character panel, the actions on a text).
+    MenuText,
+    /// The main menu's picture layer (its sheet, its handles, the actions on a graphic).
+    MenuGraphic,
     Slideshow,
     Playlist,
     ChapterPlaylist,
@@ -289,7 +293,7 @@ struct World {
 /// The files the project is made of (and file dialogs are answered with), in `dir`.
 /// (`psd`: the layered PSD too, for [`Pick::PsdMenu`] alone: PhotoCraft starts some 30 threads for each read of a
 /// PSD, which takes seconds on the gate's busy machine though 13 ms on a quiet one.)
-fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
+pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
     std::fs::create_dir_all(dir).unwrap();
     // A second of quiet 48 kHz stereo sound.
     let samples = 48_000_u32 * 2;
@@ -350,7 +354,7 @@ fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
 /// A layered PSD made as menus are in Photoshop (M6.614): a background, a hidden layer, two button sets (one with a
 /// subpicture layer), a plain group and a page's `(#)` group with its own buttons: imported as a menu with two pages.
 /// Written once (its pages are then drawn from the menus' cache, kept by the file's time, in every run).
-fn write_menu_psd(dir: &Path) -> PathBuf {
+pub(crate) fn write_menu_psd(dir: &Path) -> PathBuf {
     use disccraft_photo::PsdLayer;
     let path = dir.join("menu.psd");
     if path.is_file() {
@@ -453,7 +457,13 @@ impl World {
         let files = write_files(dir, pick == Pick::PsdMenu);
         let answer_files = depth.answer_files;
         let dir_owned = dir.to_path_buf();
-        let all = files.clone();
+        // M6.624: the PSD answers the open dialogs when deep only (Import as Menu read it in a timed pass: 13 s on
+        // the gate's busy machine, PhotoCraft#19880).
+        let all: Vec<PathBuf> = files
+            .iter()
+            .filter(|file| answer_files || file.extension().is_none_or(|ext| ext != "psd"))
+            .cloned()
+            .collect();
         app.dialogs.set_override(Some(Box::new(move |request| {
             answer(request, answer_files, &dir_owned, &all)
         })));
@@ -588,6 +598,13 @@ impl World {
             ))
         });
         let _ = run("nav.setFirstPlay", json!({ "target": { "menu": menu } }));
+        // M6.618: a dual-layer DVD with its break set by hand at the main timeline's start (the Build tab's Layer
+        // Break takes input only on a DVD9, and shows its timeline, time and Playhead only for a manual break).
+        let _ = run("disc.setCapacity", json!({ "capacity": "dvd9" }));
+        let _ = run(
+            "disc.setLayerBreak",
+            json!({ "timeline": timeline, "time": 0 }),
+        );
         // The library's own items (M6.616), one of each kind as Library ▸ New Item makes them from the main menu, and
         // a set of one's own with one in it (else the library has only its built-in items: placing, replacing and
         // removing one's own were never reached). Set here, not loaded: the sweeps' runs save the library.
@@ -628,6 +645,14 @@ impl World {
                 sets: vec!["Mine".to_owned()],
             };
         }
+        // M6.621: the PSD's pages and layer tree read here, outside the timed passes, into the caches the window draws
+        // from (a read takes seconds on the gate's busy machine, PhotoCraft#19880; the passes are timed for freezes).
+        if let Some(id) = psd_menu
+            && let Some(found) = app.session.project.menu(id).cloned()
+        {
+            let _ = app.render_menu_picture(&found);
+            let _ = crate::layers_panel::kept_psd_tree(&dir.join("menu.psd").to_string_lossy());
+        }
         Self {
             ctx,
             app,
@@ -657,13 +682,23 @@ impl World {
             Pick::Timeline => Selection::Timeline(ids.timeline),
             Pick::Menu => Selection::Menu(ids.menu),
             Pick::PsdMenu => Selection::Menu(ids.psd_menu.unwrap_or(ids.menu)),
+            Pick::MenuText | Pick::MenuGraphic => Selection::Menu(ids.menu),
             Pick::Slideshow => Selection::Slideshow(ids.slideshow),
             Pick::Playlist => Selection::Playlist(ids.playlist),
             Pick::ChapterPlaylist => Selection::ChapterPlaylist(ids.chapter_playlist),
         };
         self.app.select(selection);
-        if matches!(pick, Pick::Menu | Pick::PsdMenu) {
-            self.app.selected_buttons = vec![0];
+        match pick {
+            Pick::Menu | Pick::PsdMenu => self.app.selected_buttons = vec![0],
+            Pick::MenuText => {
+                self.app.selected_buttons.clear();
+                self.app.select_menu_text(ids.menu, 0);
+            }
+            Pick::MenuGraphic => {
+                self.app.selected_buttons.clear();
+                self.app.select_menu_graphic(ids.menu, 0);
+            }
+            _ => {}
         }
     }
 
@@ -1391,6 +1426,22 @@ fn shape_texts(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, egu
         egui::Shape::Vec(shapes) => shapes
             .iter()
             .for_each(|shape| shape_texts(shape, clip, out)),
+        // M6.619: the egui fork's paint chunks (a quarter of a pass's texts were in them, never seen by the sweep):
+        // their shapes moved by the chunk's transform and clipped by its rectangle.
+        egui::Shape::PaintChunk(shapes) => {
+            for clipped in shapes.iter() {
+                let mut inner = Vec::new();
+                shape_texts(&clipped.shape, egui::Rect::EVERYTHING, &mut inner);
+                for (text, rect) in inner {
+                    let rect = (clipped.transform_after_tessellation * rect)
+                        .intersect(clipped.clip_rect)
+                        .intersect(clip);
+                    if rect.is_positive() {
+                        out.push((text, rect));
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1401,6 +1452,20 @@ fn shape_marks(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<egui::Rect>)
         egui::Shape::Vec(shapes) => shapes
             .iter()
             .for_each(|shape| shape_marks(shape, clip, out)),
+        // M6.619: inside the fork's paint chunks too (see `shape_texts`).
+        egui::Shape::PaintChunk(shapes) => {
+            for clipped in shapes.iter() {
+                let mut inner = Vec::new();
+                shape_marks(&clipped.shape, egui::Rect::EVERYTHING, &mut inner);
+                let seen = clipped.clip_rect.intersect(clip);
+                out.extend(
+                    inner
+                        .into_iter()
+                        .map(|rect| clipped.transform_after_tessellation * rect)
+                        .filter(|rect| seen.contains(rect.center())),
+                );
+            }
+        }
         egui::Shape::Text(_) | egui::Shape::Noop => {}
         shape => {
             let rect = shape.visual_bounding_rect();
@@ -2109,6 +2174,15 @@ fn sweep(pick: Pick, share: Share) {
                 {
                     continue;
                 }
+                // M6.621: an action that does the same whatever part of the menu is selected runs with the button
+                // selected only (quick; deep: with each). Edit Menu in PhotoCraft writes the viewer's menu as a PSD:
+                // three of those at once took 10 to 13 s on the gate's machine (PhotoCraft#19880).
+                if depth.clicks != usize::MAX
+                    && matches!(pick, Pick::MenuText | Pick::MenuGraphic)
+                    && action == Action::EditMenuInPhotoCraft
+                {
+                    continue;
+                }
                 let _ = sweep.run(pick, Some(action), &base);
             }
         }
@@ -2168,6 +2242,12 @@ sweeps! {
     ui_sweep_psd_menu_selected_window: Pick::PsdMenu, Share::Window;
     ui_sweep_psd_menu_selected_actions_1: Pick::PsdMenu, FIRST_HALF;
     ui_sweep_psd_menu_selected_actions_2: Pick::PsdMenu, SECOND_HALF;
+    ui_sweep_menu_text_selected_window: Pick::MenuText, Share::Window;
+    ui_sweep_menu_text_selected_actions_1: Pick::MenuText, FIRST_HALF;
+    ui_sweep_menu_text_selected_actions_2: Pick::MenuText, SECOND_HALF;
+    ui_sweep_menu_graphic_selected_window: Pick::MenuGraphic, Share::Window;
+    ui_sweep_menu_graphic_selected_actions_1: Pick::MenuGraphic, FIRST_HALF;
+    ui_sweep_menu_graphic_selected_actions_2: Pick::MenuGraphic, SECOND_HALF;
     ui_sweep_slideshow_selected_window: Pick::Slideshow, Share::Window;
     ui_sweep_slideshow_selected_actions_1: Pick::Slideshow, FIRST_HALF;
     ui_sweep_slideshow_selected_actions_2: Pick::Slideshow, SECOND_HALF;
@@ -2264,6 +2344,90 @@ fn the_sweeps_menus_list_their_layers_and_pages() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M6.623: the project preview's picture full screen on the first display (Encore's preview on another monitor):
+/// drawn in a window of its own (inside the test's, headless), the remote's keys still the preview's; Escape brings
+/// the picture back into the preview's window. Skipped on a machine with no display.
+#[test]
+fn the_preview_goes_full_screen_and_escape_brings_it_back() {
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    if disccraft_platform::displays().is_empty() {
+        return;
+    }
+    // M6.634: a folder that goes when the test ends, failed or not.
+    let dir = disccraft_test_support::TempDir::new("sweep-fullscreen").unwrap();
+    let mut world = World::new(&dir, Depth::from_env(), Pick::Timeline);
+    world.select(Pick::Timeline);
+    let none = egui::Modifiers::NONE;
+    let shown = world.pass(Vec::new(), none, Some(Action::Preview), true);
+    assert!(shown.is_ok(), "{:?}", shown.err());
+    world
+        .app
+        .project_preview
+        .as_mut()
+        .unwrap()
+        .set_fullscreen(Some(1));
+    for _ in 0..3 {
+        let shown = world.pass(Vec::new(), none, None, true);
+        assert!(shown.is_ok(), "{:?}", shown.err());
+    }
+    assert!(
+        world
+            .app
+            .project_preview
+            .as_ref()
+            .unwrap()
+            .fullscreen()
+            .is_some()
+    );
+    let shown = world.pass(press(egui::Key::Escape, none), none, None, true);
+    assert!(shown.is_ok(), "{:?}", shown.err());
+    // M6.634: a few passes, as for going full screen (one was not always enough when the machine was busy).
+    let back = |world: &World| {
+        world
+            .app
+            .project_preview
+            .as_ref()
+            .is_none_or(|open| open.fullscreen().is_none())
+    };
+    for _ in 0..5 {
+        if back(&world) {
+            break;
+        }
+        let _ = world.pass(Vec::new(), none, None, true);
+    }
+    assert!(
+        back(&world),
+        "Escape brings the picture back (or ends the preview)"
+    );
+}
+
+/// M6.617: the selections of the main menu's text and picture hold through the window's passes (the sweeps of those
+/// selections start from them).
+#[test]
+fn the_sweeps_text_and_picture_selections_hold() {
+    install_panic_note();
+    let _sandbox = Sandbox::open();
+    let dir = std::env::temp_dir().join(format!("disccraft-sweep-{}-parts", std::process::id()));
+    let none = egui::Modifiers::NONE;
+    for pick in [Pick::MenuText, Pick::MenuGraphic] {
+        let mut world = World::new(&dir, Depth::from_env(), pick);
+        world.select(pick);
+        for _ in 0..3 {
+            let shown = world.pass(Vec::new(), none, None, true);
+            assert!(shown.is_ok(), "{:?}", shown.err());
+        }
+        let menu = world.ids.menu;
+        let held = match pick {
+            Pick::MenuText => world.app.selected_menu_text(menu),
+            _ => world.app.selected_menu_graphic(menu),
+        };
+        assert_eq!(held, Some(0), "{pick:?}");
+        assert!(world.app.selected_buttons.is_empty(), "{pick:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M6.609: replays a window's history the sweep wrote with a problem (`DISCCRAFT_SWEEP_REPLAY=<file>`: the selection,
 /// the action or "(nothing run)", then a gesture's name a line; `DISCCRAFT_SWEEP=deep` when the sweep was deep), and
 /// prints how long each gesture's passes took: to see the problem again in a window of its own. Does nothing without
@@ -2284,6 +2448,8 @@ fn ui_sweep_replay() {
         Pick::Timeline,
         Pick::Menu,
         Pick::PsdMenu,
+        Pick::MenuText,
+        Pick::MenuGraphic,
         Pick::Slideshow,
         Pick::Playlist,
         Pick::ChapterPlaylist,
