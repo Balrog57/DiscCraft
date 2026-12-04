@@ -891,3 +891,76 @@ mod replacement_tests {
         assert_eq!(replacement_rect(layer, None), layer);
     }
 }
+
+#[cfg(test)]
+mod drop_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::i18n::tl;
+    use crate::workspace::Panel;
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    /// M6.622: items dragged from the Project panel onto the menu in the viewer: a picture becomes an image layer, a
+    /// timeline a button linked to it (named after it), a sound says what can be dropped there.
+    #[test]
+    fn project_items_dropped_on_the_menu_become_layers_and_buttons() {
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-canvas-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = crate::sweep_tests::write_files(&dir, false);
+        let (sound, picture) = (&files[1], &files[2]);
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.run("asset.import", json!({ "path": picture }));
+        let _ = window.run("asset.import", json!({ "path": sound }));
+        let _ = window.run("timeline.create", json!({ "name": "Feature Film" }));
+        let made = window.run("menu.create", json!({ "name": "Drop Target" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(Panel::MenuViewer);
+        window.app.show_panel(Panel::Project);
+        let _ = window.settle();
+        let menu_now = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().clone()
+        };
+        let canvas = |window: &crate::ui_test::Window| {
+            let frame = disccraft_project::Rect {
+                x: 360,
+                y: 240,
+                w: 1,
+                h: 1,
+            };
+            window.on_menu_canvas(frame).center()
+        };
+
+        let before = menu_now(&window);
+        let from = window.text_at("picture.png");
+        let _ = window.drag(from, canvas(&window));
+        assert_eq!(
+            menu_now(&window).graphics.len(),
+            before.graphics.len() + 1,
+            "{}",
+            window.app.status
+        );
+
+        let from = window.text_at("Feature Film");
+        let _ = window.drag(from, canvas(&window));
+        let buttons = menu_now(&window).buttons;
+        assert_eq!(
+            buttons.len(),
+            before.buttons.len() + 1,
+            "{}",
+            window.app.status
+        );
+        assert_eq!(buttons.last().unwrap().label, "Feature Film");
+
+        let from = window.text_at("sound.wav");
+        let _ = window.drag(from, canvas(&window));
+        assert_eq!(
+            window.app.status,
+            tl!("Drop an image, a timeline, a slideshow or a playlist on the menu")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

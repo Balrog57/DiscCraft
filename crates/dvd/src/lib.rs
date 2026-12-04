@@ -8,6 +8,7 @@
     clippy::unreachable
 )]
 
+pub mod cache;
 mod menus;
 pub use menus::{HdMotionMenu, MotionMenu, encode_hd_motion_menu, encode_motion_menu};
 mod thumbnails;

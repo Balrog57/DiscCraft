@@ -904,6 +904,10 @@ impl<'a> Text<'a> {
         // and not the typing still held by the field.
         if edit.submitted && self.lines.is_none() {
             release_keyboard(ui.ctx());
+            // M6.618: and the Enter is the field's alone. The field gives the keyboard up in this pass, so a later
+            // part of the window took the same Enter too (an open preview's remote pressed its highlighted button).
+            let _ =
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         }
         let has_focus = craft_ui::runtime::focus::has(ui.ctx(), response.id);
         let shown = edit

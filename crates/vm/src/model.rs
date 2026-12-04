@@ -1,10 +1,6 @@
 //! Loading a VIDEO_TS folder into a compact navigation model.
 
 use std::convert::TryFrom;
-use std::fs::File;
-use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
 use std::path::Path;
 
 use disccraft_ifo::MenuPgc;
@@ -18,6 +14,7 @@ use disccraft_ifo::read_vtsi;
 use disccraft_psmux::mux::hli::read_hli;
 
 use crate::VmError;
+use crate::files::DiscFiles;
 use crate::invalid;
 
 /// Eight-byte DVD VM command.
@@ -136,6 +133,16 @@ impl DiscModel {
 
 /// Load a VIDEO_TS folder into a [`DiscModel`].
 pub fn load_video_ts(dir: &Path) -> Result<DiscModel, VmError> {
+    load_video_ts_from(&DiscFiles::folder(dir))
+}
+
+/// [`load_video_ts`] from `files`, the `VIDEO_TS` folder's files (of a folder or of a disc image, M6.631).
+///
+/// # Errors
+///
+/// As [`load_video_ts`].
+pub fn load_video_ts_from(files: &DiscFiles) -> Result<DiscModel, VmError> {
+    let dir = files;
     let vmgi = read_vmgi_file(dir)?;
     let first_play = commands_from(&vmgi.first_play.pre);
     let vmgm = load_vmgm(dir, &vmgi)?;
@@ -167,12 +174,12 @@ pub fn load_video_ts(dir: &Path) -> Result<DiscModel, VmError> {
     })
 }
 
-fn read_vmgi_file(dir: &Path) -> Result<Vmgi, VmError> {
-    let data = read_file(&dir.join("VIDEO_TS.IFO"))?;
+fn read_vmgi_file(dir: &DiscFiles) -> Result<Vmgi, VmError> {
+    let data = dir.read("VIDEO_TS.IFO", MAX_FILE_BYTES)?;
     read_vmgi(&data).map_err(|e| VmError::Ifo(e.0))
 }
 
-fn load_vmgm(dir: &Path, vmgi: &Vmgi) -> Result<Vec<MenuPgcModel>, VmError> {
+fn load_vmgm(dir: &DiscFiles, vmgi: &Vmgi) -> Result<Vec<MenuPgcModel>, VmError> {
     let Some(menus) = vmgi.menus.as_ref() else {
         return Ok(Vec::new());
     };
@@ -184,7 +191,7 @@ fn load_vmgm(dir: &Path, vmgi: &Vmgi) -> Result<Vec<MenuPgcModel>, VmError> {
     Ok(out)
 }
 
-fn load_menu_pgc(dir: &Path, menu: &MenuPgc) -> Result<MenuPgcModel, VmError> {
+fn load_menu_pgc(dir: &DiscFiles, menu: &MenuPgc) -> Result<MenuPgcModel, VmError> {
     let pgc = &menu.pgc;
     let has_cells = !pgc.cells.is_empty();
 
@@ -204,13 +211,13 @@ fn load_menu_pgc(dir: &Path, menu: &MenuPgc) -> Result<MenuPgcModel, VmError> {
     })
 }
 
-fn load_buttons(dir: &Path, pgc: &Pgc) -> Result<(Vec<ButtonModel>, u8), VmError> {
+fn load_buttons(dir: &DiscFiles, pgc: &Pgc) -> Result<(Vec<ButtonModel>, u8), VmError> {
     let cell = pgc
         .cells
         .first()
         .ok_or_else(|| invalid("menu PGC has no cells"))?;
 
-    let sector = read_sector(&dir.join("VIDEO_TS.VOB"), cell.first_sector)?;
+    let sector = read_sector(dir, "VIDEO_TS.VOB", cell.first_sector)?;
     validate_nav(&sector)?;
 
     let pci = sector
@@ -268,7 +275,7 @@ fn validate_nav(sector: &[u8]) -> Result<(), VmError> {
     Ok(())
 }
 
-fn load_titles(dir: &Path, vmgi: &Vmgi) -> Result<Vec<TitleModel>, VmError> {
+fn load_titles(dir: &DiscFiles, vmgi: &Vmgi) -> Result<Vec<TitleModel>, VmError> {
     let mut out = Vec::new();
     for entry in &vmgi.titles {
         out.push(load_title(dir, entry)?);
@@ -276,14 +283,14 @@ fn load_titles(dir: &Path, vmgi: &Vmgi) -> Result<Vec<TitleModel>, VmError> {
     Ok(out)
 }
 
-fn load_title(dir: &Path, entry: &TitleEntry) -> Result<TitleModel, VmError> {
+fn load_title(dir: &DiscFiles, entry: &TitleEntry) -> Result<TitleModel, VmError> {
     let vts = entry.vts;
     if vts == 0 || vts > 99 {
         return Err(invalid("VTS number out of range"));
     }
 
     let name = format!("VTS_{vts:02}_0.IFO");
-    let data = read_file(&dir.join(name))?;
+    let data = dir.read(&name, MAX_FILE_BYTES)?;
     let vtsi: Vtsi = read_vtsi(&data).map_err(|e| VmError::Ifo(e.0))?;
     // A title set holds one entry PGC per VTS title: the master timeline, then its chapter playlists.
     let pgc = vtsi
@@ -307,8 +314,8 @@ fn load_title(dir: &Path, entry: &TitleEntry) -> Result<TitleModel, VmError> {
 }
 
 /// The parental IDs of title `entry`'s parental block's PGCs, in block order; empty when it has one PGC.
-fn title_parental_ids(dir: &Path, entry: &TitleEntry) -> Result<Vec<u16>, VmError> {
-    let data = read_file(&dir.join(format!("VTS_{:02}_0.IFO", entry.vts)))?;
+fn title_parental_ids(dir: &DiscFiles, entry: &TitleEntry) -> Result<Vec<u16>, VmError> {
+    let data = dir.read(&format!("VTS_{:02}_0.IFO", entry.vts), MAX_FILE_BYTES)?;
     let vtsi: Vtsi = read_vtsi(&data).map_err(|e| VmError::Ifo(e.0))?;
     Ok(vtsi
         .title_pgcs(entry.vts_ttn)
@@ -321,38 +328,13 @@ fn commands_from(cmds: &[VmCommand]) -> Vec<Cmd> {
     cmds.iter().map(|cmd| cmd.0).collect()
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, VmError> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_FILE_BYTES {
-        return Err(invalid("file larger than 1 GiB"));
-    }
-
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_sector(path: &Path, sector: u32) -> Result<Vec<u8>, VmError> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len > MAX_FILE_BYTES {
-        return Err(invalid("VOB larger than 1 GiB"));
-    }
-
+fn read_sector(files: &DiscFiles, name: &str, sector: u32) -> Result<Vec<u8>, VmError> {
     let offset = u64::from(sector)
         .checked_mul(SECTOR_SIZE as u64)
         .ok_or_else(|| invalid("sector offset overflow"))?;
-    let end = offset
-        .checked_add(SECTOR_SIZE as u64)
-        .ok_or_else(|| invalid("sector end overflow"))?;
-
-    if end > len {
+    let data = files.read_at(name, offset, SECTOR_SIZE)?;
+    if data.len() < SECTOR_SIZE {
         return Err(invalid("sector beyond end of file"));
     }
-
-    file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; SECTOR_SIZE];
-    file.read_exact(&mut buf)?;
-    Ok(buf)
+    Ok(data)
 }

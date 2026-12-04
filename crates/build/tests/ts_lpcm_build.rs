@@ -53,6 +53,7 @@ fn an_lpcm_m2ts_builds_with_its_sound() {
         path: dir.join("disc"),
         cache: Some(dir.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
     let report = build(&project, &options).unwrap();
     assert_eq!(report.titles, 1);

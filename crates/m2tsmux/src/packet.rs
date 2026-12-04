@@ -137,7 +137,9 @@ pub(crate) fn pcr_packet(pid: u16, pcr_27m: u64) -> [u8; TS_SIZE] {
     put_u8(&mut packet, 4, 183);
     put_u8(&mut packet, 5, 0x10);
 
-    let base = (pcr_27m / 300) & 0x1FFF_FFFF;
+    // The base is 33 bits (M6.627: it was cut to 29, so a clip's PCR went back to 0 after 99.4 minutes of clock while
+    // its PTS went on, and from 89 minutes into a title once its clips start at 600 s).
+    let base = (pcr_27m / 300) & 0x1_FFFF_FFFF;
     let extension = pcr_27m % 300;
     let bits = (base << 15) | (0x3F << 9) | extension;
 
@@ -305,6 +307,20 @@ mod tests {
         let extension = bits & 0x1FF;
 
         assert_eq!(base * 300 + extension, value);
+    }
+
+    /// M6.627: the PCR keeps its 33-bit base: a clock past 2^29 ticks of 90 kHz (99.4 minutes; 89 minutes into a
+    /// title whose clip starts at 600 s) does not go back to 0.
+    #[test]
+    fn pcr_packet_keeps_a_long_clock() {
+        // 4 hours past 600 s, at 27 MHz.
+        let value = (600 + 4 * 3_600) * 27_000_000_u64 + 299;
+        let packet = pcr_packet(0x1001, value);
+        let mut bits = 0_u64;
+        for index in 0..6 {
+            bits = (bits << 8) | u64::from(packet[6 + index]);
+        }
+        assert_eq!((bits >> 15) * 300 + (bits & 0x1FF), value);
     }
 
     #[test]

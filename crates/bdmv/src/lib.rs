@@ -11,6 +11,7 @@
 )]
 
 pub mod clpi;
+pub mod id;
 pub mod index;
 pub mod mobj;
 pub mod mpls;

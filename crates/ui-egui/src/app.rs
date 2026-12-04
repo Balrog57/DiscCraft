@@ -212,14 +212,6 @@ pub struct DiscCraftApp {
     /// レイヤーパネルで、初めの開き方から開け閉めしたページのフォルダー（`(#) ページ n`）。初めは、ビューアに
     /// 出ているページのフォルダーだけが開いている。
     pub(crate) toggled_pages: std::collections::HashSet<MenuId>,
-    /// M10.47: PSD から作ったメニューのレイヤーパネルに出す PSD のレイヤーの木（ファイルのパスごと、更新の時刻つき）。
-    pub(crate) psd_trees: std::collections::HashMap<
-        String,
-        (
-            Option<std::time::SystemTime>,
-            std::sync::Arc<Vec<disccraft_menu::PsdTreeNode>>,
-        ),
-    >,
     /// M10.47: PSD のレイヤーの木で、人が開け閉めしたグループ（ファイルのパスと、上からの番号の道）と、開いているか。
     /// 表示するページが変わってもそのまま（M10.48）。
     pub(crate) psd_groups_open: std::collections::HashMap<(String, Vec<usize>), bool>,
@@ -370,8 +362,9 @@ pub struct DiscCraftApp {
     /// The slides' pictures shown in the preview, by asset (larger than the project's thumbnails).
     pub(crate) preview_slides: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
     pub(crate) menu_texture: Option<MenuTexture>,
-    /// プロジェクトプレビューで再生中のタイトルに重ねる Blu-ray のポップアップメニューの絵（透明度つき）。
-    pub(crate) popup_texture: Option<crate::project_preview::PopupTexture>,
+    /// プロジェクトプレビューで再生中のタイトルに重ねる Blu-ray のポップアップメニューの絵（透明度つき。M6.624: 裏の
+    /// スレッドで、タイトルが再生し始めたときから用意する）。
+    pub(crate) popup_pages: crate::popup_prepare::PopupPages,
     /// メニュービューアで選んでいるボタン（選んだ順。最後が主で、プロパティはそのシートを出す）。
     pub(crate) selected_buttons: Vec<usize>,
     /// M6.593: what is being typed in a name or button text field, until it is committed ([`PendingText`]).
@@ -608,7 +601,6 @@ impl DiscCraftApp {
             active_panel: None,
             collapsed_layers: std::collections::HashSet::new(),
             toggled_pages: std::collections::HashSet::new(),
-            psd_trees: std::collections::HashMap::new(),
             psd_groups_open: std::collections::HashMap::new(),
             route_drag: None,
             user_ops_dialog: None,
@@ -676,7 +668,7 @@ impl DiscCraftApp {
             subtitle_export: None,
             native_menu: None,
             menu_texture: None,
-            popup_texture: None,
+            popup_pages: crate::popup_prepare::PopupPages::default(),
             selected_buttons: Vec::new(),
             pending_text: None,
             button_clipboard: Vec::new(),
@@ -820,6 +812,9 @@ impl DiscCraftApp {
         }
         self.poll_transcode_now(ui.ctx());
         self.poll_bluray_subtitles(ui.ctx());
+        // M6.621: every pass, as the other jobs (it was only while the Library's tab was drawn: with another tab of its
+        // dock in front, the files copied were not taken in until the tab came back).
+        self.poll_library_import(ui.ctx());
 
         self.validate_selection();
 

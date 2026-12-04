@@ -9,10 +9,12 @@ publish.workspace = true
 
 [dependencies]
 disccraft-bdmv.workspace = true
+disccraft-ddp.workspace = true
 disccraft-ifo.workspace = true
 disccraft-m2tsmux.workspace = true
 disccraft-pgs.workspace = true
 disccraft-psmux.workspace = true
+disccraft-udf.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -22,6 +22,7 @@ fn located_transcodes_build_in_place_of_a_source_that_is_gone() {
         path: dir.join(name),
         cache: Some(dir.join("cache")),
         audio_language: Some("en".to_owned()),
+        project_cache: None,
     };
 
     let mut project = Project::default();

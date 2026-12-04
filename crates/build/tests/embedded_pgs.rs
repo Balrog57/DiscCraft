@@ -41,6 +41,7 @@ fn bluray_with(video: &Path, subtitles: &Path, out: &Path) -> PathBuf {
             path: out.to_path_buf(),
             cache: Some(out.with_extension("cache")),
             audio_language: Some("ja".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();

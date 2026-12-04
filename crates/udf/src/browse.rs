@@ -1,0 +1,830 @@
+//! Reading the files of a UDF disc image (M6.631): the preview plays a built disc image (DVD: UDF 1.02 bridge;
+//! Blu-ray: UDF 2.50 with a metadata partition) without taking its files out.
+//!
+//! From ECMA-167 3rd edition (3/10 volume structure, 4/14 file structure) and OSTA UDF 2.50 (2.2.10 partition maps,
+//! 2.2.13 the metadata partition): the anchor at sector 256 points at the main volume descriptor sequence; its
+//! partition descriptors give where each partition starts, its logical volume descriptor the partition maps (type 1
+//! a physical partition, type 2 `*UDF Metadata Partition`, whose blocks are those of the metadata file) and where the
+//! file set descriptor is. From the root directory's (extended) file entry the directories are walked through their
+//! file identifier descriptors. A file entry's allocation descriptors are short_ad (in the entry's own partition),
+//! long_ad (any partition) or the data itself (embedded).
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use crate::image::UdfError;
+
+const SECTOR: u64 = 2048;
+const SECTOR_USIZE: usize = 2048;
+/// Where the anchor volume descriptor pointer is (ECMA-167 3/8.4.2.1).
+const ANCHOR_SECTOR: u64 = 256;
+/// The most descriptors of a volume descriptor sequence looked at.
+const MAX_VDS_SECTORS: u32 = 64;
+/// The most files and folders listed.
+const MAX_ENTRIES: usize = 200_000;
+/// The deepest folder walked into.
+const MAX_DEPTH: usize = 32;
+/// The most bytes of a folder's identifiers read.
+const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes one read returns.
+const MAX_READ: usize = 256 * 1024 * 1024;
+
+const TAG_ANCHOR: u16 = 2;
+const TAG_PARTITION: u16 = 5;
+const TAG_LOGICAL_VOLUME: u16 = 6;
+const TAG_TERMINATING: u16 = 8;
+const TAG_FILE_SET: u16 = 256;
+const TAG_FILE_IDENTIFIER: u16 = 257;
+const TAG_FILE_ENTRY: u16 = 261;
+const TAG_EXTENDED_FILE_ENTRY: u16 = 266;
+
+/// A disc image's bytes: one file, or several one after another (a DDP image of two layers).
+#[derive(Clone, Debug)]
+pub struct ImageSource {
+    parts: Vec<(PathBuf, u64)>,
+}
+
+impl ImageSource {
+    /// The image made of the files `parts`, in order.
+    ///
+    /// # Errors
+    ///
+    /// When a part cannot be read.
+    pub fn open(parts: &[PathBuf]) -> Result<Self, UdfError> {
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            let len = std::fs::metadata(part)
+                .map_err(|error| io_error(part, &error))?
+                .len();
+            out.push((part.clone(), len));
+        }
+        if out.is_empty() {
+            return Err(invalid("no image file"));
+        }
+        Ok(Self { parts: out })
+    }
+
+    /// The image's bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.parts
+            .iter()
+            .fold(0_u64, |sum, (_, len)| sum.saturating_add(*len))
+    }
+
+    /// Whether the image has no bytes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fills `buf` from the image's byte `offset` on.
+    ///
+    /// # Errors
+    ///
+    /// When the bytes are past the image's end or cannot be read.
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), UdfError> {
+        let wanted = u64::try_from(buf.len()).map_err(|_| invalid("read too large"))?;
+        let end = offset
+            .checked_add(wanted)
+            .ok_or_else(|| invalid("read past the end"))?;
+        if end > self.len() {
+            return Err(invalid("read past the image's end"));
+        }
+        let mut filled = 0_usize;
+        let mut start = 0_u64;
+        for (path, len) in &self.parts {
+            let part_end = start.saturating_add(*len);
+            let at = offset.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+            if filled < buf.len() && at < part_end {
+                let take = usize::try_from(part_end - at)
+                    .unwrap_or(usize::MAX)
+                    .min(buf.len() - filled);
+                let mut file = File::open(path).map_err(|error| io_error(path, &error))?;
+                file.seek(SeekFrom::Start(at - start))
+                    .map_err(|error| io_error(path, &error))?;
+                let slice = buf
+                    .get_mut(filled..filled + take)
+                    .ok_or_else(|| invalid("read out of range"))?;
+                file.read_exact(slice)
+                    .map_err(|error| io_error(path, &error))?;
+                filled += take;
+            }
+            start = part_end;
+        }
+        Ok(())
+    }
+
+    fn sector(&self, sector: u64) -> Result<Vec<u8>, UdfError> {
+        let mut buf = vec![0_u8; SECTOR_USIZE];
+        self.read_at(
+            sector
+                .checked_mul(SECTOR)
+                .ok_or_else(|| invalid("sector out of range"))?,
+            &mut buf,
+        )?;
+        Ok(buf)
+    }
+}
+
+/// A stretch of a file's data: where it is in the image and how long, or `None` where the file has no recorded data
+/// (it reads as zeros); or the data itself, for a file embedded in its entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Piece {
+    At { byte: u64, len: u64 },
+    Zeros(u64),
+    Embedded(Vec<u8>),
+}
+
+/// A file of an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscFile {
+    /// Its path from the image's root, `/` between the names (`BDMV/index.bdmv`).
+    pub path: String,
+    /// Its bytes.
+    pub size: u64,
+    pieces: Vec<Piece>,
+}
+
+impl DiscFile {
+    /// `len` bytes of the file from its byte `offset` on (fewer at its end).
+    ///
+    /// # Errors
+    ///
+    /// When the image cannot be read, or more than 256 MiB are asked for.
+    pub fn read(&self, image: &ImageSource, offset: u64, len: usize) -> Result<Vec<u8>, UdfError> {
+        if len > MAX_READ {
+            return Err(invalid("read too large"));
+        }
+        let left = self.size.saturating_sub(offset);
+        let len = usize::try_from(left).unwrap_or(usize::MAX).min(len);
+        let mut out = Vec::with_capacity(len);
+        let mut start = 0_u64;
+        for piece in &self.pieces {
+            if out.len() >= len {
+                break;
+            }
+            let piece_len = match piece {
+                Piece::At { len, .. } | Piece::Zeros(len) => *len,
+                Piece::Embedded(data) => u64::try_from(data.len()).unwrap_or(u64::MAX),
+            };
+            let piece_end = start.saturating_add(piece_len);
+            let at = offset.saturating_add(u64::try_from(out.len()).unwrap_or(u64::MAX));
+            if at < piece_end {
+                let inside = at - start;
+                let take = usize::try_from(piece_end - at)
+                    .unwrap_or(usize::MAX)
+                    .min(len - out.len());
+                read_piece(image, piece, inside, take, &mut out)?;
+            }
+            start = piece_end;
+        }
+        Ok(out)
+    }
+
+    /// The whole file, when it has at most `limit` bytes.
+    ///
+    /// # Errors
+    ///
+    /// When it is larger, or the image cannot be read.
+    pub fn read_all(&self, image: &ImageSource, limit: u64) -> Result<Vec<u8>, UdfError> {
+        if self.size > limit {
+            return Err(invalid(format!("{}: larger than {limit} bytes", self.path)));
+        }
+        self.read(image, 0, usize::try_from(self.size).unwrap_or(usize::MAX))
+    }
+}
+
+/// Appends `take` bytes of `piece` from its byte `inside` on to `out`.
+fn read_piece(
+    image: &ImageSource,
+    piece: &Piece,
+    inside: u64,
+    take: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), UdfError> {
+    match piece {
+        Piece::At { byte, .. } => {
+            let mut buf = vec![0_u8; take];
+            image.read_at(byte.saturating_add(inside), &mut buf)?;
+            out.extend_from_slice(&buf);
+        }
+        Piece::Zeros(_) => out.resize(out.len() + take, 0),
+        Piece::Embedded(data) => {
+            let from = usize::try_from(inside).unwrap_or(usize::MAX);
+            let slice = data
+                .get(from..from.saturating_add(take))
+                .ok_or_else(|| invalid("embedded data out of range"))?;
+            out.extend_from_slice(slice);
+        }
+    }
+    Ok(())
+}
+
+/// How a partition reference reaches the image.
+#[derive(Clone, Debug)]
+enum Partition {
+    /// A physical partition starting at this sector.
+    Physical(u64),
+    /// A metadata partition: its blocks in order, as stretches of image sectors (start, blocks).
+    Metadata(Vec<(u64, u64)>),
+}
+
+/// The volume: its partitions by reference number, and where the file set descriptor is.
+struct Volume {
+    partitions: Vec<Partition>,
+    file_set: (u16, u32),
+}
+
+impl Volume {
+    /// The image sector of logical block `block` of partition `reference`.
+    fn sector(&self, reference: u16, block: u32) -> Result<u64, UdfError> {
+        match self.partitions.get(usize::from(reference)) {
+            Some(Partition::Physical(start)) => Ok(start.saturating_add(u64::from(block))),
+            Some(Partition::Metadata(stretches)) => {
+                let mut left = u64::from(block);
+                for (start, blocks) in stretches {
+                    if left < *blocks {
+                        return Ok(start.saturating_add(left));
+                    }
+                    left -= blocks;
+                }
+                Err(invalid("block past the metadata partition"))
+            }
+            None => Err(invalid(format!("no partition {reference}"))),
+        }
+    }
+}
+
+/// Lists the files of the UDF image `image` (every folder walked, the folders themselves not listed).
+///
+/// # Errors
+///
+/// When the image cannot be read or is not UDF as ECMA-167 has it.
+pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
+    let volume = read_volume(image)?;
+    let (reference, block) = volume.file_set;
+    let fsd = image.sector(volume.sector(reference, block)?)?;
+    expect_tag(&fsd, TAG_FILE_SET, "file set descriptor")?;
+    let root = long_ad(&fsd, 400)?;
+    let mut walk = Walk {
+        image,
+        volume: &volume,
+        files: Vec::new(),
+        seen: Vec::new(),
+    };
+    walk.folder((root.reference, root.block), "", 0)?;
+    Ok(walk.files)
+}
+
+/// The image's anchor, volume descriptors and partition maps.
+fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
+    let anchor = image.sector(ANCHOR_SECTOR)?;
+    expect_tag(&anchor, TAG_ANCHOR, "anchor volume descriptor pointer")?;
+    let vds_bytes = u32_at(&anchor, 16)?;
+    let vds_start = u64::from(u32_at(&anchor, 20)?);
+    let sectors = (vds_bytes / 2048).min(MAX_VDS_SECTORS);
+    let mut physical: Vec<(u16, u64)> = Vec::new();
+    let mut logical = None;
+    for index in 0..u64::from(sectors) {
+        let descriptor = image.sector(vds_start.saturating_add(index))?;
+        match u16_at(&descriptor, 0)? {
+            TAG_PARTITION => {
+                physical.push((
+                    u16_at(&descriptor, 22)?,
+                    u64::from(u32_at(&descriptor, 188)?),
+                ));
+            }
+            TAG_LOGICAL_VOLUME => logical = Some(descriptor),
+            TAG_TERMINATING => break,
+            _ => {}
+        }
+    }
+    let logical = logical.ok_or_else(|| invalid("no logical volume descriptor"))?;
+    let file_set = long_ad(&logical, 248)?;
+    let maps = partition_maps(&logical)?;
+    let mut partitions = Vec::with_capacity(maps.len());
+    for map in &maps {
+        let start = |number: u16| {
+            physical
+                .iter()
+                .find(|(found, _)| *found == number)
+                .map(|(_, start)| *start)
+                .ok_or_else(|| invalid(format!("no partition descriptor {number}")))
+        };
+        partitions.push(match map {
+            Map::Physical(number) => Partition::Physical(start(*number)?),
+            Map::Metadata { number, file } => {
+                let base = start(*number)?;
+                Partition::Metadata(metadata_stretches(image, base, *file)?)
+            }
+        });
+    }
+    Ok(Volume {
+        partitions,
+        file_set: (file_set.reference, file_set.block),
+    })
+}
+
+/// A partition map of the logical volume descriptor.
+enum Map {
+    Physical(u16),
+    Metadata { number: u16, file: u32 },
+}
+
+/// The partition maps (ECMA-167 3/10.7; UDF 2.50 2.2.10).
+fn partition_maps(logical: &[u8]) -> Result<Vec<Map>, UdfError> {
+    let count = u32_at(logical, 268)?;
+    let mut at = 440_usize;
+    let mut maps = Vec::new();
+    for _ in 0..count.min(64) {
+        let kind = byte_at(logical, at)?;
+        let len = usize::from(byte_at(logical, at + 1)?);
+        if len == 0 {
+            return Err(invalid("empty partition map"));
+        }
+        match kind {
+            1 => maps.push(Map::Physical(u16_at(logical, at + 4)?)),
+            2 => {
+                let identifier = logical
+                    .get(at + 5..at + 28)
+                    .ok_or_else(|| invalid("partition map out of range"))?;
+                if !identifier.starts_with(b"*UDF Metadata Partition") {
+                    return Err(invalid(
+                        "a partition map of a kind not read (virtual or sparable)",
+                    ));
+                }
+                maps.push(Map::Metadata {
+                    number: u16_at(logical, at + 38)?,
+                    file: u32_at(logical, at + 40)?,
+                });
+            }
+            other => return Err(invalid(format!("partition map type {other}"))),
+        }
+        at += len;
+    }
+    Ok(maps)
+}
+
+/// Where the blocks of the metadata partition are: the extents of the metadata file, whose entry is at block `file`
+/// of the physical partition starting at `base`.
+fn metadata_stretches(
+    image: &ImageSource,
+    base: u64,
+    file: u32,
+) -> Result<Vec<(u64, u64)>, UdfError> {
+    let entry = image.sector(base.saturating_add(u64::from(file)))?;
+    let parsed = parse_entry(&entry)?;
+    let mut stretches = Vec::new();
+    for extent in parsed.extents {
+        match extent {
+            Extent::Recorded {
+                reference: None,
+                block,
+                bytes,
+            } => {
+                let blocks = u64::from(bytes).div_ceil(SECTOR);
+                stretches.push((base.saturating_add(u64::from(block)), blocks));
+            }
+            _ => return Err(invalid("a metadata file not recorded in its partition")),
+        }
+    }
+    Ok(stretches)
+}
+
+/// An allocation descriptor of a file entry.
+#[derive(Clone, Debug)]
+enum Extent {
+    /// Recorded data at `block` of partition `reference` (`None`: the entry's own).
+    Recorded {
+        reference: Option<u16>,
+        block: u32,
+        bytes: u32,
+    },
+    /// Bytes not recorded: they read as zeros.
+    Unrecorded(u32),
+    /// The data in the entry itself.
+    Embedded(Vec<u8>),
+}
+
+/// A (extended) file entry: the file's length and allocation.
+struct Entry {
+    size: u64,
+    extents: Vec<Extent>,
+}
+
+/// Reads a file entry (ECMA-167 4/14.9) or an extended file entry (4/14.17).
+fn parse_entry(entry: &[u8]) -> Result<Entry, UdfError> {
+    let (ea_len_at, ads_from) = match u16_at(entry, 0)? {
+        TAG_FILE_ENTRY => (168, 176),
+        TAG_EXTENDED_FILE_ENTRY => (208, 216),
+        other => {
+            return Err(invalid(format!(
+                "tag {other} where a file entry was expected"
+            )));
+        }
+    };
+    let flags = u16_at(entry, 34)?;
+    let size = u64_at(entry, 56)?;
+    let ea_len = usize::try_from(u32_at(entry, ea_len_at)?).unwrap_or(usize::MAX);
+    let ad_len = usize::try_from(u32_at(entry, ea_len_at + 4)?).unwrap_or(usize::MAX);
+    let start = ads_from + ea_len.min(SECTOR_USIZE);
+    let ads = entry
+        .get(start..start.saturating_add(ad_len))
+        .ok_or_else(|| invalid("allocation descriptors out of range"))?;
+    let extents = match flags & 7 {
+        0 => descriptors(ads, 8, |ad| Ok((None, u32_at(ad, 4)?)))?,
+        1 => descriptors(ads, 16, |ad| Ok((Some(u16_at(ad, 8)?), u32_at(ad, 4)?)))?,
+        3 => vec![Extent::Embedded(ads.to_vec())],
+        other => return Err(invalid(format!("allocation descriptors of type {other}"))),
+    };
+    Ok(Entry { size, extents })
+}
+
+/// The short_ad or long_ad of `ads`, each `step` bytes, its place read by `place`.
+fn descriptors(
+    ads: &[u8],
+    step: usize,
+    place: impl Fn(&[u8]) -> Result<(Option<u16>, u32), UdfError>,
+) -> Result<Vec<Extent>, UdfError> {
+    let mut extents = Vec::new();
+    for ad in ads.chunks_exact(step) {
+        let length = u32_at(ad, 0)?;
+        let bytes = length & 0x3FFF_FFFF;
+        if bytes == 0 {
+            break;
+        }
+        match length >> 30 {
+            0 => {
+                let (reference, block) = place(ad)?;
+                extents.push(Extent::Recorded {
+                    reference,
+                    block,
+                    bytes,
+                });
+            }
+            1 | 2 => extents.push(Extent::Unrecorded(bytes)),
+            _ => return Err(invalid("allocation descriptors continued elsewhere")),
+        }
+    }
+    Ok(extents)
+}
+
+/// A long_ad (ECMA-167 4/14.14.2) in a descriptor.
+struct LongAd {
+    block: u32,
+    reference: u16,
+}
+
+fn long_ad(buf: &[u8], at: usize) -> Result<LongAd, UdfError> {
+    Ok(LongAd {
+        block: u32_at(buf, at + 4)?,
+        reference: u16_at(buf, at + 8)?,
+    })
+}
+
+/// The walk through the folders.
+struct Walk<'a> {
+    image: &'a ImageSource,
+    volume: &'a Volume,
+    files: Vec<DiscFile>,
+    /// The entries walked into (a folder that holds itself is not walked again).
+    seen: Vec<(u16, u32)>,
+}
+
+impl Walk<'_> {
+    /// The entry at `icb` (a partition and a block).
+    fn entry(&self, (reference, block): (u16, u32)) -> Result<Entry, UdfError> {
+        let sector = self.image.sector(self.volume.sector(reference, block)?)?;
+        parse_entry(&sector)
+    }
+
+    /// Where `entry`'s data is, in the image.
+    fn pieces(&self, entry: &Entry, reference: u16) -> Result<Vec<Piece>, UdfError> {
+        let mut pieces = Vec::with_capacity(entry.extents.len());
+        let mut left = entry.size;
+        for extent in &entry.extents {
+            if left == 0 {
+                break;
+            }
+            match extent {
+                Extent::Recorded {
+                    reference: own,
+                    block,
+                    bytes,
+                } => {
+                    let len = u64::from(*bytes).min(left);
+                    let sector = self.volume.sector(own.unwrap_or(reference), *block)?;
+                    pieces.push(Piece::At {
+                        byte: sector.saturating_mul(SECTOR),
+                        len,
+                    });
+                    left -= len;
+                }
+                Extent::Unrecorded(bytes) => {
+                    let len = u64::from(*bytes).min(left);
+                    pieces.push(Piece::Zeros(len));
+                    left -= len;
+                }
+                Extent::Embedded(data) => {
+                    let len = usize::try_from(left).unwrap_or(usize::MAX).min(data.len());
+                    pieces.push(Piece::Embedded(
+                        data.get(..len).unwrap_or_default().to_vec(),
+                    ));
+                    left = 0;
+                }
+            }
+        }
+        Ok(pieces)
+    }
+
+    /// Lists the folder whose entry is at `icb`, its files' paths under `prefix`.
+    fn folder(&mut self, icb: (u16, u32), prefix: &str, depth: usize) -> Result<(), UdfError> {
+        if depth > MAX_DEPTH || self.seen.contains(&icb) {
+            return Ok(());
+        }
+        self.seen.push(icb);
+        let entry = self.entry(icb)?;
+        if entry.size > MAX_DIRECTORY_BYTES {
+            return Err(invalid("folder too large"));
+        }
+        let pieces = self.pieces(&entry, icb.0)?;
+        let listing = DiscFile {
+            path: prefix.to_string(),
+            size: entry.size,
+            pieces,
+        };
+        let bytes = listing.read(self.image, 0, usize::try_from(entry.size).unwrap_or(0))?;
+        for fid in identifiers(&bytes)? {
+            if self.files.len() >= MAX_ENTRIES {
+                return Err(invalid("too many files"));
+            }
+            let path = if prefix.is_empty() {
+                fid.name.clone()
+            } else {
+                format!("{prefix}/{}", fid.name)
+            };
+            if fid.folder {
+                self.folder(fid.icb, &path, depth + 1)?;
+            } else {
+                let file = self.entry(fid.icb)?;
+                let pieces = self.pieces(&file, fid.icb.0)?;
+                self.files.push(DiscFile {
+                    path,
+                    size: file.size,
+                    pieces,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A file identifier descriptor (ECMA-167 4/14.4), as listed.
+struct Identifier {
+    name: String,
+    folder: bool,
+    icb: (u16, u32),
+}
+
+/// The file identifiers of a folder's data, but the parent's and those deleted.
+fn identifiers(bytes: &[u8]) -> Result<Vec<Identifier>, UdfError> {
+    let mut out = Vec::new();
+    let mut at = 0_usize;
+    while at + 38 <= bytes.len() {
+        let fid = bytes.get(at..).unwrap_or_default();
+        if u16_at(fid, 0)? != TAG_FILE_IDENTIFIER {
+            break;
+        }
+        let characteristics = byte_at(fid, 18)?;
+        let name_len = usize::from(byte_at(fid, 19)?);
+        let icb = long_ad(fid, 20)?;
+        let use_len = usize::from(u16_at(fid, 36)?);
+        let name_at = 38 + use_len;
+        let raw = fid
+            .get(name_at..name_at + name_len)
+            .ok_or_else(|| invalid("file identifier out of range"))?;
+        let deleted = characteristics & 0x04 != 0;
+        let parent = characteristics & 0x08 != 0;
+        if !deleted && !parent {
+            out.push(Identifier {
+                name: d_name(raw)?,
+                folder: characteristics & 0x02 != 0,
+                icb: (icb.reference, icb.block),
+            });
+        }
+        at += (name_at + name_len).div_ceil(4) * 4;
+    }
+    Ok(out)
+}
+
+/// A name in OSTA compressed Unicode (UDF 2.1.1): 8 (a byte a character) or 16 (UTF-16, big-endian).
+fn d_name(raw: &[u8]) -> Result<String, UdfError> {
+    let (&kind, text) = raw
+        .split_first()
+        .ok_or_else(|| invalid("empty file identifier"))?;
+    match kind {
+        8 => Ok(text.iter().map(|byte| char::from(*byte)).collect()),
+        16 => {
+            let units: Vec<u16> = text
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            Ok(String::from_utf16_lossy(&units))
+        }
+        other => Err(invalid(format!("file identifier of compression {other}"))),
+    }
+}
+
+fn expect_tag(buf: &[u8], tag: u16, what: &str) -> Result<(), UdfError> {
+    if u16_at(buf, 0)? == tag {
+        Ok(())
+    } else {
+        Err(invalid(format!("no {what} (tag {tag}) where expected")))
+    }
+}
+
+fn byte_at(buf: &[u8], at: usize) -> Result<u8, UdfError> {
+    buf.get(at)
+        .copied()
+        .ok_or_else(|| invalid("descriptor out of range"))
+}
+
+fn u16_at(buf: &[u8], at: usize) -> Result<u16, UdfError> {
+    let bytes = buf
+        .get(at..at + 2)
+        .and_then(|bytes| <[u8; 2]>::try_from(bytes).ok())
+        .ok_or_else(|| invalid("descriptor out of range"))?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn u32_at(buf: &[u8], at: usize) -> Result<u32, UdfError> {
+    let bytes = buf
+        .get(at..at + 4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .ok_or_else(|| invalid("descriptor out of range"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn u64_at(buf: &[u8], at: usize) -> Result<u64, UdfError> {
+    let bytes = buf
+        .get(at..at + 8)
+        .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+        .ok_or_else(|| invalid("descriptor out of range"))?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn invalid(message: impl Into<String>) -> UdfError {
+    UdfError::Invalid(message.into())
+}
+
+fn io_error(path: &Path, error: &std::io::Error) -> UdfError {
+    UdfError::Io {
+        path: path.display().to_string(),
+        message: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscFile, ImageSource, list_files};
+    use crate::image::{ImageFile, write_dvd_iso};
+    use crate::tree::{TreeFile, write_udf250_iso};
+    use std::error::Error;
+    use std::path::PathBuf;
+
+    /// A folder of the test's own.
+    fn folder(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "disccraft-udf-browse-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// `len` bytes that tell their places apart.
+    fn bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|index| u8::try_from((index * 7 + usize::from(seed)) % 251).unwrap_or(0))
+            .collect()
+    }
+
+    fn find<'a>(files: &'a [DiscFile], path: &str) -> Result<&'a DiscFile, Box<dyn Error>> {
+        files
+            .iter()
+            .find(|file| file.path == path)
+            .ok_or_else(|| format!("{path} not listed").into())
+    }
+
+    /// A Blu-ray image (UDF 2.50, the folders and file entries in the metadata partition, the files' data in the
+    /// physical one) reads back file for file, whole and in parts, an empty file too.
+    #[test]
+    fn a_blu_ray_images_files_read_back() -> Result<(), Box<dyn Error>> {
+        let dir = folder("bd")?;
+        let contents = [
+            ("BDMV/index.bdmv", bytes(120, 1)),
+            ("BDMV/MovieObject.bdmv", bytes(4000, 2)),
+            ("BDMV/PLAYLIST/00000.mpls", bytes(300, 3)),
+            ("BDMV/STREAM/00000.m2ts", bytes(6144 * 9 + 100, 4)),
+            ("BDMV/STREAM/00001.m2ts", Vec::new()),
+            ("CERTIFICATE/id.bdmv", bytes(104, 5)),
+        ];
+        let mut files = Vec::new();
+        for (index, (path, data)) in contents.iter().enumerate() {
+            let source = dir.join(format!("source{index}"));
+            std::fs::write(&source, data)?;
+            files.push(TreeFile {
+                path: (*path).to_string(),
+                source,
+            });
+        }
+        let iso = dir.join("disc.iso");
+        write_udf250_iso(&files, "DISC", &iso, 0)?;
+        let image = ImageSource::open(&[iso])?;
+        let listed = list_files(&image)?;
+        assert_eq!(listed.len(), contents.len());
+        for (path, data) in &contents {
+            let file = find(&listed, path)?;
+            assert_eq!(file.size, u64::try_from(data.len())?, "{path}");
+            assert_eq!(&file.read_all(&image, 1 << 20)?, data, "{path}");
+        }
+        let stream = find(&listed, "BDMV/STREAM/00000.m2ts")?;
+        let (_, data) = &contents[3];
+        assert_eq!(stream.read(&image, 6000, 500)?, data[6000..6500].to_vec());
+        // Past the end: what there is.
+        assert_eq!(
+            stream
+                .read(&image, u64::try_from(data.len())? - 10, 500)?
+                .len(),
+            10
+        );
+        assert!(stream.read_all(&image, 100).is_err(), "over the limit");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A DVD image (UDF 1.02 bridge) reads back too, and an image in two parts (a DDP image of two layers) reads as
+    /// the one it was cut from.
+    #[test]
+    fn a_dvd_images_files_read_back_from_one_part_or_two() -> Result<(), Box<dyn Error>> {
+        let dir = folder("dvd")?;
+        let contents = [
+            ("VIDEO_TS.IFO", bytes(2048 * 3, 6)),
+            ("VIDEO_TS.VOB", bytes(2048 * 40, 7)),
+            ("VTS_01_0.IFO", bytes(2048 * 2, 8)),
+            ("VTS_01_1.VOB", bytes(2048 * 300, 9)),
+        ];
+        let mut files = Vec::new();
+        for (name, data) in &contents {
+            let source = dir.join(name);
+            std::fs::write(&source, data)?;
+            files.push(ImageFile {
+                name: (*name).to_string(),
+                source,
+            });
+        }
+        let iso = dir.join("disc.iso");
+        write_dvd_iso(&files, "DISC", &iso, 0)?;
+        let check = |image: &ImageSource| -> Result<(), Box<dyn Error>> {
+            let listed = list_files(image)?;
+            for (name, data) in &contents {
+                let file = find(&listed, &format!("VIDEO_TS/{name}"))?;
+                assert_eq!(&file.read_all(image, 1 << 20)?, data, "{name}");
+            }
+            Ok(())
+        };
+        check(&ImageSource::open(std::slice::from_ref(&iso))?)?;
+        // Cut in the middle of a file's data.
+        let whole = std::fs::read(&iso)?;
+        let cut = whole.len() - 2048 * 100 - 1000;
+        let (first, second) = (dir.join("layer0.dat"), dir.join("layer1.dat"));
+        std::fs::write(&first, &whole[..cut])?;
+        std::fs::write(&second, &whole[cut..])?;
+        let parts = ImageSource::open(&[first, second])?;
+        assert_eq!(parts.len(), u64::try_from(whole.len())?);
+        check(&parts)?;
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// What is not a UDF image is an error, not a crash.
+    #[test]
+    fn other_files_are_errors() -> Result<(), Box<dyn Error>> {
+        let dir = folder("other")?;
+        let short = dir.join("short.iso");
+        std::fs::write(&short, bytes(1000, 1))?;
+        assert!(list_files(&ImageSource::open(&[short])?).is_err());
+        let noise = dir.join("noise.iso");
+        std::fs::write(&noise, bytes(2048 * 400, 2))?;
+        assert!(list_files(&ImageSource::open(&[noise])?).is_err());
+        assert!(ImageSource::open(&[dir.join("missing.iso")]).is_err());
+        assert!(ImageSource::open(&[]).is_err());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+}

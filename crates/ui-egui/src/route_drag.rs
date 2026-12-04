@@ -263,3 +263,66 @@ impl DiscCraftApp {
         }
     }
 }
+
+#[cfg(test)]
+mod drag_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::route_handle;
+    use crate::app::Selection;
+    use disccraft_project::MenuId;
+    use serde_json::json;
+
+    /// M6.620: with automatic routing off and the routes shown, the right arrow of a button's cross dragged onto
+    /// another button routes the right key there; dragged onto nothing, nowhere (0).
+    #[test]
+    fn a_route_dragged_onto_a_button_goes_there_and_onto_nothing_nowhere() {
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", json!({ "name": "Routes" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let mut add = |label: &str, x: i64| {
+            let _ = window.run(
+                "menu.addButton",
+                json!({ "menu": menu.0, "label": label, "rect": { "x": x, "y": 200, "w": 160, "h": 40 } }),
+            );
+        };
+        add("One", 80);
+        add("Two", 420);
+        let buttons = window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .buttons
+            .clone();
+        let one = buttons
+            .iter()
+            .position(|button| button.label == "One")
+            .unwrap();
+        let two = buttons
+            .iter()
+            .position(|button| button.label == "Two")
+            .unwrap();
+        let _ = window.run("menu.setAutoRoute", json!({ "menu": menu.0, "on": false }));
+        window.app.show_routing = true;
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        let _ = window.settle();
+        let right = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().buttons[one]
+                .routes
+                .map(|routes| routes[3])
+        };
+
+        let from = route_handle(window.on_menu_canvas(buttons[one].rect), 3).center();
+        let onto = window.on_menu_canvas(buttons[two].rect).center();
+        let _ = window.drag(from, onto);
+        assert_eq!(right(&window), Some(u8::try_from(two + 1).unwrap()));
+
+        let from = route_handle(window.on_menu_canvas(buttons[one].rect), 3).center();
+        let nothing = window.on_menu_canvas(buttons[one].rect).center() + egui::vec2(0.0, 150.0);
+        let _ = window.drag(from, nothing);
+        assert_eq!(right(&window), Some(0));
+    }
+}

@@ -651,10 +651,12 @@ impl DiscCraftApp {
         // キーボードでも操作できるようにする。ただしテキスト入力中にフォーカスが
         // あるときは矢印キーを奪わない。
         // M6.519: nor while a list or menu is open (it takes the arrow keys and Enter).
+        // M6.618: and only while a preview is open (the buttons are disabled otherwise, but the keys still went to
+        // the closed preview: "preview is not open" in the status bar after an Enter that committed a field).
         let typing =
             ui.ctx().memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ui.ctx());
 
-        if !typing {
+        if self.preview.open && !typing {
             for key in RemoteKey::ALL {
                 let pressed = match key {
                     RemoteKey::Up => ui.input(|i| i.key_pressed(egui::Key::ArrowUp)),
@@ -850,20 +852,17 @@ impl DiscCraftApp {
         }
     }
 
-    /// プレビューするフォルダ。ビルド結果がフォルダのときはその `VIDEO_TS`（Blu-ray なら `BDMV` を入れた
-    /// フォルダー）、ISO のときはその隣に書いた `<名前>.files` の中のもの。
+    /// プレビューするディスク。ビルド結果がフォルダのときはその `VIDEO_TS`（Blu-ray なら `BDMV` を入れた
+    /// フォルダー。DDP イメージはそのフォルダー）、ISO のときはそのファイル（M6.631: プレビューが中を直接読む）。
     fn preview_folder(&self) -> Option<String> {
         let output = self
             .last_build
             .as_ref()
             .map(|report| report.output.clone())?;
-
-        let folder = if output.is_dir() {
-            output
-        } else {
-            let stem = output.file_stem()?.to_string_lossy().into_owned();
-            output.with_file_name(format!("{stem}.files"))
-        };
+        if output.is_file() {
+            return Some(output.to_string_lossy().into_owned());
+        }
+        let folder = output;
         // A Blu-ray: the folder that holds BDMV (the preview reads index.bdmv in it).
         if folder.join("BDMV").join("index.bdmv").is_file() {
             return Some(folder.to_string_lossy().into_owned());
@@ -1175,6 +1174,103 @@ pub(crate) fn rgb_texture(
 mod tests {
     use super::{PreviewState, chapter_number, parse_preview_state};
     use serde_json::json;
+
+    /// M6.631: a built image is previewed from the image itself (the folder it was made from is not needed); a folder
+    /// build from its `VIDEO_TS`, a Blu-ray from the folder holding `BDMV`.
+    #[test]
+    fn a_built_disc_is_previewed_from_its_image_or_folder() {
+        let dir = disccraft_test_support::TempDir::new("monitor-built").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let built = |output: std::path::PathBuf| disccraft_build::BuildReport {
+            output,
+            titles: 1,
+            chapters: 1,
+            total_bytes: 0,
+            seconds: 0.0,
+            layer_break: None,
+        };
+        let iso = dir.join("disc.iso");
+        std::fs::write(&iso, b"x").unwrap();
+        window.app.last_build = Some(built(iso.clone()));
+        assert_eq!(
+            window.app.preview_folder(),
+            Some(iso.to_string_lossy().into_owned())
+        );
+        let dvd = dir.join("dvd");
+        std::fs::create_dir_all(dvd.join("VIDEO_TS")).unwrap();
+        window.app.last_build = Some(built(dvd.clone()));
+        assert_eq!(
+            window.app.preview_folder(),
+            Some(dvd.join("VIDEO_TS").to_string_lossy().into_owned())
+        );
+        let bd = dir.join("bd");
+        std::fs::create_dir_all(bd.join("BDMV")).unwrap();
+        std::fs::write(bd.join("BDMV").join("index.bdmv"), b"x").unwrap();
+        window.app.last_build = Some(built(bd.clone()));
+        assert_eq!(
+            window.app.preview_folder(),
+            Some(bd.to_string_lossy().into_owned())
+        );
+        window.app.last_build = Some(built(dir.join("gone.iso")));
+        assert_eq!(window.app.preview_folder(), None);
+    }
+
+    /// M6.618: with no preview open, the arrow keys and Enter are not the remote's: the Monitor's bar sent them to the
+    /// preview anyway, and the status bar said "preview.key: preview is not open" after every Enter that committed a
+    /// field and every arrow key pressed outside one.
+    #[test]
+    fn the_remote_keys_wait_for_an_open_preview() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.show_panel(crate::workspace::Panel::Monitor);
+        let _ = window.settle();
+        window.app.status.clear();
+        for key in [
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::Enter,
+        ] {
+            let _ = window.press(key, egui::Modifiers::NONE);
+            assert_eq!(window.app.status, "", "{key:?}");
+        }
+        assert!(!window.app.preview.open);
+    }
+
+    /// M6.618: with a preview open, the Enter that commits a field is the field's alone, not the remote's too (it
+    /// would also press the highlighted button in the preview).
+    #[test]
+    fn the_enter_that_commits_a_field_is_not_the_remotes() {
+        use crate::i18n::tl;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", json!({ "name": "Main" }));
+        let timeline = made
+            .get("timeline")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let _ = window.run("disc.setCapacity", json!({ "capacity": "dvd9" }));
+        let _ = window.run(
+            "disc.setLayerBreak",
+            json!({ "timeline": timeline, "time": 0 }),
+        );
+        window.app.show_panel(crate::workspace::Panel::Build);
+        let _ = window.settle();
+        assert!(
+            window.shows(tl!("Finish")),
+            "the Monitor's remote: {:?}",
+            window.shown
+        );
+        // The window's side of an open preview (the engine's is not: a key sent to it would fail and say so).
+        window.app.preview.open = true;
+        window.app.status.clear();
+        let _ = window.type_into("00;00;00;00", "45f");
+        assert!(
+            !window.app.status.contains("preview.key"),
+            "the Enter went to the remote too: {}",
+            window.app.status
+        );
+        assert!(window.app.session.project.settings.layer_break.is_some());
+    }
 
     #[test]
     fn pictures_fit_the_screen_as_on_the_disc() {

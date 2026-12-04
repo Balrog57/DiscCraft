@@ -360,13 +360,13 @@ mod tests {
     }
     use std::error::Error;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    fn temp_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let mut path = std::env::temp_dir();
-        path.push(format!("disccraft-engine-{}-{name}", std::process::id()));
-        fs::create_dir_all(&path)?;
-        Ok(path)
+    /// A folder of the test's own, removed with the value (M6.629).
+    fn temp_dir(name: &str) -> Result<disccraft_test_support::TempDir, Box<dyn Error>> {
+        Ok(disccraft_test_support::TempDir::new(&format!(
+            "engine-{name}"
+        ))?)
     }
 
     fn string_value(path: &Path) -> Value {

@@ -22,6 +22,7 @@ mod manual;
 mod manual_coverage;
 mod sweep;
 mod test_run;
+mod test_temp;
 
 type Result<T> = std::result::Result<T, String>;
 

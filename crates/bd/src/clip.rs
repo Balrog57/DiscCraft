@@ -130,7 +130,7 @@ pub(crate) fn prepare_clip(
         },
     };
     let marks = chapter_marks(presentation_start, &title.chapter_starts)?;
-    Ok(PreparedClip {
+    let mut prepared = PreparedClip {
         number,
         inputs,
         video_reader: hd.map(HdTitle::reader).transpose()?,
@@ -139,7 +139,46 @@ pub(crate) fn prepare_clip(
         presentation_start,
         presentation_end,
         marks,
-    })
+    };
+    prepared.start_at_600()?;
+    Ok(prepared)
+}
+
+/// Where every clip of a Blu-ray starts to be presented, in 45 kHz (a playlist's and a CLPI's times): 600 s, as
+/// Encore's clips do (M6.627). DiscCraft's started where the title's streams are timed from (0.3 s, as on a DVD).
+pub(crate) const CLIP_START_45K: u32 = 27_000_000;
+
+impl PreparedClip {
+    /// Moves the clip's times so it is presented from [`CLIP_START_45K`]: its streams' units (90 kHz), its
+    /// presentation start and end and its marks (45 kHz), all by the same amount.
+    fn start_at_600(&mut self) -> Result<(), BdError> {
+        let shift_45k = CLIP_START_45K
+            .checked_sub(self.presentation_start)
+            .ok_or_else(|| invalid("a title starts after 600 s"))?;
+        let shift_90k = u64::from(shift_45k) * 2;
+        let later_45k = |time: u32| {
+            time.checked_add(shift_45k)
+                .ok_or_else(|| invalid("title too long"))
+        };
+        for input in &mut self.inputs {
+            for unit in &mut input.units {
+                unit.pts = unit
+                    .pts
+                    .checked_add(shift_90k)
+                    .ok_or_else(|| invalid("title too long"))?;
+                unit.dts = unit
+                    .dts
+                    .checked_add(shift_90k)
+                    .ok_or_else(|| invalid("title too long"))?;
+            }
+        }
+        self.presentation_start = later_45k(self.presentation_start)?;
+        self.presentation_end = later_45k(self.presentation_end)?;
+        for mark in &mut self.marks {
+            *mark = later_45k(*mark)?;
+        }
+        Ok(())
+    }
 }
 
 /// Multiplexes a prepared clip and writes its M2TS and CLPI files.

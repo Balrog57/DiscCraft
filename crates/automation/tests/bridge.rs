@@ -9,6 +9,7 @@
 )]
 
 use disccraft_automation::{Bridge, McpBridgeServer, PathGuard};
+use disccraft_test_support::TempDir;
 use serde_json::{Value, json};
 use std::net::{SocketAddr, TcpListener};
 
@@ -17,7 +18,8 @@ const TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 /// A stand-in for the application's control channel: `command` echoes what it was asked, `inspect` and `screenshot`
 /// answer as the application does, anything else is refused. The server is the application's (craft-automation's);
 /// a thread answers its requests in the window's place.
-fn control_channel() -> SocketAddr {
+fn control_channel(roots: &Roots) -> SocketAddr {
+    let project = roots.project_file().to_string_lossy().into_owned();
     let ctx = egui::Context::default();
     let (requests, listening) = craft_automation::server::listen(
         0,
@@ -35,7 +37,7 @@ fn control_channel() -> SocketAddr {
                 "command" => json!({ "ok": true, "result": { "ran": params } }),
                 // The window's project, as the application answers `status`.
                 "status" => {
-                    json!({ "ok": true, "result": { "project": project_file().to_string_lossy(), "unsaved": true } })
+                    json!({ "ok": true, "result": { "project": project, "unsaved": true } })
                 }
                 "inspect" => json!({ "ok": true, "result": { "inspect": {}, "check": [] } }),
                 "screenshot" => {
@@ -51,24 +53,34 @@ fn control_channel() -> SocketAddr {
     address
 }
 
-/// The folder the test's tools may read: the stand-in window's project is there.
-fn read_root() -> std::path::PathBuf {
-    let folder = std::env::temp_dir().join(format!("disccraft-bridge-read-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(&folder).unwrap()
+/// The folders the test's tools may read and write, the test's own (M6.629: removed when it ends).
+struct Roots {
+    read: TempDir,
+    write: TempDir,
 }
 
-/// The folder the test's tools may write.
-fn write_root() -> std::path::PathBuf {
-    let folder =
-        std::env::temp_dir().join(format!("disccraft-bridge-write-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::canonicalize(&folder).unwrap()
-}
+impl Roots {
+    fn new() -> Self {
+        Self {
+            read: TempDir::new("bridge-read").unwrap(),
+            write: TempDir::new("bridge-write").unwrap(),
+        }
+    }
 
-/// The stand-in window's project file, in the read root only.
-fn project_file() -> std::path::PathBuf {
-    shown(&read_root()).join("open.dcproj")
+    /// The folder the test's tools may read: the stand-in window's project is there.
+    fn read(&self) -> std::path::PathBuf {
+        std::fs::canonicalize(&self.read).unwrap()
+    }
+
+    /// The folder the test's tools may write.
+    fn write(&self) -> std::path::PathBuf {
+        std::fs::canonicalize(&self.write).unwrap()
+    }
+
+    /// The stand-in window's project file, in the read root only.
+    fn project_file(&self) -> std::path::PathBuf {
+        shown(&self.read()).join("open.dcproj")
+    }
 }
 
 /// `path` without Windows' `\\?\` prefix, as the bridge hands paths on.
@@ -83,8 +95,8 @@ fn call(server: &mut McpBridgeServer, id: u64, method: &str, params: Value) -> V
     serde_json::from_str(&server.handle_line(&line).expect("a reply")).unwrap()
 }
 
-fn started(address: SocketAddr, token: &str) -> McpBridgeServer {
-    let guard = PathGuard::new(&[read_root()], &[write_root()]).unwrap();
+fn started(address: SocketAddr, token: &str, roots: &Roots) -> McpBridgeServer {
+    let guard = PathGuard::new(&[roots.read()], &[roots.write()]).unwrap();
     let mut server = McpBridgeServer::new(
         Bridge::new(&address.to_string(), Some(token)).unwrap(),
         guard,
@@ -109,8 +121,9 @@ fn started(address: SocketAddr, token: &str) -> McpBridgeServer {
 
 #[test]
 fn the_tools_reach_the_running_application() {
-    let address = control_channel();
-    let mut server = started(address, TOKEN);
+    let roots = Roots::new();
+    let address = control_channel(&roots);
+    let mut server = started(address, TOKEN, &roots);
     let tools = call(&mut server, 2, "tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"]
         .as_array()
@@ -175,9 +188,10 @@ fn the_tools_reach_the_running_application() {
 
 #[test]
 fn a_wrong_token_or_no_application_is_a_tool_error() {
-    let address = control_channel();
+    let roots = Roots::new();
+    let address = control_channel(&roots);
     let wrong = TOKEN.replace('f', "0");
-    let mut server = started(address, &wrong);
+    let mut server = started(address, &wrong, &roots);
     let refused = call(
         &mut server,
         2,
@@ -196,7 +210,7 @@ fn a_wrong_token_or_no_application_is_a_tool_error() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.local_addr().unwrap()
     };
-    let mut server = started(gone, TOKEN);
+    let mut server = started(gone, TOKEN, &roots);
     let unreachable = call(
         &mut server,
         2,
@@ -216,8 +230,9 @@ fn a_wrong_token_or_no_application_is_a_tool_error() {
 /// one inside goes on resolved, and saving without a path checks the window's project file (from its status).
 #[test]
 fn the_bridge_keeps_commands_inside_the_roots() {
-    let address = control_channel();
-    let mut server = started(address, TOKEN);
+    let roots = Roots::new();
+    let address = control_channel(&roots);
+    let mut server = started(address, TOKEN, &roots);
     let execute = |server: &mut McpBridgeServer, id: u64, command: &str, params: Value| {
         call(
             server,
@@ -229,7 +244,7 @@ fn the_bridge_keeps_commands_inside_the_roots() {
     let outside = std::env::temp_dir().join("disccraft-bridge-elsewhere.png");
     let refused = execute(&mut server, 2, "asset.import", json!({ "path": outside }));
     assert_eq!(refused["result"]["isError"], true, "{refused}");
-    let target = shown(&write_root()).join("copy.dcproj");
+    let target = shown(&roots.write()).join("copy.dcproj");
     let saved = execute(&mut server, 3, "file.saveAs", json!({ "path": target }));
     assert_eq!(saved["result"]["isError"], false, "{saved}");
     let echoed: Value =

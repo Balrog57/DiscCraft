@@ -66,6 +66,7 @@ fn a_96_khz_24_bit_wav_is_lpcm_on_a_dvd() {
             path: out.clone(),
             cache: None,
             audio_language: None,
+            project_cache: None,
         },
     )
     .unwrap();
@@ -164,6 +165,7 @@ fn a_24_bit_wav_is_lpcm_on_a_blu_ray() {
                 path: out.clone(),
                 cache: None,
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();
@@ -272,6 +274,7 @@ fn a_2_1_wav_is_lpcm_on_a_blu_ray() {
             path: out.clone(),
             cache: None,
             audio_language: None,
+            project_cache: None,
         },
     )
     .unwrap();

@@ -46,6 +46,7 @@ mod media_cache;
 mod mkv_probe;
 mod own_source;
 mod own_video;
+pub mod temp_cache;
 pub use media_cache::{
     cached_blob, clear_probe_cache, enable_probe_cache, media_open, probe_cache_dir, probe_ready,
     store_blob, warm, warming,

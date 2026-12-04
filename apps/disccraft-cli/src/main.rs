@@ -84,7 +84,8 @@ enum Sub {
         /// Write a DVD's DDP image for replication into this folder (MAIN.DAT, CONTROL.DAT, DDPID)
         #[arg(long, conflicts_with = "iso")]
         ddp: Option<PathBuf>,
-        /// Keep transcoded media in this folder (shared between builds) instead of next to the output
+        /// Keep transcoded media in this folder (shared between builds) instead of beside the project file
+        /// (beside the output for a project not saved yet)
         #[arg(long)]
         cache: Option<PathBuf>,
         /// Language (ISO 639-1, e.g. ja) of audio without its own when the project names none; else the

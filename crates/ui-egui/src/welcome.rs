@@ -389,6 +389,52 @@ mod tests {
     use super::{Welcome, add_recent};
     use std::path::{Path, PathBuf};
 
+    /// M6.621: the welcome screen's recent projects: one that is there opens with a click; one that is gone says "Not
+    /// found", does not open, and its context menu takes it off the list.
+    #[test]
+    fn a_recent_project_opens_and_a_gone_one_is_taken_off_the_list() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tl;
+        let dir = std::env::temp_dir().join(format!("disccraft-welcome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("Kept Disc.dcproj");
+        let gone = dir.join("Gone Disc.dcproj");
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.run("file.saveAs", serde_json::json!({ "path": kept }));
+        // File ▸ Close Project: the welcome screen.
+        window.app.close_project();
+        window.app.recent = vec![gone.clone(), kept.clone()];
+        let _ = window.settle();
+        assert!(
+            window.shows("Kept Disc") && window.shows("Gone Disc"),
+            "{:?}",
+            window.shown
+        );
+        assert!(window.shows(tl!("Not found")));
+
+        let _ = window.click("Gone Disc");
+        assert!(
+            window.app.welcome.open,
+            "a project that is gone does not open"
+        );
+        let _ = window.right_click("Gone Disc");
+        let _ = window.click(tl!("Remove from List"));
+        assert!(
+            !window.app.recent.contains(&gone),
+            "{:?}",
+            window.app.recent
+        );
+
+        // (Taking one off goes through the settings file, which the test's list was never in.)
+        window.app.recent = vec![kept.clone()];
+        let _ = window.settle();
+        let _ = window.click("Kept Disc");
+        assert_eq!(window.app.session.path.as_deref(), Some(kept.as_path()));
+        assert!(!window.app.welcome.open);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn add_recent_moves_to_front_and_truncates() {
         let mut list = vec![PathBuf::from("b"), PathBuf::from("a")];

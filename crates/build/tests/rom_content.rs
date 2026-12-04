@@ -58,6 +58,7 @@ fn options(output: OutputKind, path: &Path) -> BuildOptions {
         path: path.to_path_buf(),
         cache: None,
         audio_language: Some("ja".to_owned()),
+        project_cache: None,
     }
 }
 

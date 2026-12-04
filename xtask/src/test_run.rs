@@ -8,6 +8,8 @@
 //! - **Hangs:** a binary that runs longer than the timeout is stopped and fails (M6.349's hang held a run for
 //!   50 minutes).
 //! - **Output:** one line per binary as it finishes; the whole output of a failing one.
+//! - **Temporary folder:** each binary gets `target/xtask-test-tmp` as its temporary folder; a passing run that
+//!   leaves something of DiscCraft's there fails (M6.629, [`crate::test_temp`]).
 //! - **Settings:** `DISCCRAFT_TEST_JOBS` (binaries at once; default a quarter of the logical CPUs, 2 to 8) and
 //!   `DISCCRAFT_TEST_TIMEOUT` (seconds; default 900).
 
@@ -79,6 +81,12 @@ pub fn run(root: &Path) -> Result<()> {
     let timeout = timeout();
     let logs = target.join("xtask-test-logs");
     fs::create_dir_all(&logs).map_err(|error| format!("{}: {error}", logs.display()))?;
+    let temp = target.join("xtask-test-tmp");
+    crate::test_temp::prepare(&temp)?;
+    let places = Places {
+        logs: &logs,
+        temp: &temp,
+    };
     println!(
         "==> {} test binaries, {jobs} at a time{}",
         binaries.len(),
@@ -90,7 +98,7 @@ pub fn run(root: &Path) -> Result<()> {
     );
 
     let ran = Instant::now();
-    let mut outcomes = run_all(&binaries, jobs, timeout, &logs);
+    let mut outcomes = run_all(&binaries, jobs, timeout, places);
     // A failure among others is tried again alone: two binaries may have made the same fixture at once.
     let mut retried = Vec::new();
     if jobs > 1 {
@@ -101,7 +109,7 @@ pub fn run(root: &Path) -> Result<()> {
                 let first = outcome.log.with_extension("first.log");
                 let _ = fs::rename(&outcome.log, &first);
                 let failed_first = failed_tests(&fs::read_to_string(&first).unwrap_or_default());
-                let again = run_one(&outcome.binary, timeout, &logs);
+                let again = run_one(&outcome.binary, timeout, places);
                 if again.passed {
                     retried.push(format!(
                         "{}: {} (log: {})",
@@ -144,19 +152,48 @@ pub fn run(root: &Path) -> Result<()> {
             println!("  {retry}");
         }
     }
-    if failed.is_empty() {
-        if let Some(parent) = marker.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(&marker, marker_text(ffmpeg));
+    if !failed.is_empty() {
+        // What the failing tests left stays in the folder to be looked at; the next run empties it.
+        return Err(format!("{} test binaries failed", failed.len()));
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&marker, marker_text(ffmpeg));
+    let (left, others) = crate::test_temp::leftovers(&temp);
+    if others > 0 {
+        println!(
+            "note: {others} files or folders of libraries and tools were left in the temporary folder (removed)"
+        );
+    }
+    if left.is_empty() {
+        crate::test_temp::remove(&temp);
         Ok(())
     } else {
-        Err(format!("{} test binaries failed", failed.len()))
+        Err(format!(
+            "the tests left {} files or folders in the temporary folder ({}): a test removes what it makes \
+             (disccraft_test_support::TempDir does it even when the test fails):\n  {}",
+            left.len(),
+            temp.display(),
+            left.join("\n  ")
+        ))
     }
 }
 
+/// Where a test binary's log and temporary files go.
+#[derive(Clone, Copy)]
+struct Places<'a> {
+    logs: &'a Path,
+    temp: &'a Path,
+}
+
 /// Runs `binaries` `jobs` at a time (in the order given), printing each as it finishes.
-fn run_all(binaries: &[TestBinary], jobs: usize, timeout: Duration, logs: &Path) -> Vec<Outcome> {
+fn run_all(
+    binaries: &[TestBinary],
+    jobs: usize,
+    timeout: Duration,
+    places: Places<'_>,
+) -> Vec<Outcome> {
     let queue = Arc::new(Mutex::new(
         binaries.iter().cloned().collect::<VecDeque<_>>(),
     ));
@@ -169,7 +206,7 @@ fn run_all(binaries: &[TestBinary], jobs: usize, timeout: Duration, logs: &Path)
                 loop {
                     let next = queue.lock().ok().and_then(|mut queue| queue.pop_front());
                     let Some(binary) = next else { break };
-                    if sender.send(run_one(&binary, timeout, logs)).is_err() {
+                    if sender.send(run_one(&binary, timeout, places)).is_err() {
                         break;
                     }
                 }
@@ -190,14 +227,15 @@ fn run_all(binaries: &[TestBinary], jobs: usize, timeout: Duration, logs: &Path)
     })
 }
 
-/// Runs one test binary in its package's directory (as `cargo test` does), its output to a log file.
-fn run_one(binary: &TestBinary, timeout: Duration, logs: &Path) -> Outcome {
+/// Runs one test binary in its package's directory (as `cargo test` does), its output to a log file and its
+/// temporary files to the run's folder.
+fn run_one(binary: &TestBinary, timeout: Duration, places: Places<'_>) -> Outcome {
     let name = binary
         .executable
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let log = logs.join(format!("{name}.log"));
+    let log = places.logs.join(format!("{name}.log"));
     let started = Instant::now();
     let mut outcome = Outcome {
         binary: binary.clone(),
@@ -208,7 +246,8 @@ fn run_one(binary: &TestBinary, timeout: Duration, logs: &Path) -> Outcome {
     };
     let spawned = fs::File::create(&log).and_then(|file| {
         let errors = file.try_clone()?;
-        crate::without_xtask_env(&mut Command::new(&binary.executable))
+        let mut command = Command::new(&binary.executable);
+        crate::test_temp::apply(crate::without_xtask_env(&mut command), places.temp)
             .current_dir(&binary.package_dir)
             .env("CARGO_MANIFEST_DIR", &binary.package_dir)
             .stdin(Stdio::null())

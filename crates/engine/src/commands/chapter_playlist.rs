@@ -296,15 +296,10 @@ mod tests {
             .ok_or_else(|| format!("missing {key}").into())
     }
 
-    fn session_with_chapters() -> Result<(Session, u64), Box<dyn Error>> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-chapter-playlist-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir)?;
+    /// A session whose timeline has chapters, and the folder of its video (removed with it, M6.629).
+    fn session_with_chapters()
+    -> Result<(Session, u64, disccraft_test_support::TempDir), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("chapter-playlist")?;
         let video = dir.join("a.m2v");
         std::fs::File::create(&video)?;
         let mut session = Session::new();
@@ -319,12 +314,12 @@ mod tests {
                 &json!({ "timeline": timeline, "timecode": timecode }),
             )?;
         }
-        Ok((session, timeline))
+        Ok((session, timeline, dir))
     }
 
     #[test]
     fn chapter_playlist_commands_round_trip() -> Result<(), Box<dyn Error>> {
-        let (mut session, timeline) = session_with_chapters()?;
+        let (mut session, timeline, _dir) = session_with_chapters()?;
         let created = session.execute(
             "chapterplaylist.create",
             &json!({ "timeline": timeline, "chapters": [2, 0] }),
@@ -421,7 +416,7 @@ mod tests {
     /// M6.425: several chapters added in one go, in the order given, as one undo step.
     #[test]
     fn several_chapters_are_added_in_one_step() -> Result<(), Box<dyn Error>> {
-        let (mut session, timeline) = session_with_chapters()?;
+        let (mut session, timeline, _dir) = session_with_chapters()?;
         let created = session.execute(
             "chapterplaylist.create",
             &json!({ "timeline": timeline, "chapters": [] }),
@@ -477,7 +472,7 @@ mod tests {
 
     #[test]
     fn removing_the_timeline_removes_its_chapter_playlists() -> Result<(), Box<dyn Error>> {
-        let (mut session, timeline) = session_with_chapters()?;
+        let (mut session, timeline, _dir) = session_with_chapters()?;
         let created = session.execute(
             "chapterplaylist.create",
             &json!({ "timeline": timeline, "chapters": [1] }),

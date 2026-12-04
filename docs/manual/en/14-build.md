@@ -120,9 +120,15 @@ until the build finishes (including key operations and file drops).
 
 ## 14.6 About Output
 
-- Converted assets remain in `disccraft-cache` at the destination (skipping conversion from the second time on). Use the
-  command line `--cache` to place them elsewhere and share them
-- ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it
+- Converted assets remain in `<Project Name>.cache` beside the project file (a folder each for DVD and Blu-ray; the
+  conversion is skipped from the second time on, and folder and ISO builds use the same ones). The destination gets
+  only the disc, and the `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps them
+  in `disccraft-cache` at the destination. When a build goes through, what it did not use (conversions made before a
+  setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
+  `--cache` to place them elsewhere and share them (nothing is removed from a shared cache)
+- ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it. The disc folder is built alongside
+  (`<Name>.files`) and made into the image, then removed once the image is written (it would be as large as the ISO;
+  for a project not saved yet, the converted assets in `disccraft-cache` stay there). The Monitor plays a built image by reading inside it
 - If you specify a Layer Break for a DVD-9 image, a record is saved in `<Name>.layerbreak.txt` at the same location. To
   match dual-layer discs, the break is placed at the start of a 16-sector block: if the break cell starts elsewhere,
   that title set is shifted back several sectors within the image (the build of the VIDEO_TS folder is not shifted). The
@@ -132,7 +138,7 @@ until the build finishes (including key operations and file drops).
 - **DDP Image** (DVD only) is delivered to pressing plants instead of master discs. The folder contains `MAIN.DAT` (disc
   image), `CONTROL.DAT` (disc control data: size and structure), and `DDPID` (what the two files are and where they go
   on the disc). These are the same files written by Encore CS6 from the same image. The `VIDEO_TS` folder is created
-  alongside (`<Name>.files`). DDP images for dual-layer (DVD-9) discs are split into folders per layer: `Layer 1` (layer
+  alongside (`<Name>.files`) and removed once the image is written. DDP images for dual-layer (DVD-9) discs are split into folders per layer: `Layer 1` (layer
   0 part of the image, `CONTROL.DAT`, `DDPID`) and `Layer 2` (the rest of the image and its `DDPID`)
 
 ## 14.7 Writing to a Disc

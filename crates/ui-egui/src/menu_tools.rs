@@ -567,6 +567,76 @@ mod tests {
     use super::{MenuObject, dragged_angle, dragged_offset, move_tool_pick, turned_corners};
     use disccraft_project::Rect;
 
+    /// M6.619: the tools on the menu viewer by hand: the direct selection tool moves a button's text inside it, the
+    /// move tool moves the button, the rotate tool turns it by a drag round it; each one undo step.
+    #[test]
+    fn the_tools_move_a_buttons_text_move_it_and_turn_it() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::menu_text::Tool;
+        use disccraft_project::MenuId;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("menu.create", serde_json::json!({ "name": "Tools" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let _ = window.run(
+            "menu.addButton",
+            serde_json::json!({ "menu": menu.0, "label": "Turned" }),
+        );
+        let index = window.app.session.project.menu(menu).unwrap().buttons.len() - 1;
+        window.app.select(Selection::Menu(menu));
+        window.app.selected_buttons = vec![index];
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        let _ = window.settle();
+        let button = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().buttons[index].clone()
+        };
+        let start = button(&window);
+        let on_screen = |window: &crate::ui_test::Window, rect: Rect| window.on_menu_canvas(rect);
+        let menu_now = |window: &crate::ui_test::Window| {
+            window.app.session.project.menu(menu).unwrap().clone()
+        };
+
+        window.app.tool = Tool::DirectSelection;
+        let label = super::part_rect(&menu_now(&window), &start, super::ButtonPart::Label).unwrap();
+        let at = on_screen(&window, label).center();
+        let _ = window.drag(at, at + egui::vec2(12.0, 6.0));
+        let moved_text = button(&window);
+        assert_ne!(
+            moved_text.label_offset, start.label_offset,
+            "the text moved"
+        );
+        assert_eq!(moved_text.rect, start.rect, "the button stayed");
+
+        window.app.tool = Tool::Move;
+        let at = on_screen(&window, button(&window).rect).center();
+        let _ = window.drag(at, at + egui::vec2(40.0, 30.0));
+        let moved = button(&window);
+        assert!(
+            moved.rect.x > start.rect.x && moved.rect.y > start.rect.y,
+            "{:?}",
+            moved.rect
+        );
+
+        window.app.tool = Tool::Rotate;
+        let centre = on_screen(&window, button(&window).content_box()).center();
+        let _ = window.drag(
+            centre + egui::vec2(60.0, 0.0),
+            centre + egui::vec2(0.0, 60.0),
+        );
+        let turned = button(&window);
+        assert_ne!(turned.orientation.angle, 0, "the button turned");
+
+        // Each drag was one step: three undos bring the button back.
+        for _ in 0..3 {
+            let _ = window
+                .app
+                .run_command_for("edit.undo", serde_json::json!({}));
+        }
+        assert_eq!(button(&window).rect, start.rect);
+        assert_eq!(button(&window).orientation.angle, 0);
+        assert_eq!(button(&window).label_offset, start.label_offset);
+    }
+
     /// The rotate tool turns by how far the pointer goes round the centre, wraps, and snaps to 15° with Shift.
     #[test]
     fn the_rotate_tool_turns_by_the_pointer() {

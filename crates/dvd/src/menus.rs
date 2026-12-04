@@ -562,8 +562,8 @@ fn motion_cache_path(
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let key = format!("motion-{:016x}", motion_cache_key(context, menu, None)?);
     Some((
-        context.cache_dir.join(format!("{key}.m2v")),
-        context.cache_dir.join(format!("{key}.ok")),
+        crate::cache::file(context.cache_dir, &format!("{key}.m2v")),
+        crate::cache::file(context.cache_dir, &format!("{key}.ok")),
     ))
 }
 

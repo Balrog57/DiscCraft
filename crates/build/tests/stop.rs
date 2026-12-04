@@ -35,6 +35,7 @@ fn a_build_stops_when_asked_and_the_next_one_runs() {
         path: dir.join("disc"),
         cache: Some(dir.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
 
     // Asked to stop once the transcode is a tenth done. (A job's end, stopped or not, is told as 1 (M6.497: so
@@ -76,6 +77,7 @@ fn a_build_stops_when_asked_and_the_next_one_runs() {
         path: dir.join("stopped.iso"),
         cache: Some(dir.join("cache")),
         audio_language: None,
+        project_cache: None,
     };
     request_stop();
     // A request from before the build does not count: this one runs to its end.

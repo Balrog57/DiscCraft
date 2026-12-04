@@ -260,8 +260,8 @@ pub(crate) fn demux_to_cache(
         Part::Video => ("demux-video", "m2v"),
         Part::Ac3 => ("demux-ac3", "ac3"),
     };
-    let out = cache_dir.join(format!("{key}.{name}.{extension}"));
-    let marker = cache_dir.join(format!("{key}.{name}.ok"));
+    let out = crate::cache::file(cache_dir, &format!("{key}.{name}.{extension}"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.{name}.ok"));
     if marker.is_file() && out.is_file() {
         return Ok(out);
     }
@@ -292,7 +292,7 @@ pub(crate) fn demux_to_cache(
         .get(stream)
         .map_or(0, |stream| stream.units.len());
 
-    let partial = cache_dir.join(format!("{key}.{name}.{}.part", part_number()));
+    let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_number()));
     let write = || -> Result<(), DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
@@ -763,8 +763,8 @@ fn mpeg2_es_for_bd(
     }
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
-    let index_path = cache_dir.join(format!("{key}.passthrough.es.idx"));
-    let marker = cache_dir.join(format!("{key}.passthrough.es.ok"));
+    let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.es.idx"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.passthrough.es.ok"));
     if marker.is_file() && index_path.is_file() {
         return Ok(Some(Passthrough::Mpeg2 {
             es: path.to_path_buf(),
@@ -795,7 +795,7 @@ fn mpeg2_es_for_bd(
             })
         })
         .collect::<Result<_, DvdError>>()?;
-    let index_part = cache_dir.join(format!("{key}.{}.es.idx.part", part_number()));
+    let index_part = crate::cache::file(cache_dir, &format!("{key}.{}.es.idx.part", part_number()));
     disccraft_transcode::hd::write_h264_index(&index_part, &units)
         .map_err(|err| unsupported(err.to_string()))?;
     fs::rename(&index_part, &index_path).map_err(|err| crate::io_error(&index_part, err))?;
@@ -1019,7 +1019,10 @@ pub fn demux_mpeg2_for_bd(
     // M6.380: left in the file; what an earlier version copied into the cache goes.
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
     for extension in ["m2v", "m2v.idx", "m2v.ok"] {
-        let _ = fs::remove_file(cache_dir.join(format!("{key}.passthrough.{extension}")));
+        let _ = fs::remove_file(crate::cache::file(
+            cache_dir,
+            &format!("{key}.passthrough.{extension}"),
+        ));
     }
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
@@ -1100,7 +1103,10 @@ pub fn demux_h264_for_bd(
     // M6.367: left in the file; what an earlier version copied into the cache goes.
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
     for extension in ["h264", "idx", "ok"] {
-        let _ = fs::remove_file(cache_dir.join(format!("{key}.passthrough.{extension}")));
+        let _ = fs::remove_file(crate::cache::file(
+            cache_dir,
+            &format!("{key}.passthrough.{extension}"),
+        ));
     }
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
@@ -1146,14 +1152,14 @@ fn copy_h264_for_bd(path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf),
     let origin = video_origin(&file).ok_or_else(|| DvdError::Invalid("no origin".to_string()))?;
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = audio_cache_key(path)?;
-    let es = cache_dir.join(format!("{key}.copied.h264"));
-    let index_path = cache_dir.join(format!("{key}.copied.idx"));
-    let marker = cache_dir.join(format!("{key}.copied.ok"));
+    let es = crate::cache::file(cache_dir, &format!("{key}.copied.h264"));
+    let index_path = crate::cache::file(cache_dir, &format!("{key}.copied.idx"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.copied.ok"));
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
     let number = part_number();
-    let es_part = cache_dir.join(format!("{key}.{number}.h264.part"));
-    let index_part = cache_dir.join(format!("{key}.{number}.idx.part"));
+    let es_part = crate::cache::file(cache_dir, &format!("{key}.{number}.h264.part"));
+    let index_part = crate::cache::file(cache_dir, &format!("{key}.{number}.idx.part"));
     let write = || -> Result<(), DvdError> {
         let created = fs::File::create(&es_part).map_err(|err| crate::io_error(&es_part, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);

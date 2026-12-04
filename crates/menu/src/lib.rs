@@ -2408,14 +2408,7 @@ mod tests {
     #[test]
     fn graphics_are_drawn_over_the_background() -> Result<(), Box<dyn Error>> {
         use disccraft_project::{GraphicKind, MenuGraphic, ShapeKind};
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-menu-graphic-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir)?;
+        let dir = disccraft_test_support::TempDir::new("menu-graphic")?;
         // A 2 x 2 PNG: blue, fully opaque.
         let logo = dir.join("logo.png");
         {

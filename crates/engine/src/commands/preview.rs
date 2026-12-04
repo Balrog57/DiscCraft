@@ -12,8 +12,8 @@ use crate::params::opt_str;
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{DiscKind, Project};
 use disccraft_vm::{
-    BdDisc, BdLocation, BdState, BdVm, DiscModel, Key, Location, Registers, Vm, load_bdmv,
-    load_video_ts,
+    BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, Registers, Vm,
+    load_bdmv_from, load_video_ts_from,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -114,18 +114,26 @@ fn bd_layout(project: &Project) -> BdLayout {
     }
 }
 
-/// `path` がビルドした Blu-ray（`BDMV` か、それを入れたフォルダー）か。
-fn is_bdmv(path: &Path) -> bool {
-    path.join("index.bdmv").is_file() || path.join("BDMV").join("index.bdmv").is_file()
+/// `path` のビルドしたディスク（M6.631: フォルダー、ディスクイメージ、DDP イメージのフォルダー。イメージは中を
+/// 直接読む）と、それが Blu-ray（`index.bdmv` のある `BDMV`）か。DVD は `VIDEO_TS` フォルダーのファイル。
+fn built_disc(path: &Path) -> Result<(DiscFiles, bool), String> {
+    let files = DiscFiles::open(path).map_err(|error| error.to_string())?;
+    if files.has("index.bdmv") || files.has("BDMV/index.bdmv") {
+        Ok((files, true))
+    } else if files.has("VIDEO_TS.IFO") {
+        Ok((files, false))
+    } else {
+        Ok((files.sub("VIDEO_TS"), false))
+    }
 }
 
 impl BdPreview {
     fn open(
-        path: &Path,
+        files: &DiscFiles,
         project: &Project,
         (languages, parental): ((Option<[u8; 3]>, Option<[u8; 3]>), Option<u8>),
     ) -> Result<Self, String> {
-        let disc = load_bdmv(path).map_err(|error| error.to_string())?;
+        let disc = load_bdmv_from(files).map_err(|error| error.to_string())?;
         // M6.543: the player's parental level (1 to 8) as the age a Blu-ray reads in PSR13.
         let age = parental.and_then(disccraft_project::bd_parental_age);
         let state = BdVm::start_with_player(&disc, languages, age)
@@ -370,11 +378,11 @@ impl Preview {
     /// メニューならそのメニュー、タイトルならそのチャプターの頭。レジスタは初期値）。
     pub(crate) fn open(
         &mut self,
-        path: &Path,
+        files: &DiscFiles,
         start: Option<Location>,
         parental: Option<u8>,
     ) -> Result<(), String> {
-        let model = load_video_ts(path).map_err(|error| error.to_string())?;
+        let model = load_video_ts_from(files).map_err(|error| error.to_string())?;
         self.open_model(model, start, parental)
     }
 
@@ -411,15 +419,15 @@ impl Preview {
         Ok(())
     }
 
-    /// ビルドした Blu-ray（`BDMV` か、それを入れたフォルダー）を開いてファーストプレイから。プレイリストと
-    /// `project` のタイムライン・メニューの対応はビルドと同じ並びから。
+    /// ビルドした Blu-ray（`BDMV` か、それを入れたフォルダー、またはそのイメージ）を開いてファーストプレイから。
+    /// プレイリストと `project` のタイムライン・メニューの対応はビルドと同じ並びから。
     pub(crate) fn open_bd(
         &mut self,
-        path: &Path,
+        files: &DiscFiles,
         project: &Project,
         player: ((Option<[u8; 3]>, Option<[u8; 3]>), Option<u8>),
     ) -> Result<(), String> {
-        let bd = BdPreview::open(path, project, player)?;
+        let bd = BdPreview::open(files, project, player)?;
         self.model = None;
         self.location = Location::Stopped;
         self.registers = Registers::default();
@@ -715,7 +723,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Open Preview",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"path"?: "a VIDEO_TS folder (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
+        params: r#"{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
         enabled: always_enabled,
         run: run_open,
         journal: false,
@@ -834,9 +842,10 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
     } else {
         None
     };
-    match path {
+    let built = path.map(|path| built_disc(Path::new(&path))).transpose()?;
+    match built {
         // ビルドした Blu-ray: HDMV の解釈器で。
-        Some(path) if is_bdmv(Path::new(&path)) => {
+        Some((files, true)) => {
             // The player's languages (ISO 639-1, Preferences > Preview; M6.369) choose the streams while the
             // disc chooses none.
             let language = |name: &str| -> Result<Option<[u8; 3]>, String> {
@@ -857,10 +866,10 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
             let languages = (language("audioLanguage")?, language("subtitleLanguage")?);
             session
                 .preview
-                .open_bd(Path::new(&path), &session.project, (languages, parental))?;
+                .open_bd(&files, &session.project, (languages, parental))?;
         }
-        Some(path) => {
-            session.preview.open(Path::new(&path), start, parental)?;
+        Some((files, false)) => {
+            session.preview.open(&files, start, parental)?;
             session.preview.set_country(country);
         }
         // Encore のプロジェクトプレビュー: ビルドせずに、ビルドが書くのと同じナビゲーションで（ボタンの
@@ -1683,6 +1692,7 @@ mod tests {
                 path: out.clone(),
                 cache: None,
                 audio_language: None,
+                project_cache: None,
             },
         )?;
         let path = out.to_string_lossy();
@@ -1765,6 +1775,7 @@ mod tests {
                 path: out.clone(),
                 cache: None,
                 audio_language: None,
+                project_cache: None,
             },
         )?;
         let at = |state: &Value| {
@@ -1857,6 +1868,7 @@ mod tests {
                 path: out.clone(),
                 cache: None,
                 audio_language: None,
+                project_cache: None,
             },
         )?;
         let path = out.to_string_lossy();
@@ -1958,76 +1970,183 @@ mod tests {
             id: top,
             button: None,
         };
-        let out = std::env::temp_dir().join(format!("disccraft-preview-bd-{}", std::process::id()));
-        let _ = disccraft_build::build(
-            &session.project,
-            &disccraft_build::BuildOptions {
-                output: disccraft_build::OutputKind::Folder,
-                path: out.clone(),
-                cache: None,
-                audio_language: None,
-            },
-        )?;
+        // M6.631: the folder, and the image read in place, preview the same.
+        let dir = disccraft_test_support::TempDir::new("preview-bd")?;
+        for (output, out) in [
+            (disccraft_build::OutputKind::Folder, dir.join("disc")),
+            (disccraft_build::OutputKind::Iso, dir.join("disc.iso")),
+        ] {
+            let _ = disccraft_build::build(
+                &session.project,
+                &disccraft_build::BuildOptions {
+                    output,
+                    path: out.clone(),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                },
+            )?;
 
-        let state = session.execute("preview.open", &json!({ "path": out.to_string_lossy() }))?;
-        assert_eq!(state.get("bluray").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
-            Some(1)
+            let state =
+                session.execute("preview.open", &json!({ "path": out.to_string_lossy() }))?;
+            assert_eq!(
+                state.get("bluray").and_then(Value::as_bool),
+                Some(true),
+                "{output:?}"
+            );
+            assert_eq!(
+                state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                state
+                    .pointer("/location/menu/button")
+                    .and_then(Value::as_u64),
+                Some(1)
+            );
+            let state = session.execute("preview.key", &json!({ "key": "down" }))?;
+            assert_eq!(
+                state
+                    .pointer("/location/menu/button")
+                    .and_then(Value::as_u64),
+                Some(2)
+            );
+            let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
+            assert_eq!(
+                state
+                    .pointer("/location/title/title")
+                    .and_then(Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(
+                state
+                    .pointer("/location/title/chapter")
+                    .and_then(Value::as_u64),
+                Some(2)
+            );
+            assert_eq!(
+                state.get("popupAvailable").and_then(Value::as_bool),
+                Some(true)
+            );
+            let state = session.execute("preview.key", &json!({ "key": "popup" }))?;
+            assert_eq!(
+                state.pointer("/popup/pgcn").and_then(Value::as_u64),
+                Some(2)
+            );
+            assert_eq!(
+                state.pointer("/popup/button").and_then(Value::as_u64),
+                Some(1)
+            );
+            let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
+            assert_eq!(
+                state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
+                Some(1)
+            );
+            assert_eq!(state.get("popup"), Some(&Value::Null));
+            let state = session.execute("preview.chapter", &json!({ "chapter": 1 }));
+            assert!(state.is_ok());
+            let state = session.execute("preview.key", &json!({ "key": "title" }))?;
+            assert_eq!(
+                state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
+                Some(1)
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.631: a built DVD image (an ISO, a DDP image's folder) opens in the preview read in place, as its folder
+    /// does: the menu's first button, Down and Enter to the title's second chapter. Uses the video the Blu-ray tests
+    /// make, when it is there.
+    #[test]
+    fn a_built_dvd_image_opens_in_the_preview() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{Link, Tick};
+        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/bd_preview.m2v");
+        if !video.is_file() {
+            println!(
+                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
+            );
+            return Ok(());
+        }
+        let mut session = Session::new();
+        let p = &mut session.project;
+        let asset = p.add_asset(&video)?;
+        let timeline = p.add_timeline(asset, None)?;
+        p.add_chapter(timeline, Tick(3 * 254_016_000_000), None)?;
+        let top = p.add_menu(Some("Top".to_owned()))?;
+        if let Some(menu) = p.menus.get_mut(&top) {
+            menu.buttons.clear();
+        }
+        for chapter in [0, 1] {
+            p.add_button(
+                top,
+                format!("Scene {chapter}"),
+                None,
+                Link::Timeline {
+                    id: timeline,
+                    chapter,
+                },
+            )?;
+        }
+        p.settings.first_play = Link::Menu {
+            id: top,
+            button: None,
+        };
+        let dir = disccraft_test_support::TempDir::new("preview-dvd-image")?;
+        for (output, out) in [
+            (disccraft_build::OutputKind::Folder, dir.join("disc")),
+            (disccraft_build::OutputKind::Iso, dir.join("disc.iso")),
+            (disccraft_build::OutputKind::Ddp, dir.join("ddp")),
+        ] {
+            let _ = disccraft_build::build(
+                &session.project,
+                &disccraft_build::BuildOptions {
+                    output,
+                    path: out.clone(),
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                },
+            )?;
+            let state =
+                session.execute("preview.open", &json!({ "path": out.to_string_lossy() }))?;
+            assert_eq!(
+                state.get("bluray").and_then(Value::as_bool),
+                Some(false),
+                "{output:?}"
+            );
+            assert_eq!(
+                state
+                    .pointer("/location/menu/button")
+                    .and_then(Value::as_u64),
+                Some(1),
+                "{output:?}"
+            );
+            let _ = session.execute("preview.key", &json!({ "key": "down" }))?;
+            let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
+            assert_eq!(
+                state
+                    .pointer("/location/title/title")
+                    .and_then(Value::as_u64),
+                Some(1),
+                "{output:?}"
+            );
+            assert_eq!(
+                state
+                    .pointer("/location/title/chapter")
+                    .and_then(Value::as_u64),
+                Some(2),
+                "{output:?}"
+            );
+        }
+        // Not a disc: an error, not a crash.
+        let noise = dir.join("noise.iso");
+        std::fs::write(&noise, vec![7_u8; 2048 * 300])?;
+        assert!(
+            session
+                .execute("preview.open", &json!({ "path": noise.to_string_lossy() }))
+                .is_err()
         );
-        assert_eq!(
-            state
-                .pointer("/location/menu/button")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        let state = session.execute("preview.key", &json!({ "key": "down" }))?;
-        assert_eq!(
-            state
-                .pointer("/location/menu/button")
-                .and_then(Value::as_u64),
-            Some(2)
-        );
-        let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
-        assert_eq!(
-            state
-                .pointer("/location/title/title")
-                .and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(
-            state
-                .pointer("/location/title/chapter")
-                .and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            state.get("popupAvailable").and_then(Value::as_bool),
-            Some(true)
-        );
-        let state = session.execute("preview.key", &json!({ "key": "popup" }))?;
-        assert_eq!(
-            state.pointer("/popup/pgcn").and_then(Value::as_u64),
-            Some(2)
-        );
-        assert_eq!(
-            state.pointer("/popup/button").and_then(Value::as_u64),
-            Some(1)
-        );
-        let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
-        assert_eq!(
-            state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
-            Some(1)
-        );
-        assert_eq!(state.get("popup"), Some(&Value::Null));
-        let state = session.execute("preview.chapter", &json!({ "chapter": 1 }));
-        assert!(state.is_ok());
-        let state = session.execute("preview.key", &json!({ "key": "title" }))?;
-        assert_eq!(
-            state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
-            Some(1)
-        );
-        let _ = std::fs::remove_dir_all(&out);
         Ok(())
     }
 

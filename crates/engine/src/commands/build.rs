@@ -64,6 +64,7 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
                 path: PathBuf::from(path),
                 cache: None,
                 audio_language: None,
+                project_cache: project_cache(session),
             }))
             .filter(|dir| dir.is_dir())
         }
@@ -128,8 +129,17 @@ fn status_name(status: TranscodeStatus) -> &'static str {
     }
 }
 
+/// M6.633: the cache of the session's project when it is saved (beside its file), for the build's transcodes; `None`
+/// for a project not saved yet (its cache is beside the output).
+fn project_cache(session: &Session) -> Option<PathBuf> {
+    session
+        .path
+        .as_deref()
+        .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind))
+}
+
 /// The build a transcode command speaks of: where it writes, and so where its cache is.
-fn transcode_options(params: &Value) -> Result<BuildOptions, String> {
+fn transcode_options(session: &Session, params: &Value) -> Result<BuildOptions, String> {
     let output = parse_output(&req_str(params, "output")?)?;
     Ok(BuildOptions {
         output,
@@ -140,12 +150,13 @@ fn transcode_options(params: &Value) -> Result<BuildOptions, String> {
         audio_language: opt_str(params, "audioLanguage")?
             .filter(|code| !code.trim().is_empty())
             .or_else(system_language),
+        project_cache: project_cache(session),
     })
 }
 
 /// Encore's Transcode Now: makes the build's transcodes (of one asset's timelines, or all) without writing a disc.
 fn run_transcode(session: &mut Session, params: &Value) -> CommandResult {
-    let options = transcode_options(params)?;
+    let options = transcode_options(session, params)?;
     let asset = crate::params::opt_u64(params, "asset")?.map(disccraft_project::AssetId);
     let started = std::time::Instant::now();
     disccraft_build::transcode_now(&session.project, &options, asset, &mut |_, _| {})?;
@@ -157,7 +168,7 @@ fn run_transcode(session: &mut Session, params: &Value) -> CommandResult {
 
 /// Encore's Revert to Original: takes an asset's transcodes out of the build's cache.
 fn run_revert(session: &mut Session, params: &Value) -> CommandResult {
-    let options = transcode_options(params)?;
+    let options = transcode_options(session, params)?;
     let asset = disccraft_project::AssetId(crate::params::req_u64(params, "asset")?);
     let removed = disccraft_build::revert_to_original(&session.project, &options, asset)?;
     Ok(object(&[("removed", Value::from(removed as u64))]))
@@ -179,6 +190,7 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
         path,
         cache,
         audio_language,
+        project_cache: project_cache(session),
     };
 
     let report = disccraft_build::build(&session.project, &options)?;
@@ -323,6 +335,66 @@ mod tests {
             .filter_map(|entry| entry.get("status").and_then(Value::as_str))
             .collect();
         assert_eq!(statuses, ["untranscoded", "n/a"]);
+        Ok(())
+    }
+
+    /// M6.633: a saved project's build keeps its transcodes beside the project file, so the output gets only the
+    /// disc image; a project not saved yet keeps them beside the output. Uses the video the Blu-ray tests make, when
+    /// it is there.
+    #[test]
+    fn a_saved_projects_image_is_alone_in_its_folder() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::Link;
+        use serde_json::json;
+        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/bd_preview.m2v");
+        if !video.is_file() {
+            println!(
+                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
+            );
+            return Ok(());
+        }
+        let dir = disccraft_test_support::TempDir::new("engine-project-cache")?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&video)?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        session.project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let names = |folder: &std::path::Path| -> Result<Vec<String>, Box<dyn Error>> {
+            let mut names = std::fs::read_dir(folder)?
+                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>, _>>()?;
+            names.sort();
+            Ok(names)
+        };
+        // Not saved yet: the cache is beside the output, as before (this video needs no transcode: none is left).
+        let unsaved = dir.join("unsaved");
+        session.execute(
+            "build.start",
+            &json!({ "output": "iso", "path": unsaved.join("disc.iso") }),
+        )?;
+        assert!(names(&unsaved)?.contains(&"disc.iso".to_string()));
+        assert_eq!(super::project_cache(&session), None);
+
+        session.execute("file.saveAs", &json!({ "path": dir.join("Trip.dcproj") }))?;
+        let out = dir.join("out");
+        session.execute(
+            "build.start",
+            &json!({ "output": "iso", "path": out.join("disc.iso") }),
+        )?;
+        assert_eq!(names(&out)?, ["disc.iso"]);
+        // The cache the build used (empty here: this video needs no transcode).
+        assert_eq!(
+            super::project_cache(&session),
+            Some(dir.join("Trip.cache").join("DVD"))
+        );
+        // The status the Project panel shows reads the same cache.
+        let status = session.execute(
+            "asset.transcodeStatus",
+            &json!({ "output": "iso", "path": out.join("disc.iso") }),
+        )?;
+        assert!(status.get("assets").and_then(Value::as_array).is_some());
         Ok(())
     }
 }

@@ -142,12 +142,14 @@ mod tests {
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
-    fn write_svg(name: &str, body: &str) -> Result<PathBuf, Box<dyn Error>> {
-        let dir = std::env::temp_dir().join(format!("disccraft-photo-svg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+    use disccraft_test_support::TempDir;
+
+    /// `body` as the file `name` in a folder of its own (removed with the returned value, M6.629).
+    fn write_svg(name: &str, body: &str) -> Result<(TempDir, PathBuf), Box<dyn Error>> {
+        let dir = TempDir::new("photo-svg")?;
         let path = dir.join(name);
         std::fs::write(&path, body)?;
-        Ok(path)
+        Ok((dir, path))
     }
 
     fn pixel(image: &crate::Image8, x: u32, y: u32) -> Option<[u8; 4]> {
@@ -164,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_drawing_fills_the_frame_sharply() -> Result<(), Box<dyn Error>> {
-        let path = write_svg("halves.svg", HALVES)?;
+        let (_dir, path) = write_svg("halves.svg", HALVES)?;
         let image = render_svg_fill(&path, 720, 480)?;
         assert_eq!((image.width, image.height), (720, 480));
         assert_eq!(image.rgba.len(), 720 * 480 * 4);
@@ -176,7 +178,7 @@ mod tests {
 
     #[test]
     fn fit_keeps_the_proportions() -> Result<(), Box<dyn Error>> {
-        let path = write_svg("halves-fit.svg", HALVES)?;
+        let (_dir, path) = write_svg("halves-fit.svg", HALVES)?;
         let image = render_svg_fit(&path, 400, 400)?;
         assert_eq!((image.width, image.height), (400, 300));
         Ok(())
@@ -184,10 +186,10 @@ mod tests {
 
     #[test]
     fn broken_files_are_errors() -> Result<(), Box<dyn Error>> {
-        let path = write_svg("broken.svg", "<svg")?;
+        let (_dir, path) = write_svg("broken.svg", "<svg")?;
         assert!(render_svg_fill(&path, 100, 100).is_err());
         assert!(render_svg_fill(Path::new("no-such.svg"), 100, 100).is_err());
-        let ok = write_svg("ok.svg", HALVES)?;
+        let (_ok_dir, ok) = write_svg("ok.svg", HALVES)?;
         assert!(render_svg_fill(&ok, 0, 100).is_err());
         assert!(render_svg_fit(&ok, 100_000, 100).is_err());
         assert!(is_svg(Path::new("logo.SVG")));

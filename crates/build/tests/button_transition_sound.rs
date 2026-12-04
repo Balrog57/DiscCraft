@@ -141,6 +141,7 @@ fn a_button_transition_keeps_its_sound() {
                 path: out.clone(),
                 cache: Some(dir.join("cache")),
                 audio_language: None,
+                project_cache: None,
             },
         )
         .unwrap();

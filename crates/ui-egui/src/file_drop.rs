@@ -142,6 +142,59 @@ mod tests {
     use super::{is_media, media_files};
     use std::path::{Path, PathBuf};
 
+    /// M6.621: files dragged over the window are told how many a drop imports; a drop imports the media files (a
+    /// dropped folder's too), selects the last in the Project panel and says how many; a drop of nothing DiscCraft
+    /// imports says so.
+    #[test]
+    fn dropped_files_are_imported_and_others_are_told_apart() {
+        #![allow(clippy::unwrap_used)]
+        use crate::app::Selection;
+        use crate::i18n::{tl, tlf};
+        let dir =
+            std::env::temp_dir().join(format!("disccraft-drop-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let subtitles = |path: &Path| {
+            std::fs::write(
+                path,
+                "1
+00:00:00,500 --> 00:00:01,500
+Hello
+",
+            )
+            .unwrap();
+        };
+        let loose = dir.join("Loose.srt");
+        subtitles(&loose);
+        subtitles(&folder.join("One.srt"));
+        subtitles(&folder.join("Two.srt"));
+        let notes = dir.join("Notes.xyz");
+        std::fs::write(&notes, "not media").unwrap();
+
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.hover_files(&[loose.clone(), notes.clone()]);
+        let hint = tlf!("Drop to import {count} items into the project", count = 2);
+        assert!(window.shows(&hint), "{hint}: {:?}", window.shown);
+
+        let _ = window.drop_files(std::slice::from_ref(&notes));
+        assert_eq!(
+            window.app.status,
+            tl!("No files DiscCraft can import were dropped")
+        );
+        assert!(window.app.session.project.assets.is_empty());
+
+        let _ = window.drop_files(&[loose, notes, folder]);
+        assert_eq!(window.app.status, tlf!("Imported {count} files", count = 3));
+        assert_eq!(window.app.session.project.assets.len(), 3);
+        assert!(matches!(window.app.selection, Selection::Asset(_)));
+        assert_eq!(
+            window.app.active_panel,
+            Some(crate::workspace::Panel::Project)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Media files are known by their extension (any case); a dropped folder gives its media files in name order,
     /// not its other files or subfolders.
     #[test]

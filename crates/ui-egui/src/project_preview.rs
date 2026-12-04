@@ -71,6 +71,12 @@ impl ProjectPreview {
     pub(crate) fn set_fullscreen(&mut self, display: Option<u32>) {
         self.fullscreen = display;
     }
+
+    /// The display the picture fills (from 1), `None` in the preview's window.
+    #[cfg(test)]
+    pub(crate) fn fullscreen(&self) -> Option<u32> {
+        self.fullscreen
+    }
 }
 
 /// プレビューの終わり方。
@@ -84,14 +90,19 @@ enum Exit {
 
 /// 再生中のタイトルに重ねる Blu-ray のポップアップメニューの絵: メニューを黒の上と白の上に 1 回ずつ描き、
 /// 2 枚の差から画素ごとの色と不透明度を出す（ポップアップの地は透けて、下のタイトルが見える）。メニューが
-/// 変わるまで覚えておく。
+/// 変わるまで覚えておく（M6.624: 描くのは [`crate::popup_prepare`] の裏のスレッド）。
+#[derive(Clone)]
 pub(crate) struct PopupTexture {
-    /// 描いたメニューの `picture_hash`。
-    hash: u64,
     /// 透明度つきの絵。
     texture: egui::TextureHandle,
     /// メニューのフレームの大きさ。
     frame: (u16, u16),
+}
+
+impl PopupTexture {
+    pub(crate) fn new(texture: egui::TextureHandle, frame: (u16, u16)) -> Self {
+        Self { texture, frame }
+    }
 }
 
 /// 黒の上（`black`）と白の上（`white`）に描いた同じ絵から、透明度つきの RGBA（ストレート）を出す。不透明度は
@@ -242,6 +253,9 @@ impl DiscCraftApp {
     pub(crate) fn project_preview_window(&mut self, ctx: &Context) {
         if self.project_preview.is_none() {
             return;
+        }
+        if self.preview.popup_available || self.preview.popup.is_some() {
+            self.prepare_title_popup();
         }
         let title = if self.preview.bluray {
             tl!("Project Preview (Blu-ray)")
@@ -604,20 +618,14 @@ impl DiscCraftApp {
             return;
         };
         let hash = self.picture_hash(&menu);
-        if self
-            .popup_texture
-            .as_ref()
-            .is_none_or(|cached| cached.hash != hash)
-        {
-            self.popup_texture = self.render_popup(ui.ctx(), &menu, hash);
-        }
-        // ハイライトの形はメニューの絵の段の覚え（`menu_texture`）から。
-        if self.menu_texture_due(hash) {
-            self.render_menu_texture(ui.ctx(), &menu, hash);
-        }
-        let Some(cached) = &self.popup_texture else {
+        // M6.624: the page made on its thread (asked for when the title started, else now); until it is, the title
+        // plays on without it rather than stopping while it is drawn here.
+        let Some((cached, highlights)) = self.popup_pages.get(ui.ctx(), hash) else {
+            self.popup_pages.ask(hash, &self.session.project, &menu);
             return;
         };
+        // ハイライトの形は、そのページと一緒に作った覚えから。
+        self.menu_texture = Some(highlights);
         let frame = cached.frame;
         ui.painter().image(
             cached.texture.id(),
@@ -634,57 +642,28 @@ impl DiscCraftApp {
         );
     }
 
-    /// ポップアップメニューを透明度つきの絵にする（[`matte`]）。描けなければ `None`（ステータスに理由）。
-    fn render_popup(
-        &mut self,
-        ctx: &Context,
-        menu: &disccraft_project::Menu,
-        hash: u64,
-    ) -> Option<PopupTexture> {
-        let project = &self.session.project;
-        let plain = |background: Option<(&[u8], usize, usize)>| {
-            disccraft_menu::render_menu_with(
-                project,
-                menu,
-                disccraft_menu::MenuPictures {
-                    background,
-                    thumbnails: &[],
-                },
-            )
+    /// M6.624: every page of the pop-up of the title playing in the preview, asked for on its thread as soon as the
+    /// title plays (Encore's preview has the pop-up ready before Pop-up Menu is pressed).
+    pub(crate) fn prepare_title_popup(&mut self) {
+        let Some(timeline) = self
+            .preview_playback_timeline()
+            .and_then(|id| self.session.project.timeline(id))
+        else {
+            return;
         };
-        let rendered = (|| {
-            let sized = plain(None)?;
-            let (width, height) = (sized.width, sized.height);
-            let pixels = usize::from(width) * usize::from(height) * 3;
-            let black = vec![0_u8; pixels];
-            let white = vec![255_u8; pixels];
-            let size = (usize::from(width), usize::from(height));
-            let over_black = plain(Some((&black, size.0, size.1)))?;
-            let over_white = plain(Some((&white, size.0, size.1)))?;
-            Ok::<_, disccraft_menu::MenuError>((
-                width,
-                height,
-                matte(&over_black.rgb, &over_white.rgb),
-            ))
-        })();
-        match rendered {
-            Ok((width, height, rgba))
-                if rgba.len() == usize::from(width) * usize::from(height) * 4 =>
-            {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [usize::from(width), usize::from(height)],
-                    &rgba,
-                );
-                Some(PopupTexture {
-                    hash,
-                    texture: ctx.load_texture("preview_popup", image, egui::TextureOptions::LINEAR),
-                    frame: (width, height),
-                })
-            }
-            Ok(_) => None,
-            Err(error) => {
-                self.status = error.to_string();
-                None
+        let project = &self.session.project;
+        let Some(root) = project.timeline_popup(timeline) else {
+            return;
+        };
+        let pages: Vec<disccraft_project::Menu> = project
+            .menu_pages(root)
+            .into_iter()
+            .filter_map(|id| project.menu(id).cloned())
+            .collect();
+        for page in pages {
+            let hash = self.picture_hash(&page);
+            if !self.popup_pages.has(hash) {
+                self.popup_pages.ask(hash, &self.session.project, &page);
             }
         }
     }

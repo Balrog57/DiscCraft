@@ -71,6 +71,7 @@ mod panels;
 mod photocraft;
 mod pickwhip;
 mod playback;
+mod popup_prepare;
 mod prefs;
 mod preview_playback;
 mod project_panel;
@@ -110,6 +111,8 @@ pub use updates::UPDATE_APP;
 
 #[cfg(test)]
 mod sweep_tests;
+#[cfg(test)]
+mod ui_test;
 
 #[cfg(test)]
 mod tests {
@@ -175,6 +178,7 @@ mod tests {
             path: PathBuf::from("out"),
             cache: None,
             audio_language: None,
+            project_cache: None,
         };
 
         let mut job2 = BuildJob::default();

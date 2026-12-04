@@ -303,6 +303,52 @@ mod tests {
 
     const FRAME: i64 = 8_475_667_200;
 
+    /// M6.618: on a dual-layer DVD with a manual break, a time typed in the Build tab moves the break (45f: frame 45),
+    /// one that is not a time says how to write it, and Automatic takes the manual break away.
+    #[test]
+    fn the_build_tabs_break_takes_a_typed_time_and_goes_back_to_automatic() {
+        use crate::i18n::tl;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", serde_json::json!({ "name": "Main" }));
+        let timeline = made
+            .get("timeline")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        let _ = window.run(
+            "disc.setCapacity",
+            serde_json::json!({ "capacity": "dvd9" }),
+        );
+        let _ = window.run(
+            "disc.setLayerBreak",
+            serde_json::json!({ "timeline": timeline, "time": 0 }),
+        );
+        window.app.show_panel(crate::workspace::Panel::Build);
+        let _ = window.settle();
+        assert!(window.shows(tl!("Playhead")), "{:?}", window.shown);
+        let _ = window.type_into("00;00;00;00", "45f");
+        let point = window.app.session.project.settings.layer_break.unwrap();
+        assert_eq!(point.time, Tick(45 * FRAME));
+        let _ = window.type_into("00;00;01;15", "soon");
+        assert_eq!(
+            window.app.status,
+            tl!("Enter a timecode, a frame number (45f) or milliseconds (1501.5ms)")
+        );
+        assert_eq!(
+            window
+                .app
+                .session
+                .project
+                .settings
+                .layer_break
+                .map(|point| point.time),
+            Some(Tick(45 * FRAME)),
+            "a bad time leaves the break where it was"
+        );
+        let _ = window.click(tl!("Automatic"));
+        assert!(window.app.session.project.settings.layer_break.is_none());
+        assert!(!window.shows(tl!("Playhead")));
+    }
+
     /// A break time is typed as a timecode, frames or milliseconds; the build takes the nearest frame.
     #[test]
     fn break_times_parse_in_three_forms() {

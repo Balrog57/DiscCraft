@@ -608,19 +608,7 @@ impl DiscCraftApp {
         if !path.to_ascii_lowercase().ends_with(".psd") {
             return None;
         }
-        let modified = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok();
-        if let Some((stamp, tree)) = self.psd_trees.get(&path)
-            && *stamp == modified
-        {
-            return Some((path, std::sync::Arc::clone(tree)));
-        }
-        let tree =
-            std::sync::Arc::new(disccraft_menu::psd_layer_tree(std::path::Path::new(&path)).ok()?);
-        let _ = self
-            .psd_trees
-            .insert(path.clone(), (modified, std::sync::Arc::clone(&tree)));
+        let tree = kept_psd_tree(&path)?;
         Some((path, tree))
     }
 
@@ -864,6 +852,40 @@ impl DiscCraftApp {
     }
 }
 
+/// The layer tree of the PSD at `path`, kept for the last 16 files by their path, length and time (M6.620; before,
+/// each window kept its own, M10.47). Reading a PSD takes seconds on a busy machine (PhotoCraft starts some 30
+/// threads for each read, PhotoCraft#19880), and every new window, a project opened again or a test's, read it anew in
+/// its first pass. A file saved again (PhotoCraft's round trip) is read again.
+pub(crate) fn kept_psd_tree(path: &str) -> Option<std::sync::Arc<Vec<PsdTreeNode>>> {
+    type Kept = Vec<(
+        (String, u64, Option<std::time::SystemTime>),
+        std::sync::Arc<Vec<PsdTreeNode>>,
+    )>;
+    static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    let metadata = std::fs::metadata(path).ok();
+    let key = (
+        path.to_owned(),
+        metadata.as_ref().map_or(0, std::fs::Metadata::len),
+        metadata.and_then(|metadata| metadata.modified().ok()),
+    );
+    if let Ok(kept) = KEPT.lock()
+        && let Some((_, tree)) = kept.iter().find(|(known, _)| *known == key)
+    {
+        return Some(std::sync::Arc::clone(tree));
+    }
+    let tree =
+        std::sync::Arc::new(disccraft_menu::psd_layer_tree(std::path::Path::new(path)).ok()?);
+    if let Ok(mut kept) = KEPT.lock() {
+        kept.retain(|(known, _)| known.0 != key.0);
+        kept.push((key, std::sync::Arc::clone(&tree)));
+        // (Small: a tree is names and flags, no pixels.)
+        if kept.len() > 16 {
+            let _ = kept.remove(0);
+        }
+    }
+    Some(tree)
+}
+
 /// How many button sets page `page` of a PSD's layer tree has.
 fn count_page_buttons(tree: &[PsdTreeNode], page: usize) -> usize {
     tree.iter()
@@ -940,6 +962,37 @@ mod tests {
             button: None,
             children,
         }
+    }
+
+    /// M6.620: a PSD's layer tree is read once for every window while the file is as it was, and again once it is
+    /// saved anew.
+    #[test]
+    fn a_psds_layer_tree_is_kept_until_the_file_changes() {
+        #![allow(clippy::unwrap_used)]
+        let dir = std::env::temp_dir().join(format!("disccraft-kept-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::sweep_tests::write_menu_psd(&dir);
+        let text = path.to_string_lossy().into_owned();
+        let first = super::kept_psd_tree(&text).unwrap();
+        let again = super::kept_psd_tree(&text).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again), "kept");
+        // Saved anew (another length): read again.
+        disccraft_photo::write_layered_psd(
+            &path,
+            4,
+            4,
+            &[disccraft_photo::PsdLayer::Raster {
+                name: "Only".to_owned(),
+                rgba: vec![255; 4 * 4 * 4],
+                visible: true,
+            }],
+        )
+        .unwrap();
+        let changed = super::kept_psd_tree(&text).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &changed));
+        assert_eq!(changed.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// M10.47: a PSD menu's tree lists its layers from the top, a group's layers after it only while it is open;

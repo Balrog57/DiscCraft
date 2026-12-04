@@ -81,6 +81,7 @@ fn a_chapter_starts_its_cell_at_its_own_frame() {
             path: dir.join("out"),
             cache: Some(dir.join("cache")),
             audio_language: Some("en".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();

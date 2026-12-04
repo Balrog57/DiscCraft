@@ -151,14 +151,16 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(b"demux", seed);
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    let video = cache_dir.join(format!("{seed:016x}.demux.m2v"));
-    let sound = cache_dir.join(format!("{seed:016x}.demux.ac3"));
-    let marker = cache_dir.join(format!("{seed:016x}.demux.ok"));
+    let video = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.m2v"));
+    let sound = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ac3"));
+    let marker = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ok"));
     if !(marker.is_file() && video.is_file()) {
         fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
         let number = part_number();
-        let video_part = cache_dir.join(format!("{seed:016x}.demux.{number}.m2v.part"));
-        let sound_part = cache_dir.join(format!("{seed:016x}.demux.{number}.ac3.part"));
+        let video_part =
+            crate::cache::file(cache_dir, &format!("{seed:016x}.demux.{number}.m2v.part"));
+        let sound_part =
+            crate::cache::file(cache_dir, &format!("{seed:016x}.demux.{number}.ac3.part"));
         let taken = (|| -> Result<disccraft_psmux::demux::Demuxed, DvdError> {
             use std::io::Write;
             let input = fs::File::open(path).map_err(|err| crate::io_error(path, err))?;
@@ -244,8 +246,8 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(b"own sound", seed);
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    let wav = cache_dir.join(format!("{seed:016x}.sound.wav"));
-    let silent = cache_dir.join(format!("{seed:016x}.sound.none"));
+    let wav = crate::cache::file(cache_dir, &format!("{seed:016x}.sound.wav"));
+    let silent = crate::cache::file(cache_dir, &format!("{seed:016x}.sound.none"));
     if wav.is_file() {
         return Ok(Some(ac3_soundtrack(&wav)?));
     }
@@ -253,14 +255,20 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
         return Ok(None);
     }
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let part = cache_dir.join(format!("{seed:016x}.sound.{}.wav.part", part_number()));
+    let part = crate::cache::file(
+        cache_dir,
+        &format!("{seed:016x}.sound.{}.wav.part", part_number()),
+    );
     // A program stream the media readers cannot open (a VCD's MPEG-1 system stream, M6.350): its MPEG audio taken
     // out by our own demultiplexer, and that converted.
     let decoded = transcode_audio(input, &part, None).or_else(|error| {
         if !is_program_stream_file(input) {
             return Err(error);
         }
-        let mp2 = cache_dir.join(format!("{seed:016x}.sound.{}.mp2", part_number()));
+        let mp2 = crate::cache::file(
+            cache_dir,
+            &format!("{seed:016x}.sound.{}.mp2", part_number()),
+        );
         let taken = (|| -> std::io::Result<u64> {
             let mut reader = std::io::BufReader::new(fs::File::open(input)?);
             let mut writer = std::io::BufWriter::new(fs::File::create(&mp2)?);
@@ -549,17 +557,20 @@ fn stand_in_video(
     wide: bool,
 ) -> Result<PathBuf, DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let stand_in = cache_dir.join(format!(
-        "stand-in.{CACHE_VERSION}.{}.{}.m2v",
-        standard_tag(standard),
-        if wide { "wide" } else { "full" }
-    ));
+    let stand_in = crate::cache::file(
+        cache_dir,
+        &format!(
+            "stand-in.{CACHE_VERSION}.{}.{}.m2v",
+            standard_tag(standard),
+            if wide { "wide" } else { "full" }
+        ),
+    );
     if !stand_in.is_file() {
         let frames = match standard {
             VideoStandard::Ntsc => 15,
             VideoStandard::Pal => 12,
         };
-        let part = cache_dir.join(format!("stand-in.{}.part", part_number()));
+        let part = crate::cache::file(cache_dir, &format!("stand-in.{}.part", part_number()));
         fs::write(&part, black_video(frames, standard, wide)?)
             .map_err(|err| crate::io_error(&part, err))?;
         fs::rename(&part, &stand_in).map_err(|err| crate::io_error(&stand_in, err))?;
@@ -587,9 +598,12 @@ pub(crate) fn prepare_slideshow_without_video(
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
     seed = fnv1a64(standard_tag(standard).as_bytes(), seed);
     seed = slideshow_seed(project, slideshow, seed)?;
-    let audio_out = cache_dir.join(format!("{seed:016x}.wav"));
+    let audio_out = crate::cache::file(cache_dir, &format!("{seed:016x}.wav"));
     if !audio_out.is_file() {
-        let part = cache_dir.join(format!("{seed:016x}.{}.wav.part", part_number()));
+        let part = crate::cache::file(
+            cache_dir,
+            &format!("{seed:016x}.{}.wav.part", part_number()),
+        );
         let slides = slideshow_inputs(project, slideshow)?;
         let audio = slideshow_audio_paths(project, slideshow)?;
         if let Err(err) = render_slideshow_audio(
@@ -678,12 +692,15 @@ fn with_display_aspect(path: &Path, wide: bool, cache_dir: &Path) -> Result<Path
     seed = fnv1a64(secs.to_string().as_bytes(), seed);
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(format!("display aspect {wanted}").as_bytes(), seed);
-    let out = cache_dir.join(format!("{seed:016x}.aspect.m2v"));
+    let out = crate::cache::file(cache_dir, &format!("{seed:016x}.aspect.m2v"));
     if out.is_file() {
         return Ok(out);
     }
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let part = cache_dir.join(format!("{seed:016x}.{}.aspect.part", part_number()));
+    let part = crate::cache::file(
+        cache_dir,
+        &format!("{seed:016x}.{}.aspect.part", part_number()),
+    );
     let written = rewrite_display_aspect(path, &part, wanted);
     if let Err(error) = written {
         let _ = fs::remove_file(&part);
@@ -841,14 +858,14 @@ fn prepare_title_video(
     let wide = timeline.wide(&project.settings);
     let gop_starts = asset_gop_starts(project, input);
     let key = cache_key(project, input, budget, (wide, &gop_starts))?;
-    let video_out = cache_dir.join(format!("{key}.m2v"));
-    let marker = cache_dir.join(format!("{key}.ok"));
+    let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
     // The video's own sound is the title's only when the timeline has no audio track of its own
     // (`source::load_title`): it is not made into AC-3 otherwise (M6.414).
     let own_sound = timeline.audio.is_empty();
     if marker.is_file() && video_out.is_file() {
-        let audio_out = cache_dir.join(format!("{key}.wav"));
+        let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
         let transcoded_audio = match audio_out.is_file() && own_sound {
             true => Some(soundtrack_of(project, timeline.video, &audio_out)?),
             false => None,
@@ -961,13 +978,13 @@ fn ac3_clip_sequence(
         )
             .hash(&mut hasher);
     }
-    let out = cache_dir.join(format!("ac3seq{:016x}.ac3", hasher.finish()));
+    let out = crate::cache::file(cache_dir, &format!("ac3seq{:016x}.ac3", hasher.finish()));
     if out.is_file() {
         return Ok(Some(out));
     }
     let silent = disccraft_ac3enc::silent_frame(acmod, lfe, kbps)
         .map_err(|err| DvdError::Unsupported(err.to_string()))?;
-    let part = cache_dir.join(format!("ac3seq.{}.ac3.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("ac3seq.{}.ac3.part", part_number()));
     let mut writer = std::io::BufWriter::with_capacity(
         1 << 20,
         fs::File::create(&part).map_err(|err| crate::io_error(&part, err))?,
@@ -1174,9 +1191,9 @@ pub(crate) fn prepare_slideshow(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<PreparedTitle, DvdError> {
     let key = slideshow_cache_key(project, slideshow, budget)?;
-    let video_out = cache_dir.join(format!("{key}.m2v"));
-    let audio_out = cache_dir.join(format!("{key}.wav"));
-    let marker = cache_dir.join(format!("{key}.ok"));
+    let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
+    let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
     if marker.is_file() && video_out.is_file() && audio_out.is_file() {
         return Ok(PreparedTitle {
@@ -1896,12 +1913,15 @@ fn joined_clips(
         clips.push((path, trim, gap));
     }
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    let joined = cache_dir.join(format!("{seed:016x}.joined.m2v"));
+    let joined = crate::cache::file(cache_dir, &format!("{seed:016x}.joined.m2v"));
     if joined.is_file() {
         return Ok(joined);
     }
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let part = cache_dir.join(format!("{seed:016x}.joined.{}.part", part_number()));
+    let part = crate::cache::file(
+        cache_dir,
+        &format!("{seed:016x}.joined.{}.part", part_number()),
+    );
     let last = clips.len().saturating_sub(1);
     let written = (|| -> Result<(), DvdError> {
         use std::io::Write;
@@ -2402,7 +2422,7 @@ const PLAIN_WAV_HEAD: u64 = 44;
 /// `{name}.wav` in `cache_dir`: each sounds from where the ones before it have ended.
 fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf, DvdError> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let out = cache_dir.join(format!("{name}.wav"));
+    let out = crate::cache::file(cache_dir, &format!("{name}.wav"));
     if out.is_file() {
         return Ok(out);
     }
@@ -2447,7 +2467,7 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
             "the track's sound is longer than a WAV file holds".to_string(),
         ));
     }
-    let partial = cache_dir.join(format!("{name}.{}.wav.part", part_number()));
+    let partial = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_number()));
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&partial)?);
         writer.write_all(b"RIFF")?;
@@ -2506,7 +2526,7 @@ pub(crate) fn delayed_ac3(
     use std::io::Write;
     let frames = (samples + 768) / 1536;
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let out = cache_dir.join(format!("{key}.delay{frames}f.ac3"));
+    let out = crate::cache::file(cache_dir, &format!("{key}.delay{frames}f.ac3"));
     if out.is_file() {
         return Ok(out);
     }
@@ -2519,7 +2539,10 @@ pub(crate) fn delayed_ac3(
     }
     let silent = disccraft_ac3enc::silent_frame(acmod, lfe, kbps)
         .map_err(|err| unsupported(err.to_string()))?;
-    let part = cache_dir.join(format!("{key}.delay{frames}f.{}.ac3.part", part_number()));
+    let part = crate::cache::file(
+        cache_dir,
+        &format!("{key}.delay{frames}f.{}.ac3.part", part_number()),
+    );
     let write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
         for _ in 0..frames {
@@ -2615,10 +2638,13 @@ fn trimmed_ac3(
     let new_delay = at(first).saturating_sub(from);
     // The times in milliseconds name the file.
     let ms = |ticks: i64| ticks / 27_000;
-    let out = cache_dir.join(match to {
-        Some(to) => format!("{key}.cut{}-{}.ac3", ms(from), ms(to)),
-        None => format!("{key}.cut{}-.ac3", ms(from)),
-    });
+    let out = crate::cache::file(
+        cache_dir,
+        &match to {
+            Some(to) => format!("{key}.cut{}-{}.ac3", ms(from), ms(to)),
+            None => format!("{key}.cut{}-.ac3", ms(from)),
+        },
+    );
     if out.is_file() {
         return Ok((out, new_delay));
     }
@@ -2627,7 +2653,7 @@ fn trimmed_ac3(
         let end = frame.offset.saturating_add(frame.len);
         bytes.extend_from_slice(data.get(frame.offset..end).unwrap_or_default());
     }
-    let part = cache_dir.join(format!("{key}.cut.{}.ac3.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.cut.{}.ac3.part", part_number()));
     fs::write(&part, &bytes).map_err(|err| crate::io_error(&part, err))?;
     fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
     Ok((out, new_delay))
@@ -2650,7 +2676,7 @@ fn reshaped_wav(
     shape: WavShape,
 ) -> Result<PathBuf, DvdError> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let out = cache_dir.join(format!("{name}.wav"));
+    let out = crate::cache::file(cache_dir, &format!("{name}.wav"));
     if out.is_file() {
         return Ok(out);
     }
@@ -2732,7 +2758,7 @@ fn reshaped_wav(
         .filter(|total| *total <= u64::from(u32::MAX) - 36)
         .ok_or_else(|| unsupported("the sound with its silence is longer than a WAV file holds"))?;
 
-    let part = cache_dir.join(format!("{name}.{}.wav.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_number()));
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
         writer.write_all(b"RIFF")?;
@@ -3812,8 +3838,8 @@ fn transcode_to_cache(
 ) -> Result<(PathBuf, Option<PathBuf>), DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
 
-    let video_part = cache_dir.join(format!("{key}.{}.m2v.part", part_number()));
-    let audio_part = cache_dir.join(format!("{key}.{}.wav.part", part_number()));
+    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_number()));
+    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
 
     let mut progress_cb = |fraction: f32| progress(asset_name, fraction);
 
@@ -3825,9 +3851,9 @@ fn transcode_to_cache(
         )));
     }
 
-    let video_out = cache_dir.join(format!("{key}.m2v"));
-    let audio_out = cache_dir.join(format!("{key}.wav"));
-    let marker = cache_dir.join(format!("{key}.ok"));
+    let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
+    let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
     if let Err(err) = fs::rename(&video_part, &video_out) {
         remove_parts(&video_part, &audio_part);
@@ -3864,8 +3890,8 @@ fn transcode_slideshow_to_cache(
 ) -> Result<(PathBuf, Option<PathBuf>), DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
 
-    let video_part = cache_dir.join(format!("{key}.{}.m2v.part", part_number()));
-    let audio_part = cache_dir.join(format!("{key}.{}.wav.part", part_number()));
+    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_number()));
+    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
     let options = TranscodeOptions {
         standard: transcode_standard(project.settings.standard),
         video_bitrate: budget.video_bitrate,
@@ -3904,9 +3930,9 @@ fn transcode_slideshow_to_cache(
         )));
     }
 
-    let video_out = cache_dir.join(format!("{key}.m2v"));
-    let audio_out = cache_dir.join(format!("{key}.wav"));
-    let marker = cache_dir.join(format!("{key}.ok"));
+    let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
+    let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
     if let Err(err) = fs::rename(&video_part, &video_out) {
         remove_parts(&video_part, &audio_part);
@@ -3972,15 +3998,21 @@ pub fn encode_hd_slideshow(
         seed = fnv1a64(b"wide", seed);
     }
     seed = slideshow_seed(project, slideshow, seed)?;
-    let es = cache_dir.join(format!("hd-{seed:016x}.h264"));
-    let index = cache_dir.join(format!("hd-{seed:016x}.idx"));
+    let es = crate::cache::file(cache_dir, &format!("hd-{seed:016x}.h264"));
+    let index = crate::cache::file(cache_dir, &format!("hd-{seed:016x}.idx"));
     if es.is_file() && index.is_file() {
         return Ok((es, index));
     }
 
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-    let es_part = cache_dir.join(format!("hd-{seed:016x}.{}.h264.part", part_number()));
-    let index_part = cache_dir.join(format!("hd-{seed:016x}.{}.idx.part", part_number()));
+    let es_part = crate::cache::file(
+        cache_dir,
+        &format!("hd-{seed:016x}.{}.h264.part", part_number()),
+    );
+    let index_part = crate::cache::file(
+        cache_dir,
+        &format!("hd-{seed:016x}.{}.idx.part", part_number()),
+    );
     let slides = slideshow_inputs(project, slideshow)?;
     let transition = Transition {
         kind: transition_kind(slideshow.transition),
@@ -4117,14 +4149,14 @@ fn transcode_audio_to_cache(
 ) -> Result<PathBuf, DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
 
-    let wav_out = cache_dir.join(format!("{key}.wav"));
-    let marker = cache_dir.join(format!("{key}.ok"));
+    let wav_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
+    let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
     if marker.is_file() && wav_out.is_file() {
         return Ok(wav_out);
     }
 
-    let part = cache_dir.join(format!("{key}.{}.wav.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
 
     if let Err(err) = disccraft_transcode::transcode_audio_stream(input, stream, &part, None) {
         fs::remove_file(&part).unwrap_or(());

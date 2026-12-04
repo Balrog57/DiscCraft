@@ -28,6 +28,7 @@ DiscCraft writes VIDEO_TS / BDMV folders and ISO images, and on Windows also wri
 | Large | Burning on macOS and Linux |
 | Out of scope | Double-sided discs (the Side setting of Encore's Build panel) |
 | Needs hardware | Test the Windows writing on the other kinds of blank disc (DVD+R, DVD-RW, DVD+RW, BD-R, BD-RE). A DVD-R was written, read back the same as its image, and played in PowerDVD from the drive (2026-11-23) |
+| Planned | Writing to a rewritable Blu-ray that already holds data was reported to stop with "not enough space" instead of erasing the disc (2026-12-04). It will erase the disc before writing |
 
 ## 2. Blu-ray and HD
 

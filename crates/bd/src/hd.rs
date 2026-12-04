@@ -838,8 +838,8 @@ fn black_part(
     options.target_kbps.hash(&mut hasher);
     options.max_kbps.hash(&mut hasher);
     let key = hasher.finish();
-    let es = cache_dir.join(format!("hd-{key:016x}.h264"));
-    let index = cache_dir.join(format!("hd-{key:016x}.idx"));
+    let es = disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.h264"));
+    let index = disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.idx"));
     if !(es.is_file() && index.is_file()) {
         std::fs::create_dir_all(cache_dir).map_err(|error| io_error(cache_dir, error))?;
         let es_part = es.with_extension("h264.part");
@@ -1105,8 +1105,8 @@ fn cached_paths(
     }
     let key = hasher.finish();
     Ok((
-        cache_dir.join(format!("hd-{key:016x}.h264")),
-        cache_dir.join(format!("hd-{key:016x}.idx")),
+        disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.h264")),
+        disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.idx")),
     ))
 }
 

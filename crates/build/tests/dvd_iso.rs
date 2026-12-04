@@ -11,6 +11,25 @@ use disccraft_udf::read::list_udf;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The image's `VIDEO_TS` files, taken out into `to` (M6.632: the folder the image was made from goes with the
+/// build).
+fn taken_out(iso: &Path, to: &Path) -> PathBuf {
+    use disccraft_udf::browse::{ImageSource, list_files};
+    let image = ImageSource::open(&[iso.to_path_buf()]).unwrap();
+    let video_ts = to.join("VIDEO_TS");
+    std::fs::create_dir_all(&video_ts).unwrap();
+    for file in list_files(&image).unwrap() {
+        if let Some(name) = file.path.strip_prefix("VIDEO_TS/") {
+            std::fs::write(
+                video_ts.join(name),
+                file.read_all(&image, u64::MAX).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    video_ts
+}
+
 /// An ECC block of a DVD: 16 sectors.
 const ECC_BLOCK: u32 = 16;
 
@@ -83,6 +102,7 @@ fn backups_lie_past_a_gap_that_the_ifos_count() {
             path: iso.clone(),
             cache: None,
             audio_language: Some("ja".to_owned()),
+            project_cache: None,
         },
     )
     .unwrap();
@@ -96,7 +116,11 @@ fn backups_lie_past_a_gap_that_the_ifos_count() {
             .unwrap_or_else(|| panic!("{path} is not in the image"))
             .sector
     };
-    let video_ts = dir.join("gap.files").join("VIDEO_TS");
+    assert!(
+        !dir.join("gap.files").join("VIDEO_TS").exists(),
+        "the folder goes with the build"
+    );
+    let video_ts = taken_out(&iso, &dir.join("taken"));
     check_set(&video_ts, &sectors, "VIDEO_TS.IFO", "VIDEO_TS.BUP");
     check_set(&video_ts, &sectors, "VTS_01_0.IFO", "VTS_01_0.BUP");
     check_set(&video_ts, &sectors, "VTS_02_0.IFO", "VTS_02_0.BUP");

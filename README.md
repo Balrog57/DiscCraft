@@ -30,8 +30,8 @@ Non-goals:
 In development (0.1.0). What works now:
 
 - From MP4 / MOV, a camcorder's DV and other source files you can build a DVD with menus (`VIDEO_TS` folder, ISO) and a Blu-ray (BDMV folder, ISO).
-  Sources that do not fit the spec are converted automatically during the build (in `disccraft-cache` next to the output by
-  default; `build --cache <folder>` keeps them in a shared folder outside the output).
+  Sources that do not fit the spec are converted automatically during the build (in `<project name>.cache` beside the
+  project file by default, so the output holds only the disc; `build --cache <folder>` keeps them in a shared folder).
 - The GUI (`cargo run --release -p disccraft`) uses Encore's arrangement and menu bar: the Project / Menu / Timeline / Build tabs,
   the monitor, menu viewer and flowchart, the properties panel, the layers / library panels, and the timeline viewer. Tabs can be
   dragged to reorder, move, split and float, closed with × and reopened from the window menu. Arrangements can be saved and named

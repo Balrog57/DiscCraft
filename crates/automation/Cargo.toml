@@ -20,6 +20,7 @@ craft-automation.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+disccraft-test-support.workspace = true
 # The bridge test's stand-in window serves the same control channel the application does.
 craft-automation = { workspace = true, features = ["ui"] }
 craft-ui.workspace = true
