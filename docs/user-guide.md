@@ -1149,6 +1149,8 @@ Subtitles that do not fit are reported by the [project check](#11-checking-the-p
 
 ## 11. Checking the project
 
+For a repeatable comparison of Project Preview with the authored disc, see [external playback qualification](external-playback-qualification.md).
+
 **File ▸ Check Project…** (Shift+Ctrl+L), the **Check Project** button on the right of the **Build** panel,
 or F4. In the check window, tick the items under **Check** and press **Start**; the results come out by item in two
 columns, **Name** and **Problem** (an item with several problems is folded into "{n} errors"; the wording follows
