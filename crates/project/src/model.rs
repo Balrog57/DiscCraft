@@ -330,6 +330,21 @@ impl BdVideo {
         *self == BdVideo::Sd
     }
 
+    /// A profile with the same coded dimensions and the source's exact frame rate.
+    pub fn with_source_frame_rate(self, num: u32, den: u32) -> Option<Self> {
+        let (_, height, ..) = self.hd()?;
+        let width = self.video_width()?;
+        if num == 0 || den == 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|video| {
+            video.video_width() == Some(width)
+                && video.hd().is_some_and(|(_, h, n, d)| {
+                    h == height && u64::from(n) * u64::from(den) == u64::from(num) * u64::from(d)
+                })
+        })
+    }
+
     /// The name in project files and commands.
     pub fn id(self) -> &'static str {
         match self {

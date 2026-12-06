@@ -388,6 +388,29 @@ pub fn probe_video(input: &Path) -> Result<VideoProbe, TranscodeError> {
     Ok(probe)
 }
 
+/// The declared frame rate as a fraction, for choosing a fixed disc profile.
+/// Reject sources the reader identifies as uneven, such as MPEG soft pulldown.
+pub fn source_frame_rate(input: &Path) -> Result<(u32, u32), TranscodeError> {
+    let source = source::Source::open(input)?;
+    if source.has_uneven_video_timing() {
+        return Err(TranscodeError::Unsupported(
+            "source has uneven frame timing; select a fixed Blu-ray profile".to_string(),
+        ));
+    }
+    let rate = source
+        .info()
+        .video
+        .as_ref()
+        .map(|video| video.frame_rate)
+        .ok_or_else(|| TranscodeError::Unsupported("input has no video stream".to_string()))?;
+    match (u32::try_from(rate.num), u32::try_from(rate.den)) {
+        (Ok(num), Ok(den)) if num > 0 && den > 0 => Ok((num, den)),
+        _ => Err(TranscodeError::Unsupported(
+            "source has no usable frame rate; select a fixed Blu-ray profile".to_string(),
+        )),
+    }
+}
+
 /// [`probe_video`] as the file itself says (what is remembered of a file is the file's own).
 fn probe_video_as_it_is(input: &Path) -> Result<VideoProbe, TranscodeError> {
     if let Some(probe) = remembered_video(input) {

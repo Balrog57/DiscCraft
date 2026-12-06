@@ -1,4 +1,4 @@
-use crate::params::{req_str, req_value};
+use crate::params::{req_str, req_u64, req_value};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{Capacity, DiscKind, VideoStandard};
 use serde_json::Value;
@@ -139,6 +139,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         params: r#"{"video": "sd"|"1080p23.976"|"1080p24"|"1080i59.94"|"1080i50"|"1440p23.976"|"1440p24"|"1440i59.94"|"1440i50"|"720p59.94"|"720p50"|"720p23.976"|"720p24"}"#,
         enabled: always_enabled,
         run: run_set_bluray_video,
+        journal: true,
+    },
+    CommandSpec {
+        id: "disc.matchSourceFrameRate",
+        label: "Same as Source Frame Rate",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{"asset": video asset id}"#,
+        enabled: always_enabled,
+        run: run_match_source_frame_rate,
         journal: true,
     },
     CommandSpec {
@@ -415,11 +425,43 @@ fn run_set_bluray_video(session: &mut Session, params: &Value) -> CommandResult 
                 .join(", ")
         )
     })?;
+    set_bluray_video(session, video);
+    Ok(empty_object())
+}
+
+fn run_match_source_frame_rate(session: &mut Session, params: &Value) -> CommandResult {
+    use disccraft_project::{AssetId, AssetKind};
+
+    let settings = &session.project.settings;
+    if settings.kind != DiscKind::BluRay || settings.bd_video.is_sd() {
+        return Err("Select an HD Blu-ray video profile first".to_string());
+    }
+    let id = AssetId(req_u64(params, "asset")?);
+    let asset = session
+        .project
+        .assets
+        .get(&id)
+        .filter(|asset| asset.kind == AssetKind::Video && !asset.offline)
+        .ok_or_else(|| "Select an online video asset to match".to_string())?;
+    let (num, den) = disccraft_transcode::source_frame_rate(&asset.media_file())
+        .map_err(|error| error.to_string())?;
+    let video = settings
+        .bd_video
+        .with_source_frame_rate(num, den)
+        .ok_or_else(|| {
+            format!(
+                "No Blu-ray profile at the current resolution matches {num}/{den} fps. Choose a fixed profile in the Disc panel."
+            )
+        })?;
+    set_bluray_video(session, video);
+    Ok(serde_json::json!({"video": video.id(), "fpsNumerator": num, "fpsDenominator": den}))
+}
+
+fn set_bluray_video(session: &mut Session, video: disccraft_project::BdVideo) {
     let before = session.project.settings.clone();
     session.project.settings.bd_video = video;
     // The menus move onto the HD frame (or back).
     session.project.retarget_menus(&before);
-    Ok(empty_object())
 }
 
 /// Encore's Project Settings ▸ Codec of a Blu-ray disc (M12.28).
@@ -606,6 +648,57 @@ mod tests {
             session.project.settings.bd_video,
             disccraft_project::BdVideo::Sd
         );
+        Ok(())
+    }
+
+    #[test]
+    fn same_as_source_resolves_a_fixed_profile_and_can_be_undone() -> Result<(), Box<dyn Error>> {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("skipped: ffmpeg is not available");
+            return Ok(());
+        };
+        let temp = disccraft_test_support::TempDir::new("match-source-rate")?;
+        let mut session = Session::new();
+        session.execute("disc.setKind", &json!({"kind": "bluRay"}))?;
+        session.execute("disc.setBlurayVideo", &json!({"video": "720p50"}))?;
+        for (name, rate, expected) in [
+            ("fractional", "24000/1001", Some("720p23.976")),
+            ("integer", "24", Some("720p24")),
+            ("unsupported", "30", None),
+        ] {
+            let path = temp.join(format!("{name}.m2v"));
+            let source = format!("color=size=1280x720:rate={rate}");
+            assert!(
+                std::process::Command::new(&ffmpeg)
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &source,
+                        "-t",
+                        "0.5",
+                        "-c:v",
+                        "mpeg2video",
+                        "-f",
+                        "mpeg2video"
+                    ])
+                    .arg(&path)
+                    .status()?
+                    .success()
+            );
+            let asset = session.execute("asset.import", &json!({"path": path}))?["asset"].clone();
+            let result = session.execute("disc.matchSourceFrameRate", &json!({"asset": asset}));
+            if let Some(expected) = expected {
+                assert_eq!(result?["video"], expected);
+                assert_eq!(session.project.settings.bd_video.id(), expected);
+                session.execute("edit.undo", &json!({}))?;
+            } else {
+                assert!(result.is_err_and(|error| error.contains("No Blu-ray profile")));
+            }
+            assert_eq!(session.project.settings.bd_video.id(), "720p50");
+        }
         Ok(())
     }
 

@@ -1642,6 +1642,11 @@ authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2
   otherwise such a button leaves the title for that page's menu, as before)
 - HD (1080p, 720p) is H.264, and clips are joined at IDR pictures, so trims come out exactly where you
   cut them (on a DVD a converted clip is too; MPEG-2 that goes on the disc as it is is cut at a GOP start).
+- To use a reference clip's frame rate for the disc, first choose an HD resolution in the **Disc** panel, then
+  right-click the video asset in **Project** and choose **Same as Source Frame Rate**. The resulting fixed profile
+  appears in the Disc panel and is saved with the project. If there is no profile at that resolution with the
+  source's declared rate, choose a fixed profile manually. This does not change the import or interpretation of
+  any clip. Blu-ray profiles use a fixed cadence, so use a fixed-rate source as the reference.
 - A DTS file goes on a Blu-ray as it is (its core), as on a DVD.
 - Subtitles on an HD or PAL Blu-ray need 5 frames between one subtitle and the next on the same track; the
   check reports it (**Subtitle Spacing**).

@@ -42,6 +42,20 @@ impl DiscCraftApp {
             _ => None,
         };
         self.transcode_items(ui, asset);
+        let settings = &self.session.project.settings;
+        if settings.kind == disccraft_project::DiscKind::BluRay
+            && !settings.bd_video.is_sd()
+            && let Some(id) = asset.filter(|id| self.is_video_asset(*id))
+            && ui.menu_item(tl!("Same as Source Frame Rate")).clicked()
+        {
+            if let Some(result) = self.run_command(
+                "disc.matchSourceFrameRate",
+                serde_json::json!({"asset": id.0}),
+            ) && let Some(profile) = result["video"].as_str()
+            {
+                self.status = tlf!("Blu-ray video set to {profile}", profile = profile);
+            }
+        }
 
         ui.divider();
         // 開く: メニュー、タイムライン、スライドショー、再生リスト（アセットは灰色）。

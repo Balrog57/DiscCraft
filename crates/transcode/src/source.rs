@@ -105,6 +105,11 @@ impl Source {
         }
     }
 
+    /// The source has a known uneven video timeline (for example, MPEG soft pulldown).
+    pub(crate) fn has_uneven_video_timing(&self) -> bool {
+        self.timing.is_some()
+    }
+
     /// Return whether the source has the audio stream it reads.
     pub(crate) fn has_audio(&self) -> bool {
         self.media.info().audio_streams.len() > self.stream
