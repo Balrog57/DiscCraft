@@ -180,16 +180,36 @@ pub fn write_index(table: &IndexTable) -> Result<Vec<u8>, BdmvError> {
     Ok(out)
 }
 
+/// Preserve the UHD disc attributes but keep the authored HDMV navigation table.
+pub fn write_uhd_index(table: &IndexTable, template: &[u8]) -> Result<Vec<u8>, BdmvError> {
+    let bad = || BdmvError("invalid prepared UHD index".to_owned());
+    if !template.starts_with(b"INDX0300") {
+        return Err(bad());
+    }
+    let mut header = Reader::at(template, 12);
+    let extension = usize::try_from(header.u32()?).map_err(|_| bad())?;
+    let mut out = write_index(table)?;
+    out[4..8].copy_from_slice(b"0300");
+    out[44..78].copy_from_slice(template.get(44..78).ok_or_else(bad)?);
+    if extension != 0 {
+        let at = len_u32(out.len())?;
+        patch_u32(&mut out, 12, at)?;
+        out.extend_from_slice(template.get(extension..).ok_or_else(bad)?);
+    }
+    Ok(out)
+}
+
 fn read_header(r: &mut Reader<'_>) -> Result<usize, BdmvError> {
     if !r.bytes(4)?.starts_with(b"INDX") {
         return Err(BdmvError("bad index type indicator".to_string()));
     }
-    if !r.bytes(4)?.starts_with(VERSION) {
+    let version = r.bytes(4)?;
+    if version != VERSION && version != b"0300" {
         return Err(BdmvError("bad index version".to_string()));
     }
 
     let indexes_start = r.u32()?;
-    if r.u32()? != 0 {
+    if r.u32()? != 0 && version != b"0300" {
         return Err(BdmvError(
             "index extension data is not supported".to_string(),
         ));

@@ -667,6 +667,19 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn start_build(&mut self) {
+        let uhd = if let Some(hdr) = self.uhd_hdr.filter(|_| {
+            !self.disc.chosen
+                && self.build_output == OutputKind::Iso
+                && self.session.project.settings.kind == disccraft_project::DiscKind::BluRay
+        }) {
+            let Some(tsmuxer) = self.uhd_tsmuxer.clone() else {
+                self.status = tl!("Choose a UHD-capable tsMuxeR before building.").to_owned();
+                return;
+            };
+            Some(disccraft_build::uhd::ProjectExport { hdr, tsmuxer })
+        } else {
+            None
+        };
         // A disc (M9.35): the image is built beside the project, then written to the disc in the recorder.
         let target = if self.disc.chosen {
             if self.disc.recorder.is_none() {
@@ -710,9 +723,21 @@ impl DiscCraftApp {
             project_cache: self.project_cache(),
         };
 
-        self.build_job
-            .start(project, options, build_with_progress, true);
-        self.transcode_queue = self.untranscoded_assets(None);
+        if let Some(uhd) = uhd {
+            self.build_job.start(
+                project,
+                options,
+                move |project, options, progress| {
+                    disccraft_build::build_uhd_with_progress(project, options, progress, &uhd)
+                },
+                true,
+            );
+            self.transcode_queue.clear();
+        } else {
+            self.build_job
+                .start(project, options, build_with_progress, true);
+            self.transcode_queue = self.untranscoded_assets(None);
+        }
 
         self.status = tl!("Build started").to_string();
         self.simulate = None;

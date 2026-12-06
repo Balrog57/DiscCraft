@@ -93,6 +93,12 @@ enum Sub {
         /// system's language
         #[arg(long)]
         audio_language: Option<String>,
+        /// Preserve a compatible UHD M2TS title and author the project’s Blu-ray menus.
+        #[arg(long, value_enum, requires_all = ["iso", "tsmuxer"])]
+        hdr: Option<UhdHdr>,
+        /// Locally installed tsMuxeR executable for UHD project export.
+        #[arg(long, requires = "hdr")]
+        tsmuxer: Option<PathBuf>,
     },
     /// Export a single already-compatible UHD M2TS title to ISO without menus or re-encoding.
     ExportUhd {
@@ -225,6 +231,15 @@ enum UhdHdr {
     Hdr10Plus,
 }
 
+impl From<UhdHdr> for disccraft_build::uhd::Hdr {
+    fn from(hdr: UhdHdr) -> Self {
+        match hdr {
+            UhdHdr::DolbyVision => Self::DolbyVision,
+            UhdHdr::Hdr10Plus => Self::Hdr10Plus,
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Sub::Commands { json } => list_commands(json),
@@ -264,6 +279,8 @@ fn run(cli: Cli) -> Result<(), String> {
             ddp,
             cache,
             audio_language,
+            hdr,
+            tsmuxer,
         } => {
             let (path, output) = match (iso, ddp, out) {
                 (Some(iso), _, _) => (iso, "iso"),
@@ -271,6 +288,36 @@ fn run(cli: Cli) -> Result<(), String> {
                 (None, None, Some(out)) => (out, "folder"),
                 (None, None, None) => return Err("--out, --iso or --ddp is required".to_string()),
             };
+            if let Some((hdr, tsmuxer)) = hdr.zip(tsmuxer) {
+                let session = Session::open(&project)?;
+                let settings = disccraft_build::uhd::ProjectExport {
+                    hdr: hdr.into(),
+                    tsmuxer,
+                };
+                let options = disccraft_build::BuildOptions {
+                    output: disccraft_build::OutputKind::Iso,
+                    path,
+                    cache,
+                    audio_language,
+                    project_cache: Some(disccraft_build::project_cache_dir(
+                        &project,
+                        session.project.settings.kind,
+                    )),
+                };
+                let report = disccraft_build::build_uhd_with_progress(
+                    &session.project,
+                    &options,
+                    &mut |_, _| {},
+                    &settings,
+                )?;
+                return print_build_summary(&serde_json::json!({
+                    "output": report.output,
+                    "titles": report.titles,
+                    "chapters": report.chapters,
+                    "totalBytes": report.total_bytes,
+                    "seconds": report.seconds
+                }));
+            }
             build_project(
                 &project,
                 &path,
@@ -284,11 +331,7 @@ fn run(cli: Cli) -> Result<(), String> {
             tsmuxer,
             hdr,
         } => {
-            let hdr = match hdr {
-                UhdHdr::DolbyVision => uhd::Hdr::DolbyVision,
-                UhdHdr::Hdr10Plus => uhd::Hdr::Hdr10Plus,
-            };
-            uhd::export(&source, &iso, &tsmuxer, hdr)?;
+            uhd::export(&source, &iso, &tsmuxer, hdr.into())?;
             println!("Wrote {}", iso.display());
             Ok(())
         }

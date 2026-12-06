@@ -449,6 +449,8 @@ pub struct DiscCraftApp {
     pub(crate) preview: PreviewState,
     pub(crate) build_output: OutputKind,
     pub(crate) build_path: String,
+    pub(crate) uhd_hdr: Option<disccraft_build::uhd::Hdr>,
+    pub(crate) uhd_tsmuxer: Option<std::path::PathBuf>,
     pub(crate) build_job: BuildJob,
     /// 「今すぐトランスコード」の裏の仕事（ビルドと同じキャッシュに変換だけを作る）。
     pub(crate) transcode_job: BuildJob,
@@ -725,6 +727,8 @@ impl DiscCraftApp {
             preview: PreviewState::default(),
             build_output: OutputKind::Folder,
             build_path: String::new(),
+            uhd_hdr: None,
+            uhd_tsmuxer: None,
             build_job: BuildJob::default(),
             transcode_job: BuildJob::default(),
             last_build: None,

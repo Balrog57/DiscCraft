@@ -324,7 +324,7 @@ fn read_header(r: &mut Reader<'_>) -> Result<(), BdmvError> {
     if !r.bytes(4)?.starts_with(b"MOBJ") {
         return Err(BdmvError("bad movie object type indicator".to_string()));
     }
-    if !r.bytes(4)?.starts_with(VERSION) {
+    if !matches!(r.bytes(4)?, b"0200" | b"0300") {
         return Err(BdmvError("bad movie object version".to_string()));
     }
     if r.u32()? != 0 {

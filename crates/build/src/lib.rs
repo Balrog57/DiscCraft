@@ -19,7 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use disccraft_bd::{BdBuildReport, build_bdmv_with};
+use disccraft_bd::{BdBuildReport, build_bdmv_with_uhd};
 /// A Blu-ray menu's pages built as one interactive composition (M10.26), for the preview.
 /// A pop-up menu's pages built as one composition over the title (GitHub issue #13), for the preview.
 pub use disccraft_bd::{PAGE_PICTURE_BUTTON, menu_page_groups, popup_page_groups};
@@ -129,6 +129,7 @@ fn for_build(project: &Project) -> Result<Project, String> {
 use disccraft_project::{DiscKind, Project};
 
 mod layer;
+pub use disccraft_bd::uhd;
 pub use layer::{
     LayerBreak, LayerBreakPlace, frame_90k, image_layer_break, layer_break_for, millis, time_text,
 };
@@ -388,6 +389,28 @@ pub fn build_with_progress(
     options: &BuildOptions,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
+    build_job(project, options, progress, None)
+}
+
+/// Build an UHD ISO from a project's menus and a whole compatible M2TS timeline.
+pub fn build_uhd_with_progress(
+    project: &Project,
+    options: &BuildOptions,
+    progress: &mut dyn FnMut(&str, f32),
+    uhd: &uhd::ProjectExport,
+) -> Result<BuildReport, String> {
+    if project.settings.kind != DiscKind::BluRay || options.output != OutputKind::Iso {
+        return Err("UHD project export requires a Blu-ray project and ISO output".to_owned());
+    }
+    build_job(project, options, progress, Some(uhd))
+}
+
+fn build_job(
+    project: &Project,
+    options: &BuildOptions,
+    progress: &mut dyn FnMut(&str, f32),
+    uhd: Option<&uhd::ProjectExport>,
+) -> Result<BuildReport, String> {
     let started = Instant::now();
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
@@ -407,7 +430,7 @@ pub fn build_with_progress(
         .cache
         .is_none()
         .then(|| disccraft_dvd::cache::track(&cache));
-    let built = build_output(project, options, (cache.as_path(), started), progress);
+    let built = build_output(project, options, (cache.as_path(), started), progress, uhd);
     if built.is_ok()
         && let Some(tracking) = tracking
     {
@@ -442,6 +465,7 @@ fn build_output(
     options: &BuildOptions,
     at: (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
+    uhd: Option<&uhd::ProjectExport>,
 ) -> Result<BuildReport, String> {
     // The ROM content is read before the long part of the build, so a folder that is gone is said at once.
     let rom = rom_tree(project)?;
@@ -458,7 +482,7 @@ fn build_output(
             build_dvd_iso(project, (&options.path, &rom), at, progress)
         }
         (DiscKind::BluRay, OutputKind::Folder) => {
-            let mut report = build_bd_folder(project, &options.path, at, progress)?;
+            let mut report = build_bd_folder(project, &options.path, at, progress, None)?;
             report.total_bytes =
                 report
                     .total_bytes
@@ -466,7 +490,7 @@ fn build_output(
             Ok(report)
         }
         (DiscKind::BluRay, OutputKind::Iso) => {
-            build_bd_iso(project, (&options.path, &rom), at, progress)
+            build_bd_iso(project, (&options.path, &rom), at, progress, uhd)
         }
         (DiscKind::Dvd, OutputKind::Ddp) => {
             build_dvd_ddp(project, (&options.path, &rom), at, progress)
@@ -577,9 +601,10 @@ fn build_bd_folder(
     path: &Path,
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
+    uhd: Option<&uhd::ProjectExport>,
 ) -> Result<BuildReport, String> {
     match catch_unwind(AssertUnwindSafe(|| {
-        build_bdmv_with(project, path, cache, &mut *progress)
+        build_bdmv_with_uhd(project, path, cache, &mut *progress, uhd)
     })) {
         Ok(Ok(report)) => Ok(report_from_bd(report, started)),
         Ok(Err(err)) => Err(err.to_string()),
@@ -593,10 +618,11 @@ fn build_bd_iso(
     (iso, rom): (&Path, &[TreeFile]),
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
+    uhd: Option<&uhd::ProjectExport>,
 ) -> Result<BuildReport, String> {
     let stem = iso.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
     let folder = iso.with_file_name(format!("{stem}.files"));
-    let mut report = build_bd_folder(project, &folder, (cache, started), progress)?;
+    let mut report = build_bd_folder(project, &folder, (cache, started), progress, uhd)?;
     progress(STEP_IMAGE, 0.0);
     stop_before_step()?;
     let mut files = Vec::new();

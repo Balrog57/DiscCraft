@@ -149,6 +149,108 @@ pub fn write_mpls(playlist: &PlayList) -> Result<Vec<u8>, BdmvError> {
     Ok(buf)
 }
 
+/// Keep the prepared UHD stream and enhancement-layer descriptors while authoring chapter marks
+/// and an optional DiscCraft pop-up. The prepared title is a single, whole clip numbered 00001.
+pub fn write_uhd_title(playlist: &PlayList, template: &[u8]) -> Result<Vec<u8>, BdmvError> {
+    let bad = || BdmvError("invalid prepared UHD title playlist".to_owned());
+    let outline = crate::outline::read_outline(template)?;
+    let [item] = playlist.items.as_slice() else {
+        return Err(bad());
+    };
+    let [source] = outline.items.as_slice() else {
+        return Err(bad());
+    };
+    if outline.version != "0300"
+        || source.clip.as_bytes() != item.clip
+        || source.in_time != item.in_time
+        || source.out_time != item.out_time
+        || source.multi_angle
+        || outline.sub_paths.len() > 1
+    {
+        return Err(bad());
+    }
+
+    let mut header = Reader::at(template, 8);
+    let list_addr = usize_from_u32(header.u32()?)?;
+    let mark_addr = usize_from_u32(header.u32()?)?;
+    let extension_addr = usize_from_u32(header.u32()?)?;
+    let mut list = Reader::at(template, list_addr);
+    list.skip(10)?;
+    let item_len = usize::from(list.u16()?);
+    let mut body = list.bytes(item_len)?.to_vec();
+    let mut stn = Reader::at(&body, 32);
+    let stn_len = usize::from(stn.u16()?);
+    let counts = stn.bytes(14)?;
+    if stn_len + 34 != item_len || counts[5..9] != [0, 0, 0, 0] {
+        return Err(bad());
+    }
+    let streams = counts[2..5]
+        .iter()
+        .map(|count| usize::from(*count))
+        .sum::<usize>();
+    if item.streams.ig.len() > 1 || item.streams.ig.len() != playlist.sub_paths.len() {
+        return Err(bad());
+    }
+    if let Some(stream) = item.streams.ig.first() {
+        // The enhancement entry comes after the primary stream entries, including our menu's IG.
+        let prefix_len = 34 + 14;
+        let mut entries = Reader::at(&body, prefix_len);
+        let mut offset = prefix_len;
+        for _ in 0..streams {
+            for _ in 0..2 {
+                let len = usize::from(entries.u8()?);
+                entries.skip(len)?;
+                offset += len + 1;
+            }
+        }
+        let mut ig = Vec::new();
+        write_sub_path_stream(&mut ig, stream, count_u8(outline.sub_paths.len())?)?;
+        let new_len = u16::try_from(stn_len + ig.len()).map_err(|_| bad())?;
+        body[32..34].copy_from_slice(&new_len.to_be_bytes());
+        body[39] = 1;
+        body.splice(offset..offset, ig);
+    }
+    body[20..28].copy_from_slice(&playlist.uo_mask.to_be_bytes());
+
+    let source_subpaths_at = list_addr + 12 + item_len;
+    let source_subpaths = template
+        .get(source_subpaths_at..mark_addr)
+        .ok_or_else(bad)?;
+    let mut out = template.get(..list_addr).ok_or_else(bad)?.to_vec();
+    out.get_mut(48..56)
+        .ok_or_else(bad)?
+        .copy_from_slice(&playlist.uo_mask.to_be_bytes());
+    let mut list = Vec::new();
+    list.extend_from_slice(&[
+        0,
+        0,
+        0,
+        1,
+        0,
+        count_u8(outline.sub_paths.len() + playlist.sub_paths.len())?,
+    ]);
+    list.extend_from_slice(&u16::try_from(body.len()).map_err(|_| bad())?.to_be_bytes());
+    list.extend_from_slice(&body);
+    list.extend_from_slice(source_subpaths);
+    for sub_path in &playlist.sub_paths {
+        write_sub_path(&mut list, sub_path)?;
+    }
+    out.extend_from_slice(&len_u32(list.len())?.to_be_bytes());
+    out.extend_from_slice(&list);
+    let mark_at = len_u32(out.len())?;
+    patch_u32(&mut out, 12, mark_at)?;
+    write_marks(&mut out, &playlist.marks)?;
+    if extension_addr != 0 {
+        if extension_addr <= mark_addr {
+            return Err(bad());
+        }
+        let ext_at = len_u32(out.len())?;
+        patch_u32(&mut out, 16, ext_at)?;
+        out.extend_from_slice(template.get(extension_addr..).ok_or_else(bad)?);
+    }
+    Ok(out)
+}
+
 /// Read a playlist file written by [`write_mpls`].
 pub fn read_mpls(data: &[u8]) -> Result<PlayList, BdmvError> {
     let mut r = Reader::at(data, 0);

@@ -2,9 +2,11 @@
 
 use crate::app::DiscCraftApp;
 use crate::build_panel::{format_bytes, problem_label, usage_fraction};
+use crate::file_dialogs::{Then, ask};
 use crate::i18n::{tl, tlf};
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
+use craft_dialogs::FileDialog;
 use craft_theme::ColorToken;
 
 use disccraft_build::OutputKind;
@@ -280,6 +282,7 @@ impl DiscCraftApp {
 
         self.source_section(ui);
         self.destination_section(ui);
+        self.uhd_section(ui);
         self.disc_info_section(ui);
 
         if self.session.project.settings.kind == DiscKind::Dvd {
@@ -294,6 +297,44 @@ impl DiscCraftApp {
 
         self.project_check_section(ui);
         self.result_section(ui);
+    }
+
+    fn uhd_section(&mut self, ui: &mut Ui) {
+        use disccraft_build::uhd::Hdr;
+
+        if self.session.project.settings.kind != DiscKind::BluRay
+            || self.build_output != OutputKind::Iso
+            || self.disc.chosen
+        {
+            return;
+        }
+        crate::theme::group_box(ui, "build_uhd", tl!("Ultra HD Blu-ray"), |ui| {
+            ui.add_enabled_ui(!self.build_job.is_running(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(tl!("Video export"));
+                    egui::ComboBox::from_id_salt("build_uhd_hdr")
+                        .selected_text(match self.uhd_hdr {
+                            None => tl!("Standard Blu-ray"),
+                            Some(Hdr::DolbyVision) => "Dolby Vision",
+                            Some(Hdr::Hdr10Plus) => "HDR10+",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.uhd_hdr, None, tl!("Standard Blu-ray"));
+                            ui.selectable_value(&mut self.uhd_hdr, Some(Hdr::DolbyVision), "Dolby Vision");
+                            ui.selectable_value(&mut self.uhd_hdr, Some(Hdr::Hdr10Plus), "HDR10+");
+                        });
+                    if self.uhd_hdr.is_some() && ui.button(tl!("Choose tsMuxeR…")).clicked() {
+                        ask(FileDialog::open(), Then::UhdMuxer);
+                    }
+                });
+                if self.uhd_hdr.is_some() {
+                    ui.label(tl!("Use one whole UHD M2TS timeline with its embedded tracks. The project supplies the menus and chapter marks."));
+                    if let Some(path) = self.uhd_tsmuxer.as_ref() {
+                        ui.label(path.display().to_string());
+                    }
+                }
+            });
+        });
     }
 
     /// Draws the format and output row with the Build button at the right (Encore's layout). In a narrow panel the

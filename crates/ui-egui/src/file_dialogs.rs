@@ -38,6 +38,8 @@ pub(crate) enum Then {
     ImportBluray,
     /// The Build panel's output Browse…
     BuildPath,
+    /// The local tsMuxeR executable selected for UHD export.
+    UhdMuxer,
     /// The disc's ROM content Browse…
     RomContent,
     /// Locate Transcoded File: the video, then [`Then::LocateSound`].
@@ -181,6 +183,7 @@ impl DiscCraftApp {
             Then::RelinkAsset(id) => self.relink_asset_to(id, &first),
             Then::ImportBluray => self.import_bluray_from(&first),
             Then::BuildPath => self.build_path = first.to_string_lossy().to_string(),
+            Then::UhdMuxer => self.uhd_tsmuxer = Some(first),
             Then::RomContent => self.rom_content_chosen(&first),
             Then::LocateVideo { asset, disc } => self.locate_transcoded_sound(asset, disc, first),
             Then::LocateSound { asset, disc, video } => {

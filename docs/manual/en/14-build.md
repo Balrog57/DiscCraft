@@ -27,6 +27,25 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Project Check | Check results (the same rows as the Check Project window) |
 | Result | Errors, number of titles / chapters / size, **Simulate** (run a VM after building to a folder) |
 
+### Ultra HD Blu-ray with menus
+
+In a Blu-ray project, import an unencrypted, disc-compatible 2160p HEVC Main 10 M2TS as one whole timeline.
+Author the menus and links in DiscCraft. Set the first-play link to your main menu and link its buttons to
+the timeline or its chapters. Choose the timeline’s end action in the usual way.
+
+In **Build**, select **Blu-ray Image**, then choose **Dolby Vision** or **HDR10+** under **Ultra HD Blu-ray**.
+Use **Choose tsMuxeR…** to select a locally installed, UHD-capable tsMuxeR. The export validates the
+resulting UHD playlist before creating the ISO. Dolby Vision requires a compatible dual-layer source
+(Profile 7). The title’s encoded video, audio and PGS tracks come from the M2TS. DiscCraft generates SDR
+HDMV menus and the navigation and chapter marks from the project. Separate audio or subtitle assets,
+changes to embedded track order, trimming, multiple titles, slideshows and chapter playlists are outside
+this export mode.
+
+Use the same project exporter from the command line with
+`disccraft-cli build Movie.dcproj --iso Movie.iso --hdr dolby-vision --tsmuxer /path/to/tsMuxeR`.
+The other HDR value is `hdr10-plus`.
+
+
 ## 14.2 Destination
 
 If empty, files are created in the location indicated by faint text: `<Project Name>_DVD` / `_BD` next to the project,

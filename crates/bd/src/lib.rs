@@ -27,6 +27,7 @@ use disccraft_project::{
 
 use clip::BuiltClip;
 use menus::{MenuClip, MenuDirs};
+pub mod uhd;
 mod uo;
 
 pub use menus::PAGE_PICTURE_BUTTON;
@@ -280,6 +281,17 @@ pub fn build_bdmv_with(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BdBuildReport, BdError> {
+    build_bdmv_with_uhd(project, out_dir, cache_dir, progress, None)
+}
+
+/// Author the project's navigation and menus, optionally using a prepared UHD source for its title.
+pub fn build_bdmv_with_uhd(
+    project: &Project,
+    out_dir: &Path,
+    cache_dir: &Path,
+    progress: &mut dyn FnMut(&str, f32),
+    uhd: Option<&uhd::ProjectExport>,
+) -> Result<BdBuildReport, BdError> {
     if project.settings.kind != DiscKind::BluRay {
         return Err(invalid("project is not a Blu-ray project"));
     }
@@ -290,23 +302,27 @@ pub fn build_bdmv_with(
     let project = &expanded;
 
     let dirs = prepare_directories(out_dir)?;
-    // In HD (and in SD as H.264, M10.41) the timelines' video is encoded below; their SD MPEG-2 would be made only to
-    // be thrown away.
-    let titles = if project.settings.bd_encodes_titles() {
-        load_title_streams_for_hd(project, cache_dir, progress)
-    } else {
-        load_title_streams(project, cache_dir, progress)
-    }
-    .map_err(|error| BdError::Prepare(error.to_string()))?;
-
-    // The HD video's bitrate: the format's usual one, or less when the titles would not fit the disc at it (each
-    // title at its own format's codec's).
-    let hd_budget =
-        disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
-    let hd_titles = hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
-
     let mut output = BuildOutput::default();
-    let pending = write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?;
+    let pending = if let Some(options) = uhd {
+        uhd::prepare_project(project, options, out_dir, &dirs, &mut output, progress)?
+    } else {
+        // In HD (and in SD as H.264, M10.41) the timelines' video is encoded below; their SD MPEG-2 would be made only to
+        // be thrown away.
+        let titles = if project.settings.bd_encodes_titles() {
+            load_title_streams_for_hd(project, cache_dir, progress)
+        } else {
+            load_title_streams(project, cache_dir, progress)
+        }
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
+
+        // The HD video's bitrate: the format's usual one, or less when the titles would not fit the disc at it (each
+        // title at its own format's codec's).
+        let hd_budget = disccraft_dvd::hd_budget(project)
+            .map_err(|error| BdError::Prepare(error.to_string()))?;
+        let hd_titles = hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
+
+        write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?
+    };
     let next_title = write_project_playlists(project, &mut output)?;
     let first_playlist = u16_from_usize(
         output
@@ -382,6 +398,7 @@ struct Directories {
 #[derive(Default)]
 struct BuildOutput {
     reports: Vec<BdTitleReport>,
+    uhd: Option<uhd::PreparedMetadata>,
     navs: Vec<TitleNav>,
     built: Vec<BuiltClip>,
     timeline_titles: BTreeMap<u64, u16>,
@@ -551,6 +568,14 @@ fn popup_pages_of(
         return None;
     };
     let timeline = project.timelines.get(&TimelineId(id))?;
+    popup_pages_for_timeline(project, timeline, groups)
+}
+
+fn popup_pages_for_timeline(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+    groups: &[Vec<usize>],
+) -> Option<Vec<usize>> {
     // Encore's "Set as Blu-ray Pop-up Menu": only flagged menus pop up over the title.
     let menu_id = project.timeline_popup(timeline)?;
     let index = project.menus.keys().position(|key| *key == menu_id)?;
@@ -672,8 +697,11 @@ fn record_title_files(
         }
         playlist.sub_paths = vec![sub_path];
     }
-    let playlist_bytes =
-        mpls::write_mpls(&playlist).map_err(|error| BdError::Bdmv(error.to_string()))?;
+    let playlist_bytes = match &output.uhd {
+        Some(uhd) => mpls::write_uhd_title(&playlist, &uhd.playlist),
+        None => mpls::write_mpls(&playlist),
+    }
+    .map_err(|error| BdError::Bdmv(error.to_string()))?;
     let playlist_size = write_bytes(&playlist_path, &playlist_bytes)?;
     add_total(output, playlist_size)?;
     output.backup_files.push((
@@ -871,22 +899,7 @@ fn push_title_nav(
                 .timelines
                 .get(&TimelineId(id))
                 .ok_or_else(|| invalid("timeline does not exist"))?;
-            output.timeline_titles.insert(id, number);
-            output.navs.push(TitleNav {
-                playlist: u32::from(number),
-                end_action: timeline.end_action.clone(),
-                end_override: effective_override(
-                    &timeline.end_action,
-                    timeline.override_link.as_ref(),
-                ),
-                parental: title_parental(
-                    project,
-                    timeline.parental_level,
-                    &timeline.parental_alternative,
-                ),
-                versions: Vec::new(),
-                items: Vec::new(),
-            });
+            push_timeline_nav(project, timeline, number, output);
         }
         TitleSource::Slideshow(id) => {
             let slideshow = project
@@ -906,6 +919,27 @@ fn push_title_nav(
     }
 
     Ok(())
+}
+
+fn push_timeline_nav(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+    number: u16,
+    output: &mut BuildOutput,
+) {
+    output.timeline_titles.insert(timeline.id.0, number);
+    output.navs.push(TitleNav {
+        playlist: u32::from(number),
+        end_action: timeline.end_action.clone(),
+        end_override: effective_override(&timeline.end_action, timeline.override_link.as_ref()),
+        parental: title_parental(
+            project,
+            timeline.parental_level,
+            &timeline.parental_alternative,
+        ),
+        versions: Vec::new(),
+        items: Vec::new(),
+    });
 }
 
 /// Project playlists (M6.555): a title each, whose movie object plays its items' titles in turn as a DVD's playlist
@@ -1572,8 +1606,11 @@ fn write_navigation(
         video_format: 0,
         frame_rate: 0,
     };
-    let index_bytes =
-        index::write_index(&index_table).map_err(|error| BdError::Bdmv(error.to_string()))?;
+    let index_bytes = match &output.uhd {
+        Some(uhd) => index::write_uhd_index(&index_table, &uhd.index),
+        None => index::write_index(&index_table),
+    }
+    .map_err(|error| BdError::Bdmv(error.to_string()))?;
     let index_size = write_bytes(&index_path, &index_bytes)?;
     add_total(output, index_size)?;
     output
@@ -1581,8 +1618,11 @@ fn write_navigation(
         .push((index_path, PathBuf::from("index.bdmv"), index_size));
 
     let object_path = dirs.bdmv.join("MovieObject.bdmv");
-    let object_bytes = mobj::write_movie_objects(&navigation.objects)
+    let mut object_bytes = mobj::write_movie_objects(&navigation.objects)
         .map_err(|error| BdError::Bdmv(error.to_string()))?;
+    if output.uhd.is_some() {
+        object_bytes[4..8].copy_from_slice(b"0300");
+    }
     let object_size = write_bytes(&object_path, &object_bytes)?;
     add_total(output, object_size)?;
     output
