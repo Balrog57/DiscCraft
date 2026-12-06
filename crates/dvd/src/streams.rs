@@ -39,6 +39,11 @@ pub enum TitleAudio {
         /// ISO 639-1 language code, when set.
         language: Option<[u8; 2]>,
     },
+    /// Encoded Blu-ray audio units ready for multiplexing without decoding.
+    BluRayHd {
+        units: Vec<disccraft_m2tsmux::EsUnit>,
+        coding: disccraft_bdmv::StreamCoding,
+    },
     /// LPCM samples (big-endian, 16-bit, 48 kHz).
     Lpcm {
         /// Parsed samples.
@@ -548,5 +553,6 @@ fn convert_audio(audio: LoadedAudio) -> TitleAudio {
         },
         LoadedAudio::Lpcm { stream, language } => TitleAudio::Lpcm { stream, language },
         LoadedAudio::Mp2 { .. } => TitleAudio::Mp2,
+        LoadedAudio::BluRayHd { units, coding } => TitleAudio::BluRayHd { units, coding },
     }
 }

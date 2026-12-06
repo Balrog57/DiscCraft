@@ -592,6 +592,7 @@ pub(crate) fn import_playlist(
         }
         for (stream, language) in &tracks {
             found.audio.push(AudioTrack {
+                blu_ray_pid: None,
                 asset: first,
                 language: language.clone(),
                 stream: u32::try_from(*stream).unwrap_or(0),

@@ -92,6 +92,7 @@ pub(crate) fn pes_packet(
     dts: Option<u64>,
     payload: &[u8],
     bounded: bool,
+    stream_id_extension: Option<u8>,
 ) -> Result<Vec<u8>, M2tsError> {
     let has_dts = match dts {
         Some(value) => value != pts,
@@ -99,7 +100,8 @@ pub(crate) fn pes_packet(
     };
 
     let timestamp_len = if has_dts { 10 } else { 5 };
-    let length = 3 + timestamp_len + payload.len();
+    let header_len = timestamp_len + if stream_id_extension.is_some() { 3 } else { 0 };
+    let length = 3 + usize::from(header_len) + payload.len();
 
     let pes_length = if bounded {
         u16::try_from(length).map_err(|_| M2tsError(format!("PES packet too large: {length}")))?
@@ -114,8 +116,8 @@ pub(crate) fn pes_packet(
     out.push(u8::try_from(pes_length & 0xFF).unwrap_or(0));
 
     out.push(0x84);
-    out.push(if has_dts { 0xC0 } else { 0x80 });
-    out.push(if has_dts { 10 } else { 5 });
+    out.push((if has_dts { 0xC0 } else { 0x80 }) | u8::from(stream_id_extension.is_some()));
+    out.push(header_len);
 
     let pts_prefix = if has_dts { 3 } else { 2 };
     write_timestamp(&mut out, pts_prefix, pts);
@@ -124,6 +126,9 @@ pub(crate) fn pes_packet(
         write_timestamp(&mut out, 1, value);
     }
 
+    if let Some(id) = stream_id_extension {
+        out.extend_from_slice(&[0x01, 0x81, id]);
+    }
     out.extend_from_slice(payload);
 
     Ok(out)
@@ -262,7 +267,7 @@ mod tests {
 
     #[test]
     fn pes_pts_only_header() -> Result<(), M2tsError> {
-        let pes = pes_packet(0xE0, 90_000, None, b"x", false)?;
+        let pes = pes_packet(0xE0, 90_000, None, b"x", false, None)?;
 
         assert_eq!(
             &pes[..14],
@@ -276,7 +281,7 @@ mod tests {
 
     #[test]
     fn pes_pts_dts_header() -> Result<(), M2tsError> {
-        let pes = pes_packet(0xE0, 90_000, Some(80_000), b"x", true)?;
+        let pes = pes_packet(0xE0, 90_000, Some(80_000), b"x", true, None)?;
 
         assert_eq!(pes[6], 0x84);
         assert_eq!(pes[7], 0xC0);

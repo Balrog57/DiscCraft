@@ -76,6 +76,7 @@ fn the_videos_own_sound_as_audio_1_builds_like_the_implicit_soundtrack() {
         let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
         if explicit {
             project.timeline_mut(t).unwrap().audio.push(AudioTrack {
+                blu_ray_pid: None,
                 more: Vec::new(),
                 asset: v,
                 stream: 0,

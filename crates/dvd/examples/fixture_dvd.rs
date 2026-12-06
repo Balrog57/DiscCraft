@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     project.add_chapter(timeline, Tick(10 * 254_016_000_000), None)?;
     if let Some(tl) = project.timeline_mut(timeline) {
         tl.audio.push(AudioTrack {
+            blu_ray_pid: None,
             more: Vec::new(),
             asset: audio,
             stream: 0,

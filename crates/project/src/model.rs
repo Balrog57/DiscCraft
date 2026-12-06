@@ -988,6 +988,9 @@ pub struct Chapter {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioTrack {
+    /// An encoded audio PID to copy from the referenced Blu-ray M2TS clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blu_ray_pid: Option<u16>,
     /// Referenced asset.
     pub asset: AssetId,
     /// Language code.
@@ -1041,6 +1044,7 @@ impl AudioTrack {
     #[must_use]
     pub fn of(asset: AssetId) -> Self {
         Self {
+            blu_ray_pid: None,
             asset,
             language: String::new(),
             stream: 0,

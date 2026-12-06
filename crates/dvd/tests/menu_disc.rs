@@ -249,6 +249,7 @@ fn build_project(video: &Path, audio: &Path) -> Result<Project, Box<dyn Error>> 
     project.add_chapter(t, Tick(10 * TICKS_PER_SECOND), None)?;
     let tl = project.timeline_mut(t).ok_or("timeline")?;
     tl.audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: a,
         stream: 0,

@@ -64,6 +64,8 @@ pub(crate) enum PreparedAudio {
     Ac3(PathBuf),
     /// DTS elementary stream passed through.
     Dts(PathBuf),
+    /// Copy an encoded HD audio PID from an authored M2TS clip.
+    BluRayHd { path: PathBuf, pid: u16 },
     /// MPEG-1 Layer II elementary stream passed through (a PAL DVD).
     Mp2(PathBuf),
     /// AC-3 demuxed from a program or transport stream, starting `delay` (27 MHz) after the title's first picture
@@ -2150,6 +2152,19 @@ fn prepare_audio_tracks(
             .ok_or_else(|| DvdError::Invalid("referenced asset does not exist".to_string()))?;
         let media = asset.media_file();
         let path: &Path = &media;
+
+        if let Some(pid) = track.blu_ray_pid {
+            if project.settings.kind != DiscKind::BluRay || !track.is_whole() {
+                return Err(DvdError::Unsupported(
+                    "copying Blu-ray HD audio requires a whole, unshifted audio track on a Blu-ray project".to_string(),
+                ));
+            }
+            out.push(PreparedAudio::BluRayHd {
+                path: path.to_path_buf(),
+                pid,
+            });
+            continue;
+        }
 
         // Another sound stream of the file than its first (M6.418): decoded from that stream, cut, and made Dolby
         // Digital (or PCM, as its asset asks), whatever the file's first stream could go on the disc as.
@@ -5505,6 +5520,7 @@ pub fn with_clip_sounds(project: &Project) -> Project {
         }
         if let Some(first) = clips.first().copied() {
             timeline.audio.push(disccraft_project::AudioTrack {
+                blu_ray_pid: None,
                 more: clips.get(1..).unwrap_or(&[]).to_vec(),
                 asset: first.asset,
                 stream: 0,

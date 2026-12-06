@@ -202,6 +202,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: false,
     },
     CommandSpec {
+        id: "timeline.addBluRayLosslessTrack",
+        label: "Add Encoded Blu-ray Audio Track",
+        menu: &["Timeline"],
+        shortcut: None,
+        params: r#"{"timeline": id, "asset": M2TS asset id, "pid": number, "language"?: string}"#,
+        enabled: always_enabled,
+        run: run_add_bluray_lossless_track,
+        journal: true,
+    },
+    CommandSpec {
         id: "timeline.addAudioTrack",
         label: "Add Audio Track",
         menu: &["Timeline"],
@@ -600,6 +610,7 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId) {
                 .unwrap_or_default();
             for stream in 0..streams {
                 timeline.audio.push(disccraft_project::AudioTrack {
+                    blu_ray_pid: None,
                     more: Vec::new(),
                     asset: video,
                     stream: u32::try_from(stream).unwrap_or(0),
@@ -904,6 +915,7 @@ fn place_own_sound(
             return Ok(None);
         };
         let track = AudioTrack {
+            blu_ray_pid: None,
             more: clips.get(1..).unwrap_or(&[]).to_vec(),
             asset: first.asset,
             stream: 0,
@@ -2194,6 +2206,46 @@ fn run_remove_subtitle_track(session: &mut Session, params: &Value) -> CommandRe
     Ok(object(&[]))
 }
 
+fn run_add_bluray_lossless_track(session: &mut Session, params: &Value) -> CommandResult {
+    if session.project.settings.kind != DiscKind::BluRay {
+        return Err("Encoded Blu-ray audio requires a Blu-ray project".to_string());
+    }
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let asset = AssetId(req_u64(params, "asset")?);
+    let pid = u16::try_from(req_u64(params, "pid")?)
+        .ok()
+        .filter(|pid| (1..0x1FFF).contains(pid))
+        .ok_or_else(|| "Invalid Blu-ray audio PID".to_string())?;
+    let language = opt_str(params, "language")?.unwrap_or_default();
+    let source = session
+        .project
+        .assets
+        .get(&asset)
+        .ok_or_else(|| "Unknown source asset".to_string())?;
+    if source.offline
+        || !source
+            .media_file()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m2ts"))
+    {
+        return Err("Select an online M2TS clip with its original BDMV CLIPINF folder".to_string());
+    }
+    let timeline = session
+        .project
+        .timeline_mut(timeline)
+        .ok_or_else(|| "Unknown timeline".to_string())?;
+    if timeline.audio.len() >= 32 {
+        return Err("Blu-ray timelines support at most 32 audio tracks".to_string());
+    }
+    let index = timeline.audio.len();
+    timeline.audio.push(AudioTrack {
+        blu_ray_pid: Some(pid),
+        language,
+        ..AudioTrack::of(asset)
+    });
+    Ok(serde_json::json!({"track": index}))
+}
+
 fn run_add_audio_track(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let asset = AssetId(req_u64(params, "asset")?);
@@ -2238,6 +2290,7 @@ fn run_add_audio_track(session: &mut Session, params: &Value) -> CommandResult {
     }
 
     timeline.audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: asset_id,
         stream,

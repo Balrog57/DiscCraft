@@ -58,7 +58,7 @@ pub(crate) fn build_title_set(
     ),
 ) -> Result<BuiltVts, DvdError> {
     let mut sink = VobFileSink::new(video_ts, vts);
-    let input = mux_input(loaded);
+    let input = mux_input(loaded)?;
     // Progress panel ▸ Stop also ends a title's multiplexing before its next VOBU (M6.340).
     let extra = MuxExtra {
         stop: Some(crate::stop_requested),
@@ -466,28 +466,33 @@ fn build_tmap_from(
 }
 
 /// Build mux input from loaded title data.
-fn mux_input<'a>(loaded: &'a LoadedTitle) -> MuxInput<'a> {
+fn mux_input<'a>(loaded: &'a LoadedTitle) -> Result<MuxInput<'a>, DvdError> {
     let audio = loaded
         .audio
         .iter()
-        .map(|item| match item {
-            LoadedAudio::Ac3 { stream, data, .. } => AudioSource::Ac3 {
-                stream,
-                data: data.as_slice(),
-            },
-            LoadedAudio::Dts { stream, data, .. } => AudioSource::Dts {
-                stream,
-                data: data.as_slice(),
-            },
-            LoadedAudio::Lpcm { stream, .. } => AudioSource::Lpcm(stream),
-            LoadedAudio::Mp2 { stream, data, .. } => AudioSource::Mpeg {
-                stream,
-                data: data.as_slice(),
-            },
+        .map(|item| {
+            Ok(match item {
+                LoadedAudio::Ac3 { stream, data, .. } => AudioSource::Ac3 {
+                    stream,
+                    data: data.as_slice(),
+                },
+                LoadedAudio::Dts { stream, data, .. } => AudioSource::Dts {
+                    stream,
+                    data: data.as_slice(),
+                },
+                LoadedAudio::Lpcm { stream, .. } => AudioSource::Lpcm(stream),
+                LoadedAudio::Mp2 { stream, data, .. } => AudioSource::Mpeg {
+                    stream,
+                    data: data.as_slice(),
+                },
+                LoadedAudio::BluRayHd { .. } => {
+                    return Err(invalid("HD audio cannot be authored on a DVD"));
+                }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, DvdError>>()?;
 
-    MuxInput {
+    Ok(MuxInput {
         video: &loaded.video,
         video_data: &*loaded.video_data,
         audio,
@@ -496,7 +501,7 @@ fn mux_input<'a>(loaded: &'a LoadedTitle) -> MuxInput<'a> {
         vob_id: 1,
         ntsc: loaded.ntsc,
         subpictures: loaded.subpictures.clone(),
-    }
+    })
 }
 
 /// Sum file sizes.
@@ -516,6 +521,9 @@ fn build_audio_attrs(audio: &[LoadedAudio]) -> Result<Vec<AudioAttr>, DvdError> 
 
     for item in audio {
         let (coding, channels, language, (bits, sample_rate)) = match item {
+            LoadedAudio::BluRayHd { .. } => {
+                return Err(invalid("HD audio cannot be authored on a DVD"));
+            }
             LoadedAudio::Ac3 {
                 stream, language, ..
             } => (

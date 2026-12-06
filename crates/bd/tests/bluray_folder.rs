@@ -57,6 +57,7 @@ fn project(video: &Path, audio: &Path) -> Project {
     let a = p.add_asset(audio).unwrap();
     let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
     p.timeline_mut(t).unwrap().audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: a,
         stream: 0,

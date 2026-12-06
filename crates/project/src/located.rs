@@ -76,6 +76,7 @@ impl Project {
                 {
                     let trim = timeline.video_trims.first().copied().unwrap_or_default();
                     timeline.audio.push(AudioTrack {
+                        blu_ray_pid: None,
                         asset: sound,
                         stream: 0,
                         language: language.clone(),
@@ -125,6 +126,7 @@ mod tests {
             .ok_or("timeline")?
             .audio
             .push(crate::AudioTrack {
+                blu_ray_pid: None,
                 asset: music,
                 stream: 0,
                 language: "en".to_owned(),

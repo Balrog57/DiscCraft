@@ -43,6 +43,7 @@ fn a_96_khz_24_bit_wav_is_lpcm_on_a_dvd() {
     let a = project.add_asset(&wav).unwrap();
     let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
     project.timeline_mut(t).unwrap().audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: a,
         stream: 0,

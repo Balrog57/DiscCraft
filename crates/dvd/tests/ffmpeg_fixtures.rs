@@ -220,6 +220,7 @@ fn a_dvd_compliant_program_stream_is_repackaged() -> Result<(), Box<dyn Error>> 
                 .ok_or("no timeline")?
                 .audio
                 .push(disccraft_project::AudioTrack {
+                    blu_ray_pid: None,
                     more: Vec::new(),
                     asset: video,
                     stream: 0,
@@ -909,6 +910,7 @@ fn build_project(video: &Path, audio: &Path) -> Result<Project, Box<dyn Error>> 
 
     let timeline = project.timeline_mut(timeline).ok_or("missing timeline")?;
     timeline.audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: audio_asset,
         stream: 0,

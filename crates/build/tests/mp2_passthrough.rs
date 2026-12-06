@@ -56,6 +56,7 @@ fn an_mp2_file_is_passed_through_on_a_pal_dvd() {
     let a = project.add_asset(&mp2).unwrap();
     let t = project.add_timeline(v, Some("Main".to_string())).unwrap();
     project.timeline_mut(t).unwrap().audio.push(AudioTrack {
+        blu_ray_pid: None,
         more: Vec::new(),
         asset: a,
         stream: 0,

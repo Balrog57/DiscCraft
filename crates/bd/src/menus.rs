@@ -251,6 +251,7 @@ fn write_hd_motion_menu_clip(
             .checked_add(usize::try_from(unit.len).map_err(|_| invalid("unit too large"))?)
             .ok_or_else(|| invalid("unit range overflow"))?;
         units.push(EsUnit {
+            ac3_companion: false,
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
             data: motion
@@ -540,6 +541,7 @@ fn mux_inputs(
                 StreamKind::Mpeg2Video
             },
             units: vec![EsUnit {
+                ac3_companion: false,
                 pts,
                 dts,
                 data: video_data,
@@ -1314,6 +1316,7 @@ fn normal_object_id(index: usize, count: usize) -> Result<u16, BdError> {
 
 fn segment_unit(segment: TimedSegment) -> Result<EsUnit, BdError> {
     Ok(EsUnit {
+        ac3_companion: false,
         pts: segment.pts,
         dts: segment.dts,
         data: segment.data,

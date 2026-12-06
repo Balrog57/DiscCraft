@@ -22,7 +22,7 @@ pub use lpcm::{
     read_bd_lpcm_header,
 };
 pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with};
-pub use read::pes_payloads;
+pub use read::{hd_audio_units, pes_payloads};
 
 use std::fmt;
 
@@ -69,6 +69,10 @@ pub enum StreamKind {
     Ac3,
     /// DTS audio (core frames, M6.348).
     Dts,
+    /// A TrueHD track and its AC-3 companion on one PID.
+    TrueHd,
+    /// DTS-HD Master Audio, including its extension payload.
+    DtsHdMa,
     /// Presentation graphics (one segment per unit).
     Pgs,
     /// Interactive graphics (one segment per unit).
@@ -85,6 +89,8 @@ impl StreamKind {
             Self::Lpcm => 0x80,
             Self::Ac3 => 0x81,
             Self::Dts => 0x82,
+            Self::TrueHd => 0x83,
+            Self::DtsHdMa => 0x86,
             Self::Pgs => 0x90,
             Self::Igs => 0x91,
         }
@@ -96,6 +102,7 @@ impl StreamKind {
         match self {
             Self::Mpeg2Video | Self::H264Video => 0xE0,
             Self::Lpcm | Self::Ac3 | Self::Dts | Self::Pgs | Self::Igs => 0xBD,
+            Self::TrueHd | Self::DtsHdMa => 0xFD,
         }
     }
 
@@ -115,6 +122,8 @@ pub struct EsUnit {
     pub dts: u64,
     /// PES payload.
     pub data: Vec<u8>,
+    /// True if this access unit is the AC-3 companion of a TrueHD track.
+    pub ac3_companion: bool,
     /// Whether decoding can start here (an I picture with its sequence header).
     pub random_access: bool,
 }

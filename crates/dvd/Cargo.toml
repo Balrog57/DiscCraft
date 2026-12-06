@@ -19,6 +19,7 @@ disccraft-pgs.workspace = true
 disccraft-project.workspace = true
 disccraft-psmux.workspace = true
 disccraft-m2tsmux.workspace = true
+disccraft-bdmv.workspace = true
 disccraft-ifo.workspace = true
 disccraft-vm.workspace = true
 thiserror.workspace = true

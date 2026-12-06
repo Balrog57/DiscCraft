@@ -1950,6 +1950,7 @@ mod tests {
         );
         movie.audio = vec![
             AudioTrack {
+                blu_ray_pid: None,
                 more: Vec::new(),
                 asset: AssetId(2),
                 stream: 0,
@@ -1959,6 +1960,7 @@ mod tests {
                 trim_end: None,
             },
             AudioTrack {
+                blu_ray_pid: None,
                 more: Vec::new(),
                 asset: AssetId(3),
                 stream: 0,

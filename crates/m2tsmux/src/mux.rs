@@ -375,7 +375,18 @@ fn build_pes(
         Some(es.dts),
         payload,
         !input.kind.is_video(),
+        stream_id_extension(input.kind, es),
     )
+}
+
+/// The HDMV PES extension identifies the encoded stream within stream ID 0xFD.
+fn stream_id_extension(kind: StreamKind, unit: &crate::EsUnit) -> Option<u8> {
+    match kind {
+        StreamKind::DtsHdMa => Some(0x71),
+        StreamKind::TrueHd if unit.ac3_companion => Some(0x76),
+        StreamKind::TrueHd => Some(0x72),
+        _ => None,
+    }
 }
 
 /// Build per-stream PES queues and the initial clock (`packet_time`: one source packet at the mux rate, 27 MHz).
@@ -399,6 +410,7 @@ fn build_queues(
                 Some(unit.dts),
                 &[],
                 bounded,
+                stream_id_extension(stream.kind, unit),
             )?;
             let payload = match reader {
                 Some(reader) => reader.len(number),
@@ -467,7 +479,11 @@ fn plan_video_ahead(queue: &mut VecDeque<PesItem>, packet_time: u64) {
 fn window_ticks(kind: StreamKind) -> u64 {
     match kind {
         StreamKind::Mpeg2Video | StreamKind::H264Video => VIDEO_WINDOW,
-        StreamKind::Lpcm | StreamKind::Ac3 | StreamKind::Dts => AUDIO_WINDOW,
+        StreamKind::Lpcm
+        | StreamKind::Ac3
+        | StreamKind::Dts
+        | StreamKind::TrueHd
+        | StreamKind::DtsHdMa => AUDIO_WINDOW,
         StreamKind::Pgs | StreamKind::Igs => GRAPHICS_WINDOW,
     }
 }
@@ -566,6 +582,7 @@ mod tests {
     fn a_stop_ends_the_multiplexing() {
         let units: Vec<EsUnit> = (0..10)
             .map(|index| EsUnit {
+                ac3_companion: false,
                 pts: 45_000 + 3_003 * index,
                 dts: 45_000 + 3_003 * index,
                 data: vec![0_u8; 100],
@@ -600,6 +617,7 @@ mod tests {
             pid: VIDEO_PID,
             kind: StreamKind::Mpeg2Video,
             units: vec![EsUnit {
+                ac3_companion: false,
                 pts: 27_000,
                 dts: 27_000,
                 data: vec![0_u8; 40_000],
@@ -611,6 +629,7 @@ mod tests {
             kind: StreamKind::Igs,
             units: (0..3)
                 .map(|index| EsUnit {
+                    ac3_companion: false,
                     pts: 27_000,
                     dts: 15_000 + index,
                     data: vec![0_u8; 3_000],
@@ -660,6 +679,7 @@ mod tests {
                 let dts = 45_000 + 3_003 * index;
 
                 EsUnit {
+                    ac3_companion: false,
                     pts: dts,
                     dts,
                     data: vec![0_u8; 1_000],
@@ -673,6 +693,7 @@ mod tests {
                 let pts = 45_000 + 450 * index;
 
                 EsUnit {
+                    ac3_companion: false,
                     pts,
                     dts: pts,
                     data: vec![0_u8; 964],
@@ -784,6 +805,7 @@ mod tests {
                     125_000
                 };
                 EsUnit {
+                    ac3_companion: false,
                     pts: dts + frame,
                     dts,
                     data: vec![0_u8; size],
@@ -795,6 +817,7 @@ mod tests {
             .map(|index| {
                 let pts = 90_000 + 2_880 * index;
                 EsUnit {
+                    ac3_companion: false,
                     pts,
                     dts: pts,
                     data: vec![0_u8; 640],

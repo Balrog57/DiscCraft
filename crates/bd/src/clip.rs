@@ -298,6 +298,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
                     u64::try_from(value).map_err(|_| invalid("subtitle before the title starts"))
                 };
                 Ok(EsUnit {
+                    ac3_companion: false,
                     pts: time(segment.pts)?,
                     dts: time(segment.dts)?,
                     data: segment.data.clone(),
@@ -333,6 +334,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
     Ok(segments
         .into_iter()
         .map(|s| EsUnit {
+            ac3_companion: false,
             pts: s.pts,
             dts: s.dts,
             data: s.data,
@@ -360,6 +362,7 @@ fn hd_units(title: &TitleStreams, hd: &HdTitle) -> Result<Vec<EsUnit>, BdError> 
     let mut units = Vec::with_capacity(hd.units.len());
     for unit in &hd.units {
         units.push(EsUnit {
+            ac3_companion: false,
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
             data: Vec::new(),
@@ -413,6 +416,7 @@ pub(crate) fn picture_units(
         let random_access = matches!(picture.kind, PictureType::I) && picture.has_sequence_header;
 
         units.push(EsUnit {
+            ac3_companion: false,
             pts,
             dts,
             data,
@@ -486,6 +490,22 @@ fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdE
                 });
                 streams.push(Stream { pid, coding });
             }
+            TitleAudio::BluRayHd { units, coding } => {
+                let kind = match coding {
+                    StreamCoding::TrueHd { .. } => StreamKind::TrueHd,
+                    StreamCoding::DtsHdMa { .. } => StreamKind::DtsHdMa,
+                    _ => return Err(invalid("invalid HD audio coding type")),
+                };
+                inputs.push(EsInput {
+                    pid,
+                    kind,
+                    units: units.clone(),
+                });
+                streams.push(Stream {
+                    pid,
+                    coding: *coding,
+                });
+            }
             // MPEG audio is passed through only for a PAL DVD; a Blu-ray's is converted before it gets here.
             TitleAudio::Mp2 => {
                 return Err(BdError::Unsupported(
@@ -524,6 +544,7 @@ fn ac3_units(frames: &[Ac3Frame], data: &[u8]) -> Result<Vec<EsUnit>, BdError> {
         let pts = to_90k(frame.pts)?;
 
         units.push(EsUnit {
+            ac3_companion: false,
             pts,
             dts: pts,
             data: frame_data,
@@ -806,7 +827,11 @@ fn build_play_item(
             .filter(|s| {
                 matches!(
                     s.coding,
-                    StreamCoding::Lpcm { .. } | StreamCoding::Ac3 { .. } | StreamCoding::Dts { .. }
+                    StreamCoding::Lpcm { .. }
+                        | StreamCoding::Ac3 { .. }
+                        | StreamCoding::Dts { .. }
+                        | StreamCoding::TrueHd { .. }
+                        | StreamCoding::DtsHdMa { .. }
                 )
             })
             .collect(),

@@ -109,6 +109,139 @@ fn pes_payload(pes: &[u8]) -> Result<Option<&[u8]>, M2tsError> {
         .ok_or_else(|| err("PES header longer than its packet"))
 }
 
+/// Read an already-authored HD audio elementary stream from 192-byte M2TS packets.
+/// The PES extension, rather than a payload sync word, distinguishes TrueHD from its AC-3 companion.
+pub fn hd_audio_units(
+    mut input: impl std::io::Read,
+    pid: u16,
+    kind: crate::StreamKind,
+) -> Result<Vec<crate::EsUnit>, M2tsError> {
+    if !matches!(kind, crate::StreamKind::TrueHd | crate::StreamKind::DtsHdMa) {
+        return Err(err("expected an HD audio coding type"));
+    }
+    let mut packet = [0; SOURCE_PACKET_SIZE];
+    let mut current = Vec::new();
+    let mut units = Vec::new();
+    loop {
+        match input.read(&mut packet[..1]) {
+            Ok(0) => break,
+            Ok(_) => input
+                .read_exact(&mut packet[1..])
+                .map_err(|e| M2tsError(e.to_string()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(M2tsError(e.to_string())),
+        }
+        let ts = packet
+            .get(EXTRA_HEADER..)
+            .ok_or_else(|| err("short transport packet"))?;
+        let &[sync, b1, b2, b3] = ts
+            .first_chunk::<4>()
+            .ok_or_else(|| err("short transport packet"))?;
+        if sync != SYNC {
+            return Err(err("transport packet without its sync byte"));
+        }
+        if (u16::from(b1 & 0x1F) << 8) | u16::from(b2) != pid {
+            continue;
+        }
+        if b1 & 0x80 != 0 || b3 & 0xC0 != 0 {
+            return Err(err("HD audio transport packet is corrupt or scrambled"));
+        }
+        if b3 & 0x10 == 0 {
+            continue;
+        }
+        let offset = if b3 & 0x20 == 0 {
+            4
+        } else {
+            5 + usize::from(*ts.get(4).ok_or_else(|| err("short adaptation field"))?)
+        };
+        let payload = ts
+            .get(offset..)
+            .ok_or_else(|| err("adaptation field exceeds packet"))?;
+        if b1 & 0x40 != 0 {
+            if !current.is_empty() {
+                units.push(hd_audio_unit(&current, kind)?);
+                current.clear();
+            }
+        } else if current.is_empty() {
+            continue;
+        }
+        current.extend_from_slice(payload);
+        if current.len() > usize::from(u16::MAX) + PES_FIXED + SOURCE_PACKET_SIZE {
+            return Err(err("HD audio PES is too large"));
+        }
+    }
+    if !current.is_empty() {
+        units.push(hd_audio_unit(&current, kind)?);
+    }
+    if units.is_empty()
+        || (kind == crate::StreamKind::TrueHd
+            && (!units.iter().any(|unit| unit.ac3_companion)
+                || !units.iter().any(|unit| !unit.ac3_companion)))
+    {
+        return Err(err("HD audio stream is empty or lacks its AC-3 companion"));
+    }
+    Ok(units)
+}
+
+fn hd_audio_unit(pes: &[u8], kind: crate::StreamKind) -> Result<crate::EsUnit, M2tsError> {
+    if pes.get(3) != Some(&0xFD) {
+        return Err(err("HD audio does not use an extended PES stream ID"));
+    }
+    let payload = pes_payload(pes)?.ok_or_else(|| err("truncated HD audio PES"))?;
+    if payload.is_empty() {
+        return Err(err("empty HD audio PES"));
+    }
+    let flags = pes
+        .get(7)
+        .copied()
+        .ok_or_else(|| err("short HD audio PES"))?;
+    // HDMV audio PES uses PTS, an optional DTS, and PES_extension_flag_2 with one stream ID byte.
+    let timestamps = match flags {
+        0x81 => 5,
+        0xC1 => 10,
+        _ => return Err(err("unsupported HD audio PES flags")),
+    };
+    let header = pes
+        .get(9..9 + usize::from(pes.get(8).copied().unwrap_or(0)))
+        .ok_or_else(|| err("truncated HD audio PES header"))?;
+    let extension = header
+        .get(timestamps..timestamps + 3)
+        .and_then(|bytes| <[u8; 3]>::try_from(bytes).ok());
+    let companion = match (kind, extension) {
+        (crate::StreamKind::TrueHd, Some([0x01, 0x81, 0x76])) => true,
+        (crate::StreamKind::TrueHd, Some([0x01, 0x81, 0x72]))
+        | (crate::StreamKind::DtsHdMa, Some([0x01, 0x81, 0x71])) => false,
+        _ => return Err(err("unexpected HDMV audio stream ID extension")),
+    };
+    let pts = read_timestamp(header)?;
+    let dts = if timestamps == 10 {
+        read_timestamp(header.get(5..).unwrap_or_default())?
+    } else {
+        pts
+    };
+    Ok(crate::EsUnit {
+        pts,
+        dts,
+        data: payload.to_vec(),
+        ac3_companion: companion,
+        random_access: false,
+    })
+}
+
+fn read_timestamp(bytes: &[u8]) -> Result<u64, M2tsError> {
+    let &[a, b, c, d, e] = bytes
+        .first_chunk::<5>()
+        .ok_or_else(|| err("short HD audio timestamp"))?;
+    if a & c & e & 1 == 0 {
+        return Err(err("invalid HD audio timestamp marker"));
+    }
+    Ok((u64::from(a & 14) << 29)
+        | (u64::from(b) << 22)
+        | (u64::from(c & 254) << 14)
+        | (u64::from(d) << 7)
+        | u64::from(e >> 1))
+}
+
 fn err(message: &str) -> M2tsError {
     M2tsError(message.to_string())
 }
@@ -117,6 +250,52 @@ fn err(message: &str) -> M2tsError {
 mod tests {
     use super::pes_payloads;
     use crate::{EsInput, EsUnit, IG_PID, MuxConfig, StreamKind, VIDEO_PID, mux_m2ts};
+
+    #[test]
+    fn copies_hd_audio_and_the_companion_without_changing_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unit = |data: Vec<u8>, pts, ac3_companion| EsUnit {
+            data,
+            pts,
+            dts: pts,
+            ac3_companion,
+            random_access: false,
+        };
+        let truehd = vec![
+            unit(vec![0x0B, 0x77, 1, 2], 90_000, true),
+            // A TrueHD access unit may also begin 0B77. The PES extension distinguishes it.
+            unit(vec![0x0B, 0x77, 3, 4], 90_000, false),
+            unit(vec![0x12; 300], 90_075, false),
+        ];
+        let dts_hd = vec![unit(vec![0x7F; 402], 90_000, false)];
+        let mut clip = Vec::new();
+        mux_m2ts(
+            &[
+                EsInput {
+                    pid: 0x1100,
+                    kind: StreamKind::TrueHd,
+                    units: truehd.clone(),
+                },
+                EsInput {
+                    pid: 0x1101,
+                    kind: StreamKind::DtsHdMa,
+                    units: dts_hd.clone(),
+                },
+            ],
+            &MuxConfig::default(),
+            &mut clip,
+        )?;
+        assert_eq!(
+            super::hd_audio_units(&clip[..], 0x1100, StreamKind::TrueHd)?,
+            truehd
+        );
+        assert_eq!(
+            super::hd_audio_units(&clip[..], 0x1101, StreamKind::DtsHdMa)?,
+            dts_hd
+        );
+        assert!(super::hd_audio_units(&clip[..], 0x1101, StreamKind::TrueHd).is_err());
+        Ok(())
+    }
 
     /// What the multiplexer wrote for the graphics stream comes back, one segment per PES packet, among the video.
     #[test]
@@ -130,6 +309,7 @@ mod tests {
             pid: VIDEO_PID,
             kind: StreamKind::Mpeg2Video,
             units: vec![EsUnit {
+                ac3_companion: false,
                 pts: 90_000,
                 dts: 90_000,
                 data: vec![0, 0, 1, 0xB3, 1, 2, 3, 4],
@@ -142,6 +322,7 @@ mod tests {
             units: segments
                 .iter()
                 .map(|data| EsUnit {
+                    ac3_companion: false,
                     pts: 80_000,
                     dts: 80_000,
                     data: data.clone(),
