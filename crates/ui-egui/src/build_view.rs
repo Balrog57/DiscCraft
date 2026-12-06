@@ -323,7 +323,7 @@ impl DiscCraftApp {
                             ui.selectable_value(&mut self.uhd_hdr, Some(Hdr::DolbyVision), "Dolby Vision");
                             ui.selectable_value(&mut self.uhd_hdr, Some(Hdr::Hdr10Plus), "HDR10+");
                         });
-                    if self.uhd_hdr.is_some() && ui.button(tl!("Choose tsMuxeR…")).clicked() {
+                    if self.uhd_hdr.is_some() && ui.push_button(tl!("Choose tsMuxeR…")).clicked() {
                         ask(FileDialog::open(), Then::UhdMuxer);
                     }
                 });

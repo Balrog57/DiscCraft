@@ -319,12 +319,14 @@ pub(crate) fn prepare_project(
                 .ok_or_else(|| invalid("chapter is outside the UHD clip"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let copy = |relative: &str, target: &Path| {
+    let move_file = |relative: &str, target: &Path| {
         let source = bdmv.join(relative);
-        fs::copy(source, target).map_err(|error| io_error(target, error))
+        let size = crate::file_size(&source)?;
+        fs::rename(source, target).map_err(|error| io_error(target, error))?;
+        Ok::<u64, BdError>(size)
     };
-    let video_bytes = copy("STREAM/00001.m2ts", &dirs.stream.join("00001.m2ts"))?;
-    let clpi_bytes = copy("CLIPINF/00001.clpi", &dirs.clipinf.join("00001.clpi"))?;
+    let video_bytes = move_file("STREAM/00001.m2ts", &dirs.stream.join("00001.m2ts"))?;
+    let clpi_bytes = move_file("CLIPINF/00001.clpi", &dirs.clipinf.join("00001.clpi"))?;
     let built = BuiltClip {
         play_item: mpls::PlayItem {
             clip: *b"00001",
