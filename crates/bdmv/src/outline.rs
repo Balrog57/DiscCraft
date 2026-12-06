@@ -22,12 +22,23 @@ pub struct OutlineItem {
     pub out_time: u32,
     /// The play item has several angles.
     pub multi_angle: bool,
-    /// Its first primary video stream's coding type and its video format and frame rate byte (M6.429).
-    pub video: Option<(u8, u8)>,
+    /// Its first primary video stream's attributes.
+    pub video: Option<OutlineVideo>,
     /// Its primary audio streams, in their order (M6.429).
     pub audio: Vec<OutlineStream>,
     /// Its presentation graphics and text subtitle streams, in their order (M6.429).
     pub subtitles: Vec<OutlineStream>,
+}
+
+/// Primary video attributes from a play item's stream table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutlineVideo {
+    /// Video stream coding type, such as AVC (0x1B) or HEVC (0x24).
+    pub coding: u8,
+    /// Coded frame size (high nibble) and cadence (low nibble).
+    pub format_and_rate: u8,
+    /// HEVC dynamic range (high nibble) and color space (low nibble), when present.
+    pub hevc_attributes: Option<u8>,
 }
 
 /// One stream a play item lists (M6.429).
@@ -53,7 +64,7 @@ impl OutlineStream {
 
 /// The picture size and frame rate (frames per second) of a video format and frame rate byte of a stream's
 /// attributes (M6.429): format 1 480i, 2 576i, 3 480p, 4 1080i, 5 720p, 6 1080p, 7 576p; rate 1 23.976, 2 24, 3 25,
-/// 4 29.97, 6 50, 7 59.94.
+/// 4 29.97, 6 50, 7 59.94. UHD adds format 8 (2160p).
 #[must_use]
 pub fn video_format(byte: u8) -> Option<((u32, u32), f64)> {
     let size = match byte >> 4 {
@@ -61,6 +72,7 @@ pub fn video_format(byte: u8) -> Option<((u32, u32), f64)> {
         2 | 7 => (720, 576),
         4 | 6 => (1920, 1080),
         5 => (1280, 720),
+        8 => (3840, 2160),
         _ => return None,
     };
     let rate = match byte & 0x0F {
@@ -278,7 +290,7 @@ const MAX_STREAMS: u8 = 32;
 /// streams (1 each), reserved (5); then the streams in that order, each a stream entry and its attributes, both
 /// a length byte and that many bytes. Video attributes: coding type, format and rate. Audio: coding type, format and
 /// rate, language (3). PG (coding type 0x90): language (3); text subtitles (0x92): character code, language (3).
-type Streams = (Option<(u8, u8)>, Vec<OutlineStream>, Vec<OutlineStream>);
+type Streams = (Option<OutlineVideo>, Vec<OutlineStream>, Vec<OutlineStream>);
 fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
     let mut r = Reader::at(body, 32);
     if multi_angle {
@@ -319,7 +331,15 @@ fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
         if first_video.is_none()
             && let (Some(coding), Some(format)) = (attributes.first(), attributes.get(1))
         {
-            first_video = Some((*coding, *format));
+            first_video = Some(OutlineVideo {
+                coding: *coding,
+                format_and_rate: *format,
+                hevc_attributes: if *coding == 0x24 {
+                    attributes.get(2).copied()
+                } else {
+                    None
+                },
+            });
         }
     }
     let mut audio_streams = Vec::with_capacity(usize::from(audio));
@@ -616,12 +636,43 @@ mod tests {
             [Some(0x1100), Some(0x1101)]
         );
         assert_eq!(item.subtitles[0].pid, Some(0x1200));
-        assert_eq!(item.video, Some((0x1B, 0x44)));
+        assert_eq!(
+            item.video,
+            Some(super::OutlineVideo {
+                coding: 0x1B,
+                format_and_rate: 0x44,
+                hevc_attributes: None,
+            })
+        );
         assert_eq!(
             super::video_format(0x44),
             Some(((1920, 1080), 30_000.0 / 1_001.0))
         );
         assert_eq!(super::video_format(0x00), None);
+
+        // The length and positions of the STN entries stay the same as the authored AVC fixture.
+        let mut uhd = write_mpls(&playlist).unwrap();
+        let Some(at) = uhd
+            .windows(6)
+            .position(|bytes| bytes == [5, 0x1B, 0x44, 0, 0, 0])
+        else {
+            panic!("the reference AVC entry is missing");
+        };
+        uhd[4..8].copy_from_slice(b"0300");
+        uhd[at + 1..at + 4].copy_from_slice(&[0x24, 0x81, 0x12]);
+        let uhd = read_outline(&uhd).unwrap();
+        assert_eq!(
+            uhd.items[0].video,
+            Some(super::OutlineVideo {
+                coding: 0x24,
+                format_and_rate: 0x81,
+                hevc_attributes: Some(0x12),
+            })
+        );
+        assert_eq!(
+            super::video_format(0x81),
+            Some(((3840, 2160), 24_000.0 / 1_001.0))
+        );
 
         let clip = write_clpi(&ClipInfo {
             presentation_start: 600 * S,

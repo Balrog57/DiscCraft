@@ -255,7 +255,9 @@ fn audio_list(streams: &[OutlineStream]) -> Vec<Value> {
 /// `start` to `end`, 45 kHz): its length, picture size and rate, and whether it has sound DiscCraft reads. Only for
 /// an HD picture (always 16:9); an SD clip's shape is left to the probe.
 fn tell_probe(file: &Path, item: &OutlineItem, (start, end): (u32, u32)) {
-    let Some(((width, height), fps)) = item.video.and_then(|(_, format)| video_format(format))
+    let Some(((width, height), fps)) = item
+        .video
+        .and_then(|video| video_format(video.format_and_rate))
     else {
         return;
     };
@@ -294,11 +296,23 @@ fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
                     .iter()
                     .any(|clip| !clip_file(&disc.bdmv, clip).is_file());
                 let first = outline.items.first();
+                let video = first.and_then(|item| item.video).map(|video| {
+                    let format = video_format(video.format_and_rate);
+                    serde_json::json!({
+                        "codingType": video.coding,
+                        "width": format.map(|((width, _), _)| width),
+                        "height": format.map(|((_, height), _)| height),
+                        "fps": format.map(|(_, fps)| fps),
+                        "dynamicRangeCode": video.hevc_attributes.map(|attributes| attributes >> 4),
+                        "colorSpaceCode": video.hevc_attributes.map(|attributes| attributes & 0x0F),
+                    })
+                });
                 serde_json::json!({
                     "playlist": number,
                     "seconds": outline.length() as f64 / 45_000.0,
                     "chapters": outline.chapters().len(),
                     "clips": clips,
+                    "video": video,
                     "audio": first.map(|item| audio_list(&item.audio)).unwrap_or_default(),
                     "subtitles": first
                         .map(|item| item.subtitles.iter().map(OutlineStream::language_code).collect::<Vec<_>>())
