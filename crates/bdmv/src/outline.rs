@@ -652,12 +652,10 @@ mod tests {
 
         // The length and positions of the STN entries stay the same as the authored AVC fixture.
         let mut uhd = write_mpls(&playlist).unwrap();
-        let Some(at) = uhd
+        let at = uhd
             .windows(6)
             .position(|bytes| bytes == [5, 0x1B, 0x44, 0, 0, 0])
-        else {
-            panic!("the reference AVC entry is missing");
-        };
+            .expect("the reference AVC entry is missing");
         uhd[4..8].copy_from_slice(b"0300");
         uhd[at + 1..at + 4].copy_from_slice(&[0x24, 0x81, 0x12]);
         let uhd = read_outline(&uhd).unwrap();
