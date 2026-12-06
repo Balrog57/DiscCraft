@@ -25,7 +25,7 @@ Import the clip, make a timeline with chapter markers at 0, 6 and 12 seconds, an
 
 PlayCraft 0.3.6 on Windows displayed the menu of a synthetic BurnSmith DVD ISO. Its keyboard focus moved to Chapters, Enter opened the chapter page, and the Chapter 2 command advanced the playback counter to about 7 of 18 seconds. The film and the returning menu showed the player's placeholder, so the complete DVD playback and return test remained open.
 
-The same version displayed the native HDMV menu from the Blu-ray disc **folder**. It treated the UDF 2.50 Blu-ray ISO as DVD-Video and failed to open it. A folder opened as Blu-ray with a BD-J menu fell back to the main title. These observations apply to that player version and fixture, and are a guide to selecting an independent player for each qualification run.
+The same version displayed the native HDMV menu from the Blu-ray disc **folder**. The keyboard opened Chapters, selected Chapter 2, showed the moving test pattern, and returned to the visible root menu when playback ended. Audio output was not measured in either run. It treated the UDF 2.50 Blu-ray ISO as DVD-Video and failed to open it. A folder opened as Blu-ray with a BD-J menu fell back to the main title. These observations apply to that player version and fixture, and are a guide to selecting an independent player for each qualification run.
 
 Use a separate player for an ISO or menu type that PlayCraft cannot read. Project Preview, successful export, external playback and physical readback each provide their own result.
 
