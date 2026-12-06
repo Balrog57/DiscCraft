@@ -1785,6 +1785,11 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
   on an empty DVD+R DL before). Nothing is written: for finding out what a writing that
   failed left on a disc (Windows; `recorders` and `burn` are described in [Building](#13-building))
 
+For a single already-compatible UHD M2TS title, `export-uhd SOURCE.m2ts --iso OUTPUT.iso --tsmuxer PATH --hdr dolby-vision`
+remultiplexes the Dolby Vision base and enhancement layers and compatible audio. Use `--hdr hdr10-plus` for an HDR10+
+source. This explicit option uses a separately installed tsMuxeR with UHD support. It creates a title-only ISO with
+no project menus and performs no encoding. It checks the resulting UHD playlist before publishing the image.
+
 ## 18. Using it from an AI agent (MCP)
 
 `disccraft-cli mcp` runs as an MCP server (JSON-RPC over standard input and output). It has three tools.

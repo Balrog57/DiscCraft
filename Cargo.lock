@@ -3820,6 +3820,7 @@ dependencies = [
  "disccraft-menu",
  "disccraft-platform",
  "disccraft-project",
+ "disccraft-udf",
  "mimalloc",
  "serde_json",
 ]

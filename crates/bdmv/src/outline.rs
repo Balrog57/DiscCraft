@@ -24,6 +24,8 @@ pub struct OutlineItem {
     pub multi_angle: bool,
     /// Its first primary video stream's attributes.
     pub video: Option<OutlineVideo>,
+    /// Number of enhancement-layer entries declared in the play item stream table.
+    pub dolby_vision_layers: u8,
     /// Its primary audio streams, in their order (M6.429).
     pub audio: Vec<OutlineStream>,
     /// Its presentation graphics and text subtitle streams, in their order (M6.429).
@@ -239,13 +241,15 @@ fn read_items(
         let out_time = item.u32()?;
         let multi_angle = flags & 0x0010 != 0;
         // The streams are not needed for the times: a play item whose table cannot be read has none listed.
-        let (video, audio, subtitles) = streams(body, multi_angle).unwrap_or_default();
+        let (video, audio, subtitles, dolby_vision_layers) =
+            streams(body, multi_angle).unwrap_or_default();
         items.push(OutlineItem {
             clip,
             in_time,
             out_time,
             multi_angle,
             video,
+            dolby_vision_layers,
             audio,
             subtitles,
         });
@@ -292,7 +296,12 @@ const MAX_STREAMS: u8 = 32;
 /// streams (1 each), reserved (5); then the streams in that order, each a stream entry and its attributes, both
 /// a length byte and that many bytes. Video attributes: coding type, format and rate. Audio: coding type, format and
 /// rate, language (3). PG (coding type 0x90): language (3); text subtitles (0x92): character code, language (3).
-type Streams = (Option<OutlineVideo>, Vec<OutlineStream>, Vec<OutlineStream>);
+type Streams = (
+    Option<OutlineVideo>,
+    Vec<OutlineStream>,
+    Vec<OutlineStream>,
+    u8,
+);
 fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
     let mut r = Reader::at(body, 32);
     if multi_angle {
@@ -306,7 +315,8 @@ fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
     let audio = r.u8()?;
     let pg = r.u8()?;
     r.skip(4)?;
-    r.skip(5)?;
+    let dolby_vision_layers = r.u8()?;
+    r.skip(4)?;
     if video > MAX_STREAMS || audio > MAX_STREAMS || pg > MAX_STREAMS {
         return Err(BdmvError("too many streams".to_string()));
     }
@@ -369,7 +379,7 @@ fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
             pid,
         });
     }
-    Ok((first_video, audio_streams, pg_streams))
+    Ok((first_video, audio_streams, pg_streams, dolby_vision_layers))
 }
 
 /// Where a clip's presentation starts and ends (M6.429), 45 kHz: the presentation_start_time and _end_time of the

@@ -15,6 +15,7 @@
 
 mod bd_chapters;
 mod inspect;
+mod uhd;
 
 use clap::{Parser, Subcommand};
 use disccraft_engine::{Session, commands};
@@ -92,6 +93,17 @@ enum Sub {
         /// system's language
         #[arg(long)]
         audio_language: Option<String>,
+    },
+    /// Export a single already-compatible UHD M2TS title to ISO without menus or re-encoding.
+    ExportUhd {
+        source: PathBuf,
+        #[arg(long)]
+        iso: PathBuf,
+        /// Path to a user-installed tsMuxeR executable with UHD support.
+        #[arg(long)]
+        tsmuxer: PathBuf,
+        #[arg(long, value_enum)]
+        hdr: UhdHdr,
     },
     /// List the disc recorders and the discs in them (M9.35)
     Recorders,
@@ -207,6 +219,12 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Clone, clap::ValueEnum)]
+enum UhdHdr {
+    DolbyVision,
+    Hdr10Plus,
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Sub::Commands { json } => list_commands(json),
@@ -259,6 +277,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 output,
                 (cache.as_deref(), audio_language.as_deref()),
             )
+        }
+        Sub::ExportUhd {
+            source,
+            iso,
+            tsmuxer,
+            hdr,
+        } => {
+            let hdr = match hdr {
+                UhdHdr::DolbyVision => uhd::Hdr::DolbyVision,
+                UhdHdr::Hdr10Plus => uhd::Hdr::Hdr10Plus,
+            };
+            uhd::export(&source, &iso, &tsmuxer, hdr)?;
+            println!("Wrote {}", iso.display());
+            Ok(())
         }
         Sub::Recorders => list_recorders(),
         Sub::Burn {
