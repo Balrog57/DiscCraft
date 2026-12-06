@@ -604,6 +604,14 @@ pub(crate) fn video_frame(
     pts: filmcraft_time::Tick,
 ) -> VideoFrame {
     let height = header.system.height();
+    // M6.675: a frame is decoded by its own header, which a damaged file can make say another system or sampling
+    // than the stream's (the first frame's): such a picture would not fit the frame given for it (a 480-line picture
+    // in a 576-line frame), and whatever reads the frame by its size would read past its planes. It is black instead.
+    let layout = match header.sampling {
+        disccraft_dv::Sampling::C411 | disccraft_dv::Sampling::C422 => Layout::Yuv422,
+        disccraft_dv::Sampling::C420 => Layout::Yuv420,
+    };
+    let picture = picture.filter(|picture| fits(picture, height, layout));
     let (data, chroma) = match picture {
         Some(picture) => {
             let chroma = match picture.layout {
@@ -642,6 +650,21 @@ pub(crate) fn video_frame(
         par: pixel_aspect(header),
         pts,
     }
+}
+
+/// Whether `picture` is a picture of the stream's size and colour layout: 720 pixels, `height` lines, and planes of
+/// exactly those sizes (M6.675).
+fn fits(picture: &disccraft_dv::Picture, height: usize, layout: Layout) -> bool {
+    let chroma_height = match layout {
+        Layout::Yuv422 => height,
+        Layout::Yuv420 => height / 2,
+    };
+    picture.width == 720
+        && picture.height == height
+        && picture.layout == layout
+        && picture.y.len() == 720 * height
+        && picture.cb.len() == 360 * chroma_height
+        && picture.cr.len() == 360 * chroma_height
 }
 
 /// The pixel aspect ratio that makes the whole 720 pixels 4:3 or 16:9, as an MPEG-2 sequence header's display
@@ -887,6 +910,40 @@ mod tests {
         let rest: Vec<Vec<u8>> = frames[2..].iter().map(|f| chunk(b"00dc", f)).collect();
         file.extend(riff(b"AVIX", &[list(b"movi", &rest)]));
         file
+    }
+
+    /// M6.675: a raw file whose first frame says 625 lines, the others 525 (a damaged header): each frame is taken
+    /// as 144 000 bytes, and a slot that starts inside a 525-line frame decodes as a 480-line picture. It panicked
+    /// when the 576-line frame given for it was read ("range end index ... out of range"); it is black now.
+    #[test]
+    fn a_frame_whose_header_says_another_system_is_black() {
+        let mut frames: Vec<Vec<u8>> = (0..3)
+            .map(|i| frame(System::Lines525, 40 + 20 * i as i32, false, tone(i)))
+            .collect();
+        frames[0][3] = 0xBF;
+        let path = temp("other-system.dv");
+        std::fs::write(&path, frames.concat()).unwrap();
+        let source = crate::source::Source::open(&path).unwrap();
+        let video = source.info().video.clone().unwrap();
+        assert_eq!((video.width, video.height), (720, 576));
+        for i in 0..3 {
+            let Ok(picture) = source.video_frame(video.frame_rate.tick_of(i)) else {
+                continue;
+            };
+            assert_eq!((picture.width, picture.height), (720, 576));
+            let PixelData::Yuv8 { planes, chroma, .. } = &picture.data else {
+                panic!("not 8-bit Y'CbCr");
+            };
+            let chroma_lines = if matches!(chroma, Chroma::C420) {
+                288
+            } else {
+                576
+            };
+            assert_eq!(planes[0].len(), 720 * 576, "frame {i}");
+            assert_eq!(planes[1].len(), 360 * chroma_lines, "frame {i}");
+            assert_eq!(picture.to_rgba8().len(), 720 * 576 * 4, "frame {i}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

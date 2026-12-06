@@ -286,3 +286,159 @@ fn hap_rgb10_and_theora_decode() {
     assert!((sound.duration_seconds() - 1.0).abs() < 0.1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The centre pixel of an RGB24 picture `width` x `height`.
+fn centre(rgb: &[u8], (width, height): (u32, u32)) -> [u8; 3] {
+    let at = ((height / 2 * width + width / 2) * 3) as usize;
+    [rgb[at], rgb[at + 1], rgb[at + 2]]
+}
+
+/// The largest difference of one channel between two colours.
+fn colour_apart(a: [u8; 3], b: [u8; 3]) -> u8 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0)
+}
+
+/// M6.664: FFV1 says nothing of its colours, so the container's tags tell how to read them: a Matroska `Colour`
+/// element (BT.709, or BT.601 in the full range) and a MOV `colr` box (BT.709) are followed, and a file with none is
+/// read as before (BT.601 in the studio range up to 576 lines). One flat colour, coded each way by ffmpeg, comes out
+/// as ffmpeg shows it (ffmpeg follows the tags too); each test file is checked to be one that a BT.601 studio-range
+/// reading gets visibly wrong, so the test tells the two apart.
+#[test]
+fn ffv1_is_read_in_the_colours_its_container_says() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("own-ffv1-colour").unwrap();
+    let size = (64, 48);
+    // (file, how ffmpeg codes the picture and tags it, whether a BT.601 studio-range reading is wrong)
+    let cases: [(&str, &[&str], bool); 4] = [
+        (
+            "bt709.mkv",
+            &[
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,\
+                 setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+            ],
+            true,
+        ),
+        (
+            "full.mkv",
+            &[
+                "-vf",
+                "scale=out_color_matrix=bt601:out_range=pc,format=yuv420p,\
+                 setparams=range=pc:colorspace=smpte170m:color_primaries=smpte170m:color_trc=smpte170m",
+                "-color_range",
+                "pc",
+            ],
+            true,
+        ),
+        (
+            "bt709.mov",
+            &[
+                "-vf",
+                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,\
+                 setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+                "-movflags",
+                "+write_colr",
+            ],
+            true,
+        ),
+        (
+            "untagged.mkv",
+            &[
+                "-vf",
+                "scale=out_color_matrix=bt601:out_range=tv,format=yuv420p,\
+                 setparams=range=unknown:colorspace=unknown:color_primaries=unknown:color_trc=unknown",
+            ],
+            false,
+        ),
+    ];
+    for (name, coding, misread) in cases {
+        let path = dir.join(name);
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=c=0xC83214:size=64x48:rate=25")
+            .args(["-t", "0.2"])
+            .args(coding)
+            .args(["-c:v", "ffv1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{name}");
+        let shown = centre(&ffmpeg_frame(&ffmpeg, &path, 0), size);
+        let studio_601 = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=in_color_matrix=bt601:in_range=tv,format=rgb24",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(studio_601.status.success());
+        let wrong = colour_apart(centre(&studio_601.stdout, size), shown);
+        assert_eq!(wrong > 8, misread, "{name}: {shown:?}, misread by {wrong}");
+
+        let reader = disccraft_transcode::FrameReader::open(&path).unwrap();
+        let (width, height, rgb) = reader.frame_sized(0.0, size.0, size.1).unwrap();
+        assert_eq!((width, height), size, "{name}");
+        let ours = centre(&rgb, size);
+        assert!(
+            colour_apart(ours, shown) <= 4,
+            "{name}: {ours:?}, ffmpeg shows {shown:?}"
+        );
+    }
+}
+
+/// M6.665: Matroska keeps a block's time in whole milliseconds, so at 23.976 and 29.97 frames a second some frames
+/// are stored a hair after the moment they stand for (frame 1 at 23.976: 41.708 ms, stored as 42 ms). Each frame of a
+/// PNG Matroska file at those rates (and at 30, where 33.333 ms is stored as 33 and 66.667 ms as 67) is still the one
+/// ffmpeg shows there, not the frame before it (which DiscCraft showed for every frame whose time rounded up).
+#[test]
+fn matroska_frames_whose_times_are_rounded_up_are_found() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("own-mkv-times").unwrap();
+    let size = (64, 48);
+    for (rate, (num, den)) in [
+        ("24000/1001", (24000u32, 1001u32)),
+        ("30000/1001", (30000, 1001)),
+        ("30", (30, 1)),
+    ] {
+        let path = dir.join(format!("png-{}.mkv", rate.replace('/', "-")));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=64x48:rate={rate}"))
+            .args(["-frames:v", "13", "-c:v", "png", "-pix_fmt", "rgb24"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{rate}");
+        let reader = disccraft_transcode::FrameReader::open(&path).unwrap();
+        for index in 0..13u32 {
+            let seconds = f64::from(index) * f64::from(den) / f64::from(num);
+            let (width, height, rgb) = reader.frame_sized(seconds, size.0, size.1).unwrap();
+            assert_eq!((width, height), size, "{rate}");
+            let expected = ffmpeg_frame(&ffmpeg, &path, index);
+            assert_eq!(
+                largest_difference(&rgb, &expected),
+                0,
+                "{rate} frame {index}: not the frame ffmpeg shows there"
+            );
+        }
+    }
+}

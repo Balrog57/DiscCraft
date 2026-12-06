@@ -24,7 +24,7 @@ use crate::Result;
 use crate::cargo_json;
 
 /// One test binary to run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct TestBinary {
     executable: PathBuf,
     package_dir: PathBuf,
@@ -194,9 +194,10 @@ fn run_all(
     timeout: Duration,
     places: Places<'_>,
 ) -> Vec<Outcome> {
-    let queue = Arc::new(Mutex::new(
-        binaries.iter().cloned().collect::<VecDeque<_>>(),
-    ));
+    let queue = Arc::new(Mutex::new(Queue {
+        waiting: binaries.iter().cloned().collect(),
+        card_busy: false,
+    }));
     let (sender, receiver) = mpsc::channel::<Outcome>();
     std::thread::scope(|scope| {
         for _ in 0..jobs {
@@ -204,9 +205,22 @@ fn run_all(
             let sender = sender.clone();
             scope.spawn(move || {
                 loop {
-                    let next = queue.lock().ok().and_then(|mut queue| queue.pop_front());
-                    let Some(binary) = next else { break };
-                    if sender.send(run_one(&binary, timeout, places)).is_err() {
+                    let next = queue.lock().map_or(Next::Done, |mut queue| queue.take());
+                    let binary = match next {
+                        Next::Done => break,
+                        Next::Wait => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        Next::Run(binary) => binary,
+                    };
+                    let outcome = run_one(&binary, timeout, places);
+                    if on_the_card(&binary)
+                        && let Ok(mut queue) = queue.lock()
+                    {
+                        queue.card_busy = false;
+                    }
+                    if sender.send(outcome).is_err() {
                         break;
                     }
                 }
@@ -225,6 +239,60 @@ fn run_all(
         }
         outcomes
     })
+}
+
+/// The test binaries that use the graphics card (its encoder and decoder, its shaders): they do not run at the same
+/// time as one another, the others run beside them (M6.638). Run among the rest, `disccraft_platform` stopped twice
+/// with 0xc0000005 in the middle of its card's tests and `gpu_transcode` once in the middle of an encode on the card;
+/// alone, or 30 times six at once, they did not.
+const ON_THE_CARD: [&str; 4] = [
+    "platform/disccraft_platform (lib)",
+    "platform/gpu_conversion (test)",
+    "platform/gpu_transcode (test)",
+    "transcode/hd_hardware (test)",
+];
+
+fn on_the_card(binary: &TestBinary) -> bool {
+    ON_THE_CARD.contains(&binary.label.as_str())
+}
+
+/// The binaries still to run, and whether one of [`ON_THE_CARD`] is running.
+struct Queue {
+    waiting: VecDeque<TestBinary>,
+    card_busy: bool,
+}
+
+/// What a worker does next.
+#[derive(Debug, PartialEq)]
+enum Next {
+    Run(TestBinary),
+    /// Only binaries on the card are left while one runs.
+    Wait,
+    Done,
+}
+
+impl Queue {
+    /// The first binary that may run now (in the order given).
+    fn take(&mut self) -> Next {
+        if self.waiting.is_empty() {
+            return Next::Done;
+        }
+        let busy = self.card_busy;
+        let Some(at) = self
+            .waiting
+            .iter()
+            .position(|binary| !(busy && on_the_card(binary)))
+        else {
+            return Next::Wait;
+        };
+        let Some(binary) = self.waiting.remove(at) else {
+            return Next::Wait;
+        };
+        if on_the_card(&binary) {
+            self.card_busy = true;
+        }
+        Next::Run(binary)
+    }
 }
 
 /// Runs one test binary in its package's directory (as `cargo test` does), its output to a log file and its
@@ -382,7 +450,41 @@ fn timeout() -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::failed_tests;
+    use super::{Next, Queue, TestBinary, failed_tests};
+    use std::path::PathBuf;
+
+    /// M6.638: a binary on the card waits while another runs; the others go past it.
+    #[test]
+    fn binaries_on_the_card_run_one_at_a_time() {
+        let binary = |label: &str| TestBinary {
+            executable: PathBuf::from(label),
+            package_dir: PathBuf::new(),
+            label: label.to_owned(),
+        };
+        let mut queue = Queue {
+            waiting: [
+                "platform/disccraft_platform (lib)",
+                "transcode/hd_hardware (test)",
+                "build/disc_video (test)",
+            ]
+            .into_iter()
+            .map(binary)
+            .collect(),
+            card_busy: false,
+        };
+        assert_eq!(
+            queue.take(),
+            Next::Run(binary("platform/disccraft_platform (lib)"))
+        );
+        assert_eq!(queue.take(), Next::Run(binary("build/disc_video (test)")));
+        assert_eq!(queue.take(), Next::Wait);
+        queue.card_busy = false;
+        assert_eq!(
+            queue.take(),
+            Next::Run(binary("transcode/hd_hardware (test)"))
+        );
+        assert_eq!(queue.take(), Next::Done);
+    }
 
     #[test]
     fn failed_tests_are_named_from_the_log() {

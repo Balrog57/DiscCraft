@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig};
+use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, GopStart};
 use disccraft_mpeg2venc::{Standard, rgb_to_frame420, rgb_to_frame420_fields};
 use filmcraft_frame::VideoFrame;
 use filmcraft_time::{FrameRate, Tick};
@@ -19,6 +19,10 @@ pub(crate) struct Target {
 }
 
 pub(crate) const FOUR_THREE: Target = Target { num: 4, den: 3 };
+/// One over the largest difference between a frame-sized picture's shape and the frame's that still counts as the
+/// frame's own (M6.644): 1/30, beyond the 720/704 of the two ways of counting a DVD pixel (2.3 %), far below the
+/// difference between 4:3 and 16:9.
+const SAME_FRAME_SHARE: u128 = 30;
 pub(crate) const SIXTEEN_NINE: Target = Target { num: 16, den: 9 };
 #[cfg(test)]
 const FIXED_POINT_SHIFT: u32 = 16;
@@ -72,6 +76,7 @@ pub(crate) fn encode_video(
             Encoder::new(config.clone()).map_err(|e| TranscodeError::Encode(e.to_string()))?;
         encoder.set_quality(options.quality);
         encoder.set_b_frames(B_FRAMES);
+        encoder.set_open_gops(true);
         if let Some(top_first) = fields {
             encoder.set_interlaced(top_first);
         }
@@ -97,6 +102,9 @@ pub(crate) fn encode_video(
     let mut encoder = Encoder::new(config).map_err(|e| TranscodeError::Encode(e.to_string()))?;
     encoder.set_quality(options.quality);
     encoder.set_b_frames(B_FRAMES);
+    // M6.658: the regular GOPs open (their leading B pictures predicted from the GOP before too); the GOPs a cell
+    // starts on (`gop_starts`: chapters, a layer break) closed.
+    encoder.set_open_gops(true);
     // An interlaced source's pictures with the field tools (M12.36): each macroblock transformed and predicted as a
     // frame or as two fields, the tools kept on the pictures where enough macroblocks take them.
     if let Some(top_first) = fields {
@@ -199,6 +207,13 @@ fn encode_pass(
         // M6.576: decoding on a thread of its own, and the conversion on another, so that the next frame decodes while
         // this one is converted (each took half of a 1080p source's 3.5 milliseconds a picture, one after the other).
         let _ = scope.spawn(move || {
+            // M6.655: an interlaced source whose fields do not stay apart (a film DVD of it, another rate): each picture
+            // the moment of one field.
+            // M6.662: an interlaced source whose fields stay apart, under "Use Maximum Render Quality": each frame
+            // with the frames around it, for the moments of its two fields.
+            let mut woven = (fields.is_none() || rendering.max_quality)
+                .then(|| crate::deinterlace::Woven::of(source))
+                .flatten();
             for index in 0..frames {
                 let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
@@ -218,10 +233,19 @@ fn encode_pass(
                     }
                     // On the pictures' threads, as the conversion: what the decoder shares out, it shares out
                     // there, away from the encoder's slices.
-                    let decode = || source.video_frame(time);
-                    Ok(Stage::Frame(
-                        picture_pool().map_or_else(decode, |pool| pool.install(decode))?,
-                    ))
+                    let mut decode = || match (woven.as_mut(), fields) {
+                        (Some(woven), Some(_)) => {
+                            let top_first = woven.top_first();
+                            let (now, around) = woven.around(source, time)?;
+                            Ok(Stage::Fields(now, around, top_first))
+                        }
+                        (Some(woven), None) => woven.picture(source, time).map(Stage::Frame),
+                        (None, _) => source.video_frame(time).map(Stage::Frame),
+                    };
+                    match picture_pool() {
+                        Some(pool) => pool.install(decode),
+                        None => decode(),
+                    }
                 })()
                 .unwrap_or_else(|error| Stage::Ready(Err(error)));
                 let failed = matches!(stage, Stage::Ready(Err(_)));
@@ -237,6 +261,20 @@ fn encode_pass(
             while let Ok(stage) = decoded.recv() {
                 let picture = match stage {
                     Stage::Ready(picture) => picture,
+                    Stage::Fields(frame, around, top_first) => {
+                        let make = || match convert_moments(
+                            &frame,
+                            [around[0].as_deref(), around[1].as_deref()],
+                            top_first,
+                            (size, target),
+                        ) {
+                            Some(frame420) => Ok(frame420),
+                            None => {
+                                convert_frame(&frame, (size, target), (rendering.max_quality, true))
+                            }
+                        };
+                        picture_pool().map_or_else(make, |pool| pool.install(make))
+                    }
                     Stage::Frame(frame) => {
                         let make = || {
                             convert_frame(
@@ -266,13 +304,16 @@ fn encode_pass(
         } else {
             disccraft_mpeg2venc::encoder::max_gop_frames(standard)
         };
-        let mut gops = GopPlanner::new(gop_size, most, &options.gop_starts);
+        // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
+        // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
+        let stretch = most.saturating_sub(u64::from(B_FRAMES));
+        let mut gops = GopPlanner::new(gop_size, stretch, &options.gop_starts);
         for index in 0..frames {
             let frame420 = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
             let pictures = encoder
-                .push_frame(&frame420, gops.starts(index))
+                .push(&frame420, gops.starts(index))
                 .map_err(|error| TranscodeError::Encode(error.to_string()))?;
             for picture in &pictures {
                 sink(picture)?;
@@ -295,7 +336,51 @@ fn encode_pass(
 /// or a failure).
 enum Stage {
     Frame(std::sync::Arc<VideoFrame>),
+    /// M6.662: an interlaced frame whose fields stay apart, with the frames before and after it, and whether the
+    /// source's top field comes first.
+    Fields(
+        std::sync::Arc<VideoFrame>,
+        [Option<std::sync::Arc<VideoFrame>>; 2],
+        bool,
+    ),
     Ready(Result<disccraft_mpeg2venc::Frame420, TranscodeError>),
+}
+
+/// M6.662: an interlaced `frame` whose fields stay apart, made a DVD picture of another height through its two fields'
+/// moments ([`crate::deinterlace::both_moments`]): each scaled as a progressive picture ("Use Maximum Render Quality"'s
+/// filter), the output's top field taken from the top field's moment and its bottom field from the other's. `None`
+/// (scaled a field at a time instead): the picture keeps its height in the frame, or its planes are not taken.
+fn convert_moments(
+    frame: &VideoFrame,
+    around: [Option<&VideoFrame>; 2],
+    top_first: bool,
+    (size, target): ((u16, u16), Target),
+) -> Option<disccraft_mpeg2venc::Frame420> {
+    let geometry = target_geometry(
+        frame.width,
+        frame.height,
+        frame.par,
+        u32::from(size.1),
+        target,
+    )?;
+    if geometry.height == frame.height {
+        return None;
+    }
+    let [top, bottom] = crate::deinterlace::both_moments(frame, around, top_first)?;
+    let (top, bottom) = rayon::join(
+        || crate::dvd_planes::plane_frame420(&top, size, target, true, false),
+        || crate::dvd_planes::plane_frame420(&bottom, size, target, true, false),
+    );
+    let (top, bottom) = (top?, bottom?);
+    let (width, height) = (usize::from(size.0), usize::from(size.1));
+    let weave = crate::deinterlace::weave_lines;
+    Some(disccraft_mpeg2venc::Frame420 {
+        width: size.0,
+        height: size.1,
+        y: weave(&top.y, &bottom.y, width, height)?,
+        cb: weave(&top.cb, &bottom.cb, width / 2, height / 2)?,
+        cr: weave(&top.cr, &bottom.cr, width / 2, height / 2)?,
+    })
 }
 
 /// `frame` as the DVD's picture of `size` at the display aspect `target`: on the graphics card when the conversion is
@@ -416,8 +501,9 @@ impl GopPlanner {
         }
     }
 
-    /// Whether frame `index` (asked for in order, from 0) starts a GOP.
-    pub(crate) fn starts(&mut self, index: u64) -> bool {
+    /// Whether frame `index` (asked for in order, from 0) starts a GOP, and how: the first frame and a forced start
+    /// a closed one (a DVD cell begins there), a regular one an open one (M6.658).
+    pub(crate) fn starts(&mut self, index: u64) -> GopStart {
         while self
             .forced
             .get(self.next_forced)
@@ -441,7 +527,13 @@ impl GopPlanner {
         } else {
             self.since_start += 1;
         }
-        start
+        if index == 0 || next_forced == Some(index) {
+            GopStart::Closed
+        } else if start {
+            GopStart::Open
+        } else {
+            GopStart::Continue
+        }
     }
 }
 
@@ -471,8 +563,15 @@ pub(crate) fn target_geometry(
 
     let left = aspect_num.checked_mul(target.den)?;
     let right = target.num.checked_mul(aspect_den)?;
+    // M6.644: a picture the size of the frame whose shape is the frame's up to how its pixels are counted fills it as
+    // it is: ITU-R BT.601 takes 704 of the 720 pixels as the 4:3 or 16:9 picture (Adobe's and DV's 10:11 and 40:33,
+    // PAL's 59:54 and 118:81), DiscCraft all 720 (8:9, 32:27). Such a 16:9 clip had been made 2 % narrower in
+    // height, scaled down and letterboxed by a few lines; Encore keeps it as it is too.
+    let same_frame = source_width == OUTPUT_WIDTH
+        && source_height == output_height
+        && left.abs_diff(right).checked_mul(SAME_FRAME_SHARE)? <= right;
 
-    let (width, height) = if left == right {
+    let (width, height) = if left == right || same_frame {
         (OUTPUT_WIDTH, output_height)
     } else if left > right {
         let height = scaled_height(output_height, aspect_num, aspect_den, target)?;
@@ -888,10 +987,34 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
     use super::{FOUR_THREE, GopPlanner, SIXTEEN_NINE, target_geometry};
+    use disccraft_mpeg2venc::encoder::GopStart;
 
     fn starts(gop: u64, max: u64, forced: &[u64], frames: u64) -> Vec<u64> {
         let mut planner = GopPlanner::new(gop, max, forced);
-        (0..frames).filter(|&index| planner.starts(index)).collect()
+        (0..frames)
+            .filter(|&index| planner.starts(index) != GopStart::Continue)
+            .collect()
+    }
+
+    /// M6.658: the first frame and the forced starts (chapters, a layer break: a DVD cell begins there) start closed
+    /// GOPs; the regular ones open GOPs.
+    #[test]
+    fn forced_starts_are_closed_and_regular_ones_open() {
+        let mut planner = GopPlanner::new(15, 18, &[37]);
+        let kinds: Vec<(u64, GopStart)> = (0..60)
+            .map(|index| (index, planner.starts(index)))
+            .filter(|(_, start)| *start != GopStart::Continue)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (0, GopStart::Closed),
+                (15, GopStart::Open),
+                (30, GopStart::Open),
+                (37, GopStart::Closed),
+                (52, GopStart::Open),
+            ]
+        );
     }
 
     /// M14.1: GOPs every 15 frames, a forced start (a chapter) wherever it is with the count starting again from
@@ -934,6 +1057,47 @@ mod tests {
     fn geometry_16_9_into_wide_frame_fills_it() -> Result<(), String> {
         let g = target_geometry(1920, 1080, (1, 1), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
         assert_eq!((g.x, g.y, g.width, g.height), (0, 0, 720, 480));
+        Ok(())
+    }
+
+    /// M6.644: a DVD-sized picture whose pixels are counted the ITU-R BT.601 way (704 of 720 the picture: Adobe's 40:33
+    /// and 10:11, PAL's 118:81 and 59:54) or DiscCraft's (all 720) fills the frame as it is; one of the other shape is
+    /// still letterboxed or pillarboxed.
+    #[test]
+    fn a_dvd_sized_picture_fills_the_frame_however_its_pixels_are_counted() -> Result<(), String> {
+        for (height, par, target) in [
+            (480, (40, 33), SIXTEEN_NINE),
+            (480, (32, 27), SIXTEEN_NINE),
+            (480, (10, 11), FOUR_THREE),
+            (480, (8, 9), FOUR_THREE),
+            (576, (118, 81), SIXTEEN_NINE),
+            (576, (64, 45), SIXTEEN_NINE),
+            (576, (59, 54), FOUR_THREE),
+            (576, (16, 15), FOUR_THREE),
+        ] {
+            let g = target_geometry(720, height, par, height, target).ok_or("missing geometry")?;
+            assert_eq!(
+                (g.x, g.y, g.width, g.height),
+                (0, 0, 720, height),
+                "{par:?}"
+            );
+        }
+        // A 4:3 picture on a 16:9 frame is pillarboxed, a 16:9 one on a 4:3 frame letterboxed.
+        let g = target_geometry(720, 480, (10, 11), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
+        assert!(
+            g.width < 560 && g.height == 480,
+            "{:?}",
+            (g.width, g.height)
+        );
+        let g = target_geometry(720, 480, (40, 33), 480, FOUR_THREE).ok_or("missing geometry")?;
+        assert!(
+            g.height < 380 && g.width == 720,
+            "{:?}",
+            (g.width, g.height)
+        );
+        // Another size is still fitted exactly.
+        let g = target_geometry(704, 480, (40, 33), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
+        assert_eq!((g.width, g.height), (720, 480));
         Ok(())
     }
 
@@ -1034,7 +1198,7 @@ mod plane_route_tests {
         clippy::panic
     )]
 
-    use super::{FOUR_THREE, SIXTEEN_NINE, Target, render_frame_with};
+    use super::{FOUR_THREE, SIXTEEN_NINE, Target, convert_moments, render_frame_with};
     use crate::dvd_planes::plane_frame420;
     use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
     use filmcraft_frame::{Chroma, PixelData, VideoFrame};
@@ -1134,6 +1298,84 @@ mod plane_route_tests {
                 y >= 45.0 && u >= 40.0 && v >= 40.0,
                 "{size:?}: Y {y:.1} U {u:.1} V {v:.1} dB"
             );
+        }
+    }
+
+    /// M6.662: an interlaced picture made a DVD picture of another height through its fields' moments. Where nothing
+    /// moves (the frames around it the same) each moment is the frame as it is, so the DVD's picture is the frame scaled
+    /// whole, both its fields from every line; a picture that keeps its height is left to the field-wise scaling.
+    #[test]
+    fn a_still_interlaced_picture_is_scaled_whole() {
+        let detail = |plane: usize, x: usize, y: usize| -> u8 {
+            match plane {
+                0 => (40 + (x * 3 + y * 7) % 170) as u8,
+                1 => (100 + (x + y) % 50) as u8,
+                _ => (120 + (x * 2 + y) % 40) as u8,
+            }
+        };
+        let frame = picture((1920, 1080), Chroma::C420, Matrix::Bt709, detail);
+        let size = (720, 480);
+        for top_first in [true, false] {
+            let out = convert_moments(
+                &frame,
+                [Some(&frame), Some(&frame)],
+                top_first,
+                (size, SIXTEEN_NINE),
+            )
+            .expect("the planes take it");
+            let whole = plane_frame420(&frame, size, SIXTEEN_NINE, true, false)
+                .expect("the planes take it");
+            assert!(
+                out.y == whole.y && out.cb == whole.cb && out.cr == whole.cr,
+                "top first {top_first}"
+            );
+        }
+        let sd = picture((720, 480), Chroma::C420, Matrix::Bt601, detail);
+        assert!(convert_moments(&sd, [Some(&sd), Some(&sd)], true, (size, FOUR_THREE)).is_none());
+    }
+
+    /// M6.662: an interlaced picture whose fields are two moments of different colours, the frames around it with the
+    /// colours the other way round (so the difference is motion, not still stripes, which are kept): through the
+    /// fields' moments each of the DVD's fields has only its own field's colours, from 4:2:0 and from 4:2:2 (whose
+    /// chroma lines are paired within a field).
+    #[test]
+    fn moving_fields_stay_apart_through_their_moments() {
+        let fields = |swap: bool| {
+            move |plane: usize, _x: usize, y: usize| -> u8 {
+                match (plane, y.is_multiple_of(2) != swap) {
+                    (0, true) => 70,
+                    (0, false) => 170,
+                    (1, true) => 100,
+                    (1, false) => 170,
+                    (_, true) => 190,
+                    (_, false) => 110,
+                }
+            }
+        };
+        for chroma in [Chroma::C420, Chroma::C422] {
+            let frame = picture((1920, 1080), chroma, Matrix::Bt601, fields(false));
+            let around = picture((1920, 1080), chroma, Matrix::Bt601, fields(true));
+            let out = convert_moments(
+                &frame,
+                [Some(&around), Some(&around)],
+                true,
+                ((720, 480), SIXTEEN_NINE),
+            )
+            .expect("the planes take it");
+            for (plane, data, width, expected) in [
+                ("luma", &out.y, 720, [70, 170]),
+                ("Cb", &out.cb, 360, [100, 170]),
+                ("Cr", &out.cr, 360, [190, 110]),
+            ] {
+                for (row, line) in data.chunks_exact(width).enumerate() {
+                    let want: u8 = expected[row % 2];
+                    assert!(
+                        line.iter().all(|sample| sample.abs_diff(want) <= 1),
+                        "{chroma:?} {plane} line {row}: {:?}",
+                        &line[..4]
+                    );
+                }
+            }
         }
     }
 

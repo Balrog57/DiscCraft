@@ -19,7 +19,8 @@ use std::process::Command;
 fn probe(ffprobe: &PathBuf, stream: &PathBuf, select: &str, entries: &str) -> String {
     let out = Command::new(ffprobe)
         .args(["-v", "error", "-select_streams", select])
-        .args(["-count_packets"])
+        // Frames, not packets: a frame coded as two field pictures is two packets to ffprobe (M12.62).
+        .args(["-count_frames"])
         .args(["-show_entries", &format!("stream={entries}")])
         .args(["-of", "csv=p=0"])
         .arg(stream)
@@ -135,7 +136,7 @@ fn the_1440_formats_are_coded_1440_wide() {
         .collect();
     clips.sort();
     let entries =
-        "codec_name,width,height,field_order,r_frame_rate,sample_aspect_ratio,nb_read_packets";
+        "codec_name,width,height,field_order,r_frame_rate,sample_aspect_ratio,nb_read_frames";
     let mut found: Vec<String> = clips
         .iter()
         .map(|stream| {

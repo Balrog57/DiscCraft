@@ -474,4 +474,20 @@ mod tests {
         assert!(decode_spu(&c2).is_err());
         Ok(())
     }
+
+    /// M6.678: the full hostile variants of a subpicture unit decode without a panic or a hang, and a picture never
+    /// claims more pixels than its size.
+    #[test]
+    fn every_hostile_variant_decodes_without_a_panic() -> Result<(), SpuError> {
+        let data = valid_spu()?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            if let Ok(decoded) = decode_spu(variant) {
+                assert_eq!(
+                    decoded.bitmap.pixels.len(),
+                    usize::from(decoded.bitmap.width) * usize::from(decoded.bitmap.height)
+                );
+            }
+        });
+        Ok(())
+    }
 }

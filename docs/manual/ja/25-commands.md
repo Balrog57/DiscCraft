@@ -80,7 +80,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.fitsBluray` — Blu-ray の形式にそのまま合うか（アセット）。取り消せない  
   `{"asset": id, "video": "sd" | "1080p23.976" | "1080p24" | "1080i59.94" | "1080i50" | "1440p23.976" | "1440p24" | "1440i59.94" | "1440i50" | "720p59.94" | "720p50" | "720p23.976" | "720p24"} → {"fits": bool (whether this video goes into a title of that format without transcoding)}`
 - `asset.setRendering` — レンダリングの設定 (最高レンダリング画質、フレームブレンド)（アセット）  
-  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling down averages the pixels covered, scaling up interpolates between pixel centres), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
+  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling with a Lanczos filter, stretched by the scale when scaling down), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
 - `asset.setIgnoreAlpha` — 素材を解釈 (アルファチャンネルを無視)（アセット）  
   `{"asset": id, "ignore": bool}`
 - `asset.setPixelAspect` — 素材を解釈（アセット）  

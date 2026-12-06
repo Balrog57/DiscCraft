@@ -89,6 +89,15 @@ impl DiscCraftApp {
         );
     }
 
+    /// [`Self::import_menu_path`] once the PSD is read, on a thread of its own (M6.694: the window goes on while
+    /// PhotoCraft reads it).
+    pub(crate) fn import_menu_path_after_read(&mut self, kind: MenuImport, path: &std::path::Path) {
+        let path = path.to_path_buf();
+        self.after_reading(vec![path.clone()], move |app| {
+            app.import_menu_path(kind, &path);
+        });
+    }
+
     /// The layered PSD chosen for File ▸ Import ▸ Menu… (`kind`).
     pub(crate) fn import_menu_path(&mut self, kind: MenuImport, path: &std::path::Path) {
         let path = path.to_string_lossy();

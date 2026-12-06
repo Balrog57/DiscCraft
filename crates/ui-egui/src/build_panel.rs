@@ -4,7 +4,7 @@ use crate::widgets::CraftWidgets as _;
 
 use disccraft_build::{BuildOptions, BuildReport, OutputKind, STEP_IMAGE, build_with_progress};
 use disccraft_project::Project;
-use disccraft_vm::{Report, explore, load_video_ts};
+use disccraft_vm::{DiscFiles, Report, explore, load_video_ts_from};
 
 use crate::file_dialogs::{Then, ask};
 use craft_dialogs::FileDialog;
@@ -88,6 +88,11 @@ impl BuildJob {
 
     pub(crate) fn is_running(&self) -> bool {
         self.state == BuildState::Running
+    }
+
+    /// M6.688: whether the job runs on a thread of its own (the stop request is the whole process's).
+    pub(crate) fn on_thread(&self) -> bool {
+        self.is_running() && self.rx.is_some()
     }
 
     pub(crate) fn start<F>(
@@ -384,8 +389,16 @@ pub(crate) fn problem_label(
     }
 }
 
-pub(crate) fn simulate_folder(path: &Path) -> Result<SimulateSummary, String> {
-    let model = load_video_ts(path).map_err(|error| error.to_string())?;
+/// Runs the DVD VM through the built disc at `path`: its `VIDEO_TS` folder, or (M6.635) a disc image or a DDP image
+/// read in place.
+pub(crate) fn simulate_disc(path: &Path) -> Result<SimulateSummary, String> {
+    let files = DiscFiles::open(path).map_err(|error| error.to_string())?;
+    let video_ts = if files.has("VIDEO_TS.IFO") {
+        files
+    } else {
+        files.sub("VIDEO_TS")
+    };
+    let model = load_video_ts_from(&video_ts).map_err(|error| error.to_string())?;
     let report = explore(&model);
     Ok(SimulateSummary::from_report(&report))
 }
@@ -587,6 +600,12 @@ impl DiscCraftApp {
         ))
     }
 
+    /// M6.686: whether Transcode Now or Render works in the build's cache now, so that a build waits for it (both
+    /// would make the same transcodes at once). Writing a disc image made before builds nothing, so it does not wait.
+    pub(crate) fn transcode_holds_build(&self) -> bool {
+        self.transcode_job.is_running() && !(self.disc.chosen && self.disc.from_image)
+    }
+
     /// The Build button, as in Encore CS6: the project is checked first, and when the check finds something a
     /// dialog offers to show it, to go on anyway, or to cancel. A project without problems builds at once.
     pub(crate) fn request_build(&mut self) {
@@ -667,6 +686,11 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn start_build(&mut self) {
+        // M6.686: not over Transcode Now or Render, which work in the same cache (as they are refused over a build).
+        if self.build_job.is_running() || self.transcode_job.is_running() {
+            self.status = tl!("A build or a transcode is already running").to_string();
+            return;
+        }
         // A disc (M9.35): the image is built beside the project, then written to the disc in the recorder.
         let target = if self.disc.chosen {
             if self.disc.recorder.is_none() {
@@ -980,17 +1004,12 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn simulate_last_build(&mut self) {
-        if self.last_output_kind != Some(OutputKind::Folder) {
-            self.status = tl!("Simulate is available after a folder build").to_string();
-            return;
-        }
-
         let Some(path) = self.last_build.as_ref().map(|report| report.output.clone()) else {
             self.status = tl!("There is no build result").to_string();
             return;
         };
 
-        match simulate_folder(&path) {
+        match simulate_disc(&path) {
             Ok(summary) => {
                 self.simulate = Some(summary);
                 self.status = tl!("Simulation finished").to_string();
@@ -1191,5 +1210,128 @@ mod location_tests {
         let whole = std::env::temp_dir().join("elsewhere");
         app.build_path = whole.display().to_string();
         assert_eq!(app.build_location(), whole);
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use crate::i18n::tl;
+
+    /// M6.686: a build does not start while Transcode Now (or Render) works in the build's cache (it did, and both
+    /// made the same transcodes at once); writing a disc image made before builds nothing and is not held.
+    #[test]
+    fn a_build_waits_for_transcode_now() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        let dir = disccraft_test_support::TempDir::new("overlap-build").unwrap();
+        app.build_path = dir.path().display().to_string();
+        app.transcode_job.begin();
+        assert!(app.transcode_holds_build());
+        app.start_build();
+        assert!(!app.build_job.is_running());
+        assert_eq!(app.status, tl!("A build or a transcode is already running"));
+        app.disc.chosen = true;
+        app.disc.from_image = true;
+        assert!(!app.transcode_holds_build());
+    }
+}
+
+#[cfg(test)]
+mod simulate_tests {
+    use super::simulate_disc;
+    use disccraft_build::{BuildOptions, OutputKind, build};
+    use disccraft_project::{Link, Project, Tick};
+
+    /// M6.635: Simulate runs through a DVD built as a folder, an ISO image or a DDP image (read in place) alike.
+    /// Uses the video the Blu-ray tests make, when it is there.
+    #[test]
+    fn a_folder_an_image_and_a_ddp_image_simulate_alike() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/bd_preview.m2v");
+        if !video.is_file() {
+            println!(
+                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
+            );
+            return Ok(());
+        }
+        let mut project = Project::default();
+        let asset = project.add_asset(&video)?;
+        let timeline = project.add_timeline(asset, None)?;
+        project.add_chapter(timeline, Tick(3 * 254_016_000_000), None)?;
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let dir = disccraft_test_support::TempDir::new("simulate-image")?;
+        let mut reached = Vec::new();
+        for (output, path) in [
+            (OutputKind::Folder, dir.join("folder")),
+            (OutputKind::Iso, dir.join("disc.iso")),
+            (OutputKind::Ddp, dir.join("ddp")),
+        ] {
+            let report = build(
+                &project,
+                &BuildOptions {
+                    output,
+                    path,
+                    cache: None,
+                    audio_language: None,
+                    project_cache: None,
+                },
+            )?;
+            let summary = simulate_disc(&report.output)?;
+            assert!(
+                summary.dead_ends.is_empty(),
+                "{output:?}: {:?}",
+                summary.dead_ends
+            );
+            reached.push(summary.chapters);
+        }
+        let first = reached.first().ok_or("no build")?;
+        assert!(!first.is_empty(), "{reached:?}");
+        assert!(
+            reached.iter().all(|chapters| chapters == first),
+            "{reached:?}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_adopt_tests {
+    use crate::ui_test::Window;
+    use craft_dialogs::{Answer, Request};
+    use disccraft_build::OutputKind;
+
+    /// M6.636: a project saved for the first time takes the transcodes its builds kept beside the output into its
+    /// own cache beside the project file, and the image's emptied `<name>.files` goes.
+    #[test]
+    fn the_first_save_takes_the_cache_beside_the_output() {
+        let dir = disccraft_test_support::TempDir::new("adopt-cache").unwrap();
+        let mut window = Window::new();
+        window.app.build_output = OutputKind::Iso;
+        window.app.build_path = dir.join("out").join("disc.iso").display().to_string();
+        let output = dir.join("out").join("disc.files").join("disccraft-cache");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("aaaa.m2v"), b"m2v").unwrap();
+
+        let project = dir.join("Trip.dcproj");
+        let answer = project.clone();
+        window.answer_dialogs(move |_request: &Request| Answer::Saved {
+            path: answer.clone(),
+            filter: None,
+        });
+        window.app.save_project(false);
+        let _ = window.settle();
+        assert!(project.is_file(), "saved where the dialog said");
+        assert!(
+            dir.join("Trip.cache")
+                .join("DVD")
+                .join("aaaa.m2v")
+                .is_file()
+        );
+        assert!(!dir.join("out").join("disc.files").exists());
     }
 }

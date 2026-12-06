@@ -67,12 +67,18 @@ original.
 > - H.264 can be decoded as field pictures or MBAFF frames, and images appear in thumbnails and the monitor.
 > - Video with the same frame rate (NTSC: 1080i 59.94 or 480i; PAL: 1080i 50 or 576i) is scaled field by field and
 >   recorded as interlaced in the original field order. Encoding predicts the two fields separately for moving parts
->   (even with **Use Maximum Render Quality**, such video is scaled using standard methods).
+>   (with **Use Maximum Render Quality**, when the height changes, each field's moment is first made a whole picture,
+>   with the frames before and after it, then scaled with the filter and woven back into fields: still parts take the
+>   lines of both fields, so fine detail stays).
 > - The same applies when converting to Blu-ray interlaced formats (1080i 59.94 / 50 and SD). Video where the bottom
 >   field comes first remains as bottom-field-first.
 > - 1080i Blu-ray can accept video directly without conversion if conditions are met (see "H.264 for Direct Inclusion in
 >   HD Blu-ray" below).
 > - Film (23.976) and video with other frame rates are scaled as frames.
+> - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD, another
+>   frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after show no
+>   motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments appear
+>   (720p 59.94 gets each field's motion).
 
 ### Video That Cannot Decode Pictures
 
@@ -282,11 +288,16 @@ Properties panel.
 > - **Use Project Settings**: Returns to the project's format, codec, and automatic rate. Videos that go directly into
 >   the selected format show **Don't Transcode**. For SD Blu-ray, all titles use the project format, so this is grayed
 >   out (format is chosen in Project Settings opened via **Transcode Defaults…** on the right).
-> - **Use Maximum Render Quality**: Resizes using filters. When shrinking, it averages covered pixels to prevent
->   flickering of thin lines or fine patterns. When enlarging, it interpolates between pixel centers. This takes longer.
+> - **Use Maximum Render Quality**: Resizes with a sharp filter (Lanczos). When shrinking, thin lines and fine patterns
+>   do not flicker and the picture stays crisp (an interlaced video whose height changes is first made into pictures at
+>   its fields' moments, as under "Interlaced Video" above). When enlarging, it
+>   interpolates with the same filter. On unless you
+>   turn it off (unlike Encore, where it is off): HD video made into a DVD comes out much clearer, for a few percent more
+>   time.
 > - **Use Frame Blending**: When the disc frame rate differs from the video (e.g., 24 fps video on a 29.97 DVD), blends
 >   pictures falling between two frames based on proximity to each.
-> - Both checkboxes are initially unchecked; changing them requires recreating the conversion. They appear grayed out in
+> - **Use Maximum Render Quality** starts checked and **Use Frame Blending** unchecked; changing them requires
+>   recreating the conversion. They appear grayed out in
 >   the Properties panel.
 > - The **Blu-ray Transcode** list in the Properties panel shows all options (Blu-ray presets for both codecs, DVD
 >   presets, SD items, **Automatic: <Format>** for each format/codec, and finally **Automatic**). Items not creatable in

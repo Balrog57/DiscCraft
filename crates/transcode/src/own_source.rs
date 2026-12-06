@@ -20,6 +20,7 @@ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 use crate::TranscodeError;
 use crate::avi::{code_at, le32, read};
+use crate::container_colour::ContainerColour;
 use crate::own_video::{Format, FrameDecoder, decoder};
 
 /// How far back a key frame is looked for before decoding from the first frame.
@@ -38,12 +39,14 @@ enum Frames {
         reader: SharedReader,
         chunks: Vec<(u64, u32)>,
     },
-    /// A Matroska track's blocks, with each one's time in seconds (decoding order).
+    /// A Matroska track's blocks, with each one's time in seconds (decoding order), and how far a block's time may
+    /// lie past the moment it stands for: half the track's timestamp unit (M6.665).
     Matroska {
         source: Shared,
         file: Box<MkvFile>,
         track: usize,
         times: Vec<f64>,
+        slack: f64,
     },
     /// An Ogg stream's data packets, one frame each: where each one's pieces are (an empty packet: the frame before
     /// it repeated).
@@ -134,9 +137,11 @@ impl Frames {
             Self::Avi { .. } | Self::Ogg { .. } => usize::try_from(rate.frame_at(time).max(0))
                 .unwrap_or(0)
                 .min(last),
-            Self::Matroska { times, .. } => {
-                // A little past the asked time, so a frame whose time is rounded a hair later is still found.
-                let seconds = time.0 as f64 / TICKS_PER_SECOND as f64 + 1e-6;
+            Self::Matroska { times, slack, .. } => {
+                // Past the asked time by the rounding of the block times (M6.665): Matroska keeps them in whole
+                // timestamp units, usually milliseconds, so at 23.976 frames a second frame 1 (41.708 ms) is
+                // stored as 42 ms, and without the slack the frame before it was shown in its place.
+                let seconds = time.0 as f64 / TICKS_PER_SECOND as f64 + slack;
                 times
                     .partition_point(|&at| at <= seconds)
                     .saturating_sub(1)
@@ -155,6 +160,8 @@ struct OwnVideo {
     setup: Vec<u8>,
     /// The picture size the container gives.
     size: (u32, u32),
+    /// The colours the container says the video is in (M6.664: a Matroska track's `Colour`).
+    colour: ContainerColour,
     rate: FrameRate,
     state: Mutex<State>,
 }
@@ -181,10 +188,14 @@ pub(crate) fn with_own_video(
     general: Arc<dyn MediaSource>,
 ) -> Result<Arc<dyn MediaSource>, TranscodeError> {
     let mut described = None;
+    let mut colour = ContainerColour::default();
     let found = if head.get(..4) == Some(b"RIFF") {
         avi_frames(reader)
     } else if head.get(..4) == Some(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        matroska_frames(reader)?
+        matroska_frames(reader)?.map(|(format, setup, frames, tagged)| {
+            colour = tagged;
+            (format, setup, frames)
+        })
     } else if head.get(..4) == Some(b"OggS") {
         ogg_frames(reader).map(|(format, setup, frames, video)| {
             described = Some(video);
@@ -226,6 +237,7 @@ pub(crate) fn with_own_video(
         format,
         setup,
         size: (video.width, video.height),
+        colour,
         rate: video.frame_rate,
         state: Mutex::new(State {
             decoder: None,
@@ -348,10 +360,10 @@ fn avi_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames)> {
 }
 
 /// The format, setup data and blocks of a Matroska file's video track when its format is one DiscCraft decodes
-/// itself (`None` for another file).
+/// itself, and the colours its `Colour` element gives (`None` for another file).
 fn matroska_frames(
     reader: &SharedReader,
-) -> Result<Option<(Format, Vec<u8>, Frames)>, TranscodeError> {
+) -> Result<Option<(Format, Vec<u8>, Frames, ContainerColour)>, TranscodeError> {
     let source = Shared(reader.clone());
     // The track's codec first, from the header alone: a file of another format is not indexed here.
     let quick = OpenOptions {
@@ -382,6 +394,12 @@ fn matroska_frames(
     let Some(entry) = file.tracks.get(track) else {
         return Ok(None);
     };
+    let colour = entry
+        .video
+        .as_ref()
+        .and_then(|video| video.color.as_ref())
+        .map(ContainerColour::of_matroska)
+        .unwrap_or_default();
     let private = &entry.codec_private;
     let setup = if entry.codec_id == "V_MS/VFW/FOURCC" {
         after_bitmap_header(private)
@@ -394,11 +412,26 @@ fn matroska_frames(
     } else {
         num as f64 / den as f64
     };
+    // From the file's first block of any track, as the media reader plays the file and its sound (M6.666): a file
+    // whose times do not start at 0 showed its first picture until they did.
+    let start = file
+        .tracks
+        .iter()
+        .filter_map(|track| {
+            let (num, den) = track.timebase;
+            let first = track.samples.iter().map(|sample| sample.pts).min()?;
+            (den != 0).then(|| first as f64 * num as f64 / den as f64)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let start = if start.is_finite() { start } else { 0.0 };
     let times = entry
         .samples
         .iter()
-        .map(|sample| sample.pts as f64 * unit)
+        .map(|sample| sample.pts as f64 * unit - start)
         .collect();
+    // Half a timestamp unit (a block's time is rounded to the nearest one), at most 20 ms (half a frame at 25 frames
+    // a second, whatever a file says its unit is), and a microsecond for the arithmetic.
+    let slack = (unit / 2.0).clamp(0.0, 0.020) + 1e-6;
     Ok(Some((
         format,
         setup,
@@ -407,7 +440,9 @@ fn matroska_frames(
             file: Box::new(file),
             track,
             times,
+            slack,
         },
+        colour,
     )))
 }
 
@@ -464,13 +499,13 @@ impl OwnVideo {
                 }
                 at = at.checked_sub(1).ok_or("the first frame is empty")?;
             };
-            decoder(self.format, &self.setup, self.size)?.decode(&coded, pts)?
+            decoder(self.format, &self.setup, self.size, self.colour)?.decode(&coded, pts)?
         } else {
             let on_the_way = state.decoder.is_some() && state.next > 0 && state.next <= index;
             let from = if on_the_way {
                 state.next
             } else {
-                state.decoder = Some(decoder(self.format, &self.setup, self.size)?);
+                state.decoder = Some(decoder(self.format, &self.setup, self.size, self.colour)?);
                 state.shown = None;
                 self.frames.key_at_or_before(index, self.format)?
             };
@@ -700,5 +735,78 @@ mod tests {
             .unwrap();
         assert_eq!(rgba(&last), blue_white);
         assert_eq!(last.pts, rate.tick_of(20_001));
+    }
+
+    /// The media reader's side of a Matroska file of the frames [`crate::test_mkv::usual`] makes.
+    fn matroska_general(length: usize) -> Arc<General> {
+        let rate = FrameRate { num: 25, den: 1 };
+        Arc::new(General(MediaInfo {
+            name: "test.mkv".to_owned(),
+            kind: MediaKind::Movie,
+            duration: rate.tick_of(12),
+            video: Some(VideoStreamInfo {
+                width: 2,
+                height: 1,
+                frame_rate: rate,
+                par: (1, 1),
+                codec: "MPNG".to_owned(),
+                pixel_format: "rgb24".to_owned(),
+                color: ColorInfo::SRGB_FULL,
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                color_assumed: None,
+            }),
+            audio_streams: Vec::new(),
+            container: "Matroska".to_owned(),
+            start_timecode: None,
+            file_size: Some(length as u64),
+        }))
+    }
+
+    /// M6.672: the test file's frames are found at their times: the first picture at 0 and at 39 ms, the second at
+    /// 40 ms (Matroska keeps block times in whole milliseconds, M6.665).
+    #[test]
+    fn a_matroska_file_of_png_frames_shows_each_at_its_time() {
+        let bytes = crate::test_mkv::usual();
+        let reader: SharedReader = Arc::new(Bytes(bytes.clone()));
+        let source = with_own_video(&reader, &bytes[..4], matroska_general(bytes.len())).unwrap();
+        let rate = FrameRate { num: 25, den: 1 };
+        let red = |level: u8| vec![level, 0, 0, 255, 0, level, 0, 255];
+        for (frame, level) in [(0, 0), (1, 40), (2, 80), (4, 160)] {
+            let picture = source
+                .video_frame(FrameRequest::full(rate.tick_of(frame)))
+                .unwrap();
+            assert_eq!(rgba(&picture), red(level), "frame {frame}");
+        }
+    }
+
+    /// M6.672: every corruption of a small Matroska file of PNG frames (each truncation, each byte set to the values
+    /// that make sizes, IDs and times odd, random changes) is opened and its frames asked for without a panic and in
+    /// bounded time: the times from the track's timestamp unit and the file's first block (M6.665, M6.667), the
+    /// colours of its `Colour` element (M6.664).
+    #[test]
+    fn hostile_matroska_files_of_own_formats_are_read_safely() {
+        let bytes = crate::test_mkv::usual();
+        let rate = FrameRate { num: 25, den: 1 };
+        let mut opened = 0_usize;
+        for case in crate::test_mkv::corruptions(&bytes, 1_000, 0x6f77_6e73) {
+            let started = std::time::Instant::now();
+            let reader: SharedReader = Arc::new(Bytes(case.clone()));
+            let head = case.get(..4).unwrap_or_default();
+            if let Ok(source) = with_own_video(&reader, head, matroska_general(case.len())) {
+                opened += 1;
+                for frame in [-1, 0, 1, 4, 5, 12, 1_000_000] {
+                    let _ = source.video_frame(FrameRequest::full(rate.tick_of(frame)));
+                }
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "a corrupted file of {} bytes took {:?}",
+                case.len(),
+                started.elapsed()
+            );
+        }
+        assert!(opened > 0);
     }
 }

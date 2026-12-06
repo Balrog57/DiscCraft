@@ -358,4 +358,14 @@ mod tests {
         assert!(read_index(&data).is_err());
         Ok(())
     }
+
+    /// M6.678: an index of another disc is hostile (AGENTS.md rule 1).
+    #[test]
+    fn hostile_index_never_panics() -> Result<(), crate::BdmvError> {
+        let data = write_index(&sample())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_index(variant);
+        });
+        Ok(())
+    }
 }

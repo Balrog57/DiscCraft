@@ -77,7 +77,7 @@ impl Session {
             revision: 0,
             document: next_document(),
             preview: Preview::default(),
-            gops: crate::gop::GopCache::default(),
+            gops: crate::gop::GopCache,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_labels: Vec::new(),
@@ -105,6 +105,10 @@ impl Session {
         };
 
         project_save(&self.project, &target).map_err(|error| error.to_string())?;
+        // M6.636: saved elsewhere, the project takes its transcodes along.
+        if let Some(old) = self.path.as_deref().filter(|old| *old != target) {
+            let _ = disccraft_build::move_project_cache(old, &target);
+        }
         self.path = Some(target.clone());
         self.dirty = false;
         Ok(target)

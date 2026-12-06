@@ -17,9 +17,11 @@ mod bitwriter;
 mod color;
 mod dct;
 pub mod encoder;
+mod lookahead;
 mod motion;
 mod quant;
 mod still;
+mod trellis;
 mod vlc;
 
 use std::error::Error;

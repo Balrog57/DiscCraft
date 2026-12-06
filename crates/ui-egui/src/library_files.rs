@@ -401,6 +401,14 @@ impl crate::DiscCraftApp {
         let Some(path) = self.library_file_for_project(file) else {
             return;
         };
+        // M6.694: the project's copy is a file of its own: read first, on a thread of its own.
+        self.after_reading(vec![path.clone()], move |app| {
+            app.library_file_menu_read(&path, replace);
+        });
+    }
+
+    /// [`Self::library_file_menu`] once the project's copy `path` is read.
+    fn library_file_menu_read(&mut self, path: &Path, replace: Option<MenuId>) {
         let path = path.to_string_lossy().into_owned();
         match replace {
             Some(menu) => {
@@ -434,8 +442,23 @@ impl crate::DiscCraftApp {
         let Some(path) = self.library_file_for_project(file) else {
             return;
         };
+        // M6.694: the project's copy is a file of its own: read first, on a thread of its own.
+        let kind = file.kind;
+        self.after_reading(vec![path.clone()], move |app| {
+            app.place_library_file_read(menu, kind, path, at);
+        });
+    }
+
+    /// [`Self::place_library_file`] once the project's copy `path` (a `kind` of file) is read.
+    fn place_library_file_read(
+        &mut self,
+        menu: MenuId,
+        kind: FileKind,
+        path: std::path::PathBuf,
+        at: Option<(u16, u16)>,
+    ) {
         let text = path.to_string_lossy().into_owned();
-        match file.kind {
+        match kind {
             FileKind::Button => {
                 let mut params = json!({ "menu": menu.0, "path": text });
                 if let (Some((x, y)), Some(map)) = (at, params.as_object_mut()) {
@@ -452,7 +475,7 @@ impl crate::DiscCraftApp {
                 return;
             }
             FileKind::LayerSet | FileKind::Replacement => {
-                self.place_library_layers(menu, &path, file.kind == FileKind::Replacement, at);
+                self.place_library_layers(menu, &path, kind == FileKind::Replacement, at);
                 return;
             }
             FileKind::Menu | FileKind::Image => {}
@@ -640,13 +663,17 @@ impl crate::DiscCraftApp {
         let texture = match self.library_previews.get(&file.file) {
             Some(texture) => texture.clone(),
             None => {
+                let misses = disccraft_photo::misses();
                 let texture = file
                     .path()
                     .and_then(|path| disccraft_photo::load_menu_background(&path).ok())
                     .map(|image| preview_texture(ui.ctx(), &file.file, &image));
-                let _ = self
-                    .library_previews
-                    .insert(file.file.clone(), texture.clone());
+                // M6.694: a document still being read on a thread of its own is not kept as having no picture.
+                if disccraft_photo::misses() == misses {
+                    let _ = self
+                        .library_previews
+                        .insert(file.file.clone(), texture.clone());
+                }
                 texture
             }
         };
@@ -755,5 +782,168 @@ mod tests {
         assert!(library.join("items").join("photo 2.png").is_file());
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    /// M6.641: Import Folder… takes the folder its dialog chose as a set of its name (a folder with no library
+    /// files is refused and says so); a layer set is placed as its layers, each where it is in the set and the set
+    /// centred in the frame, and a replacement layer as one replacement graphic, their pictures written beside the
+    /// project's copy of the file; a file selected in the Library is previewed.
+    #[test]
+    fn a_folders_layer_sets_and_replacements_are_placed_as_their_layers() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+        use crate::i18n::tl;
+        use crate::library_panel::LibraryPick;
+        use crate::user_library::{UserItemKind, UserLibrary};
+        use craft_dialogs::{Answer, Request};
+        use disccraft_photo::PsdLayer;
+        use disccraft_project::MenuId;
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("library-layers").unwrap();
+        let source = dir.join("Shapes");
+        std::fs::create_dir_all(&source).unwrap();
+        // 100 x 80 documents: a set of two red squares, 20 at (10, 10) and 10 at (50, 40), and a replacement layer
+        // of 64 at the corner.
+        let square = |left: u32, top: u32, side: u32| -> Vec<u8> {
+            let mut rgba = vec![0_u8; 100 * 80 * 4];
+            for y in top..top + side {
+                for x in left..left + side {
+                    let at = ((y * 100 + x) * 4) as usize;
+                    rgba[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+            rgba
+        };
+        let raster = |name: &str, rgba: Vec<u8>| PsdLayer::Raster {
+            name: name.to_owned(),
+            rgba,
+            visible: true,
+        };
+        disccraft_photo::write_layered_psd(
+            &source.join("Pair.psd"),
+            100,
+            80,
+            &[PsdLayer::Group {
+                name: "Pair".to_owned(),
+                id: None,
+                children: vec![
+                    raster("Big", square(10, 10, 20)),
+                    raster("Small", square(50, 40, 10)),
+                ],
+            }],
+        )
+        .unwrap();
+        disccraft_photo::write_layered_psd(
+            &source.join("Photo.psd"),
+            100,
+            80,
+            &[raster("(!) Photo", square(0, 0, 64))],
+        )
+        .unwrap();
+
+        let mut window = crate::ui_test::Window::new();
+        window.app.user_library = UserLibrary::default();
+        // The project's copies of library files (and the layers' pictures) go beside the project.
+        window.app.session.path = Some(dir.join("Project.dcproj"));
+        let empty = dir.join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        window.app.library_import_from(&empty);
+        assert_eq!(
+            window.app.status,
+            tl!("No library files (PSDs or pictures) in that folder")
+        );
+        let chosen = source.clone();
+        window.answer_dialogs(move |request: &Request| match request {
+            Request::File(_) => Answer::Paths(vec![chosen.clone()]),
+            Request::Message(_) => Answer::Cancelled,
+        });
+        window.app.library_import_folder();
+        let started = std::time::Instant::now();
+        // M6.692: until the import has run, not a fixed 100 ms: the folder's answer reaches the import on a later pass,
+        // and on a loaded machine (the quality gate) the import had not started by then and the test read the empty
+        // folder's message. Up to 2 minutes: PhotoCraft's PSD reading starts some 30 threads a file
+        // (photocraft#19880), and in the gate the two documents took over 30 s.
+        while window.app.library_import.is_some() || window.app.user_library.sets.is_empty() {
+            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            window.app.user_library.sets,
+            ["Shapes"],
+            "{}",
+            window.app.status
+        );
+        let file_of = |window: &crate::ui_test::Window, wanted: FileKind| {
+            window
+                .app
+                .user_library
+                .items
+                .iter()
+                .enumerate()
+                .find_map(|(index, item)| match &item.kind {
+                    UserItemKind::File(file) if file.kind == wanted => Some((index, file.clone())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {wanted:?} item: {}", window.app.status))
+        };
+        let (pair_index, pair) = file_of(&window, FileKind::LayerSet);
+        let (_, photo) = file_of(&window, FileKind::Replacement);
+
+        let made = window.run("menu.create", json!({ "name": "Target" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        let before = window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .graphics
+            .len();
+        window.app.place_library_file(menu, &pair, None);
+        let graphics = &window.app.session.project.menu(menu).unwrap().graphics;
+        assert_eq!(graphics.len(), before + 2, "{}", window.app.status);
+        let (big, small) = (graphics[before].rect, graphics[before + 1].rect);
+        assert_eq!((big.w, big.h, small.w, small.h), (20, 20, 10, 10));
+        assert_eq!((small.x - big.x, small.y - big.y), (40, 30));
+        // The set (50 x 40) centred in the 720 x 480 frame.
+        assert_eq!((big.x, big.y), (335, 220));
+        assert!(
+            graphics[before..]
+                .iter()
+                .all(|graphic| !graphic.replacement)
+        );
+        let menus = dir.join("Project.menus");
+        assert!(menus.join("Pair.psd").is_file());
+        assert!(menus.join("Pair Big.psd").is_file() && menus.join("Pair Small.psd").is_file());
+
+        window.app.place_library_file(menu, &photo, None);
+        let graphics = &window.app.session.project.menu(menu).unwrap().graphics;
+        assert_eq!(graphics.len(), before + 3, "{}", window.app.status);
+        let replacement = &graphics[before + 2];
+        assert!(replacement.replacement);
+        assert_eq!(
+            (
+                replacement.rect.x,
+                replacement.rect.y,
+                replacement.rect.w,
+                replacement.rect.h
+            ),
+            (328, 208, 64, 64)
+        );
+
+        // The Library previews the file selected.
+        window.app.library.selected = Some(LibraryPick::User(pair_index));
+        window.app.show_panel(crate::workspace::Panel::Library);
+        let _ = window.settle();
+        assert!(
+            window
+                .app
+                .library_previews
+                .get(&pair.file)
+                .is_some_and(Option::is_some),
+            "{:?}",
+            window.app.library_previews.keys().collect::<Vec<_>>()
+        );
     }
 }

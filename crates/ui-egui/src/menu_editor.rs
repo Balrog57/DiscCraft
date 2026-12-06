@@ -1190,16 +1190,27 @@ impl DiscCraftApp {
     /// Whether the menu's picture is to be drawn (again): it is not there, the menu changed (`hash`), or it was
     /// drawn while a video of it was still being opened and the files are open now.
     pub(crate) fn menu_texture_due(&self, hash: u64) -> bool {
-        self.menu_texture
-            .as_ref()
-            .is_none_or(|cached| cached.hash != hash || (cached.waiting && !self.media_pending))
+        // M6.694: or a document of it was still being read (looked at again until it is).
+        self.menu_texture_reading
+            || self
+                .menu_texture
+                .as_ref()
+                .is_none_or(|cached| cached.hash != hash || (cached.waiting && !self.media_pending))
     }
 
     pub(crate) fn render_menu_texture(&mut self, ctx: &Context, menu: &Menu, hash: u64) {
         // Whether a video of the menu is still being opened (its frame is not had yet): the picture is drawn again
         // when it is open. The app looks again every 250 ms while a file is opening.
         let pending_before = std::mem::replace(&mut self.media_pending, false);
+        let misses = disccraft_photo::misses();
         let rendered = self.render_menu_picture(menu);
+        // M6.694: a PSD of the menu still being read on a thread of its own (the pass does not wait for it): the
+        // picture before stays, no error is said, and the menu is drawn again once the read is done.
+        self.menu_texture_reading = disccraft_photo::misses() != misses;
+        if self.menu_texture_reading {
+            self.media_pending = pending_before;
+            return;
+        }
         let waiting = self.media_pending;
         self.media_pending = waiting || pending_before;
         if waiting {

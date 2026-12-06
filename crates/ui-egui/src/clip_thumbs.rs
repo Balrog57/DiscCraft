@@ -17,7 +17,9 @@ pub(crate) type ThumbKey = (u64, i64);
 const THUMB_SIZE: (u32, u32) = (128, 72);
 /// How many files the thread keeps open (the decoders are kept for the next picture of the same file).
 const OPEN_FILES: usize = 3;
-/// How many pictures are kept before the oldest are forgotten.
+/// How many pictures are kept before the least lately drawn ones are forgotten (M6.670: one at a time, the ones on
+/// screen never: it was all of them at once, so with more than this many on screen each came back, was decoded
+/// again and pushed the others out, over and over).
 const KEPT: usize = 800;
 
 /// A picture asked for.
@@ -49,6 +51,8 @@ pub(crate) struct ClipThumbs {
     shared: Arc<(Mutex<Shared>, Condvar)>,
     /// Textures by picture; `None` for a frame that could not be read.
     textures: HashMap<ThumbKey, Option<egui::TextureHandle>>,
+    /// The pass each picture was last drawn (asked for) on: the least lately drawn go first.
+    drawn: HashMap<ThumbKey, u64>,
     /// Pictures asked for and not yet back.
     asked: HashSet<ThumbKey>,
     /// The thread has been started.
@@ -62,6 +66,7 @@ impl Default for ClipThumbs {
         Self {
             shared: Arc::new((Mutex::new(Shared::default()), Condvar::new())),
             textures: HashMap::new(),
+            drawn: HashMap::new(),
             asked: HashSet::new(),
             started: false,
             paused: false,
@@ -90,6 +95,7 @@ impl ClipThumbs {
         path: &std::path::Path,
         (seconds, until): (f64, f64),
     ) -> Option<egui::TextureHandle> {
+        let _ = self.drawn.insert(key, ctx.cumulative_pass_nr());
         self.collect(ctx);
         if let Some(texture) = self.textures.get(&key) {
             return texture.clone();
@@ -133,18 +139,20 @@ impl ClipThumbs {
             shared.done.clear();
         }
         self.textures.clear();
+        self.drawn.clear();
         self.asked.clear();
     }
 
-    /// Makes textures of the pictures that came back.
+    /// Makes textures of the pictures that came back, forgetting the least lately drawn ones past [`KEPT`].
     fn collect(&mut self, ctx: &egui::Context) {
         let done = match self.shared.0.lock() {
             Ok(mut shared) => std::mem::take(&mut shared.done),
             Err(_) => return,
         };
-        if self.textures.len() + done.len() > KEPT {
-            self.textures.clear();
+        if done.is_empty() {
+            return;
         }
+        self.forget_least_drawn(done.len(), ctx.cumulative_pass_nr());
         for (key, picture) in done {
             let _ = self.asked.remove(&key);
             let texture = picture.and_then(|(width, height, rgb)| {
@@ -158,6 +166,26 @@ impl ClipThumbs {
                 })
             });
             let _ = self.textures.insert(key, texture);
+        }
+    }
+
+    /// Makes room for `coming` more pictures: the least lately drawn go until [`KEPT`] are left, but none drawn on
+    /// this pass or the one before (what is on screen stays, even when more than [`KEPT`] are).
+    fn forget_least_drawn(&mut self, coming: usize, pass: u64) {
+        let over = (self.textures.len() + coming).saturating_sub(KEPT);
+        if over == 0 {
+            return;
+        }
+        let mut old: Vec<(u64, ThumbKey)> = self
+            .textures
+            .keys()
+            .map(|key| (self.drawn.get(key).copied().unwrap_or(0), *key))
+            .filter(|(drawn, _)| drawn.saturating_add(1) < pass)
+            .collect();
+        old.sort_unstable();
+        for (_, key) in old.into_iter().take(over) {
+            let _ = self.textures.remove(&key);
+            let _ = self.drawn.remove(&key);
         }
     }
 
@@ -278,5 +306,75 @@ fn decode_one(
         }
         Ok(None) => Outcome::Stopped,
         Err(_) => Outcome::Done(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::{ClipThumbs, KEPT, ThumbKey};
+
+    /// M6.670: past [`KEPT`] pictures, the least lately drawn go one by one and the ones on screen stay (it was all
+    /// of them at once, the ones on screen too, so they were decoded again and again).
+    #[test]
+    fn the_least_lately_drawn_pictures_go_first() {
+        let ctx = egui::Context::default();
+        let mut thumbs = ClipThumbs::default();
+        let path = std::path::Path::new("never-opened.mp4");
+        let key = |n: usize| -> ThumbKey { (1, i64::try_from(n).unwrap()) };
+        for n in 0..KEPT {
+            let _ = thumbs.textures.insert(key(n), None);
+            let _ = thumbs.drawn.insert(key(n), 0);
+        }
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+        }
+        // Ten of them are on screen now.
+        let on_screen: Vec<ThumbKey> = (0..10).map(|n| key(n * 50)).collect();
+        for shown in &on_screen {
+            assert!(thumbs.get(&ctx, *shown, path, (0.0, 0.0)).is_none());
+        }
+        // Five more come back from the thread.
+        {
+            let mut shared = thumbs.shared.0.lock().unwrap();
+            for n in 0..5 {
+                shared.done.push((key(KEPT + n), None));
+            }
+        }
+        let _ = thumbs.get(&ctx, on_screen[0], path, (0.0, 0.0));
+        assert_eq!(thumbs.textures.len(), KEPT);
+        for shown in &on_screen {
+            assert!(
+                thumbs.textures.contains_key(shown),
+                "{shown:?} was on screen"
+            );
+        }
+        for n in 0..5 {
+            assert!(thumbs.textures.contains_key(&key(KEPT + n)));
+        }
+        // More on screen than are kept: none of them goes (memory follows what is shown).
+        let now = ctx.cumulative_pass_nr();
+        let kept: Vec<ThumbKey> = thumbs.textures.keys().copied().collect();
+        for shown in kept {
+            let _ = thumbs.drawn.insert(shown, now);
+        }
+        {
+            let mut shared = thumbs.shared.0.lock().unwrap();
+            shared.done.push((key(2 * KEPT), None));
+        }
+        let _ = thumbs.get(&ctx, on_screen[1], path, (0.0, 0.0));
+        assert!(thumbs.textures.len() > KEPT);
+        assert!(
+            on_screen
+                .iter()
+                .all(|shown| thumbs.textures.contains_key(shown))
+        );
     }
 }

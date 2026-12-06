@@ -1,6 +1,7 @@
 //! M12.55: a video file's coded pictures as Annex B access units with their presentation times, for the HD transcode
 //! on the graphics card ([`crate::hd`]): H.264 or HEVC from an MP4 / QuickTime file or a Matroska file, read by
-//! craft-media. The track's configuration record (`avcC` / `hvcC`, ISO/IEC 14496-15, as craft-media parses it) gives
+//! craft-media; M12.59: or from a transport stream (`.m2ts`, `.mts`, `.ts`: a Blu-ray's, a camcorder's, a recorder's),
+//! whose pictures are Annex B already, each in its PES packet, the parameter sets among them. The track's configuration record (`avcC` / `hvcC`, ISO/IEC 14496-15, as craft-media parses it) gives
 //! the length of each NAL unit's size field and the parameter sets; each sample's length-prefixed NAL units are put
 //! behind start codes, the parameter sets before the first. M12.56: a track turned or flipped by its matrix (a phone
 //! held upright: the other paths show it turned) is not read here; M12.57: a turned one is, with its turn
@@ -12,6 +13,7 @@ use std::path::Path;
 use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, AvcConfig, CodecConfig, HevcConfig, Mp4File};
 use craft_media::matroska::{self, Codec, Demuxer, OpenOptions};
+use craft_media::mpegts;
 
 /// The most parameter-set bytes taken from a configuration record.
 const MAX_PARAMETER_SETS: usize = 64 * 1024;
@@ -19,6 +21,9 @@ const MAX_PARAMETER_SETS: usize = 64 * 1024;
 const MAX_PICTURE: usize = 64 << 20;
 /// 100 ns units in a second.
 const UNITS_PER_SECOND: i128 = 10_000_000;
+/// A transport stream's clock (90 kHz) and its wrap (33 bits).
+const TS_CLOCK: i128 = 90_000;
+const TS_WRAP: i64 = 1 << 33;
 
 /// The coding of a [`CodedVideo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +48,16 @@ enum Container {
         track: usize,
         /// The time of the first picture, nanoseconds.
         origin: Option<i64>,
+    },
+    Ts {
+        source: ReadSeekSource<fs::File>,
+        file: std::sync::Arc<mpegts::File>,
+        stream: usize,
+        /// The 90 kHz time of the first shown picture.
+        origin: i64,
+        /// The last time read (a unit without one shows after it).
+        last: i64,
+        next: usize,
     },
 }
 
@@ -132,7 +147,38 @@ impl CodedVideo {
     /// The first video track of `path` when it is H.264 or HEVC in an MP4 / QuickTime or Matroska file (no media is
     /// read yet).
     pub(crate) fn open(path: &Path) -> Option<Self> {
-        Self::open_mp4(path).or_else(|| Self::open_mkv(path))
+        Self::open_mp4(path)
+            .or_else(|| Self::open_mkv(path))
+            .or_else(|| Self::open_ts(path))
+    }
+
+    /// M12.59: the first H.264 or HEVC stream of the transport stream `path` (its index as the media cache keeps it).
+    fn open_ts(path: &Path) -> Option<Self> {
+        let (source, file) = crate::ts_index::open(path)?;
+        let stream = file.find(mpegts::Kind::Video, |codec| {
+            matches!(codec, mpegts::Codec::H264 | mpegts::Codec::Hevc)
+        })?;
+        let info = file.streams.get(stream)?;
+        let codec = match info.codec {
+            mpegts::Codec::H264 => CodedCodec::H264,
+            mpegts::Codec::Hevc => CodedCodec::Hevc,
+            _ => return None,
+        };
+        let origin = info.units.iter().filter_map(|unit| unit.pts).min()?;
+        Some(Self {
+            codec,
+            turn: UPRIGHT,
+            container: Container::Ts {
+                source,
+                file,
+                stream,
+                origin,
+                last: origin,
+                next: 0,
+            },
+            length_size: 0,
+            parameter_sets: None,
+        })
     }
 
     fn open_mp4(path: &Path) -> Option<Self> {
@@ -261,6 +307,36 @@ impl CodedVideo {
                     (i128::from(packet.pts_ns) - i128::from(first)) / 100,
                 );
             },
+            Container::Ts {
+                source,
+                file,
+                stream,
+                origin,
+                last,
+                next,
+            } => {
+                let Some(unit) = file
+                    .streams
+                    .get(*stream)
+                    .and_then(|info| info.units.get(*next))
+                else {
+                    return Ok(None);
+                };
+                let pts = unit.pts.map_or(*last, |pts| unwrapped(pts, *origin));
+                *last = pts;
+                let data = file
+                    .read_unit(source, *stream, *next)
+                    .map_err(|error| error.to_string())?;
+                *next += 1;
+                if data.len() > MAX_PICTURE {
+                    return Err("a picture too large".to_string());
+                }
+                let time = (i128::from(pts) - i128::from(*origin)) * UNITS_PER_SECOND / TS_CLOCK;
+                let time = i64::try_from(time)
+                    .map_err(|_| "a picture's time is out of range".to_string())?;
+                // Annex B already, the parameter sets among the units.
+                return Ok(Some((data, time)));
+            }
         };
         let time =
             i64::try_from(time).map_err(|_| "a picture's time is out of range".to_string())?;
@@ -270,9 +346,27 @@ impl CodedVideo {
     }
 }
 
+/// A 90 kHz time as it goes on after `origin`: one that wrapped past 2^33 counts on from there.
+fn unwrapped(pts: i64, origin: i64) -> i64 {
+    if pts < origin && origin - pts > TS_WRAP / 2 {
+        pts.saturating_add(TS_WRAP)
+    } else {
+        pts
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{annex_b, turn_of};
+    use super::{TS_WRAP, annex_b, turn_of, unwrapped};
+
+    /// M12.59: a transport stream's time that wrapped past 2^33 goes on after the first one.
+    #[test]
+    fn a_wrapped_clock_goes_on() {
+        assert_eq!(unwrapped(900, 0), 900);
+        assert_eq!(unwrapped(100, TS_WRAP - 900), TS_WRAP + 100);
+        // Shown before the first picture (a B picture): not a wrap.
+        assert_eq!(unwrapped(1000, 4000), 1000);
+    }
 
     #[test]
     fn a_tracks_matrix_says_how_it_is_turned() {

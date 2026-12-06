@@ -483,7 +483,8 @@ impl DiscCraftApp {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_else(|| "DiscCraft".to_owned());
-        image.with_file_name(format!("{stem}.disccraft-disc.iso"))
+        // M6.681: fitted to the longest name a folder keeps (a project named near it).
+        image.with_file_name(disccraft_project::fitted_name(&stem, ".disccraft-disc.iso"))
     }
 
     /// Starts writing the session's image to the disc in the chosen recorder: copy `self.disc.copy` of

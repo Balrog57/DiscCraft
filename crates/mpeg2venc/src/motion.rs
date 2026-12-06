@@ -200,6 +200,59 @@ pub(crate) fn search_fast(
     search_fast_rows(cur, reference, (mbx, mby, 16), range, preds)
 }
 
+/// The bits a vector's coding takes, weighed against the prediction's error (M6.659: rate-constrained motion
+/// search): `lambda` times the bits of the vector's difference from its predictor `pmv` (half pixels), as
+/// [`crate::vlc::write_motion_delta`] writes them with `f_code`. A vector that costs few bits wins over one that is
+/// barely closer, so neighbouring macroblocks keep alike vectors, cheap to code, and a B picture's macroblocks skip.
+/// In a P picture no motion is free (`zero_free`): a macroblock without motion or coefficients is skipped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VectorCost {
+    pub(crate) pmv: (i32, i32),
+    pub(crate) lambda: u32,
+    pub(crate) f_code: u8,
+    pub(crate) zero_free: bool,
+}
+
+impl VectorCost {
+    /// The cost of the vector `(vx, vy)` in half pixels.
+    pub(crate) fn of(&self, (vx, vy): (i32, i32)) -> u32 {
+        if self.lambda == 0 || (self.zero_free && (vx, vy) == (0, 0)) {
+            return 0;
+        }
+        let bits = crate::vlc::motion_delta_bits(vx.saturating_sub(self.pmv.0), self.f_code)
+            .saturating_add(crate::vlc::motion_delta_bits(
+                vy.saturating_sub(self.pmv.1),
+                self.f_code,
+            ));
+        self.lambda.saturating_mul(bits)
+    }
+}
+
+/// [`search_fast`] with each vector's [`VectorCost`] added to its error, whole pixels then half pixels (when
+/// `half_pel`). Returns the vector in half pixels and its error (without the cost).
+pub(crate) fn search_costed(
+    cur: &Frame420,
+    reference: &Frame420,
+    (mbx, mby): (usize, usize),
+    (range, half_pel): (i32, bool),
+    preds: &[(i32, i32)],
+    cost: &VectorCost,
+) -> (i32, i32, u32) {
+    let whole = |dx: i32, dy: i32| cost.of((dx.saturating_mul(2), dy.saturating_mul(2)));
+    let found = search_fast_cost(cur, reference, (mbx, mby, 16), range, preds, &whole);
+    if half_pel {
+        refine_half_cost(cur, reference, (mbx, mby, 16), found, range, &|vx, vy| {
+            cost.of((vx, vy))
+        })
+    } else {
+        (
+            found.0.saturating_mul(2),
+            found.1.saturating_mul(2),
+            found.2,
+        )
+    }
+}
+
 /// [`search_fast`] of a block `rows` high (8: one field of a macroblock, in field pictures made by [`field`]).
 pub(crate) fn search_fast_rows(
     cur: &Frame420,
@@ -207,6 +260,18 @@ pub(crate) fn search_fast_rows(
     (mbx, mby, rows): (usize, usize, usize),
     range: i32,
     preds: &[(i32, i32)],
+) -> (i32, i32, u32) {
+    search_fast_cost(cur, reference, (mbx, mby, rows), range, preds, &|_, _| 0)
+}
+
+/// [`search_fast_rows`] choosing by the error plus `cost` of each whole-pixel vector; returns the error alone.
+fn search_fast_cost(
+    cur: &Frame420,
+    reference: &Frame420,
+    (mbx, mby, rows): (usize, usize, usize),
+    range: i32,
+    preds: &[(i32, i32)],
+    cost: &dyn Fn(i32, i32) -> u32,
 ) -> (i32, i32, u32) {
     const LARGE: [(i32, i32); 8] = [
         (0, -2),
@@ -222,7 +287,10 @@ pub(crate) fn search_fast_rows(
     let Some(win) = Window::rows(reference, (mbx, mby, rows), range.max(0)) else {
         return (0, 0, 0);
     };
-    let mut best = (0, 0, sad_rows(cur, reference, (mbx, mby, rows), 0, 0));
+    // `best` compares the error plus the vector's cost; `error` is the best one's error alone.
+    let zero = sad_rows(cur, reference, (mbx, mby, rows), 0, 0);
+    let mut best = (0, 0, zero.saturating_add(cost(0, 0)));
+    let mut error = zero;
     for (index, &pred) in preds.iter().enumerate() {
         if win.contains(pred.0, pred.1)
             && pred != (0, 0)
@@ -231,8 +299,10 @@ pub(crate) fn search_fast_rows(
                 .is_some_and(|before| before.contains(&pred))
         {
             let sad = sad_rows(cur, reference, (mbx, mby, rows), pred.0, pred.1);
-            if better(best, pred.0, pred.1, sad) {
-                best = (pred.0, pred.1, sad);
+            let total = sad.saturating_add(cost(pred.0, pred.1));
+            if better(best, pred.0, pred.1, total) {
+                best = (pred.0, pred.1, total);
+                error = sad;
             }
         }
     }
@@ -249,8 +319,10 @@ pub(crate) fn search_fast_rows(
                 let (dx, dy) = (centre.0 + ox, centre.1 + oy);
                 if win.contains(dx, dy) {
                     let sad = sad_rows(cur, reference, (mbx, mby, rows), dx, dy);
-                    if better(best, dx, dy, sad) {
-                        best = (dx, dy, sad);
+                    let total = sad.saturating_add(cost(dx, dy));
+                    if better(best, dx, dy, total) {
+                        best = (dx, dy, total);
+                        error = sad;
                     }
                 }
             }
@@ -259,7 +331,7 @@ pub(crate) fn search_fast_rows(
             }
         }
     }
-    best
+    (best.0, best.1, error)
 }
 
 /// Full-pel full search of a 16x16 luma block in +/- `range` pixels.
@@ -517,8 +589,21 @@ pub(crate) fn refine_half_rows(
     best: (i32, i32, u32),
     range: i32,
 ) -> (i32, i32, u32) {
+    refine_half_cost(cur, reference, (mbx, mby, rows), best, range, &|_, _| 0)
+}
+
+/// [`refine_half_rows`] choosing by the error plus `cost` of each half-pixel vector; returns the error alone.
+fn refine_half_cost(
+    cur: &Frame420,
+    reference: &Frame420,
+    (mbx, mby, rows): (usize, usize, usize),
+    best: (i32, i32, u32),
+    range: i32,
+    cost: &dyn Fn(i32, i32) -> u32,
+) -> (i32, i32, u32) {
     let centre = (best.0.saturating_mul(2), best.1.saturating_mul(2));
     let mut found = (centre.0, centre.1, best.2);
+    let mut total = best.2.saturating_add(cost(centre.0, centre.1));
     let Some(win) = Window::rows(reference, (mbx, mby, rows), range.max(0)) else {
         return found;
     };
@@ -536,9 +621,14 @@ pub(crate) fn refine_half_rows(
             {
                 continue;
             }
-            let sad = sad_half_rows(cur, reference, (mbx, mby, rows), (vx, vy), found.2);
-            if sad < found.2 {
+            let extra = cost(vx, vy);
+            let Some(limit) = total.checked_sub(extra) else {
+                continue;
+            };
+            let sad = sad_half_rows(cur, reference, (mbx, mby, rows), (vx, vy), limit);
+            if sad < limit {
                 found = (vx, vy, sad);
+                total = sad.saturating_add(extra);
             }
         }
     }
@@ -628,6 +718,108 @@ fn sad_half_rows(
         }
     }
     sum
+}
+
+/// M6.659: a B macroblock's interpolated prediction (the average of a forward and a backward one) refined with
+/// both vectors together: each vector found on its own is the best for that reference alone, and the average of
+/// the two is often better with one moved by half a pixel or so (each reference's error partly cancelling the
+/// other's). Each vector in turn moves to the best of its eight half-pixel neighbours while that lowers the
+/// average's error plus the two vectors' [`VectorCost`]s, the other kept, for `rounds` rounds or until neither
+/// moves. The vectors stay inside `range` of the macroblock and inside the pictures. Returns the two vectors (half
+/// pixels) and the average's error (without the costs).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_bidirectional(
+    cur: &Frame420,
+    (past, future): (&Frame420, &Frame420),
+    (mbx, mby): (usize, usize),
+    (forward, backward): ((i32, i32), (i32, i32)),
+    range: i32,
+    (forward_cost, backward_cost): (&VectorCost, &VectorCost),
+    rounds: usize,
+) -> ((i32, i32), (i32, i32), u32) {
+    fn average(a: &[u8; 256], b: &[u8; 256]) -> [u8; 256] {
+        let mut out = [0u8; 256];
+        for ((slot, x), y) in out.iter_mut().zip(a).zip(b) {
+            *slot = u8::try_from((u16::from(*x) + u16::from(*y) + 1) >> 1).unwrap_or(u8::MAX);
+        }
+        out
+    }
+    let windows = (
+        Window::rows(past, (mbx, mby, 16), range.max(0)),
+        Window::rows(future, (mbx, mby, 16), range.max(0)),
+    );
+    // A half-pixel vector inside a window: a half-pixel component reads one sample further right or down.
+    let fits = |win: &Option<Window>, (vx, vy): (i32, i32)| {
+        win.as_ref().is_some_and(|win| {
+            let inside = |half: i32, min: i32, max: i32| {
+                let whole = half >> 1;
+                whole >= min && whole + (half & 1) <= max
+            };
+            inside(vx, win.dx_min, win.dx_max) && inside(vy, win.dy_min, win.dy_max)
+        })
+    };
+    let mut vectors = [forward, backward];
+    let mut predictions = [
+        predict_luma(past, mbx, mby, forward.0, forward.1),
+        predict_luma(future, mbx, mby, backward.0, backward.1),
+    ];
+    let costs = [forward_cost, backward_cost];
+    let error = |a: &[u8; 256], b: &[u8; 256]| sad_prediction(cur, mbx, mby, &average(a, b));
+    let total = |error: u32, vectors: &[(i32, i32); 2]| {
+        error
+            .saturating_add(costs[0].of(vectors[0]))
+            .saturating_add(costs[1].of(vectors[1]))
+    };
+    let mut best_error = error(&predictions[0], &predictions[1]);
+    let mut best = total(best_error, &vectors);
+    for _ in 0..rounds {
+        let mut moved = false;
+        for side in 0..2 {
+            let (reference, win) = if side == 0 {
+                (past, &windows.0)
+            } else {
+                (future, &windows.1)
+            };
+            // At most a few steps: the vectors found on their own are close.
+            for _ in 0..4 {
+                let centre = vectors[side];
+                let mut step = None;
+                for oy in -1..=1 {
+                    for ox in -1..=1 {
+                        let candidate = (centre.0 + ox, centre.1 + oy);
+                        if (ox, oy) == (0, 0) || !fits(win, candidate) {
+                            continue;
+                        }
+                        let prediction =
+                            predict_luma(reference, mbx, mby, candidate.0, candidate.1);
+                        let candidate_error = if side == 0 {
+                            error(&prediction, &predictions[1])
+                        } else {
+                            error(&predictions[0], &prediction)
+                        };
+                        let mut tried = vectors;
+                        tried[side] = candidate;
+                        let candidate_total = total(candidate_error, &tried);
+                        if candidate_total < best {
+                            best = candidate_total;
+                            best_error = candidate_error;
+                            step = Some((candidate, prediction));
+                        }
+                    }
+                }
+                let Some((vector, prediction)) = step else {
+                    break;
+                };
+                vectors[side] = vector;
+                predictions[side] = prediction;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    (vectors[0], vectors[1], best_error)
 }
 
 /// Predict a macroblock from `reference` using a motion vector in luma half-pel units.
@@ -1005,5 +1197,81 @@ mod tests {
             super::refine_half(&current, &reference, (16, 16), (0, 0, 7), 0),
             (0, 0, 7)
         );
+    }
+    /// M6.659: where every vector predicts as well (a flat picture), the costed search takes the vector that costs
+    /// the fewest bits, its predictor; without a cost, no motion.
+    #[test]
+    fn a_vector_costs_its_bits() {
+        let flat = frame_of(64, 64, |_, _| 100);
+        let cost = super::VectorCost {
+            pmv: (6, -4),
+            lambda: 4,
+            f_code: 2,
+            zero_free: false,
+        };
+        let starts = [(3, -2)];
+        let found = super::search_costed(&flat, &flat, (16, 16), (15, true), &starts, &cost);
+        assert_eq!(found, (6, -4, 0));
+        let free = super::VectorCost { lambda: 0, ..cost };
+        let found = super::search_costed(&flat, &flat, (16, 16), (15, true), &starts, &free);
+        assert_eq!(found, (0, 0, 0));
+        // A vector's cost is its bits times the weight; the predictor itself costs one bit a component.
+        assert_eq!(cost.of((6, -4)), 4 * 2);
+        assert!(cost.of((8, -4)) > cost.of((6, -4)));
+        // In a P picture no motion costs nothing (the macroblock may be skipped): it wins the tie.
+        let skippable = super::VectorCost {
+            zero_free: true,
+            ..cost
+        };
+        let found = super::search_costed(&flat, &flat, (16, 16), (15, true), &starts, &skippable);
+        assert_eq!(found, (0, 0, 0));
+    }
+
+    /// M6.659: a picture that is the average of two references moved apart is predicted exactly once both vectors
+    /// are refined together, from a forward vector a pixel off.
+    #[test]
+    fn the_two_vectors_of_an_average_are_refined_together() {
+        let first = |x: usize, y: usize| ((x * 37 + y * 11 + (x * y) % 13) % 200) as u8 + 20;
+        let second = |x: usize, y: usize| ((x * 7 + y * 29 + (x + y * y) % 17) % 180) as u8 + 30;
+        let past = frame_of(64, 64, first);
+        let future = frame_of(64, 64, second);
+        // The past one pixel to the right, the future one pixel to the left, averaged rounding up.
+        let current = frame_of(64, 64, |x, y| {
+            let a = u16::from(first(x + 1, y));
+            let b = u16::from(second(x.saturating_sub(1), y));
+            ((a + b + 1) >> 1) as u8
+        });
+        let free = super::VectorCost {
+            pmv: (0, 0),
+            lambda: 0,
+            f_code: 2,
+            zero_free: false,
+        };
+        let start = ((0, 0), (-2, 0));
+        let ((forward, backward), error) = {
+            let (f, b, e) = super::refine_bidirectional(
+                &current,
+                (&past, &future),
+                (16, 16),
+                start,
+                15,
+                (&free, &free),
+                1,
+            );
+            ((f, b), e)
+        };
+        assert_eq!((forward, backward, error), ((2, 0), (-2, 0), 0));
+        // Without a round the vectors stay, and their average is off.
+        let (f, b, e) = super::refine_bidirectional(
+            &current,
+            (&past, &future),
+            (16, 16),
+            start,
+            15,
+            (&free, &free),
+            0,
+        );
+        assert_eq!((f, b), start);
+        assert!(e > 0);
     }
 }

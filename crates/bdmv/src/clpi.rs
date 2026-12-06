@@ -1029,4 +1029,15 @@ mod tests {
         let bytes = write_clpi(&sample_clip()).unwrap();
         assert!(read_clpi(&bytes[..bytes.len() - 1]).is_err());
     }
+
+    /// M6.678: a clip information file of another disc is hostile (AGENTS.md rule 1): its variants read without a
+    /// panic or a hang.
+    #[test]
+    fn hostile_clip_information_never_panics() -> Result<(), BdmvError> {
+        let data = write_clpi(&sample_clip())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_clpi(variant);
+        });
+        Ok(())
+    }
 }

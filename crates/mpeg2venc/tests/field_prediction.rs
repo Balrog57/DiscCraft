@@ -70,10 +70,18 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 /// pictures with the field tools or as frames: the pictures in decoding order, the elementary stream, and the
 /// last coded picture's reconstruction.
 fn encode(sources: &[Frame420], interlaced: bool) -> (Vec<CodedPicture>, Vec<u8>, Vec<u8>) {
+    encode_at(sources, interlaced, 3_000_000)
+}
+
+fn encode_at(
+    sources: &[Frame420],
+    interlaced: bool,
+    bitrate: u32,
+) -> (Vec<CodedPicture>, Vec<u8>, Vec<u8>) {
     let mut encoder = Encoder::new(EncoderConfig {
         standard: Standard::Ntsc,
         gop_size: 15,
-        bitrate: 3_000_000,
+        bitrate,
         max_bitrate: 9_800_000,
         wide: false,
         format: Format::Sd,
@@ -174,8 +182,17 @@ fn fields_taken_at_different_moments_are_predicted_as_fields() {
         "decoder vs encoder reconstruction drift {drift}"
     );
 
-    // Better than the same material coded as frames, at the same rate.
+    // Better than the same material coded as frames, at the same rate. This short one-pass encode does not land
+    // exactly on its rate (the fields' stream came out 4.6 % larger than the frames' before M6.663, 5.7 % after it:
+    // its decisions keep more of the picture for their bits), so the frames are coded again with as many more bits
+    // when the fields took more.
     let (_, frame_es, _) = encode(&sources, false);
+    let frame_es = if es.len() > frame_es.len() {
+        let more = es.len() as f64 / frame_es.len() as f64;
+        encode_at(&sources, false, (3_000_000.0 * more) as u32).1
+    } else {
+        frame_es
+    };
     let (fields, frames) = (
         mean_psnr(&decoded, &sources),
         mean_psnr(&decode(&frame_es), &sources),

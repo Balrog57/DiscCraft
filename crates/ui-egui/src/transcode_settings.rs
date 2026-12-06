@@ -673,7 +673,7 @@ pub(crate) fn rendering_checkboxes(
     let quality = ui
         .check(max_quality, tl!("Use Maximum Render Quality"))
         .tip(tl!(
-            "Scaling down averages the pixels each new one covers (fine detail does not shimmer); scaling up blends between pixel centres. Slower"
+            "Scales with a sharp filter (Lanczos): fine detail does not shimmer when made smaller and stays crisp when made larger. Slower"
         ));
     let blend = ui
         .check(frame_blend, tl!("Use Frame Blending"))

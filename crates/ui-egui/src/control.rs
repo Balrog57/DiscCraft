@@ -167,6 +167,8 @@ impl crate::app::DiscCraftApp {
             }))),
             "command" | "engine.execute" => now(self.control_command(params)),
             "inspect" => {
+                // M6.694: the check reads the documents it needs, waiting for them (as a command does).
+                let _wait = disccraft_photo::NoWait::begin(false);
                 let inspect = self.session.execute("project.inspect", &Value::Null);
                 let check = self.session.execute("project.check", &Value::Null);
                 now(inspect.and_then(|inspect| {

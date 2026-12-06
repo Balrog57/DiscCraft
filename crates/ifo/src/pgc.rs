@@ -869,4 +869,34 @@ mod tests {
         assert_eq!(back, pgc);
         Ok(())
     }
+
+    /// M6.678: a PGC of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or a hang.
+    #[test]
+    fn hostile_pgcs_never_panic() -> Result<(), IfoError> {
+        let cell = |id: u8, first: u32| Cell {
+            vob_id: 1,
+            cell_id: id,
+            stc_discontinuity: id == 1,
+            seamless: id != 1,
+            playback_time: BcdTime([0, 0, 1, 0xC0]),
+            first_sector: first,
+            last_vobu_start: first + 10,
+            last_sector: first + 20,
+            still_time: 0,
+        };
+        let pgc = Pgc {
+            subpicture_streams: 1,
+            program_entry_cells: vec![1, 2],
+            cells: vec![cell(1, 0), cell(2, 21)],
+            pre: vec![crate::attr::VmCommand([0x71, 0, 0, 1, 0, 2, 0, 0])],
+            post: vec![crate::attr::VmCommand([0x30, 0x02, 0, 0, 0, 1, 0, 0])],
+            cell_commands: vec![crate::attr::VmCommand([0, 0, 0, 0, 0, 0, 0, 0])],
+            ..Pgc::default()
+        };
+        let data = write_pgc(&pgc)?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_pgc(variant);
+        });
+        Ok(())
+    }
 }

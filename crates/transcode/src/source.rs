@@ -259,7 +259,7 @@ impl Source {
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
-                (media, None)
+                (picture_length(path, media), None)
             };
 
         let source = Self {
@@ -270,6 +270,74 @@ impl Source {
         };
         validate_duration(source.info().duration)?;
         Ok(source)
+    }
+}
+
+/// A Matroska file's media as long as its picture (M6.666): the media reader takes the segment's Duration, which
+/// covers every track, so a file whose sound runs on after its picture (or whose header says more) made its clip
+/// that much longer: a tester's two clips joined came out about five seconds longer, the picture held to the end. The
+/// picture's length is read from the file's head and tail ([`crate::mkv_probe::picture_length_ns`]); it only
+/// shortens, to what an MP4's or a transport stream's video gives. Anything else is left as it is.
+fn picture_length(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    if media.info().video.is_none() {
+        return media;
+    }
+    let Some(length_ns) = crate::mkv_probe::picture_length_ns(path) else {
+        return media;
+    };
+    let ticks = u128::from(length_ns).saturating_mul(TICKS_PER_SECOND.unsigned_abs().into())
+        / 1_000_000_000;
+    let end = Tick(i64::try_from(ticks).unwrap_or(i64::MAX));
+    if end.0 <= 0 || end >= media.info().duration {
+        return media;
+    }
+    let mut info = media.info().clone();
+    info.duration = end;
+    Arc::new(PictureLength { media, info })
+}
+
+/// A media source with its length cut to its picture's ([`picture_length`]); everything else is the source's own.
+struct PictureLength {
+    media: Arc<dyn MediaSource>,
+    info: MediaInfo,
+}
+
+impl MediaSource for PictureLength {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(
+        &self,
+        req: FrameRequest,
+    ) -> Result<Arc<VideoFrame>, filmcraft_media::MediaError> {
+        self.media.video_frame(req)
+    }
+
+    fn video_frame_unturned(
+        &self,
+        req: FrameRequest,
+    ) -> Result<(Arc<VideoFrame>, u8), filmcraft_media::MediaError> {
+        self.media.video_frame_unturned(req)
+    }
+
+    fn audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, filmcraft_media::MediaError> {
+        self.media.audio(start, frames, sample_rate)
+    }
+
+    fn audio_stream(
+        &self,
+        stream: usize,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, filmcraft_media::MediaError> {
+        self.media.audio_stream(stream, start, frames, sample_rate)
     }
 }
 

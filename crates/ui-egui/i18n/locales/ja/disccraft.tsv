@@ -139,7 +139,6 @@
 	Titles {titles} / chapters {chapters} / {size}	タイトル {titles} / チャプター {chapters} / {size}
 	Simulate	シミュレート
 	Simulation finished	シミュレーションが完了しました
-	Simulate is available after a folder build	フォルダーにビルドしたあとでシミュレートできます。
 
 # Checks and simulation report
 	No problems	問題はありません
@@ -791,6 +790,7 @@
 	Import as Pop-up Menu	ポップアップメニューとして読み込み
 	Import as Menu Page	メニューページとして読み込み
 	Imported the menu	メニューを読み込みました
+	Reading {name}…	{name} を読み込み中…
 	Thumbnail Grid	サムネイルグリッド
 	Video Thumbnail	ビデオのサムネイル
 	Motion Buttons	モーションボタン
@@ -825,6 +825,8 @@
 	Blu-ray…	Blu-ray…
 	Interpret Footage…	素材を解釈…
 	A build or a transcode is already running	ビルドかトランスコードがすでに実行中です
+	A build or a transcode of this project is running. Stop it?	このプロジェクトのビルドかトランスコードが実行中です。停止しますか？
+	Transcode Now or Render is running: wait for it, or stop it in the Progress panel	今すぐトランスコードかレンダリングが実行中です。終わるまで待つか、進行状況パネルで停止してください
 	Transcode started	トランスコードを開始しました
 	Reverted to the original	オリジナルに戻しました
 	This slide holds until the viewer presses Next or Enter	このスライドは、視聴者が「次へ」か「決定」を押すまで止まります
@@ -1247,7 +1249,7 @@
 	The project's settings: its TV standard and Blu-ray format	プロジェクトの設定: テレビ方式と Blu-ray の形式
 	Use Maximum Render Quality	最高レンダリング画質を使用する
 	Use Frame Blending	フレームブレンドを使用
-	Scaling down averages the pixels each new one covers (fine detail does not shimmer); scaling up blends between pixel centres. Slower	縮小では、新しい 1 ピクセルが覆うピクセルを平均します (細かい部分がちらつきません)。拡大ではピクセルの中心の間を補間します。時間がかかります
+	Scales with a sharp filter (Lanczos): fine detail does not shimmer when made smaller and stays crisp when made larger. Slower	シャープなフィルター (Lanczos) で大きさを変えます。縮小しても細かい部分がちらつかず、拡大してもくっきりします。時間がかかります
 	When the disc's frame rate differs from the video's, a picture that falls between two frames mixes them instead of repeating one	ディスクのフレームレートがビデオと違うとき、2 つのフレームの間に来る絵は、どちらかを繰り返さずに 2 つを混ぜます
 	This video goes on the disc as it is: it is not transcoded	このビデオはそのままディスクに入ります。トランスコードはしません
 	DVD Transcode:	DVD のトランスコード:

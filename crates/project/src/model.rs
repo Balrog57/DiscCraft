@@ -678,8 +678,10 @@ pub struct Asset {
     #[serde(default = "best_quality", skip_serializing_if = "is_best_quality")]
     pub transcode_quality: u8,
     /// Encore's "Use Maximum Render Quality": its transcodes scale the pictures with the filtered scaler (fine
-    /// detail averages out instead of aliasing).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// detail averages out instead of aliasing). M6.649: on unless turned off (Encore's is off): an HD video made
+    /// into a DVD came 2 to 3.4 dB nearer a filtered reference for 1 to 3 % more time. Stored only when off, so a
+    /// project saved before (which stored it only when on) opens with it on.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
     pub max_render_quality: bool,
     /// Encore's "Use Frame Blending": where its transcodes' pictures fall between two of its frames (another frame
     /// rate), the two are mixed.
@@ -699,6 +701,15 @@ pub const MIN_QUALITY: u8 = 1;
 
 fn best_quality() -> u8 {
     BEST_QUALITY
+}
+
+fn on() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+fn is_on(value: &bool) -> bool {
+    *value
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
@@ -1915,7 +1926,7 @@ impl Project {
                 bluray_video: None,
                 bluray_codec: None,
                 transcode_quality: BEST_QUALITY,
-                max_render_quality: false,
+                max_render_quality: true,
                 frame_blend: false,
                 menu_file: false,
             },
@@ -2580,6 +2591,35 @@ mod flowchart_tests {
             back.flowchart.get(&timeline.0),
             Some(&FlowPoint { x: 40, y: 300 })
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod render_quality_tests {
+    use super::Project;
+    use std::path::Path;
+
+    /// M6.649: "Use Maximum Render Quality" is on for a new asset and for one a project saved before (which
+    /// stored it only when on); turned off, it is stored and opens off.
+    #[test]
+    fn maximum_render_quality_is_on_unless_turned_off() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let quality = |project: &Project| project.assets.get(&asset).map(|a| a.max_render_quality);
+        assert_eq!(quality(&project), Some(true));
+        let text = serde_json::to_string(&project)?;
+        assert!(!text.contains("maxRenderQuality"), "{text}");
+        // An older project's asset says nothing of it: on.
+        let back: Project = serde_json::from_str(&text)?;
+        assert_eq!(quality(&back), Some(true));
+        if let Some(found) = project.assets.get_mut(&asset) {
+            found.max_render_quality = false;
+        }
+        let text = serde_json::to_string(&project)?;
+        assert!(text.contains("\"maxRenderQuality\":false"), "{text}");
+        let back: Project = serde_json::from_str(&text)?;
+        assert_eq!(quality(&back), Some(false));
         Ok(())
     }
 }

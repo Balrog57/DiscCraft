@@ -147,15 +147,40 @@ fn scaled(
     let mut out_y = vec![black; ow.checked_mul(oh)?];
     let mut out_u = vec![128_u8; (ow / 2).checked_mul(oh / 2)?];
     let mut out_v = out_u.clone();
-    // The filtered scaler takes whole frames; fields are scaled bilinearly, as through RGB.
+    // Without "Use Maximum Render Quality" fields are scaled bilinearly, as through RGB.
+    // M6.648: what "Use Maximum Render Quality" makes larger, the chroma too, by the Lanczos kernel.
+    let enlarge = if max_quality && !fields {
+        crate::resample::Enlarge::Lanczos
+    } else {
+        crate::resample::Enlarge::Linear
+    };
     if max_quality && !fields {
-        crate::resample::scale_plane_filtered(&picture.y, (sw, sh), &mut out_y, ow, place)?;
+        crate::resample::scale_plane_filtered(
+            &picture.y,
+            (sw, sh),
+            &mut out_y,
+            ow,
+            place,
+            enlarge,
+        )?;
+    } else if max_quality {
+        // M6.651: an interlaced picture's fields each filtered in its own lines, at its place in the frame.
+        crate::resample::scale_plane_fields_filtered(&picture.y, (sw, sh), &mut out_y, ow, place)?;
     } else {
         crate::hd::scale_plane_bilinear_as(&picture.y, (sw, sh), &mut out_y, ow, place, fields)?;
     }
     let (x, y, w, h) = place;
     for (source, out) in [(&*picture.u, &mut out_u), (&*picture.v, &mut out_v)] {
-        if fields {
+        if fields && max_quality {
+            // M6.651: an interlaced picture's chroma lines alternate between its fields as its luma lines do.
+            crate::resample::scale_plane_fields_filtered(
+                source,
+                (sw / 2, sh / 2),
+                out,
+                ow / 2,
+                (x / 2, y / 2, w / 2, h / 2),
+            )?;
+        } else if fields {
             // Each field's chroma lines on their own: a quarter of the luma's lines each.
             let [top, bottom] = split_fields(source, sw / 2);
             let mut halves = [
@@ -169,6 +194,7 @@ fn scaled(
                     half,
                     ow / 2,
                     (x / 2, y / 4, w / 2, h / 4),
+                    enlarge,
                 )?;
             }
             let [top, bottom] = &halves;
@@ -180,6 +206,7 @@ fn scaled(
                 out,
                 ow / 2,
                 (x / 2, y / 2, w / 2, h / 2),
+                enlarge,
             )?;
         }
     }
@@ -266,7 +293,7 @@ fn merge_fields([top, bottom]: [&[u8]; 2], width: usize, out: &mut [u8]) -> Opti
 /// [`plane_picture`] of an interlaced picture: 4:2:2 chroma made 4:2:0 from two lines of the same field (4:2:0 line
 /// `j` belongs to field `j % 2` and is the mean of that field's lines `2·(j / 2)` and the next, which are frame lines
 /// `4·(j / 2) + j % 2` and two below). 4:2:0 as decoded (its lines already alternate between the fields).
-fn field_picture(frame: &VideoFrame) -> Option<PlanePicture<'_>> {
+pub(crate) fn field_picture(frame: &VideoFrame) -> Option<PlanePicture<'_>> {
     let PixelData::Yuv8 {
         planes: [_, u, v],
         chroma: Chroma::C422,

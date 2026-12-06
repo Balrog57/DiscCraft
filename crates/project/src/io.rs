@@ -111,7 +111,8 @@ pub fn save(p: &Project, path: &Path) -> Result<(), ProjectError> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "project.dcproj".to_string());
-    let tmp = path.with_file_name(format!("{base}.tmp{}", std::process::id()));
+    // M6.681: a project named near the longest name a folder keeps still has room for the temporary file's suffix.
+    let tmp = path.with_file_name(fitted_name(&base, &format!(".tmp{}", std::process::id())));
 
     let result = write_atomic(&json, &tmp, path);
     if result.is_err() {
@@ -143,6 +144,27 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
 
 /// Longest relative path accepted from a project file.
 const MAX_RELATIVE_PATH: usize = 4096;
+
+/// The longest file name the file systems DiscCraft writes to keep: 255 UTF-16 units on NTFS (255 bytes on most
+/// others, which this does not count).
+pub const MOST_NAME_UNITS: usize = 255;
+
+/// `base` followed by `suffix` as one file name, `base` shortened (at a character) so that the whole fits in
+/// [`MOST_NAME_UNITS`] (M6.681): what DiscCraft names after a file the user named (`<name>.files` beside an image,
+/// `<name>.layerbreak.txt`, a project's `<name>.tmp<pid>`) is still a name a folder can hold when theirs is near
+/// the limit. Unchanged when it fits.
+pub fn fitted_name(base: &str, suffix: &str) -> String {
+    let room = MOST_NAME_UNITS.saturating_sub(suffix.encode_utf16().count());
+    let mut units = 0_usize;
+    let kept: String = base
+        .chars()
+        .take_while(|ch| {
+            units = units.saturating_add(ch.len_utf16());
+            units <= room
+        })
+        .collect();
+    format!("{kept}{suffix}")
+}
 
 /// The folder a project file is in (made absolute against the current folder).
 fn folder_of(path: &Path) -> Option<PathBuf> {
@@ -731,6 +753,46 @@ mod tests {
         assert!(!temp_left);
 
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// M6.681: a name is shortened at a character so that it and its suffix fit in 255 UTF-16 units; a short name
+    /// is left as it is, and a character outside the BMP (two units) is never cut in half.
+    #[test]
+    fn a_name_is_fitted_with_its_suffix() {
+        assert_eq!(super::fitted_name("disc", ".files"), "disc.files");
+        let long = "a".repeat(251);
+        let fitted = super::fitted_name(&long, ".files");
+        assert_eq!(fitted.encode_utf16().count(), 255);
+        assert!(fitted.ends_with(".files"));
+        let emoji = "😀".repeat(130);
+        let fitted = super::fitted_name(&emoji, ".tmp12345");
+        assert!(fitted.encode_utf16().count() <= 255);
+        assert!(fitted.starts_with("😀"));
+        assert!(fitted.ends_with(".tmp12345"));
+        assert_eq!(super::fitted_name("", ".files"), ".files");
+        assert_eq!(
+            super::fitted_name(&"x".repeat(300), &"y".repeat(300)).len(),
+            300
+        );
+    }
+
+    /// M6.681: a project whose file name is near the 255 the folder keeps is saved (its temporary file used to be
+    /// `<name>.tmp<pid>`, too long for the folder) and leaves no temporary file.
+    #[test]
+    fn a_project_with_a_long_name_is_saved() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("project-long-name")?;
+        let name = format!("{}.dcproj", "長".repeat(240));
+        let path = dir.path().join(&name);
+        let p = Project::default();
+        save(&p, &path)?;
+        assert_eq!(load(&path)?, p);
+        let left: Vec<String> = fs::read_dir(dir.path())?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|file| file != &name)
+            .collect();
+        assert!(left.is_empty(), "left beside the project: {left:?}");
         Ok(())
     }
 }

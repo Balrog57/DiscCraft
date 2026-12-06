@@ -29,6 +29,54 @@ use crate::hw_video::{HwPacket, HwVideoConfig};
 #[cfg(windows)]
 mod layout;
 
+/// More decode surfaces than the stream's least (NVIDIA's guide: the least decodes correctly, a few more keep the
+/// decoder busy).
+#[cfg_attr(not(windows), allow(dead_code))]
+const EXTRA_SURFACES: u32 = 4;
+/// The most decode surfaces a decoder takes.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_SURFACES: u32 = 32;
+
+/// The decode surfaces a decoder is made with for a sequence that needs at least `least`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_surfaces(least: u8) -> u32 {
+    (u32::from(least) + EXTRA_SURFACES).clamp(1, MAX_SURFACES)
+}
+
+/// M6.673: what the sequence callback answers for a later sequence header of the same size, the decoder made for the
+/// first one with `made` surfaces: `made` itself. An answer above 1 sets the parser's count of decode surfaces
+/// (nvcuvid.h, `PFNVIDSEQUENCECALLBACK`), so the picture indices the parser gives `cuvidDecodePicture` stay below it
+/// only while the answer is the decoder's own count; a header that needs more than the decoder has is refused (before
+/// M6.673 the header's own count went back, and a stream whose later header asked for more surfaces could have
+/// pictures decoded into surfaces the decoder does not have).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn repeated_surfaces(made: u32, least: u8) -> Result<u32, String> {
+    if u32::from(least) > made {
+        return Err(format!(
+            "NVDEC: the stream needs {least} decode surfaces now, the decoder has {made}"
+        ));
+    }
+    Ok(made)
+}
+
+/// M6.673: runs a parser callback's `work` (it runs inside the driver's `cuvidParseVideoData`): its answer, or 0 and
+/// the error — a returned one, or a panic's message (a panic must not unwind into the driver; AGENTS.md rule 1).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn guarded(work: impl FnOnce() -> Result<i32, String>) -> (i32, Option<String>) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(Ok(answer)) => (answer, None),
+        Ok(Err(error)) => (0, Some(error)),
+        Err(payload) => {
+            let said = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic".to_owned());
+            (0, Some(format!("NVDEC: the decoding stopped ({said})")))
+        }
+    }
+}
+
 /// A coded video NVIDIA's decoder takes here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuSourceCodec {
@@ -65,6 +113,9 @@ pub struct GpuPlace {
     pub turn: [i32; 4],
     /// M12.58: the table that converts their colours, or none (already BT.709 at 16–235).
     pub colours: Option<GpuColours>,
+    /// M12.60: an interlaced stream is taken, its two fields kept apart: decoded woven (each frame's lines as the
+    /// fields have them), scaled across only (its area as high as the pictures shown) and not turned.
+    pub fields: bool,
 }
 
 impl GpuPlace {
@@ -184,13 +235,8 @@ mod imp {
     type UnmapFrame = unsafe extern "system" fn(*mut c_void, u64) -> Status;
     type Callback = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
 
-    /// More decode surfaces than the stream's least (NVIDIA's guide: the least decodes correctly, a few more keep
-    /// the decoder busy).
-    const EXTRA_SURFACES: u32 = 4;
     /// The decoder's own output surfaces (each picture is copied out of its surface before the next is mapped).
     const OUTPUT_SURFACES: u32 = 2;
-    /// The most decode surfaces a decoder takes.
-    const MAX_SURFACES: u32 = 32;
     /// The most pictures held between one hand-over of data and its coding (a picture's buffer each).
     const MAX_HELD: usize = 64;
     /// Black in NV12 at 16–235: the luma's byte and the chroma's (both Cb and Cr).
@@ -255,6 +301,8 @@ mod imp {
         decoder: *mut c_void,
         /// The coded size the decoder was made for.
         coded: (u32, u32),
+        /// M6.673: the decode surfaces the decoder was made with.
+        surfaces: u32,
         /// The pictures shown, in display order, taken out of the decoder: their buffers, pitch and times.
         shown: Vec<(u64, u32, i64)>,
         /// Buffers free for the next pictures, and every buffer made (freed at the end).
@@ -580,12 +628,11 @@ mod imp {
                 format.u32_at(CUVIDEOFORMAT__CODED_WIDTH),
                 format.u32_at(CUVIDEOFORMAT__CODED_HEIGHT),
             );
-            let surfaces = (u32::from(format.byte(CUVIDEOFORMAT__MIN_NUM_DECODE_SURFACES))
-                + EXTRA_SURFACES)
-                .clamp(1, MAX_SURFACES);
+            let least = format.byte(CUVIDEOFORMAT__MIN_NUM_DECODE_SURFACES);
+            let surfaces = super::decode_surfaces(least);
             if !self.decoder.is_null() {
                 return if coded == self.coded {
-                    Ok(surfaces)
+                    super::repeated_surfaces(self.surfaces, least)
                 } else {
                     Err("NVDEC: the picture size changes within the stream".to_string())
                 };
@@ -596,7 +643,8 @@ mod imp {
             if format.u32_at(CUVIDEOFORMAT__CHROMA_FORMAT) != CHROMA_FORMAT_420 {
                 return Err("NVDEC: only 4:2:0 pictures are decoded here".to_string());
             }
-            if format.byte(CUVIDEOFORMAT__PROGRESSIVE_SEQUENCE) == 0 && codec != CODEC_MPEG2 {
+            let interlaced = format.byte(CUVIDEOFORMAT__PROGRESSIVE_SEQUENCE) == 0;
+            if interlaced && codec != CODEC_MPEG2 && !self.place.fields {
                 return Err("NVDEC: interlaced pictures are not decoded here".to_string());
             }
             let depth = u32::from(format.byte(CUVIDEOFORMAT__BIT_DEPTH_LUMA_MINUS8));
@@ -641,6 +689,17 @@ mod imp {
                         shown.0, shown.1, wanted.0, wanted.1
                     ));
                 }
+            }
+            // M12.60: woven fields stay apart only at their own height (a scale up or down would mix them) and upright.
+            let [_, _, _, area_height] = self.place.area;
+            if interlaced
+                && self.place.fields
+                && (i32::try_from(area_height).ok() != Some(shown.1)
+                    || self.place.turn != GpuPlace::UPRIGHT)
+            {
+                return Err(
+                    "NVDEC: interlaced pictures are kept only at their own height".to_string(),
+                );
             }
             let mut create = Block::new(CUVIDDECODECREATEINFO_SIZE);
             create.put_u32(CUVIDDECODECREATEINFO__WIDTH, coded.0);
@@ -721,6 +780,7 @@ mod imp {
             }
             self.decoder = decoder;
             self.coded = coded;
+            self.surfaces = surfaces;
             Ok(surfaces)
         }
 
@@ -778,35 +838,45 @@ mod imp {
         block
     }
 
+    /// The callback's `work` on the state ([`super::guarded`]: a panic in it stops the parse with its message instead of
+    /// unwinding into the driver): its answer, 0 with the error kept for the parse's caller.
+    fn answer(state: &mut State, work: impl FnOnce(&mut State) -> Result<i32, String>) -> i32 {
+        let (answer, error) = super::guarded(|| work(&mut *state));
+        if let Some(error) = error {
+            state.error = Some(error);
+        }
+        answer
+    }
+
     /// The parser's sequence callback: a sequence header (or a change of it).
     unsafe extern "system" fn on_sequence(user: *mut c_void, format: *mut c_void) -> i32 {
         // SAFETY: the parser passes the user data it was given (the transcoder's state, see `state`) and its own
         // CUVIDEOFORMAT, readable for the call.
         let (state, format) = unsafe { (state(user), copied(format, CUVIDEOFORMAT_SIZE)) };
-        match state.sequence(&format) {
-            Ok(surfaces) => i32::try_from(surfaces).unwrap_or(1),
-            Err(error) => {
-                state.error = Some(error);
-                0
-            }
-        }
+        answer(state, |state| {
+            state
+                .sequence(&format)
+                .map(|surfaces| i32::try_from(surfaces).unwrap_or(1))
+        })
     }
 
     /// The parser's decode callback: a picture to decode.
     unsafe extern "system" fn on_decode(user: *mut c_void, picture: *mut c_void) -> i32 {
         // SAFETY: as in `on_sequence`.
         let state = unsafe { state(user) };
-        if state.decoder.is_null() {
-            state.error = Some("NVDEC: a picture before its sequence".to_string());
-            return 0;
-        }
-        // SAFETY: the parser's own picture parameters for the decoder made for its sequence; the context is current.
-        let status = unsafe { (state.functions.decode)(state.decoder, picture) };
-        if status != 0 {
-            state.error = Some(format!("NVDEC: a picture was not decoded (error {status})"));
-            return 0;
-        }
-        1
+        answer(state, |state| {
+            if state.decoder.is_null() {
+                return Err("NVDEC: a picture before its sequence".to_string());
+            }
+            // SAFETY: the parser's own picture parameters for the decoder made for its sequence, its picture index
+            // below the decoder's surfaces (the sequence callback answers the decoder's own count, M6.673); the
+            // context is current.
+            let status = unsafe { (state.functions.decode)(state.decoder, picture) };
+            if status != 0 {
+                return Err(format!("NVDEC: a picture was not decoded (error {status})"));
+            }
+            Ok(1)
+        })
     }
 
     /// The parser's display callback: a picture to show (none at the end of the stream).
@@ -823,13 +893,7 @@ mod imp {
             .cast_signed();
         let time = info.u64_at(CUVIDPARSERDISPINFO__TIMESTAMP).cast_signed();
         // Taken out now: later pictures of the same data may be decoded into this surface before the parse returns.
-        match state.take_picture(index, time) {
-            Ok(()) => 1,
-            Err(error) => {
-                state.error = Some(error);
-                0
-            }
-        }
+        answer(state, |state| state.take_picture(index, time).map(|()| 1))
     }
 
     /// A function's address as the parameters block holds it.
@@ -942,6 +1006,7 @@ mod imp {
                 wide: false,
                 decoder: std::ptr::null_mut(),
                 coded: (0, 0),
+                surfaces: 0,
                 shown: Vec::new(),
                 free: Vec::new(),
                 made: Vec::new(),
@@ -1237,5 +1302,46 @@ mod imp {
         ) -> Result<Vec<HwPacket>, String> {
             Ok(Vec::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic)]
+
+    use super::{decode_surfaces, guarded, repeated_surfaces};
+
+    /// M6.673: a later sequence header of the same size gets the decoder's own count of surfaces back, whatever it
+    /// asks for, so the parser's picture indices stay below the decoder's surfaces; one that needs more than the
+    /// decoder has is refused rather than decoded into surfaces that are not there. (Before, the header's own count
+    /// went back: 10 + 4 for a header asking for 10 from a decoder made with 6.)
+    #[test]
+    fn a_later_sequence_keeps_the_decoders_surfaces() {
+        let made = decode_surfaces(2);
+        assert_eq!(made, 6);
+        assert_eq!(repeated_surfaces(made, 2), Ok(6));
+        assert_eq!(repeated_surfaces(made, 0), Ok(6));
+        assert_eq!(repeated_surfaces(made, 6), Ok(6));
+        assert!(repeated_surfaces(made, 10).is_err());
+        assert_eq!(decode_surfaces(0), 4);
+        assert_eq!(decode_surfaces(u8::MAX), 32);
+    }
+
+    /// M6.673: a callback's work that panics answers 0 (the parse stops) with the panic's message, instead of
+    /// unwinding into the driver; a returned error answers 0 with it, and success its own answer.
+    #[test]
+    fn a_callback_that_panics_stops_the_parse_with_its_message() {
+        assert_eq!(guarded(|| Ok(3)), (3, None));
+        assert_eq!(
+            guarded(|| Err("no decoder".to_owned())),
+            (0, Some("no decoder".to_owned()))
+        );
+        let (answer, error) = guarded(|| panic!("an index out of range"));
+        assert_eq!(answer, 0);
+        assert!(error.is_some_and(|error| error.contains("an index out of range")));
+        let wanted = 5;
+        let (answer, error) = guarded(|| panic!("{wanted} surfaces"));
+        assert_eq!(answer, 0);
+        assert!(error.is_some_and(|error| error.contains("5 surfaces")));
     }
 }

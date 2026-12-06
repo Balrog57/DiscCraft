@@ -356,11 +356,12 @@ impl DiscCraftApp {
             }
         }
         for (target, path) in ready {
-            match target {
-                EditTarget::Menu(menu) => self.apply_menu_psd(menu, &path),
-                EditTarget::Asset(asset) => self.reload_asset(asset),
-                EditTarget::Motion(menu) => self.apply_menu_motion(menu, &path),
-            }
+            // M6.694: the saved file is read first, on a thread of its own (the window goes on meanwhile).
+            self.after_reading(vec![path.clone()], move |app| match target {
+                EditTarget::Menu(menu) => app.apply_menu_psd(menu, &path),
+                EditTarget::Asset(asset) => app.reload_asset(asset),
+                EditTarget::Motion(menu) => app.apply_menu_motion(menu, &path),
+            });
         }
     }
 

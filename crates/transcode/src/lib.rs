@@ -21,6 +21,7 @@ mod audio;
 mod avi;
 mod avi_mpeg;
 mod blend;
+mod deinterlace;
 mod dv_decoder;
 mod dv_source;
 mod dvd_planes;
@@ -34,6 +35,7 @@ mod bd_dts;
 mod bd_subtitles;
 mod coded_video;
 mod colour_table;
+mod container_colour;
 pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
 mod embedded_subtitles;
@@ -66,6 +68,8 @@ pub use session::{document_metadata, document_of, set_compositions};
 pub mod slideshow;
 mod sound_file;
 mod source;
+#[cfg(test)]
+mod test_mkv;
 mod ts_audio;
 pub mod ts_index;
 mod ts_probe;
@@ -167,8 +171,9 @@ pub struct TranscodeOptions {
 /// "Use Frame Blending". Both off is how DiscCraft always made them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rendering {
-    /// Scale with an area filter (scaling down) or between pixel centres (scaling up) instead of sampling two by
-    /// two pixels bilinearly: fine detail averages out instead of aliasing.
+    /// Scale with a Lanczos filter (scaling up, M6.648; down, stretched by the scale, M6.656; an interlaced picture's
+    /// fields made smaller by an area filter) instead of sampling two by two pixels bilinearly: fine detail turns into
+    /// what the smaller picture can hold instead of aliasing.
     pub max_quality: bool,
     /// Where an output picture falls between two of the source's (another frame rate), mix the two by how near
     /// it is to each instead of showing the one before it.
@@ -325,8 +330,14 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         wide: parts.next()? == "1",
         has_audio: parts.next()? == "1",
     };
-    (probe.seconds.is_finite() && probe.fps.is_finite()).then_some(probe)
+    // What was remembered before the length of a Matroska file became its picture's is measured again.
+    (parts.next()? == VIDEO_FACTS && probe.seconds.is_finite() && probe.fps.is_finite())
+        .then_some(probe)
 }
+
+/// The version of the video facts remembered of a file (M6.666: a Matroska file's length is its picture's, no longer
+/// its segment's): the last field of what is remembered, so facts of an older version are measured again.
+const VIDEO_FACTS: &str = "2";
 
 /// The GOPs of an MPEG-2 video elementary stream (`.m2v`), read without decoding: when each one's first picture is
 /// shown, in seconds from the stream's first shown picture (soft pulldown counted), and whether it is closed. A DVD
@@ -398,7 +409,7 @@ fn probe_video_as_it_is(input: &Path) -> Result<VideoProbe, TranscodeError> {
         "video",
         input,
         &format!(
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{VIDEO_FACTS}",
             probe.seconds,
             probe.width,
             probe.height,
@@ -424,7 +435,7 @@ pub fn tell_video(input: &Path, probe: &VideoProbe) {
         return;
     }
     let text = format!(
-        "{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{VIDEO_FACTS}",
         probe.seconds,
         probe.width,
         probe.height,
