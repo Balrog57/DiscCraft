@@ -415,7 +415,14 @@ fn build_job(
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
     disccraft_dvd::sync_media_choices(project);
-    let mut expanded = for_build(project)?;
+    let mut expanded = if uhd.is_some() {
+        // The UHD timeline uses the original M2TS. Located HD transcodes can replace it with SDR.
+        project
+            .with_transitions_expanded()
+            .map_err(|error| error.to_string())?
+    } else {
+        for_build(project)?
+    };
     if expanded.settings.audio_language.is_none() {
         expanded
             .settings

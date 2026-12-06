@@ -311,7 +311,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     &settings,
                 )?;
                 return print_build_summary(&serde_json::json!({
-                    "output": report.output,
+                    "output": report.output.to_string_lossy(),
                     "titles": report.titles,
                     "chapters": report.chapters,
                     "totalBytes": report.total_bytes,

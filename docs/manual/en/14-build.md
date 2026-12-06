@@ -39,7 +39,8 @@ resulting UHD playlist before creating the ISO. Dolby Vision requires a compatib
 (Profile 7). The title’s encoded video, audio and PGS tracks come from the M2TS. DiscCraft generates 1080p SDR AVC
 HDMV menus and the navigation and chapter marks from the project. Separate audio or subtitle assets,
 changes to embedded track order, trimming, multiple titles, slideshows and chapter playlists are outside
-this export mode.
+this export mode. When import extracts a PGS track into the timeline, remove the extracted track from the timeline.
+The embedded PGS stream remains in the source M2TS and is copied to the UHD image.
 
 Use the same project exporter from the command line with
 `disccraft-cli build Movie.dcproj --iso Movie.iso --hdr dolby-vision --tsmuxer /path/to/tsMuxeR`.
