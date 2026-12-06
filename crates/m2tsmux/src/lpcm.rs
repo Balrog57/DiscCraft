@@ -402,7 +402,7 @@ pub fn bd_lpcm_units_of(
         let pts = unit_pts(start_pts, index)?;
 
         units.push(EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts,
             dts: pts,
             data,

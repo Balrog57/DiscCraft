@@ -298,7 +298,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
                     u64::try_from(value).map_err(|_| invalid("subtitle before the title starts"))
                 };
                 Ok(EsUnit {
-                    ac3_companion: false,
+                    stream_id_extension: None,
                     pts: time(segment.pts)?,
                     dts: time(segment.dts)?,
                     data: segment.data.clone(),
@@ -334,7 +334,7 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
     Ok(segments
         .into_iter()
         .map(|s| EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts: s.pts,
             dts: s.dts,
             data: s.data,
@@ -362,7 +362,7 @@ fn hd_units(title: &TitleStreams, hd: &HdTitle) -> Result<Vec<EsUnit>, BdError> 
     let mut units = Vec::with_capacity(hd.units.len());
     for unit in &hd.units {
         units.push(EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
             data: Vec::new(),
@@ -416,7 +416,7 @@ pub(crate) fn picture_units(
         let random_access = matches!(picture.kind, PictureType::I) && picture.has_sequence_header;
 
         units.push(EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts,
             dts,
             data,
@@ -544,7 +544,7 @@ fn ac3_units(frames: &[Ac3Frame], data: &[u8]) -> Result<Vec<EsUnit>, BdError> {
         let pts = to_90k(frame.pts)?;
 
         units.push(EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts,
             dts: pts,
             data: frame_data,

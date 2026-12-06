@@ -122,8 +122,8 @@ pub struct EsUnit {
     pub dts: u64,
     /// PES payload.
     pub data: Vec<u8>,
-    /// True if this access unit is the AC-3 companion of a TrueHD track.
-    pub ac3_companion: bool,
+    /// Original HDMV PES stream ID extension, when the packet uses extended stream ID 0xFD.
+    pub stream_id_extension: Option<u8>,
     /// Whether decoding can start here (an I picture with its sequence header).
     pub random_access: bool,
 }

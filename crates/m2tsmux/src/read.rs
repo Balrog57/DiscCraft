@@ -175,8 +175,12 @@ pub fn hd_audio_units(
     }
     if units.is_empty()
         || (kind == crate::StreamKind::TrueHd
-            && (!units.iter().any(|unit| unit.ac3_companion)
-                || !units.iter().any(|unit| !unit.ac3_companion)))
+            && (!units
+                .iter()
+                .any(|unit| unit.stream_id_extension == Some(0x76))
+                || !units
+                    .iter()
+                    .any(|unit| unit.stream_id_extension == Some(0x72))))
     {
         return Err(err("HD audio stream is empty or lacks its AC-3 companion"));
     }
@@ -207,10 +211,9 @@ fn hd_audio_unit(pes: &[u8], kind: crate::StreamKind) -> Result<crate::EsUnit, M
     let extension = header
         .get(timestamps..timestamps + 3)
         .and_then(|bytes| <[u8; 3]>::try_from(bytes).ok());
-    let companion = match (kind, extension) {
-        (crate::StreamKind::TrueHd, Some([0x01, 0x81, 0x76])) => true,
-        (crate::StreamKind::TrueHd, Some([0x01, 0x81, 0x72]))
-        | (crate::StreamKind::DtsHdMa, Some([0x01, 0x81, 0x71])) => false,
+    let id = match (kind, extension) {
+        (crate::StreamKind::TrueHd, Some([0x01, 0x81, id @ (0x72 | 0x76)]))
+        | (crate::StreamKind::DtsHdMa, Some([0x01, 0x81, id @ (0x71 | 0x72)])) => id,
         _ => return Err(err("unexpected HDMV audio stream ID extension")),
     };
     let pts = read_timestamp(header)?;
@@ -223,7 +226,7 @@ fn hd_audio_unit(pes: &[u8], kind: crate::StreamKind) -> Result<crate::EsUnit, M
         pts,
         dts,
         data: payload.to_vec(),
-        ac3_companion: companion,
+        stream_id_extension: Some(id),
         random_access: false,
     })
 }
@@ -254,20 +257,23 @@ mod tests {
     #[test]
     fn copies_hd_audio_and_the_companion_without_changing_payloads()
     -> Result<(), Box<dyn std::error::Error>> {
-        let unit = |data: Vec<u8>, pts, ac3_companion| EsUnit {
+        let unit = |data: Vec<u8>, pts, id| EsUnit {
             data,
             pts,
             dts: pts,
-            ac3_companion,
+            stream_id_extension: Some(id),
             random_access: false,
         };
         let truehd = vec![
-            unit(vec![0x0B, 0x77, 1, 2], 90_000, true),
+            unit(vec![0x0B, 0x77, 1, 2], 90_000, 0x76),
             // A TrueHD access unit may also begin 0B77. The PES extension distinguishes it.
-            unit(vec![0x0B, 0x77, 3, 4], 90_000, false),
-            unit(vec![0x12; 300], 90_075, false),
+            unit(vec![0x0B, 0x77, 3, 4], 90_000, 0x72),
+            unit(vec![0x12; 300], 90_075, 0x72),
         ];
-        let dts_hd = vec![unit(vec![0x7F; 402], 90_000, false)];
+        let dts_hd = vec![
+            unit(vec![0x7F; 402], 90_000, 0x71),
+            unit(vec![0x64; 600], 90_000, 0x72),
+        ];
         let mut clip = Vec::new();
         mux_m2ts(
             &[
@@ -309,7 +315,7 @@ mod tests {
             pid: VIDEO_PID,
             kind: StreamKind::Mpeg2Video,
             units: vec![EsUnit {
-                ac3_companion: false,
+                stream_id_extension: None,
                 pts: 90_000,
                 dts: 90_000,
                 data: vec![0, 0, 1, 0xB3, 1, 2, 3, 4],
@@ -322,7 +328,7 @@ mod tests {
             units: segments
                 .iter()
                 .map(|data| EsUnit {
-                    ac3_companion: false,
+                    stream_id_extension: None,
                     pts: 80_000,
                     dts: 80_000,
                     data: data.clone(),

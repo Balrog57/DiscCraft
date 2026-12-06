@@ -110,7 +110,7 @@ fn transport_stream(codec: HdCodec, data: &[u8], units: &[AccessUnit]) -> Option
         let begin = usize::try_from(unit.offset).ok()?;
         let end = begin.checked_add(usize::try_from(unit.len).ok()?)?;
         es.push(EsUnit {
-            ac3_companion: false,
+            stream_id_extension: None,
             pts: at(unit.pts)?,
             dts: at(unit.dts)?,
             data: data.get(begin..end)?.to_vec(),
