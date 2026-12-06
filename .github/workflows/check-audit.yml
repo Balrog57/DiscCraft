@@ -1,0 +1,24 @@
+name: DiscCraft navigation audit
+on:
+  push:
+    branches: [codex/ci-check-audit]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [codex/check-button-routing, codex/check-menu-exits]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Project checks
+        run: cargo +stable test --locked -p disccraft-check
