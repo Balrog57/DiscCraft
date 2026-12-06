@@ -39,6 +39,8 @@ pub struct OutlineVideo {
     pub format_and_rate: u8,
     /// HEVC dynamic range (high nibble) and color space (low nibble), when present.
     pub hevc_attributes: Option<u8>,
+    /// Whether `hdr_plus_flag` is set in the HEVC playlist entry, when the flags byte is present.
+    pub hdr10_plus_flag: Option<bool>,
 }
 
 /// One stream a play item lists (M6.429).
@@ -336,6 +338,11 @@ fn streams(body: &[u8], multi_angle: bool) -> Result<Streams, BdmvError> {
                 format_and_rate: *format,
                 hevc_attributes: if *coding == 0x24 {
                     attributes.get(2).copied()
+                } else {
+                    None
+                },
+                hdr10_plus_flag: if *coding == 0x24 {
+                    attributes.get(3).map(|flags| flags & 0x40 != 0)
                 } else {
                     None
                 },
@@ -642,6 +649,7 @@ mod tests {
                 coding: 0x1B,
                 format_and_rate: 0x44,
                 hevc_attributes: None,
+                hdr10_plus_flag: None,
             })
         );
         assert_eq!(
@@ -658,15 +666,21 @@ mod tests {
             .expect("the reference AVC entry is missing");
         uhd[4..8].copy_from_slice(b"0300");
         uhd[at + 1..at + 4].copy_from_slice(&[0x24, 0x81, 0x12]);
-        let uhd = read_outline(&uhd).unwrap();
+        let parsed = read_outline(&uhd).unwrap();
         assert_eq!(
-            uhd.items[0].video,
+            parsed.items[0].video,
             Some(super::OutlineVideo {
                 coding: 0x24,
                 format_and_rate: 0x81,
                 hevc_attributes: Some(0x12),
+                hdr10_plus_flag: Some(false),
             })
         );
+        // The base HDR attributes are identical. The next byte distinguishes the HDR10+ entry.
+        uhd[at + 4] = 0x40;
+        let hdr10_plus = read_outline(&uhd).unwrap().items[0].video.unwrap();
+        assert_eq!(hdr10_plus.hevc_attributes, Some(0x12));
+        assert_eq!(hdr10_plus.hdr10_plus_flag, Some(true));
         assert_eq!(
             super::video_format(0x81),
             Some(((3840, 2160), 24_000.0 / 1_001.0))

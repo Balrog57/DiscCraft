@@ -305,6 +305,7 @@ fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
                         "fps": format.map(|(_, fps)| fps),
                         "dynamicRangeCode": video.hevc_attributes.map(|attributes| attributes >> 4),
                         "colorSpaceCode": video.hevc_attributes.map(|attributes| attributes & 0x0F),
+                        "hdr10PlusFlag": video.hdr10_plus_flag,
                     })
                 });
                 serde_json::json!({
