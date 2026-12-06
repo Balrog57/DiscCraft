@@ -118,7 +118,7 @@ impl CheckCategory {
             }
             "firstPlayNotSet" => Self::FirstPlay,
             "unreachableMenu" | "unreachableTimeline" => Self::Orphans,
-            "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
+            "endActionNotSet" | "resumeOutsideMenu" | "menuWithoutExit" => Self::EndActions,
             "resumeUnreachable" => Self::ButtonLinks,
             "titleButtonNotMenu" => Self::TitleButton,
             "emptyPlaylist"

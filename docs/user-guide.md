@@ -1161,7 +1161,7 @@ Build panel's check list, its result and the layer break check (a tick for a goo
 | Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist |
 | First play | Whether First Play is set |
 | Orphans | Timelines and menus no item leads to |
-| End actions | Items whose end action is not set |
+| End actions | Items whose end action is not set; reachable menus whose links remain among menus without a playback, stop or return action |
 | Title Button | Whether the Title Button is a menu |
 | Playlists | Empty playlists and slideshows, chapter playlists without entries, slides with a bad duration |
 | Overrides | The override settings |
