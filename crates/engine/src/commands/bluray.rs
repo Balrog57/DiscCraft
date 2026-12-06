@@ -47,7 +47,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Blu-ray Playlists",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}"#,
+        params: r#"{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "video", "audio", "subtitles", "missing"?, "error"?}]}"#,
         enabled: always_enabled,
         run: run_playlists,
         journal: false,
