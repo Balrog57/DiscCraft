@@ -391,6 +391,16 @@ fn write_stream_coding_info(buf: &mut Vec<u8>, coding: &StreamCoding) -> Result<
             audio_format,
             sample_rate,
             language,
+        }
+        | StreamCoding::TrueHd {
+            audio_format,
+            sample_rate,
+            language,
+        }
+        | StreamCoding::DtsHdMa {
+            audio_format,
+            sample_rate,
+            language,
         } => {
             body.push(pack_nibble_pair(*audio_format, *sample_rate)?);
             body.extend_from_slice(language);
@@ -626,7 +636,7 @@ fn read_stream_coding_info(r: &mut Reader<'_>) -> Result<StreamCoding, BdmvError
     let (coding, consumed) = match coding_type {
         0x02 => read_video_coding_info(r, true)?,
         0x1B => read_video_coding_info(r, false)?,
-        0x80..=0x82 => read_audio_coding_info(r, coding_type)?,
+        0x80..=0x83 | 0x86 => read_audio_coding_info(r, coding_type)?,
         0x90 => read_lang_coding_info(r, true)?,
         0x91 => read_lang_coding_info(r, false)?,
         _ => return Err(BdmvError("unsupported stream coding type".to_string())),
@@ -669,7 +679,7 @@ fn read_video_coding_info(
     Ok((coding, 5))
 }
 
-/// The attributes of an audio stream of `coding_type` 0x80 (LPCM), 0x81 (AC-3) or 0x82 (DTS).
+/// The attributes of an audio stream.
 fn read_audio_coding_info(
     r: &mut Reader<'_>,
     coding_type: u8,
@@ -691,11 +701,26 @@ fn read_audio_coding_info(
             sample_rate,
             language,
         },
-        _ => StreamCoding::Dts {
+        0x82 => StreamCoding::Dts {
             audio_format,
             sample_rate,
             language,
         },
+        0x83 => StreamCoding::TrueHd {
+            audio_format,
+            sample_rate,
+            language,
+        },
+        0x86 => StreamCoding::DtsHdMa {
+            audio_format,
+            sample_rate,
+            language,
+        },
+        _ => {
+            return Err(BdmvError(
+                "unsupported audio stream coding type".to_string(),
+            ));
+        }
     };
 
     Ok((coding, 5))
@@ -970,6 +995,35 @@ mod tests {
         let bytes = write_clpi(&clip).unwrap();
         assert!(bytes.windows(3).any(|window| window == [0x82, 0x61, b'e']));
         assert_eq!(read_clpi(&bytes).unwrap(), clip);
+    }
+
+    #[test]
+    fn hd_audio_streams_preserve_distinct_types_and_pids() -> Result<(), crate::BdmvError> {
+        let mut clip = sample_clip();
+        clip.streams.extend([
+            Stream {
+                pid: 0x1101,
+                coding: StreamCoding::TrueHd {
+                    audio_format: 6,
+                    sample_rate: 1,
+                    language: *b"eng",
+                },
+            },
+            Stream {
+                pid: 0x1102,
+                coding: StreamCoding::DtsHdMa {
+                    audio_format: 6,
+                    sample_rate: 1,
+                    language: *b"fra",
+                },
+            },
+        ]);
+        let bytes = write_clpi(&clip)?;
+        assert!(bytes.windows(5).any(|window| window == b"\x83\x61eng"));
+        assert!(bytes.windows(5).any(|window| window == b"\x86\x61fra"));
+        let read = read_clpi(&bytes)?;
+        assert_eq!(read, clip);
+        Ok(())
     }
 
     #[test]

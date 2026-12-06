@@ -397,6 +397,16 @@ fn write_stream_attributes(buf: &mut Vec<u8>, coding: &StreamCoding) -> Result<(
             audio_format,
             sample_rate,
             language,
+        }
+        | StreamCoding::TrueHd {
+            audio_format,
+            sample_rate,
+            language,
+        }
+        | StreamCoding::DtsHdMa {
+            audio_format,
+            sample_rate,
+            language,
         } => {
             buf.push(pack_nibble_pair(*audio_format, *sample_rate)?);
             buf.extend_from_slice(language);
@@ -667,6 +677,25 @@ fn read_stream_attributes(r: &mut Reader<'_>, coding_type: u8) -> Result<StreamC
                 language,
             })
         }
+        0x83 | 0x86 => {
+            let b = r.u8()?;
+            let audio_format = b >> 4;
+            let sample_rate = b & 0x0F;
+            let language = read_lang(r)?;
+            Ok(if coding_type == 0x83 {
+                StreamCoding::TrueHd {
+                    audio_format,
+                    sample_rate,
+                    language,
+                }
+            } else {
+                StreamCoding::DtsHdMa {
+                    audio_format,
+                    sample_rate,
+                    language,
+                }
+            })
+        }
         0x90 => {
             let language = read_lang(r)?;
             r.skip(1)?;
@@ -844,6 +873,35 @@ mod tests {
         // (The video's aspect is not in a playlist: the audio streams are compared.)
         let read = read_mpls(&bytes).unwrap();
         assert_eq!(read.items[0].streams.audio, playlist.items[0].streams.audio);
+    }
+
+    #[test]
+    fn hd_audio_streams_preserve_distinct_types_and_pids() -> Result<(), crate::BdmvError> {
+        let mut playlist = sample_playlist();
+        playlist.items[0].streams.audio.extend([
+            Stream {
+                pid: 0x1101,
+                coding: StreamCoding::TrueHd {
+                    audio_format: 6,
+                    sample_rate: 1,
+                    language: *b"eng",
+                },
+            },
+            Stream {
+                pid: 0x1102,
+                coding: StreamCoding::DtsHdMa {
+                    audio_format: 6,
+                    sample_rate: 1,
+                    language: *b"fra",
+                },
+            },
+        ]);
+        let bytes = write_mpls(&playlist)?;
+        assert!(bytes.windows(5).any(|window| window == b"\x83\x61eng"));
+        assert!(bytes.windows(5).any(|window| window == b"\x86\x61fra"));
+        let read = read_mpls(&bytes)?;
+        assert_eq!(read.items[0].streams.audio, playlist.items[0].streams.audio);
+        Ok(())
     }
 
     #[test]

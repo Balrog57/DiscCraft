@@ -90,6 +90,24 @@ pub enum StreamCoding {
         /// ISO 639-2 language code.
         language: [u8; 3],
     },
+    /// Dolby TrueHD (`stream_coding_type` 0x83).
+    TrueHd {
+        /// Audio format (channel layout) code.
+        audio_format: u8,
+        /// Sample rate code.
+        sample_rate: u8,
+        /// ISO 639-2 language code.
+        language: [u8; 3],
+    },
+    /// DTS-HD Master Audio (`stream_coding_type` 0x86).
+    DtsHdMa {
+        /// Audio format (channel layout) code.
+        audio_format: u8,
+        /// Sample rate code.
+        sample_rate: u8,
+        /// ISO 639-2 language code.
+        language: [u8; 3],
+    },
     /// Presentation graphics (`stream_coding_type` 0x90).
     Pgs {
         /// ISO 639-2 language code.
@@ -112,6 +130,8 @@ impl StreamCoding {
             Self::Lpcm { .. } => 0x80,
             Self::Ac3 { .. } => 0x81,
             Self::Dts { .. } => 0x82,
+            Self::TrueHd { .. } => 0x83,
+            Self::DtsHdMa { .. } => 0x86,
             Self::Pgs { .. } => 0x90,
             Self::Igs { .. } => 0x91,
         }
@@ -125,6 +145,8 @@ impl StreamCoding {
             Self::Lpcm { language, .. }
             | Self::Ac3 { language, .. }
             | Self::Dts { language, .. }
+            | Self::TrueHd { language, .. }
+            | Self::DtsHdMa { language, .. }
             | Self::Pgs { language, .. }
             | Self::Igs { language, .. } => Some(*language),
         }
