@@ -1979,3 +1979,10 @@ xmp:tiff	Copyright	著作権
 	The timeline has no video: drag a video from the Project panel onto it.	タイムラインにビデオがありません。プロジェクトパネルからビデオをドラッグしてください。
 	Drag a video from the Project panel onto the timeline	プロジェクトパネルからビデオをタイムラインにドラッグしてください
 	Drop the chapter marker on a button to link it	チャプターマーカーはボタンの上にドロップするとリンクできます
+
+	Ultra HD Blu-ray	Ultra HD Blu-ray
+	Video export	映像の書き出し
+	Standard Blu-ray	標準 Blu-ray
+	Choose tsMuxeR…	tsMuxeR を選択…
+	Choose a UHD-capable tsMuxeR before building.	ビルドする前に UHD 対応の tsMuxeR を選択してください。
+	Use one whole UHD M2TS timeline with its embedded tracks. The project supplies the menus and chapter marks.	内蔵トラックを含む UHD M2TS ファイル全体を一つのタイムラインとして使用します。メニューとチャプターマークはプロジェクトから作成されます。

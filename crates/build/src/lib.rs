@@ -422,6 +422,16 @@ fn build_job(
             .audio_language
             .clone_from(&options.audio_language);
     }
+    if uhd.is_some() {
+        // BD-ROM v3's AVC mode is 1920×1080 at 23.976/24p. The title uses its own HEVC cadence.
+        use disccraft_project::{BdCodec, BdVideo};
+        let before = expanded.settings.clone();
+        if expanded.settings.bd_video != BdVideo::Hd1080p23 {
+            expanded.settings.bd_video = BdVideo::Hd1080p24;
+        }
+        expanded.settings.bd_codec = BdCodec::H264;
+        expanded.retarget_menus(&before);
+    }
     let project = &expanded;
 
     let cache = cache_dir(options);

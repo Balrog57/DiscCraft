@@ -1,15 +1,20 @@
 //! UHD-compatible transport stream remux through the user-selected tsMuxeR.
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+/// Dynamic HDR format carried by the source title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hdr {
+    /// A disc-compatible Dolby Vision base layer and enhancement layer.
     DolbyVision,
+    /// An HDR10 base stream with HDR10+ dynamic metadata.
     Hdr10Plus,
 }
 
 impl Hdr {
+    /// Whether a prepared playlist item signals the selected HDR format.
+    #[must_use]
     pub fn matches(self, item: &disccraft_bdmv::outline::OutlineItem) -> bool {
         item.video.is_some_and(|video| {
             video.coding == 0x24
@@ -50,7 +55,7 @@ pub fn remux(
     if path.contains(['"', '\n', '\r']) {
         return Err("the source path contains a quote or a line break".to_owned());
     }
-    let probe = Command::new(&tsmuxer)
+    let probe = muxer_command(&tsmuxer)
         .arg(path)
         .output()
         .map_err(|e| format!("tsMuxeR: {e}"))?;
@@ -64,20 +69,48 @@ pub fn remux(
     let manifest = format!(
         "MUXOPT --blu-ray-v3 --vbr --no-pcr-on-video-pid --new-audio-pes --mplsOffset=1 --m2tsOffset=1\n{tracks}"
     );
-    fs::write(&meta, manifest).map_err(|e| e.to_string())?;
-    let result = Command::new(tsmuxer)
-        .arg(&meta)
+    fs::write(meta, manifest).map_err(|e| e.to_string())?;
+    let log_path = meta.with_extension("log");
+    let log = fs::File::create(&log_path).map_err(|e| format!("tsMuxeR log: {e}"))?;
+    let stderr = log.try_clone().map_err(|e| format!("tsMuxeR log: {e}"))?;
+    let mut child = muxer_command(&tsmuxer)
+        .arg(meta)
         .arg(output)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(log)
+        .stderr(stderr)
+        .spawn()
         .map_err(|e| format!("tsMuxeR: {e}"))?;
-    if !result.status.success() {
-        return Err(format!(
-            "UHD remux failed: {}{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        ));
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("tsMuxeR: {e}"))? {
+            if status.success() {
+                return Ok(());
+            }
+            let bytes = fs::read(&log_path).unwrap_or_default();
+            let tail = &bytes[bytes.len().saturating_sub(8192)..];
+            return Err(format!(
+                "UHD remux failed: {}",
+                String::from_utf8_lossy(tail)
+            ));
+        }
+        if disccraft_transcode::stop_requested() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(disccraft_transcode::STOPPED.to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    Ok(())
+}
+
+fn muxer_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 fn track_lines(probe: &str, path: &str, hdr: Hdr) -> Result<String, String> {
@@ -215,6 +248,7 @@ pub(crate) fn prepare_project(
             .iter()
             .any(|trim| trim.start != 0 || trim.end.is_some())
         || timeline.video_gaps.iter().any(|gap| *gap != 0)
+        || !timeline.subtitles.is_empty()
         || timeline.audio.iter().any(|track| {
             track.asset != timeline.video
                 || track.start != 0
@@ -224,7 +258,7 @@ pub(crate) fn prepare_project(
         })
     {
         return Err(bad(
-            "UHD needs one whole M2TS timeline with its embedded tracks, without slideshows or chapter playlists",
+            "UHD needs one whole M2TS timeline with its embedded tracks, without extra subtitle assets, slideshows or chapter playlists",
         ));
     }
     let asset = project
@@ -256,15 +290,21 @@ pub(crate) fn prepare_project(
     let [item] = outline.items.as_slice() else {
         return Err(bad("tsMuxeR did not produce one UHD title clip"));
     };
+    let supported_subpaths = match options.hdr {
+        Hdr::DolbyVision => {
+            matches!(outline.sub_paths.as_slice(), [path] if path.kind == 10 && path.clip == item.clip)
+        }
+        Hdr::Hdr10Plus => outline.sub_paths.is_empty(),
+    };
     if outline.version != "0300"
+        || !supported_subpaths
         || item.clip != "00001"
         || !options.hdr.matches(item)
         || item.in_time >= item.out_time
         || item.multi_angle
-        || !timeline.subtitles.is_empty()
     {
         return Err(bad(
-            "the muxed title must preserve the selected HDR format and use the M2TS embedded subtitles",
+            "tsMuxeR did not produce the expected Ultra HD playlist and HDR signalling",
         ));
     }
     let marks = timeline

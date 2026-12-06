@@ -36,7 +36,7 @@ the timeline or its chapters. Choose the timeline’s end action in the usual wa
 In **Build**, select **Blu-ray Image**, then choose **Dolby Vision** or **HDR10+** under **Ultra HD Blu-ray**.
 Use **Choose tsMuxeR…** to select a locally installed, UHD-capable tsMuxeR. The export validates the
 resulting UHD playlist before creating the ISO. Dolby Vision requires a compatible dual-layer source
-(Profile 7). The title’s encoded video, audio and PGS tracks come from the M2TS. DiscCraft generates SDR
+(Profile 7). The title’s encoded video, audio and PGS tracks come from the M2TS. DiscCraft generates 1080p SDR AVC
 HDMV menus and the navigation and chapter marks from the project. Separate audio or subtitle assets,
 changes to embedded track order, trimming, multiple titles, slideshows and chapter playlists are outside
 this export mode.

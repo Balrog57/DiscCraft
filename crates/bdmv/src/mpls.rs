@@ -905,6 +905,72 @@ mod tests {
     }
 
     #[test]
+    fn uhd_title_keeps_hdr10_plus_when_altering_chapters_and_adding_a_popup()
+    -> Result<(), BdmvError> {
+        let mut template = sample_playlist();
+        template.items.truncate(1);
+        template.sub_paths.clear();
+        let item = &mut template.items[0];
+        item.streams.audio.clear();
+        item.streams.pg.clear();
+        item.streams.ig.clear();
+        item.streams.video = vec![Stream {
+            pid: 0x1011,
+            coding: StreamCoding::H264Video {
+                video_format: 8,
+                frame_rate: 1,
+                aspect: 1,
+            },
+        }];
+        template.marks.clear();
+        let mut original = write_mpls(&template)?;
+        // Change just the synthetic video entry to HEVC/HDR10+ and use the UHD playlist version.
+        original[4..8].copy_from_slice(b"0300");
+        let playlist_at = usize_from_u32(Reader::at(&original, 8).u32()?)?;
+        let coding_at = playlist_at + 12 + 32 + 2 + 14 + 10 + 1;
+        original[coding_at..coding_at + 5].copy_from_slice(&[0x24, 0x81, 0x12, 0x40, 0]);
+        let extension = len_u32(original.len())?;
+        patch_u32(&mut original, 16, extension)?;
+        let metadata = [0, 0, 0, 0];
+        original.extend_from_slice(&metadata);
+
+        let time = template.items[0].in_time;
+        template.marks.push(PlayListMark { play_item: 0, time });
+        template.uo_mask = 1 << 63;
+        template.items[0].streams.ig = vec![Stream {
+            pid: 0x1400,
+            coding: StreamCoding::Igs { language: *b"und" },
+        }];
+        template.sub_paths.push(SubPath {
+            kind: SUB_PATH_IG_MENU,
+            items: vec![SubPlayItem {
+                clip: *b"00002",
+                ..SubPlayItem::default()
+            }],
+        });
+
+        let output = write_uhd_title(&template, &original)?;
+        let outline = crate::outline::read_outline(&output)?;
+        assert_eq!(
+            outline.items[0]
+                .video
+                .and_then(|video| video.hdr10_plus_flag),
+            Some(true)
+        );
+        assert_eq!(outline.marks[0].time, time);
+        assert!(
+            outline
+                .sub_paths
+                .iter()
+                .any(|path| path.kind == SUB_PATH_IG_MENU && path.clip == "00002")
+        );
+        let extension_at = usize_from_u32(Reader::at(&output, 16).u32()?)?;
+        assert_eq!(&output[extension_at..], &metadata);
+        assert_eq!(&output[48..56], &template.uo_mask.to_be_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn round_trip() {
         let playlist = sample_playlist();
         let bytes = write_mpls(&playlist).unwrap();
