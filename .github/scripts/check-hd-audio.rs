@@ -1,4 +1,4 @@
-use std::io::{BufReader, BufWriter, Error, ErrorKind};
+use std::io::{BufReader, BufWriter, Error, ErrorKind, Write};
 use std::fs::File;
 use disccraft_m2tsmux::{EsInput, MuxConfig, StreamKind, hd_audio_units, mux_m2ts};
 
@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let units = hd_audio_units(BufReader::new(File::open(&input)?), pid, kind)?;
         streams.push(EsInput { pid, kind, units });
     }
-    let layout = mux_m2ts(&streams, &MuxConfig::default(), BufWriter::new(File::options().write(true).create_new(true).open(&output)?))?;
+    let mut writer = BufWriter::new(File::options().write(true).create_new(true).open(&output)?);
+    let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut writer)?;
+    writer.flush()?;
+    drop(writer);
     for stream in streams {
         let units = hd_audio_units(BufReader::new(File::open(&output)?), stream.pid, stream.kind)?;
         if units != stream.units {
