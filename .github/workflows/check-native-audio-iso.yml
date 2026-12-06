@@ -1,0 +1,33 @@
+name: DiscCraft native HD audio ISO fixture
+on:
+  push:
+    branches: [codex/ci-native-audio-iso]
+permissions:
+  contents: read
+jobs:
+  iso:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: codex/hd-audio-passthrough
+          path: candidate
+      - name: Build DiscCraft native ISO fixture
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          $links = @()
+          foreach ($crate in @('m2tsmux', 'bdmv', 'udf')) {
+            $name = "disccraft_$crate"
+            $lib = "lib$name.rlib"
+            rustc +stable --edition 2024 --crate-name $name --crate-type rlib "candidate/crates/$crate/src/lib.rs" -o $lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $links += @('--extern', "$name=$lib")
+          }
+          rustc +stable --edition 2024 .github/scripts/native-audio-iso.rs @links -o native-audio-iso.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disc-craft-native-audio-iso-fixture
+          path: native-audio-iso.exe
+          if-no-files-found: error
