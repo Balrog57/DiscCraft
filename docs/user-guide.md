@@ -1158,7 +1158,7 @@ Build panel's check list, its result and the layer break check (a tick for a goo
 
 | Category | What it looks at |
 |---|---|
-| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist |
+| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist; buttons that the arrow keys cannot reach from a menu’s default selection |
 | First play | Whether First Play is set |
 | Orphans | Timelines and menus no item leads to |
 | End actions | Items whose end action is not set |

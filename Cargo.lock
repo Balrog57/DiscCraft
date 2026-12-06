@@ -3803,6 +3803,7 @@ name = "disccraft-check"
 version = "0.1.0"
 dependencies = [
  "disccraft-dvd",
+ "disccraft-menu",
  "disccraft-nav",
  "disccraft-project",
 ]
