@@ -1,0 +1,31 @@
+name: DiscCraft frame rate qualification
+on:
+  push:
+    branches: [codex/ci-modern-formats]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4108e3a935649b7ca4b5c5bfe8c96bd1518a2647
+      - name: Match source cadence
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --locked -p disccraft-engine --lib same_as_source_resolves_a_fixed_profile_and_can_be_undone -- --nocapture
+      - name: Compile the DiscCraft interface
+        run: cargo +stable check --locked -p disccraft-ui-egui
+
