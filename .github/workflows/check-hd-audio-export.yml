@@ -31,3 +31,23 @@ jobs:
           name: disc-craft-hd-audio-cli
           path: target/debug/disccraft-cli.exe
           if-no-files-found: error
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: codex/hd-audio-passthrough
+          path: candidate
+      - name: Build a native Windows remux verifier
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc +stable --edition 2024 --crate-name disccraft_m2tsmux --crate-type rlib candidate/crates/m2tsmux/src/lib.rs -o libdisccraft_m2tsmux.rlib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +stable --edition 2024 .github/scripts/check-hd-audio.rs --extern disccraft_m2tsmux=libdisccraft_m2tsmux.rlib -o check-hd-audio.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: disc-craft-hd-audio-probe
+          path: check-hd-audio.exe
+          if-no-files-found: error
