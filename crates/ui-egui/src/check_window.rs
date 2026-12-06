@@ -113,13 +113,15 @@ impl CheckCategory {
     #[must_use]
     pub(crate) fn of_code(code: &str) -> Self {
         match code {
-            "missingTarget" | "buttonLinkNotSet" | "buttonOutOfFrame" | "badDefaultButton" => {
-                Self::ButtonLinks
-            }
+            "missingTarget"
+            | "buttonLinkNotSet"
+            | "buttonOutOfFrame"
+            | "badDefaultButton"
+            | "buttonNotReachableFromDefault" => Self::ButtonLinks,
             "firstPlayNotSet" => Self::FirstPlay,
             "unreachableMenu" | "unreachableTimeline" => Self::Orphans,
             "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
-            "resumeUnreachable" | "buttonNotReachableFromDefault" => Self::ButtonLinks,
+            "resumeUnreachable" => Self::ButtonLinks,
             "titleButtonNotMenu" => Self::TitleButton,
             "emptyPlaylist"
             | "emptySlideshow"
