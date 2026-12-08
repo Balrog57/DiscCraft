@@ -85,7 +85,10 @@ What works today:
   several sources converted in parallel (the MPEG-2 encoder is multithreaded over macroblock rows, AC-3 is encoded in segments
   on every core). Transcode Now in the Project panel's right-click menu converts media in the background ahead of the build.
   Encore's quality presets (VBR 1-pass / 2-pass, CBR) and presets of your own, transcode settings per asset and Revert to
-  Original, 3:2 pulldown for 23.976 sources, and on Windows HD H.264 on the hardware encoder (Preferences)
+  Original, 3:2 pulldown for 23.976 sources, and on Windows HD H.264 on the hardware encoder (Preferences). The MPEG-2
+  encoder uses trellis quantisation, picks the number of B pictures by the picture's motion, makes open GOPs on DVD and
+  chooses frame or field coding for interlaced video. "Use Maximum Render Quality" (Lanczos scaling, and deinterlacing
+  that looks at the frames around) is on by default
 - Output: DVD-5 / DVD-9, BD-25 / BD-50, BDXL (100 GB triple layer, 128 GB quad layer), capacity meter, DVD-ROM / BD-ROM content (files for a computer beside the video)
 - Verification: project checks (results grouped per item, in Encore's wording), the VM simulator and preview, read-back
   verification

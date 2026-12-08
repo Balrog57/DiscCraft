@@ -28,7 +28,9 @@ pub struct Image8 {
     pub rgba: Vec<u8>,
 }
 
+mod doc_cache;
 mod svg;
+pub mod taps;
 mod write;
 
 pub use svg::{is_svg, render_svg_fill, render_svg_fit};
@@ -220,8 +222,9 @@ pub fn is_document(path: &Path) -> bool {
 
 /// Read a PSD / PSB file and composite every visible layer (PhotoCraft's compositor: blend modes, opacity, masks, groups).
 pub fn load_image(path: &Path) -> Result<Image8, PhotoError> {
-    let (doc, canvas) = load_document(path)?;
-    let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let image = image_from_rgba8(flatten(doc).to_rgba8())?;
     validate_image_size(&image, canvas)?;
     Ok(image)
 }
@@ -229,14 +232,16 @@ pub fn load_image(path: &Path) -> Result<Image8, PhotoError> {
 /// Read a PSD / PSB as a menu background: every visible layer except the highlight layers (`(=1)`, `(=2)`, `(=3)`),
 /// which are subpictures, not part of the picture.
 pub fn load_menu_background(path: &Path) -> Result<Image8, PhotoError> {
-    let (doc, canvas) = load_document(path)?;
-    render_background(&doc, canvas)
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    render_background(doc, canvas)
 }
 
 /// Read a menu PSD that follows the Encore-compatible layer naming.
 pub fn load_psd_menu(path: &Path) -> Result<PsdMenu, PhotoError> {
-    let (doc, canvas) = load_document(path)?;
-    let background = render_background(&doc, canvas)?;
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
+    let background = render_background(doc, canvas)?;
     let mut buttons = Vec::new();
     let paged = doc.layers.iter().any(is_page_group);
 
@@ -284,7 +289,8 @@ pub fn load_psd_menu(path: &Path) -> Result<PsdMenu, PhotoError> {
 ///
 /// As [`load_psd_menu`].
 pub fn psd_layer_tree(path: &Path) -> Result<Vec<PsdTreeNode>, PhotoError> {
-    let (doc, _) = load_document(path)?;
+    let loaded = load_shared(path)?;
+    let doc = &loaded.doc;
     let paged = doc.layers.iter().any(is_page_group);
     let mut pages = 0usize;
     let mut top_buttons = 0usize;
@@ -366,7 +372,8 @@ fn tree_node(
 ///
 /// As [`load_psd_menu`].
 pub fn psd_page_count(path: &Path) -> Result<usize, PhotoError> {
-    let (doc, _) = load_document(path)?;
+    let loaded = load_shared(path)?;
+    let doc = &loaded.doc;
     Ok(1 + doc
         .layers
         .iter()
@@ -381,7 +388,7 @@ pub fn psd_page_count(path: &Path) -> Result<usize, PhotoError> {
 ///
 /// When the file cannot be read.
 pub fn picture_size(path: &Path) -> Result<(u32, u32), PhotoError> {
-    let (_, canvas) = load_document(path)?;
+    let canvas = load_shared(path)?.canvas;
     rect_width_u32(canvas)
         .zip(rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))
@@ -410,7 +417,8 @@ pub struct PsdPiece {
 ///
 /// When the file cannot be read.
 pub fn psd_pieces(path: &Path) -> Result<((u32, u32), Vec<PsdPiece>), PhotoError> {
-    let (doc, canvas) = load_document(path)?;
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
     let size = rect_width_u32(canvas)
         .zip(rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))?;
@@ -468,7 +476,8 @@ pub fn library_file_kind(path: &Path) -> Result<LibraryFileKind, PhotoError> {
     if !is_document(path) {
         return Ok(LibraryFileKind::Image);
     }
-    let (doc, _) = load_document(path)?;
+    let loaded = load_shared(path)?;
+    let doc = &loaded.doc;
     let only = match doc.layers.as_slice() {
         [only] => Some(only),
         _ => None,
@@ -494,8 +503,8 @@ pub fn library_file_kind(path: &Path) -> Result<LibraryFileKind, PhotoError> {
 ///
 /// As [`load_psd_menu`].
 pub fn load_menu_pages(path: &Path) -> Result<PsdPages, PhotoError> {
-    let (doc, canvas) = load_document(path)?;
-    menu_pages(doc, canvas)
+    let loaded = load_shared(path)?;
+    menu_pages(&loaded.doc, loaded.canvas)
 }
 
 /// The pictures of the menu PSD at `path` by page as [`load_menu_pages`] gives them, over a motion video (M6.402):
@@ -513,10 +522,10 @@ pub fn load_menu_pages_over_video(path: &Path) -> Result<PsdPages, PhotoError> {
     {
         bottom.visible = false;
     }
-    menu_pages(doc, canvas)
+    menu_pages(&doc, canvas)
 }
 
-fn menu_pages(doc: Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
+fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
     let render = |keep: &dyn Fn(usize, &Layer) -> bool| -> Result<Image8, PhotoError> {
         let mut doc = doc.clone();
         for (index, layer) in doc.layers.iter_mut().enumerate() {
@@ -700,16 +709,202 @@ fn hide_thumbnail_layer(layer: &mut Layer) -> bool {
     false
 }
 
-fn load_document(path: &Path) -> Result<(Document, Rect), PhotoError> {
-    let bytes = read_bytes(path)?;
-    let name = file_name(path);
-    let imported = photocraft_io::import(name, &bytes).map_err(|error| PhotoError::Io {
-        path: path.display().to_string(),
-        message: error.to_string(),
-    })?;
+/// The document at `path`, read once while the file stays as it is (M6.693, [`doc_cache`]), shared.
+///
+/// M6.694: on a thread that does not wait for reads ([`NoWait`]: the window's pass), a document not read yet is
+/// not read here: its read starts on a thread of its own ([`prefetch`]) and the caller hears that it is still being
+/// read (the pass is drawn again when it is).
+fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoError> {
+    if NO_WAIT.with(std::cell::Cell::get) && !doc_cache::is_ready(path) {
+        prefetch(path);
+        MISSES.with(|misses| misses.set(misses.get().wrapping_add(1)));
+        return Err(PhotoError::Invalid(format!(
+            "{}: still being read",
+            path.display()
+        )));
+    }
+    doc_cache::load(path, || {
+        let bytes = read_bytes(path)?;
+        let name = file_name(path);
+        let started = std::time::Instant::now();
+        if let Some(delay) = test_read_delay(path) {
+            std::thread::sleep(delay);
+        }
+        let imported = photocraft_io::import(name, &bytes);
+        note_read(started.elapsed());
+        let imported = imported.map_err(|error| PhotoError::Io {
+            path: path.display().to_string(),
+            message: error.to_string(),
+        })?;
+        let canvas = canvas_rect(&imported.document)?;
+        Ok(doc_cache::Loaded {
+            doc: imported.document,
+            canvas,
+        })
+    })
+}
 
-    let canvas = canvas_rect(&imported.document)?;
-    Ok((imported.document, canvas))
+thread_local! {
+    /// M6.694: this thread does not wait for a document to be read ([`NoWait`]).
+    static NO_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// M6.694: how many reads on this thread found their document still being read ([`misses`]).
+    static MISSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// M6.694: the files being read on threads of their own ([`prefetch`]).
+fn reading() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static READING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    READING.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// A test's delay of the reads of the files whose path has a mark in it ([`slow_reads_for_tests`]).
+fn test_read_delays() -> &'static std::sync::Mutex<Vec<(String, std::time::Duration)>> {
+    static DELAYS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, std::time::Duration)>>> =
+        std::sync::OnceLock::new();
+    DELAYS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// The delay a test asked for the read of `path`, if any.
+fn test_read_delay(path: &Path) -> Option<std::time::Duration> {
+    let text = path.to_string_lossy();
+    test_read_delays()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(mark, _)| text.contains(mark.as_str()))
+        .map(|(_, delay)| *delay)
+}
+
+/// M6.694: starts reading the document at `path` on a thread of its own, unless it is read (and the file is as it
+/// was) or being read: PhotoCraft's reader takes seconds on a busy machine (photocraft#19880), and the window should
+/// not wait for it. What is read is kept as [`load_image`] and the others keep it (M6.693).
+pub fn prefetch(path: &Path) {
+    if doc_cache::is_ready(path) {
+        return;
+    }
+    let path = path.to_path_buf();
+    {
+        let mut reading = reading()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !reading.insert(path.clone()) {
+            return;
+        }
+    }
+    let spawned = std::thread::Builder::new()
+        .name("disccraft-photo-read".to_owned())
+        .spawn({
+            let path = path.clone();
+            move || {
+                // This thread waits for the read: it is the one that reads.
+                let _ = std::panic::catch_unwind(|| load_shared(&path));
+                reading()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&path);
+            }
+        });
+    if spawned.is_err() {
+        reading()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&path);
+    }
+}
+
+/// M6.694: whether the document at `path` is read and its file is as it was: a reader asked for it now does not read
+/// the file.
+pub fn is_read(path: &Path) -> bool {
+    doc_cache::is_ready(path)
+}
+
+/// M6.694: whether the document at `path` is being read on a thread of its own ([`prefetch`]).
+pub fn is_reading(path: &Path) -> bool {
+    reading()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(path)
+}
+
+/// M6.694: whether any document is being read on a thread of its own.
+pub fn any_reading() -> bool {
+    !reading()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+}
+
+/// M6.694: how many reads on this thread so far found their document still being read: a caller compares the count
+/// before and after what it asked for to tell a picture that is not there yet from one that failed.
+pub fn misses() -> u64 {
+    MISSES.with(std::cell::Cell::get)
+}
+
+/// M6.694: while it lives, the readers on this thread do not wait for a document that is not read yet (`on`): they
+/// start its read on a thread of its own and fail with "still being read" ([`misses`] counts it). The window's
+/// pass holds one; a command it runs holds one that waits again (`on` false), so the command reads what it needs.
+#[must_use = "the thread's way of reading goes back when this is dropped"]
+pub struct NoWait {
+    before: bool,
+}
+
+impl NoWait {
+    /// This thread's readers do not wait (`on`) or do (`!on`) until this is dropped.
+    pub fn begin(on: bool) -> Self {
+        Self {
+            before: NO_WAIT.with(|no_wait| no_wait.replace(on)),
+        }
+    }
+}
+
+impl Drop for NoWait {
+    fn drop(&mut self) {
+        NO_WAIT.with(|no_wait| no_wait.set(self.before));
+    }
+}
+
+/// M6.694, for tests: the reads of the files whose path has `mark` in it take `delay` longer (a busy machine's
+/// PhotoCraft); a zero delay ends it. Other files (other tests' running beside) read as before.
+#[doc(hidden)]
+pub fn slow_reads_for_tests(mark: &str, delay: std::time::Duration) {
+    let mut delays = test_read_delays()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    delays.retain(|(known, _)| known != mark);
+    if !delay.is_zero() {
+        delays.push((mark.to_owned(), delay));
+    }
+}
+
+/// The document at `path` as [`load_shared`] reads it, a copy of its own to change.
+fn load_document(path: &Path) -> Result<(Document, Rect), PhotoError> {
+    let loaded = load_shared(path)?;
+    Ok((loaded.doc.clone(), loaded.canvas))
+}
+
+/// How many layered documents (PSD, PSB, PhotoCraft) PhotoCraft has read in this process, and how long it took them.
+static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static READ_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_read(took: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    READS.fetch_add(1, Ordering::Relaxed);
+    READ_NANOS.fetch_add(
+        u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+/// M6.693: how many layered documents PhotoCraft has read (parsed) in this process so far, and the time they took
+/// (each read starts some 30 threads of PhotoCraft's: seconds on a busy machine).
+pub fn document_reads() -> (u64, std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    (
+        READS.load(Ordering::Relaxed),
+        std::time::Duration::from_nanos(READ_NANOS.load(Ordering::Relaxed)),
+    )
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, PhotoError> {
@@ -892,7 +1087,8 @@ fn force_visible(layer: &mut Layer) {
 ///
 /// When the file cannot be read as a PSD.
 pub fn psd_button_artwork(path: &Path) -> Result<PsdArtwork, PhotoError> {
-    let (doc, canvas) = load_document(path)?;
+    let loaded = load_shared(path)?;
+    let (doc, canvas) = (&loaded.doc, loaded.canvas);
     let size = rect_width_u32(canvas)
         .zip(rect_height_u32(canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))?;
@@ -1638,6 +1834,71 @@ mod tests {
     use photocraft_compose::Buffer;
     use photocraft_geom::Rect;
     use std::path::Path;
+
+    /// M6.694: a thread that does not wait ([`super::NoWait`]) is told at once that a document is still being read,
+    /// the read goes on on a thread of its own, and once it is done the same reader has it without reading; a thread
+    /// that waits reads as before.
+    #[test]
+    fn a_thread_that_does_not_wait_starts_the_read_and_hears_it_is_not_done() {
+        #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+        let dir = disccraft_test_support::TempDir::new("photo-no-wait").unwrap();
+        let path = dir.join("Slow.psd");
+        let rgba = vec![200_u8; 32 * 24 * 4];
+        super::write_layered_psd(
+            &path,
+            32,
+            24,
+            &[super::PsdLayer::Raster {
+                name: "Back".to_owned(),
+                rgba,
+                visible: true,
+            }],
+        )
+        .unwrap();
+        super::slow_reads_for_tests("photo-no-wait", std::time::Duration::from_millis(400));
+        let asked = std::time::Instant::now();
+        let misses = super::misses();
+        let missed = {
+            let _no_wait = super::NoWait::begin(true);
+            let first = load_image(&path);
+            (first.is_err(), super::misses() == misses + 1)
+        };
+        let took = asked.elapsed();
+        super::slow_reads_for_tests("photo-no-wait", std::time::Duration::ZERO);
+        assert_eq!(
+            missed,
+            (true, true),
+            "the first ask is told it is being read"
+        );
+        assert!(
+            took.as_millis() < 300,
+            "the first ask did not wait: {took:?}"
+        );
+        assert!(super::is_reading(&path) || super::is_read(&path));
+        let started = std::time::Instant::now();
+        while !super::is_read(&path) {
+            assert!(started.elapsed().as_secs() < 30, "the read ends");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (reads, _) = super::document_reads();
+        let again = {
+            let _no_wait = super::NoWait::begin(true);
+            load_image(&path)
+        };
+        assert!(again.is_ok(), "read once done: {again:?}");
+        assert_eq!(super::misses(), misses + 1, "no miss once read");
+        assert_eq!(super::document_reads().0, reads, "and not read again");
+        // A command's reads wait again inside the window's pass.
+        let _no_wait = super::NoWait::begin(true);
+        {
+            let _wait = super::NoWait::begin(false);
+            assert!(load_image(&path).is_ok());
+        }
+        assert!(
+            super::NO_WAIT.with(std::cell::Cell::get),
+            "the pass goes on not waiting"
+        );
+    }
 
     #[test]
     fn parses_button_names() {

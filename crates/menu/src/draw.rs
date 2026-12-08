@@ -1932,16 +1932,66 @@ fn decode_png(path: &Path) -> Result<SourceImage, MenuError> {
     })
 }
 
+/// `src` (composited onto black) scaled to fill `dst_w` x `dst_h` of `rgb`. M6.652: by the conversions' filter
+/// (`disccraft_photo::taps`: made smaller, each pixel the average of the source pixels it covers; made larger, the
+/// Lanczos kernel), not by sampling two by two, which made a large photo's fine detail alias on a menu.
 fn scale_bilinear(src: &SourceImage, dst_w: u16, dst_h: u16, rgb: &mut [u8]) {
     let dst_w = usize::from(dst_w);
     let dst_h = usize::from(dst_h);
-
+    if scale_filtered(src, (dst_w, dst_h), rgb).is_some() {
+        return;
+    }
     for dy in 0..dst_h {
         for dx in 0..dst_w {
             let color = bilinear_color(src, dx, dy, dst_w, dst_h);
             set_pixel(rgb, dst_w, dx, dy, color);
         }
     }
+}
+
+/// [`scale_bilinear`]'s filtered scaling, in two passes (across, then down); `None` when the sizes do not fit.
+fn scale_filtered(src: &SourceImage, (dst_w, dst_h): (usize, usize), rgb: &mut [u8]) -> Option<()> {
+    use disccraft_photo::taps::{Enlarge, ONE, axis_taps};
+    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    if rgb.len() < dst_w.checked_mul(dst_h)?.checked_mul(3)? {
+        return None;
+    }
+    let columns = axis_taps(src.width, dst_w, Enlarge::Lanczos);
+    let rows = axis_taps(src.height, dst_h, Enlarge::Lanczos);
+    // Across: each source row to the output's width, in floating point (a menu is one picture).
+    let mut across = vec![0f32; src.height.checked_mul(dst_w)?.checked_mul(3)?];
+    let one = ONE as f32;
+    for y in 0..src.height {
+        for (x, taps) in columns.iter().enumerate() {
+            let mut sum = [0f32; 3];
+            for (offset, weight) in taps.weights.iter().enumerate() {
+                let pixel = sample_pixel(src, taps.first + offset, y);
+                for (total, channel) in sum.iter_mut().zip(pixel) {
+                    *total += f32::from(channel) * *weight as f32 / one;
+                }
+            }
+            let at = (y * dst_w + x) * 3;
+            across.get_mut(at..at + 3)?.copy_from_slice(&sum);
+        }
+    }
+    for (y, taps) in rows.iter().enumerate() {
+        for x in 0..dst_w {
+            let mut sum = [0f32; 3];
+            for (offset, weight) in taps.weights.iter().enumerate() {
+                let at = ((taps.first + offset) * dst_w + x) * 3;
+                let Some(value) = across.get(at..at + 3) else {
+                    continue;
+                };
+                for (total, channel) in sum.iter_mut().zip(value) {
+                    *total += channel * *weight as f32 / one;
+                }
+            }
+            set_pixel(rgb, dst_w, x, y, sum.map(to_u8));
+        }
+    }
+    Some(())
 }
 
 fn bilinear_color(src: &SourceImage, dx: usize, dy: usize, dst_w: usize, dst_h: usize) -> [u8; 3] {
@@ -2938,6 +2988,47 @@ fn blend_channel(old: u8, color: u8, alpha: f32) -> u8 {
     {
         let _ = old;
         value.round().clamp(0.0, 255.0) as u8
+    }
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::{SourceImage, scale_bilinear};
+
+    /// M6.652: a background picture with fine detail (a one-pixel checkerboard) made smaller for a menu averages
+    /// to grey (sampled two by two it showed a pattern); a flat one stays its colour, made larger too.
+    #[test]
+    fn a_menu_picture_is_scaled_with_the_filter() {
+        let (width, height) = (1920usize, 1080usize);
+        let data: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+                    [value, value, value]
+                })
+            })
+            .collect();
+        let source = SourceImage {
+            data,
+            width,
+            height,
+            channels: 3,
+        };
+        let mut rgb = vec![0u8; 720 * 480 * 3];
+        scale_bilinear(&source, 720, 480, &mut rgb);
+        let (low, high) = rgb
+            .iter()
+            .fold((255u8, 0u8), |(low, high), v| (low.min(*v), high.max(*v)));
+        assert!(low >= 100 && high <= 155, "{low}..{high}");
+        let flat = SourceImage {
+            data: [30u8, 60, 90].repeat(16 * 9),
+            width: 16,
+            height: 9,
+            channels: 3,
+        };
+        let mut rgb = vec![0u8; 720 * 480 * 3];
+        scale_bilinear(&flat, 720, 480, &mut rgb);
+        assert!(rgb.chunks(3).all(|pixel| pixel == [30, 60, 90]));
     }
 }
 

@@ -9,5 +9,8 @@ publish.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+disccraft-test-support.workspace = true
+
 [lints]
 workspace = true

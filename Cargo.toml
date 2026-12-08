@@ -210,11 +210,16 @@ type_complexity = "allow"
 # and the Craft apps' media readers) decodes interlaced H.264 (camcorder and broadcast 1080i). Back to the storytold
 # revision once those PRs are merged. craft-audio from the same commit (M6.584): it carries PRs #4662 and #4660, a seek
 # in Ogg Vorbis that lands where it says and an Ogg Opus seek with enough pre-roll, so DiscCraft reads Ogg sound a block
-# at a time too (every craft-audio in the graph is this one; FilmCraft's media reader builds with it).
+# at a time too (every craft-audio in the graph is this one; FilmCraft's media reader builds with it). M12.61: and PR
+# #5351, H.264 one-pass VBR that no longer starves the first pictures and the ones after an IDR. M12.62: and PR #2537's
+# update, interlaced H.264 whose two fields differ coded as field pairs (moving 1080i a dB better), other frames whole.
+# M12.63: and the fork's H.264 quality work (two-pass better than one pass, rate-distortion quantisation, intra
+# 8x8 by cost, VBR that holds its rate when pictures repeat); M12.64: the macroblock tree and the middle B-frame as a
+# reference (strict B-pyramid).
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "17c7d2b4d0a190266a5c3009af026a683a9903a1" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "17c7d2b4d0a190266a5c3009af026a683a9903a1" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "17c7d2b4d0a190266a5c3009af026a683a9903a1" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one

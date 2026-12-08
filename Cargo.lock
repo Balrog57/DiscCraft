@@ -1580,10 +1580,10 @@ dependencies = [
 [[package]]
 name = "craft-audio"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
  "craft-media",
- "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1)",
+ "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f)",
  "log",
  "rayon",
  "serde",
@@ -2376,14 +2376,6 @@ dependencies = [
 [[package]]
 name = "craft-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "craft-jpeg"
-version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
 dependencies = [
  "thiserror 2.0.21",
@@ -2393,6 +2385,14 @@ dependencies = [
 name = "craft-jpeg"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=a4db799563c9ccd7217e1731ec34c58f6ba57248#a4db799563c9ccd7217e1731ec34c58f6ba57248"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-jpeg"
+version = "0.1.0"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2482,7 +2482,7 @@ dependencies = [
 [[package]]
 name = "craft-media"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
  "chrono",
  "serde",
@@ -2914,7 +2914,7 @@ dependencies = [
 [[package]]
 name = "craft-snappy"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3387,9 +3387,9 @@ dependencies = [
 [[package]]
 name = "craft-video"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
- "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1)",
+ "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f)",
  "craft-media",
  "craft-snappy",
  "rav1e",
@@ -3476,16 +3476,6 @@ dependencies = [
 [[package]]
 name = "craft-xml"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=17c7d2b4d0a190266a5c3009af026a683a9903a1#17c7d2b4d0a190266a5c3009af026a683a9903a1"
-dependencies = [
- "quick-xml 0.41.0",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "craft-xml"
-version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
 dependencies = [
  "quick-xml 0.41.0",
@@ -3507,6 +3497,16 @@ dependencies = [
 name = "craft-xml"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=d3eec80ea2925008f6ac10e5cd5f6206f7c96c00#d3eec80ea2925008f6ac10e5cd5f6206f7c96c00"
+dependencies = [
+ "quick-xml 0.41.0",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-xml"
+version = "0.1.0"
+source = "git+https://github.com/mOqOm/craft-libs?rev=e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f#e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
@@ -3782,6 +3782,9 @@ dependencies = [
 [[package]]
 name = "disccraft-bdmv"
 version = "0.1.0"
+dependencies = [
+ "disccraft-test-support",
+]
 
 [[package]]
 name = "disccraft-build"
@@ -3914,6 +3917,9 @@ dependencies = [
 [[package]]
 name = "disccraft-ifo"
 version = "0.1.0"
+dependencies = [
+ "disccraft-test-support",
+]
 
 [[package]]
 name = "disccraft-m2tsmux"
@@ -3967,6 +3973,9 @@ dependencies = [
 [[package]]
 name = "disccraft-pgs"
 version = "0.1.0"
+dependencies = [
+ "disccraft-test-support",
+]
 
 [[package]]
 name = "disccraft-photo"
@@ -4031,6 +4040,9 @@ dependencies = [
 [[package]]
 name = "disccraft-spu"
 version = "0.1.0"
+dependencies = [
+ "disccraft-test-support",
+]
 
 [[package]]
 name = "disccraft-test-support"
@@ -4070,6 +4082,9 @@ dependencies = [
 [[package]]
 name = "disccraft-udf"
 version = "0.1.0"
+dependencies = [
+ "disccraft-test-support",
+]
 
 [[package]]
 name = "disccraft-ui-egui"

@@ -29,7 +29,22 @@ pub(crate) enum PendingAction {
 
 impl DiscCraftApp {
     /// 未保存の変更があれば確認を出してから、なければすぐ `action` を実行する。
+    ///
+    /// M6.688: while a disc is being written nothing ends the project or DiscCraft (as the window's ×: File ▸ Exit
+    /// went around it). While a build, Transcode Now or Render of the project runs, closing, opening or making a
+    /// project asks first whether to stop it ([`Self::show_stop_prompt`]); it went on in the background for a
+    /// project no longer open. Exit is as the window's ×: a build that is cut short leaves nothing that looks done
+    /// (M6.684).
     pub(crate) fn confirm_or_run(&mut self, ctx: &Context, action: PendingAction) {
+        if self.disc.is_writing() {
+            self.status =
+                tl!("A disc is being written. Stop it or wait for it to finish first.").to_owned();
+            return;
+        }
+        if action != PendingAction::Exit && self.jobs_running() {
+            self.stop_prompt = Some(action);
+            return;
+        }
         if self.session.dirty {
             self.pending_action = Some(action);
         } else {
@@ -96,11 +111,81 @@ impl DiscCraftApp {
         }
     }
 
+    /// Whether a build, Transcode Now or Render runs.
+    fn jobs_running(&self) -> bool {
+        self.build_job.is_running() || self.transcode_job.is_running()
+    }
+
+    /// M6.688: the question before closing, opening or making a project while a job of this one runs: Stop stops
+    /// it and the action follows once it has ended ([`Self::resume_after_stop`]); Cancel keeps both as they are.
+    pub(crate) fn show_stop_prompt(&mut self, ui: &mut egui::Ui) {
+        if self.stop_prompt.is_none() {
+            return;
+        }
+        let answer = crate::widgets::dialog("confirm_stop_jobs", "DiscCraft")
+            .button(tl!("Stop"), DialogRole::Accept)
+            .button(tl!("Cancel"), DialogRole::Cancel)
+            .show(ui, |ui| {
+                ui.set_width(360.0);
+                ui.label(tl!(
+                    "A build or a transcode of this project is running. Stop it?"
+                ));
+            });
+        match answer {
+            crate::widgets::DialogAnswer::Open => {}
+            crate::widgets::DialogAnswer::Picked(0) => {
+                if let Some(action) = self.stop_prompt.take() {
+                    self.stop_jobs();
+                    self.after_stop = Some(action);
+                }
+            }
+            crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
+                self.stop_prompt = None;
+            }
+        }
+    }
+
+    /// Asks the running build, Transcode Now or Render to stop (as the Progress panel's Stop).
+    fn stop_jobs(&mut self) {
+        if self.build_job.on_thread() || self.transcode_job.on_thread() {
+            disccraft_build::request_stop();
+        }
+        if self.build_job.is_running() {
+            self.build_job.cancelling = true;
+        }
+        if self.transcode_job.is_running() {
+            self.transcode_job.cancelling = true;
+        }
+        self.status = tl!("Stopping…").to_owned();
+    }
+
+    /// M6.688: runs the close, open or new project that waited for the job it stopped, once the job has ended
+    /// (asking about unsaved changes then, as always). Every pass.
+    pub(crate) fn resume_after_stop(&mut self, ctx: &Context) {
+        if self.after_stop.is_none() {
+            return;
+        }
+        if self.jobs_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if let Some(action) = self.after_stop.take() {
+            self.confirm_or_run(ctx, action);
+        }
+    }
+
     /// 保留していた操作を実行する。
     pub(crate) fn run_pending(&mut self, ctx: &Context, action: PendingAction) {
         match action {
             PendingAction::CloseProject => self.close_project(),
             PendingAction::Exit => {
+                // M6.688: not over a disc being written (the answer to Save may come after it began).
+                if self.disc.is_writing() {
+                    self.status =
+                        tl!("A disc is being written. Stop it or wait for it to finish first.")
+                            .to_owned();
+                    return;
+                }
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -282,5 +367,54 @@ mod tests {
             .confirm_or_run(&ctx, PendingAction::OpenRecent(gone.clone()));
         assert!(window.app.pending_action.is_none());
         assert!(!window.app.status.is_empty(), "the status says why");
+    }
+
+    /// M6.688: closing the project while Transcode Now runs asks first (it closed at once, and the job went on for
+    /// a project no longer open). Cancel keeps both; Stop asks the job to stop, and the project closes once it has
+    /// ended. Exit is as the window's ×.
+    #[test]
+    fn closing_the_project_stops_its_job_first() {
+        let mut window = Window::new();
+        let _ = window.run("timeline.create", json!({ "name": "Kept" }));
+        window.app.session.dirty = false;
+        window.app.transcode_job.begin();
+        let ctx = window.ctx.clone();
+        let question = tl!("A build or a transcode of this project is running. Stop it?");
+
+        window.app.confirm_or_run(&ctx, PendingAction::CloseProject);
+        let _ = window.settle();
+        assert!(window.shows(question), "{:?}", window.shown);
+        let _ = window.click(tl!("Cancel"));
+        assert!(window.app.stop_prompt.is_none() && window.app.after_stop.is_none());
+        assert!(window.app.transcode_job.is_running());
+        assert_eq!(window.app.session.project.timelines.len(), 1);
+
+        window.app.confirm_or_run(&ctx, PendingAction::CloseProject);
+        let _ = window.settle();
+        let _ = window.click(tl!("Stop"));
+        assert!(
+            window.app.transcode_job.cancelling,
+            "the job is asked to stop"
+        );
+        assert_eq!(window.app.after_stop, Some(PendingAction::CloseProject));
+        let _ = window.settle();
+        assert_eq!(
+            window.app.session.project.timelines.len(),
+            1,
+            "the project waits for the job to end"
+        );
+        window.app.transcode_job.finish(Err("stopped".to_owned()));
+        let _ = window.settle();
+        assert!(window.app.after_stop.is_none());
+        assert!(
+            window.app.session.project.timelines.is_empty(),
+            "then it closes"
+        );
+
+        // Exit does not ask: as the window's ×.
+        window.app.transcode_job.begin();
+        window.app.confirm_or_run(&ctx, PendingAction::Exit);
+        assert!(window.app.stop_prompt.is_none());
+        assert!(window.app.allow_close);
     }
 }

@@ -112,7 +112,8 @@ pub fn sanitize_dir_name(name: &str) -> String {
 
 /// Sanitize a file name to ISO 9660 interchange level 1, without `;1`.
 pub fn sanitize_file_name(name: &str) -> String {
-    let upper = name.to_ascii_uppercase();
+    // A full-width full stop (`．`) separates the extension as `.` does (M6.690).
+    let upper = name.replace('\u{FF0E}', ".").to_ascii_uppercase();
     let (base, ext) = match upper.rfind('.') {
         Some(pos) => {
             let base = upper.get(0..pos).unwrap_or_default();
@@ -391,19 +392,40 @@ pub fn root_directory_record(extent: u32, size: u64, date: [u8; 7]) -> [u8; 34] 
     out
 }
 
-/// Sanitize text to ISO 9660 A/D characters.
-fn sanitize_a_d_chars(text: &str, max: usize) -> String {
+/// One character of user text as ISO 9660 can hold it (M6.690): ASCII letters in upper case, digits and `_` as they
+/// are, and full-width ASCII (U+FF01 to U+FF5E: `ＡＢＣ２０２６`, which Japanese text often uses) as the ASCII it
+/// stands for; `None` for anything else (spaces, punctuation, kana and kanji, emoji).
+fn d_char(ch: char) -> Option<char> {
+    let ch = match u32::from(ch) {
+        code @ 0xFF01..=0xFF5E => char::from_u32(code - 0xFEE0).unwrap_or(ch),
+        _ => ch,
+    };
+    let up = ch.to_ascii_uppercase();
+    (up.is_ascii_uppercase() || up.is_ascii_digit() || up == '_').then_some(up)
+}
+
+/// `text` in ISO 9660 d-characters, at most `max` of them: what [`d_char`] keeps, and a single `_` for each run of
+/// other characters between two kept ones (none at the ends). M6.690: each such character was a `_`, so a Japanese
+/// name was a row of them (`夏の旅行 2026` gave `_____2026`, now `2026`; `My  Trip!` gives `MY_TRIP`).
+pub(crate) fn sanitize_a_d_chars(text: &str, max: usize) -> String {
     let mut out = String::new();
+    let mut gap = false;
     for ch in text.chars() {
+        let Some(kept) = d_char(ch) else {
+            gap = true;
+            continue;
+        };
+        if gap && !out.is_empty() && !out.ends_with('_') && kept != '_' {
+            if out.len().saturating_add(1) >= max {
+                break;
+            }
+            out.push('_');
+        }
+        gap = false;
         if out.len() >= max {
             break;
         }
-        let up = ch.to_ascii_uppercase();
-        if up.is_ascii_uppercase() || up.is_ascii_digit() || up == '_' {
-            out.push(up);
-        } else {
-            out.push('_');
-        }
+        out.push(kept);
     }
     out
 }
@@ -736,6 +758,19 @@ mod tests {
         assert_eq!(sanitize_dir_name("audio_ts"), "AUDIO_TS");
         assert_eq!(sanitize_file_name("video_ts.ifo"), "VIDEO_TS.IFO");
         assert_eq!(sanitize_file_name("no_ext"), "NO_EXT");
+        // M6.690: full-width ASCII as ASCII, one `_` for each run of characters ISO 9660 cannot hold, none at the
+        // ends; a name with nothing left gets the stand-in name.
+        assert_eq!(sanitize_volume_id("ＤＶＤ　２０２６"), "DVD_2026");
+        assert_eq!(sanitize_volume_id("夏の旅行 2026"), "2026");
+        assert_eq!(sanitize_volume_id("My  Trip!"), "MY_TRIP");
+        assert_eq!(sanitize_volume_id("運動会"), "DISCCRAFT");
+        assert_eq!(sanitize_volume_id("_keep_"), "_KEEP_");
+        assert_eq!(sanitize_file_name("説明書（第２版）.pdf"), "2.PDF");
+        assert_eq!(sanitize_file_name("写真.jpg"), "FILE.JPG");
+        assert_eq!(sanitize_file_name("🎉party🎉.txt"), "PARTY.TXT");
+        assert_eq!(sanitize_file_name("ｒｅａｄｍｅ．ｔｘｔ"), "README.TXT");
+        assert_eq!(sanitize_dir_name("おまけ"), "DIR");
+        assert_eq!(sanitize_dir_name("abcdefgh2026"), "ABCDEFGH");
     }
 
     #[test]

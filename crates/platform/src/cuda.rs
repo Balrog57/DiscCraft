@@ -17,7 +17,8 @@ pub(crate) mod imp {
 
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
     use windows::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetProcAddress,
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
     use windows::core::{PCSTR, PCWSTR, s, w};
 
@@ -49,18 +50,21 @@ pub(crate) mod imp {
     ) -> i32;
     type Synchronize = unsafe extern "system" fn() -> i32;
 
-    /// A library loaded from the system folder, freed when dropped.
+    /// A library of NVIDIA's driver loaded from the system folder; its handle let go when dropped, the library itself
+    /// kept loaded until the process ends ([`keep_loaded`]).
     pub(crate) struct Library(HMODULE);
 
     impl Library {
         /// Loads `name` from the system folder only (M6.578: never from the program's folder, the current folder or
-        /// PATH, where another file of the same name could be planted).
+        /// PATH, where another file of the same name could be planted), and keeps it loaded (M6.674).
         pub(crate) fn load(name: PCWSTR, shown: &str) -> Result<Self, String> {
             // SAFETY: `name` is a NUL-terminated wide string literal and there is no file handle (it must be null);
             // loading a system library runs its own start-up.
-            unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            let library = unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                 .map(Self)
-                .map_err(|error| format!("{shown} is not there ({error})"))
+                .map_err(|error| format!("{shown} is not there ({error})"))?;
+            keep_loaded(name);
+            Ok(library)
         }
 
         /// The address of the export `name` (NUL-terminated), or an error naming it.
@@ -75,9 +79,24 @@ pub(crate) mod imp {
 
     impl Drop for Library {
         fn drop(&mut self) {
-            // SAFETY: the module was loaded by `load` and nothing from it is called after this.
+            // SAFETY: the module was loaded by `load` and nothing from it is called through this handle after this; it
+            // stays mapped (pinned by `keep_loaded`).
             let _ = unsafe { FreeLibrary(self.0) };
         }
+    }
+
+    /// M6.674: keeps the loaded library `name` (one of NVIDIA's driver: `nvcuda.dll`, `nvcuvid.dll`,
+    /// `nvEncodeAPI64.dll`) mapped until the process ends, whatever handles are let go. A transcode on the card loads
+    /// them and lets them go when it ends, and Blu-ray builds run several at once (one a worker): before, the last one
+    /// to end unloaded the driver's libraries and the next loaded and started them again, while threads the driver
+    /// starts for its own work may still run in code being unmapped (the quality gate's 0xc0000005 in
+    /// `gpu_transcode` and `disccraft_platform`, M6.638, came only with several card users in the process). Kept
+    /// loaded, they start once a process, as for an application linked to them.
+    pub(crate) fn keep_loaded(name: PCWSTR) {
+        let mut module = HMODULE::default();
+        // SAFETY: `name` is a NUL-terminated wide string literal naming a module this process has just loaded; the
+        // out-pointer is valid. Pinning only stops the module from being unloaded.
+        let _ = unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, name, &raw mut module) };
     }
 
     /// A function pointer of type `F` at `address` (nonzero, from the driver).
@@ -343,6 +362,31 @@ pub(crate) mod imp {
                 // SAFETY: the context `create` made, destroyed once, after everything that used it.
                 let _ = unsafe { (self.functions.destroy)(self.raw) };
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Library;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::core::w;
+
+        /// M6.674: a library loaded through [`Library`] stays mapped after its handle goes (the NVIDIA driver's
+        /// libraries are not unloaded and started again for each transcode). A small system library no test loads
+        /// otherwise stands in for the driver's, which a machine without an NVIDIA card has not.
+        #[test]
+        fn a_library_stays_loaded_after_its_handle_goes() {
+            // SAFETY: a NUL-terminated name; only asks whether the module is mapped.
+            let before = unsafe { GetModuleHandleW(w!("msimg32.dll")) }.is_ok();
+            let library = Library::load(w!("msimg32.dll"), "msimg32.dll");
+            assert!(library.is_ok(), "the system's msimg32.dll loads");
+            drop(library);
+            // SAFETY: as above.
+            let after = unsafe { GetModuleHandleW(w!("msimg32.dll")) }.is_ok();
+            assert!(
+                after,
+                "the library stays mapped after its handle goes (mapped before: {before})"
+            );
         }
     }
 }

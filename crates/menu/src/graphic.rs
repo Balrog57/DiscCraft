@@ -251,6 +251,18 @@ fn paint_image(
     let (x0, y0, x1, y1) = area;
     let dst_w = usize::from(place.rect.w);
     let dst_h = usize::from(place.rect.h);
+    // M6.652: a picture larger than its box is made the box's size first with the filter (each pixel the average
+    // of the source pixels it covers, alpha weighted), then sampled where each pixel falls: sampled two by two from
+    // the whole picture, its fine detail aliased.
+    let (box_w, box_h) = if orientation.swaps_sides() {
+        (dst_h, dst_w)
+    } else {
+        (dst_w, dst_h)
+    };
+    let reduced = (source.width > box_w || source.height > box_h)
+        .then(|| reduced_rgba(source, box_w, box_h))
+        .flatten();
+    let source = reduced.as_ref().unwrap_or(source);
     for y in y0..y1 {
         for x in x0..x1 {
             let Some((lx, ly, edge)) = place.local(x, y) else {
@@ -328,6 +340,69 @@ fn shape_coverage(shape: ShapeKind, px: f32, py: f32, w: f32, h: f32) -> f32 {
 
 /// Bilinear sample of `src` scaled to `dst_w` x `dst_h`, at destination pixel `(dx, dy)`: straight colour and
 /// alpha (0 to 1).
+/// `src` made `width` x `height` (RGBA) with the shared filter's taps (`disccraft_photo::taps`; area averaged made
+/// smaller, Lanczos made larger), the colours weighted by their alpha and un-weighted after. `None` when the sizes do
+/// not fit.
+fn reduced_rgba(src: &SourceImage, width: usize, height: usize) -> Option<SourceImage> {
+    use disccraft_photo::taps::{Enlarge, ONE, axis_taps};
+    if src.width == 0 || src.height == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let columns = axis_taps(src.width, width, Enlarge::Lanczos);
+    let rows = axis_taps(src.height, height, Enlarge::Lanczos);
+    let one = ONE as f32;
+    // Across, premultiplied: [r a, g a, b a, a] for each source row and output column.
+    let mut across = vec![[0f32; 4]; src.height.checked_mul(width)?];
+    for y in 0..src.height {
+        for (x, taps) in columns.iter().enumerate() {
+            let mut sum = [0f32; 4];
+            for (offset, weight) in taps.weights.iter().enumerate() {
+                let ([r, g, b], a) = sample_rgba(src, taps.first + offset, y);
+                let w = *weight as f32 / one;
+                for (total, value) in sum.iter_mut().zip([r * a, g * a, b * a, a]) {
+                    *total += value * w;
+                }
+            }
+            *across.get_mut(y * width + x)? = sum;
+        }
+    }
+    let mut data = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+    for taps in &rows {
+        for x in 0..width {
+            let mut sum = [0f32; 4];
+            for (offset, weight) in taps.weights.iter().enumerate() {
+                let Some(value) = across.get((taps.first + offset) * width + x) else {
+                    continue;
+                };
+                let w = *weight as f32 / one;
+                for (total, channel) in sum.iter_mut().zip(value) {
+                    *total += channel * w;
+                }
+            }
+            let alpha = sum[3].clamp(0.0, 1.0);
+            let colour = |premultiplied: f32| {
+                if alpha > 0.0 {
+                    to_u8(premultiplied / alpha)
+                } else {
+                    0
+                }
+            };
+            data.extend_from_slice(&[
+                colour(sum[0]),
+                colour(sum[1]),
+                colour(sum[2]),
+                to_u8(alpha * 255.0),
+            ]);
+        }
+    }
+    Some(SourceImage {
+        data,
+        width,
+        height,
+        channels: 4,
+    })
+}
+
 fn bilinear_rgba(
     src: &SourceImage,
     dx: usize,
@@ -422,5 +497,55 @@ mod tests {
         assert!(shape_coverage(ShapeKind::RoundedRectangle, 0.5, 0.5, 100.0, 50.0) < 0.01);
         // Just inside the ellipse's rightmost point is covered.
         assert!(shape_coverage(ShapeKind::Ellipse, 97.0, 25.0, 100.0, 50.0) > 0.9);
+    }
+}
+
+#[cfg(test)]
+mod reduce_tests {
+    use super::{SourceImage, reduced_rgba};
+
+    /// M6.652: a picture made smaller for its box averages its fine detail (a one-pixel checkerboard to grey), keeps
+    /// a see-through half see-through and an opaque colour exact.
+    #[test]
+    fn a_picture_is_reduced_to_its_box_with_the_filter() {
+        let (width, height) = (400usize, 300usize);
+        let data: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    if x >= 200 {
+                        // The right half: see-through.
+                        return [0, 0, 0, 0];
+                    }
+                    let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+                    [value, value, value, 255]
+                })
+            })
+            .collect();
+        let source = SourceImage {
+            data,
+            width,
+            height,
+            channels: 4,
+        };
+        let reduced = reduced_rgba(&source, 100, 75).unwrap();
+        assert_eq!(
+            (reduced.width, reduced.height, reduced.data.len()),
+            (100, 75, 100 * 75 * 4)
+        );
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 100 + x) * 4;
+            reduced.data[at..at + 4].to_vec()
+        };
+        let left = pixel(20, 30);
+        assert!(left[0].abs_diff(128) <= 8 && left[3] == 255, "{left:?}");
+        assert_eq!(pixel(80, 30)[3], 0);
+        let flat = SourceImage {
+            data: [10u8, 200, 30, 255].repeat(64 * 48),
+            width: 64,
+            height: 48,
+            channels: 4,
+        };
+        let reduced = reduced_rgba(&flat, 16, 12).unwrap();
+        assert!(reduced.data.chunks(4).all(|p| p == [10, 200, 30, 255]));
     }
 }

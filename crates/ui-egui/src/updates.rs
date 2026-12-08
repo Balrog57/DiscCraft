@@ -82,11 +82,19 @@ impl DiscCraftApp {
         ctx.request_repaint();
     }
 
+    /// Whether an update may install now: it closes DiscCraft, so only over nothing unsaved, no disc being written
+    /// and (M6.687) no build, Transcode Now or Render running (a ready update waits for them to end, then closes).
+    pub(crate) fn update_may_start(&self) -> bool {
+        !self.session.dirty
+            && !self.disc.is_writing()
+            && !self.build_job.is_running()
+            && !self.transcode_job.is_running()
+    }
+
     /// Starts the checks that are due, takes their answers, and shows the update dialogs. Every pass.
     pub(crate) fn updates_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        // An update installs only over nothing unsaved and no disc being written: it closes DiscCraft.
-        let clean = !self.session.dirty && !self.disc.is_writing();
+        let clean = self.update_may_start();
         let updates = &mut self.updates;
         if std::mem::take(&mut updates.check_requested) {
             if crate::sandbox::allows("ask GitHub for updates") {
@@ -339,5 +347,23 @@ mod tests {
             result_window_open(true, &Status::Idle, true),
             "a queued check keeps it open"
         );
+    }
+
+    /// M6.687: an update does not install (it closes DiscCraft) while a build, Transcode Now or Render runs: it
+    /// waited for nothing unsaved and no disc being written only, so a ready update closed DiscCraft in the middle
+    /// of a build.
+    #[test]
+    fn an_update_waits_for_a_running_job() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        assert!(app.update_may_start());
+        app.transcode_job.begin();
+        assert!(!app.update_may_start(), "Transcode Now runs");
+        app.transcode_job.finish(Err("stopped".to_owned()));
+        app.build_job.begin();
+        assert!(!app.update_may_start(), "a build runs");
+        app.build_job.finish(Err("stopped".to_owned()));
+        assert!(app.update_may_start());
     }
 }

@@ -1695,4 +1695,18 @@ mod tests {
         }
         Ok(())
     }
+
+    /// M6.678: the full hostile variants (prefixes, every byte, huge words, random changes) of a VMGI with menus.
+    #[test]
+    fn every_hostile_variant_reads_without_a_panic() -> Result<(), IfoError> {
+        for data in [
+            write_vmgi(&sample_vmgi())?,
+            write_vmgi(&sample_vmgi_with_menus())?,
+        ] {
+            disccraft_test_support::hostile::for_each_variant(&data, 3000, |_, variant| {
+                let _ = read_vmgi(variant);
+            });
+        }
+        Ok(())
+    }
 }

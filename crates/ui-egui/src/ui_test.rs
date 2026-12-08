@@ -38,6 +38,8 @@ impl Window {
         crate::framework::install_headless(&ctx);
         let mut app = DiscCraftApp::new(&ctx);
         app.welcome.open = false;
+        // M6.671: the estimate and the check of a pass are there when it is drawn, as they were on this thread.
+        app.wait_refresh = true;
         // The standard workspace as it starts (the tests share a settings folder: another test's saved layout, the
         // Menu workspace for one, would hide the panels a test uses).
         app.workspace = crate::workspace::WorkspaceId::default();

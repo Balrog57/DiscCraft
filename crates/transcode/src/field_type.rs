@@ -2,8 +2,10 @@
 //! even / lower field first), read from its headers without decoding it: an MPEG-2 stream's sequence extension and
 //! first picture coding extension (ISO/IEC 13818-2 6.2.2.3, 6.2.3.1), or an H.264 sequence parameter set's
 //! frame_mbs_only_flag (ITU-T H.264 7.3.2.1.1), found as Annex B or in an `avcC` record (an MP4's or a Matroska
-//! file's decoder configuration, ISO/IEC 14496-15 5.2.4.1). DV (M6.410) by its first frame's VAUX source control pack
-//! (ITU-R BT.1618-1 Table 14: interlaced or not, which field first); the lower field first when no frame is found.
+//! file's decoder configuration, ISO/IEC 14496-15 5.2.4.1), and which field comes first from the first picture's slice
+//! header (M12.42 for Annex B; M6.645 for an `avcC` stream, its first sample). DV (M6.410) by its first frame's VAUX
+//! source control pack (ITU-R BT.1618-1 Table 14: interlaced or not, which field first); the lower field first when no
+//! frame is found.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -51,11 +53,11 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
         return Some(scan.unwrap_or(FieldType::LowerFirst));
     }
     // MPEG first: its slice start codes (00 00 01 07, …) would pass for H.264 parameter sets.
-    if let Some(found) = mpeg2(&head)
-        .or_else(|| h264_annex_b(&head))
-        .or_else(|| h264_avcc(&head))
-    {
+    if let Some(found) = mpeg2(&head).or_else(|| h264_annex_b(&head)) {
         return Some(found);
+    }
+    if let Some(found) = h264_avcc(&head) {
+        return Some(first_sample_order(path, found));
     }
     if length <= PART {
         return None;
@@ -66,7 +68,29 @@ pub fn field_type(path: &Path) -> Option<FieldType> {
     if crate::dv_source::names_dv(&tail) {
         return Some(dv_scan(&head).unwrap_or(FieldType::LowerFirst));
     }
-    h264_avcc(&tail)
+    h264_avcc(&tail).map(|found| first_sample_order(path, found))
+}
+
+/// M6.645: an interlaced `avcC` stream's field order (an MP4's, a QuickTime file's, a Matroska file's) from its first
+/// picture, as an Annex B stream's ([`crate::h264_sps::top_field_first_in_annex_b`]): its first sample, read as an
+/// Annex B access unit with the parameter sets before it ([`crate::coded_video::CodedVideo`]). Such a stream whose
+/// bottom field comes first (720 x 480 H.264 made from DV, say) had been taken for one whose top field does: its DVD
+/// or Blu-ray showed each frame's fields in the wrong order. `found` (from the parameter sets alone) when the picture
+/// cannot be read or does not say.
+fn first_sample_order(path: &Path, found: FieldType) -> FieldType {
+    if found != FieldType::UpperFirst {
+        return found;
+    }
+    let order = || {
+        let mut video = crate::coded_video::CodedVideo::open(path)?;
+        if video.codec != crate::coded_video::CodedCodec::H264 {
+            return None;
+        }
+        let (picture, _) = video.next().ok()??;
+        let sps = crate::h264_sps::first_in_annex_b(&picture)?;
+        (!sps.frame_mbs_only).then(|| of_sps(sps, Some(&picture)))
+    };
+    order().unwrap_or(found)
 }
 
 /// The scan of the first DV frame in `bytes` (a DV file, or a container's samples): where its header, subcode and VAUX
@@ -151,7 +175,7 @@ fn mpeg2(data: &[u8]) -> Option<FieldType> {
 /// The scan an H.264 sequence parameter set says: frames, or fields; then (M12.42) the bottom field first when the
 /// stream's first picture says so ([`crate::h264_sps::top_field_first_in_annex_b`], `stream` the Annex B bytes
 /// around it), else the top field first (what interlaced HD video mostly has, and what a stream without its pictures
-/// at hand, an `avcC` record's, is taken for).
+/// at hand, an `avcC` record's, is taken for until its first sample is read: [`first_sample_order`]).
 fn of_sps(sps: crate::h264_sps::Sps, stream: Option<&[u8]>) -> FieldType {
     if sps.frame_mbs_only {
         FieldType::Progressive

@@ -557,4 +557,14 @@ mod tests {
         assert!(read_movie_objects(&data).is_err());
         Ok(())
     }
+
+    /// M6.678: the movie objects of another disc are hostile (AGENTS.md rule 1).
+    #[test]
+    fn hostile_movie_objects_never_panic() -> Result<(), crate::BdmvError> {
+        let data = write_movie_objects(&sample())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_movie_objects(variant);
+        });
+        Ok(())
+    }
 }

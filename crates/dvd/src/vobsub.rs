@@ -30,7 +30,14 @@ pub(crate) fn read_vobsub(idx: &Path) -> Result<VobSub, DvdError> {
     let text = std::fs::read_to_string(idx).map_err(|err| crate::io_error(idx, err))?;
     let sub_path: PathBuf = idx.with_extension("sub");
     let sub = std::fs::read(&sub_path).map_err(|err| crate::io_error(&sub_path, err))?;
+    parse_vobsub(&text, &sub, idx)
+}
 
+/// [`read_vobsub`] of the `.idx`'s `text` and the `.sub`'s bytes (`idx` names the file in errors). Both come from
+/// outside (AGENTS.md rule 1, M6.678): times add without overflowing, a stream index past the 32 subpicture streams
+/// is refused, and each subpicture is looked for only near its file position.
+fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> {
+    let sub_path: PathBuf = idx.with_extension("sub");
     let mut palette = None;
     let mut size = None;
     let mut language = None;
@@ -62,7 +69,8 @@ pub(crate) fn read_vobsub(idx: &Path) -> Result<VobSub, DvdError> {
                     .map_err(|_| invalid(idx, "bad stream index"))?,
             );
         } else if let Some(rest) = line.strip_prefix("delay:") {
-            offset_ms += parse_signed_ms(rest).ok_or_else(|| invalid(idx, "bad delay"))?;
+            offset_ms = offset_ms
+                .saturating_add(parse_signed_ms(rest).ok_or_else(|| invalid(idx, "bad delay"))?);
         } else if let Some(rest) = line.strip_prefix("timestamp:") {
             let (time, pos) = rest
                 .split_once(", filepos:")
@@ -70,15 +78,20 @@ pub(crate) fn read_vobsub(idx: &Path) -> Result<VobSub, DvdError> {
             let ms = parse_signed_ms(time).ok_or_else(|| invalid(idx, "bad timestamp"))?;
             let pos =
                 usize::from_str_radix(pos.trim(), 16).map_err(|_| invalid(idx, "bad filepos"))?;
-            entries.push((ms + offset_ms, pos));
+            entries.push((ms.saturating_add(offset_ms), pos));
         }
     }
     let palette = palette.ok_or_else(|| invalid(idx, "no palette"))?;
-    let substream = 0x20 + stream.ok_or_else(|| invalid(idx, "no stream"))?;
+    // Subpicture streams are 0x20 to 0x3F of private stream 1: 32 of them.
+    let substream = stream
+        .ok_or_else(|| invalid(idx, "no stream"))?
+        .checked_add(0x20)
+        .filter(|substream| *substream <= 0x3F)
+        .ok_or_else(|| invalid(idx, "bad stream index"))?;
     let units = entries
         .into_iter()
         .map(|(ms, pos)| {
-            read_spu(&sub, pos, substream)
+            read_spu(sub, pos, substream)
                 .map(|spu| (ms, spu))
                 .ok_or_else(|| invalid(&sub_path, &format!("no subpicture at {pos:#x}")))
         })
@@ -103,7 +116,15 @@ pub(crate) fn vobsub_as_pgs(
     idx: &Path,
     (width, height): (u16, u16),
 ) -> Result<Vec<crate::PgSegment>, DvdError> {
-    let vobsub = read_vobsub(idx)?;
+    pgs_of(&read_vobsub(idx)?, idx, (width, height))
+}
+
+/// [`vobsub_as_pgs`] of a VobSub already read (`idx` names the file in errors).
+fn pgs_of(
+    vobsub: &VobSub,
+    idx: &Path,
+    (width, height): (u16, u16),
+) -> Result<Vec<crate::PgSegment>, DvdError> {
     let decoded: Vec<(i64, disccraft_spu::DecodedSpu)> = vobsub
         .units
         .iter()
@@ -253,11 +274,17 @@ fn parse_signed_ms(text: &str) -> Option<i64> {
         .map(|part| part.trim().parse().ok())
         .collect::<Option<_>>()?;
     let ms = match parts.as_slice() {
-        [h, m, s, ms] => ((h * 60 + m) * 60 + s) * 1000 + ms,
+        [h, m, s, ms] => h
+            .checked_mul(60)?
+            .checked_add(*m)?
+            .checked_mul(60)?
+            .checked_add(*s)?
+            .checked_mul(1000)?
+            .checked_add(*ms)?,
         [ms] => *ms,
         _ => return None,
     };
-    Some(sign * ms)
+    ms.checked_mul(sign)
 }
 
 fn parse_language(text: &str) -> Option<[u8; 2]> {
@@ -276,7 +303,11 @@ fn read_spu(sub: &[u8], pos: usize, substream: u8) -> Option<Vec<u8>> {
     let mut spu: Vec<u8> = Vec::new();
     let mut size: Option<usize> = None;
     let mut at = pos;
-    while at + 4 <= sub.len() {
+    // A unit is at most 64 KB, in packs of 2 KB that the other 31 subpicture streams' packs may come between: past
+    // that it is not this unit (M6.678: without the bound each timestamp of a stream the `.sub` does not have read
+    // to the end of the file, a hang for a long `.idx`).
+    let end = sub.len().min(pos.saturating_add(MOST_UNIT_SPAN));
+    while at.saturating_add(4) <= end {
         if sub.get(at..at + 3)? != [0, 0, 1] {
             at += 1;
             continue;
@@ -319,6 +350,10 @@ fn read_spu(sub: &[u8], pos: usize, substream: u8) -> Option<Vec<u8>> {
     }
     finish(spu, size)
 }
+
+/// How far past its file position a subpicture unit's packets are looked for: 32 streams' worth of the 33 packs of
+/// 2,048 bytes a 64 KB unit can take.
+const MOST_UNIT_SPAN: usize = 32 * 33 * 2048;
 
 fn finish(mut spu: Vec<u8>, size: Option<usize>) -> Option<Vec<u8>> {
     let size = size?;
@@ -644,5 +679,96 @@ mod tests {
         assert_eq!(vobsub.language, Some(*b"ja"));
         assert_eq!(vobsub.palette[2], [255, 0, 0]);
         assert_eq!(vobsub.palette[15], [0, 0, 255]);
+    }
+
+    /// M6.678: `.idx` values whose times overflow are refused, not added or multiplied past the type (a panic in a
+    /// debug build before).
+    #[test]
+    fn idx_times_that_overflow_are_refused() {
+        assert_eq!(parse_signed_ms("99999999999999:00:00:000"), None);
+        assert_eq!(
+            parse_signed_ms("00:00:00:9223372036854775807"),
+            Some(i64::MAX)
+        );
+        assert_eq!(parse_signed_ms("-9223372036854775807"), Some(-i64::MAX));
+    }
+
+    /// The `.idx` and `.sub` of one stream with `count` timestamps all at file position 0, whose unit is past the
+    /// `filler` bytes.
+    fn files(index: &str, count: usize, filler: usize) -> (String, Vec<u8>) {
+        let mut text = format!(
+            "size: 720x480
+palette: {}
+id: en, index: {index}
+",
+            ["ff0000"; 16].join(", ")
+        );
+        for n in 0..count {
+            text.push_str(&format!(
+                "timestamp: 00:00:{:02}:000, filepos: 000000000
+",
+                n % 60
+            ));
+        }
+        let mut sub = vec![0u8; filler];
+        let unit = spu();
+        sub.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8]);
+        let payload_len = (3 + 1 + unit.len()) as u16;
+        sub.extend_from_slice(&[0, 0, 1, 0xBD]);
+        sub.extend_from_slice(&payload_len.to_be_bytes());
+        sub.extend_from_slice(&[0x81, 0x00, 0x00, 0x20]);
+        sub.extend_from_slice(&unit);
+        (text, sub)
+    }
+
+    /// M6.678: a stream index past the 32 subpicture streams is refused (0x20 + 250 overflowed a byte before), and a
+    /// file position past the end reads as no unit (it overflowed `usize` before).
+    #[test]
+    fn a_stream_or_position_out_of_range_is_refused() {
+        let path = std::path::Path::new("hostile.idx");
+        let (text, sub) = files("250", 1, 0);
+        assert!(super::parse_vobsub(&text, &sub, path).is_err());
+        let (text, sub) = files("0", 1, 0);
+        assert_eq!(
+            super::parse_vobsub(&text, &sub, path)
+                .map(|vobsub| vobsub.units.len())
+                .ok(),
+            Some(1)
+        );
+        assert_eq!(read_spu(&sub, usize::MAX, 0x20), None);
+    }
+
+    /// M6.678: each timestamp's unit is looked for near its file position only. Before, 3,000 timestamps at position
+    /// 0 of a unit 4 MB in read the 4 MB 3,000 times (minutes); now the first one is not found and the file refused.
+    #[test]
+    fn timestamps_do_not_each_read_the_whole_sub() {
+        let (text, sub) = files("0", 3_000, 4 * 1024 * 1024);
+        let start = std::time::Instant::now();
+        let read = super::parse_vobsub(&text, &sub, std::path::Path::new("long.idx"));
+        assert!(read.is_err());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// M6.678: a VobSub from outside is hostile (AGENTS.md rule 1): its `.idx` and `.sub` variants read, decode and
+    /// convert to PGS without a panic or a hang.
+    #[test]
+    fn hostile_vobsubs_never_panic() {
+        let path = std::path::Path::new("hostile.idx");
+        let (text, sub) = files("0", 3, 64);
+        let convert = |text: &str, sub: &[u8]| {
+            if let Ok(vobsub) = super::parse_vobsub(text, sub, path) {
+                let _ = super::pgs_of(&vobsub, path, (1920, 1080));
+            }
+        };
+        disccraft_test_support::hostile::for_each_variant(text.as_bytes(), 1500, |_, variant| {
+            convert(&String::from_utf8_lossy(variant), &sub);
+        });
+        disccraft_test_support::hostile::for_each_variant(&sub, 1500, |_, variant| {
+            convert(&text, variant);
+        });
     }
 }

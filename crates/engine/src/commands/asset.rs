@@ -124,7 +124,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Rendering Settings (Maximum Render Quality, Frame Blending)",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling down averages the pixels covered, scaling up interpolates between pixel centres), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)"#,
+        params: r#"{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling with a Lanczos filter, stretched by the scale when scaling down), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)"#,
         enabled: always_enabled,
         run: run_set_rendering,
         journal: true,
@@ -395,6 +395,11 @@ fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
         }
         let media = asset.media_file();
         let path: &Path = &media;
+        // M6.668: an MPEG-2 video's GOPs are read ahead too, so a timeline's length and its chapter points do not
+        // wait for the file to be read through.
+        if asset.kind == AssetKind::Video {
+            crate::gop::prefetch(path);
+        }
         if !disccraft_transcode::probe_ready(path) {
             disccraft_transcode::warm(path);
             ids.push(Value::from(asset.id.0));
@@ -1616,6 +1621,12 @@ mod tests {
                 .get(&video)
                 .map(|asset| (asset.max_render_quality, asset.frame_blend))
         };
+        // M6.649: an asset is rendered at the maximum quality unless that is turned off.
+        assert_eq!(flags(&session), Some((true, false)));
+        let _ = session.execute(
+            "asset.setRendering",
+            &json!({"asset": video.0, "maxRenderQuality": false}),
+        )?;
         assert_eq!(flags(&session), Some((false, false)));
         let _ = session.execute(
             "asset.setRendering",

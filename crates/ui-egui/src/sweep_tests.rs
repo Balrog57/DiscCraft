@@ -1686,6 +1686,34 @@ struct Sweep {
     deadline: Instant,
 }
 
+/// M6.696: with `DISCCRAFT_SWEEP_TIMES=<file>`, each pass of at least `DISCCRAFT_SWEEP_TIMES_MS` (else 100) ms is
+/// written to the end of that file as a line: the milliseconds, the sweep's name and the gestures that led there
+/// (tab-separated): to find the passes that are slow without being a problem.
+fn record_pass_time(name: &str, took: Duration, path: &[String]) {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(file) = std::env::var_os("DISCCRAFT_SWEEP_TIMES") else {
+        return;
+    };
+    let least = std::env::var("DISCCRAFT_SWEEP_TIMES_MS")
+        .ok()
+        .and_then(|ms| ms.parse::<u64>().ok())
+        .unwrap_or(100);
+    let ms = took.as_millis();
+    if ms < u128::from(least) {
+        return;
+    }
+    let line = format!("{ms}\t{name}\t{}\n", path.join(" ▸ "));
+    let _guard = WRITE.lock();
+    if let Ok(mut out) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        use std::io::Write as _;
+        let _ = out.write_all(line.as_bytes());
+    }
+}
+
 /// A pass slower than this is a problem (the window would stop answering for that long):
 /// `DISCCRAFT_SWEEP_SLOW_SECS`, else 10 s (`cargo xtask coverage` allows more, its build is slower).
 fn slow_pass() -> Duration {
@@ -1980,6 +2008,7 @@ impl Sweep {
             let _ = passes.remove(&self.name);
         }
         let took = started.elapsed();
+        record_pass_time(&self.name, took, path);
         if took > slow_pass() {
             self.note(
                 &format!(

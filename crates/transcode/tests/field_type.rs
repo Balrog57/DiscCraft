@@ -23,6 +23,40 @@ fn probed(ffprobe: &Path, file: &Path) -> Option<FieldType> {
         "progressive" => Some(FieldType::Progressive),
         "tt" => Some(FieldType::UpperFirst),
         "bb" => Some(FieldType::LowerFirst),
+        _ => first_frame(ffprobe, file),
+    }
+}
+
+/// ffprobe's flags of the first video frame of `file` (interlaced, top field first), as a field type: for a
+/// Matroska file, whose stream field_order ffprobe gives as the stored and shown orders ("bt") (M6.645).
+fn first_frame(ffprobe: &Path, file: &Path) -> Option<FieldType> {
+    let output = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+        ])
+        .args([
+            "-show_entries",
+            "frame=interlaced_frame,top_field_first",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(file)
+        .output()
+        .ok()?;
+    match String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .trim_end_matches(',')
+    {
+        "0,0" | "0,1" => Some(FieldType::Progressive),
+        "1,1" => Some(FieldType::UpperFirst),
+        "1,0" => Some(FieldType::LowerFirst),
         _ => None,
     }
 }
@@ -36,7 +70,7 @@ fn field_types_are_what_ffprobe_says() {
     let dir = std::env::temp_dir().join(format!("disccraft-field-type-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let cases: [(&str, &[&str], FieldType); 5] = [
+    let cases: [(&str, &[&str], FieldType); 7] = [
         (
             "upper.m2v",
             &[
@@ -107,6 +141,44 @@ fn field_types_are_what_ffprobe_says() {
             ],
             FieldType::UpperFirst,
         ),
+        // M6.645: the bottom field first in an MP4 and in a Matroska file (the order is in the pictures, not in the
+        // `avcC` record); it had been taken for the top one.
+        (
+            "lower.mp4",
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "setfield=bff",
+                "-flags",
+                "+ildct+ilme",
+                "-x264-params",
+                "bff=1",
+            ],
+            FieldType::LowerFirst,
+        ),
+        (
+            "lower.mkv",
+            &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "setfield=bff",
+                "-flags",
+                "+ildct+ilme",
+                "-x264-params",
+                "bff=1",
+            ],
+            FieldType::LowerFirst,
+        ),
     ];
     let mut checked = 0;
     for (name, args, expected) in cases {
@@ -120,7 +192,10 @@ fn field_types_are_what_ffprobe_says() {
             .status();
         if !made.is_ok_and(|status| status.success()) {
             // The MPEG-2 encoder is ffmpeg's own; only H.264 needs libx264, which a build may lack.
-            assert!(name.ends_with(".mp4"), "ffmpeg cannot make {name}");
+            assert!(
+                name.ends_with(".mp4") || name.ends_with(".mkv"),
+                "ffmpeg cannot make {name}"
+            );
             eprintln!("ffmpeg cannot make {name} (no libx264?); skipped");
             continue;
         }

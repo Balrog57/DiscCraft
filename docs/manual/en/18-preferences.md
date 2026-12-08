@@ -113,13 +113,16 @@ which computer builds it).
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by
   default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. 1080i H.264 is encoded by
   hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50
-  series). On an NVIDIA graphics card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file
+  series). On an NVIDIA graphics card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport
+  stream (`.m2ts` / `.ts` / `.mts`)
   (4K or 1440p sources, for example; HDR in HLG or PQ and BT.2020 too, its colors converted as the processor
   converts them), is decoded and encoded inside the card, without pictures coming back to
   the processor, also at another frame rate than the disc's (each frame shows the picture of its time), with black
   bars beside or above and below a picture of another shape, turned upright as its file says (as a phone's often
-  is), and as fields on a 1080i disc: 4K 10-bit HEVC to 1080p goes from 20 frames a second to about 400. Other video
-  (interlaced, or in a transport stream) goes the usual way.
+  is), and as fields on a 1080i disc. An interlaced source goes inside the card too when the disc is interlaced at
+  its height and frame rate (1080i): its fields stay apart, scaled across only. 4K 10-bit HEVC to 1080p goes from 20
+  frames a second to about 400. Other video (an interlaced source onto a disc of another height or rate, for example)
+  goes the usual way.
 - **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**. Balanced by default. Selectable only when the
   hardware encoder is used): How the hardware encoder weighs speed against picture quality. Measured on NVIDIA's
   encoder with a Blu-ray's 1080p (15 Mbit/s), Best Quality made 205 frames a second, Balanced 292 and Fastest 318,

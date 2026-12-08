@@ -92,9 +92,15 @@ impl DiscCraftApp {
             return;
         }
         self.show_panel(Panel::Project);
+        // M6.694: the PSDs and pictures among them read first, on threads of their own.
+        self.after_reading(files.clone(), move |app| app.import_dropped(&files));
+    }
+
+    /// The dropped `files` imported, the last one selected.
+    fn import_dropped(&mut self, files: &[std::path::PathBuf]) {
         let mut imported = 0usize;
         let mut last = None;
-        for path in &files {
+        for path in files {
             if let Some(id) = self.import_asset_id(path) {
                 imported += 1;
                 last = Some(id);

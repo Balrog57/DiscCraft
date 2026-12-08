@@ -743,9 +743,10 @@ fn a_1080i_disc_can_be_interlaced_h264() {
     let mut frames = Vec::new();
     for stream in &clips {
         let probe = Command::new(&ffprobe)
-            .args(["-v", "error", "-select_streams", "v:0", "-count_packets"])
+            // Frames, not packets: a frame coded as two field pictures is two packets to ffprobe (M12.62).
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames"])
             .args(["-show_entries"])
-            .args(["stream=codec_name,width,height,field_order,nb_read_packets"])
+            .args(["stream=codec_name,width,height,field_order,nb_read_frames"])
             .args(["-of", "csv=p=0"])
             .arg(stream)
             .output()

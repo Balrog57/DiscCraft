@@ -25,7 +25,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Region Code | Only for DVD. **Valid**: All regions / Custom (1–8) and **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Parental Control | Only for Blu-ray. **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Project Check | Check results (the same rows as the Check Project window) |
-| Result | Errors, number of titles / chapters / size, **Simulate** (run a VM after building to a folder) |
+| Result | Errors, number of titles / chapters / size, **Simulate** (run a VM through the built DVD folder or image) |
 
 ## 14.2 Destination
 
@@ -123,7 +123,8 @@ until the build finishes (including key operations and file drops).
 - Converted assets remain in `<Project Name>.cache` beside the project file (a folder each for DVD and Blu-ray; the
   conversion is skipped from the second time on, and folder and ISO builds use the same ones). The destination gets
   only the disc, and the `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps them
-  in `disccraft-cache` at the destination. When a build goes through, what it did not use (conversions made before a
+  in `disccraft-cache` at the destination and moves them beside the project file when it is first saved. **Save As**
+  under another name or in another folder takes the cache along (not to another drive: the next build converts again). When a build goes through, what it did not use (conversions made before a
   setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
   `--cache` to place them elsewhere and share them (nothing is removed from a shared cache)
 - ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it. The disc folder is built alongside
@@ -146,7 +147,8 @@ until the build finishes (including key operations and file drops).
 - If you set Output to **DVD Disc** / **Blu-ray Disc**, instead of Destination, fields appear for **Recorder** (a
   writable drive; use **Refresh** to search again), **Write Speed** (speeds available on the inserted disc; **Maximum**
   is the fastest), **Copies** (1–99), **Auto-erase rewritable discs** (erases DVD-RW etc. before writing, overwrites
-  DVD+RW/BD-RE. If off, only blank discs are used), and **Verify the disc after writing** (on by default; DiscCraft
+  DVD+RW/BD-RE, and erases a BD-RE or the like that holds data first where Windows can erase it. If off, only blank discs
+  are used), and **Verify the disc after writing** (on by default; DiscCraft
   specific: reads back the disc before ejection and compares sector by sector with the image). Below these, the type of
   inserted disc and free space appear.
 

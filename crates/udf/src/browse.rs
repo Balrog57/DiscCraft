@@ -145,9 +145,24 @@ pub struct DiscFile {
     /// Its bytes.
     pub size: u64,
     pieces: Vec<Piece>,
+    /// The image sector of its (extended) file entry.
+    entry_sector: u64,
 }
 
 impl DiscFile {
+    /// The image sector where its data starts; for a file with no recorded data (empty, or kept inside its entry),
+    /// its entry's sector.
+    #[must_use]
+    pub fn first_sector(&self) -> u64 {
+        self.pieces
+            .iter()
+            .find_map(|piece| match piece {
+                Piece::At { byte, len } if *len > 0 => Some(byte / SECTOR),
+                _ => None,
+            })
+            .unwrap_or(self.entry_sector)
+    }
+
     /// `len` bytes of the file from its byte `offset` on (fewer at its end).
     ///
     /// # Errors
@@ -267,6 +282,7 @@ pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
     let (reference, block) = volume.file_set;
     let fsd = image.sector(volume.sector(reference, block)?)?;
     expect_tag(&fsd, TAG_FILE_SET, "file set descriptor")?;
+    verify_tag(&fsd, 0)?;
     let root = long_ad(&fsd, 400)?;
     let mut walk = Walk {
         image,
@@ -282,6 +298,7 @@ pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
 fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
     let anchor = image.sector(ANCHOR_SECTOR)?;
     expect_tag(&anchor, TAG_ANCHOR, "anchor volume descriptor pointer")?;
+    verify_tag(&anchor, 0)?;
     let vds_bytes = u32_at(&anchor, 16)?;
     let vds_start = u64::from(u32_at(&anchor, 20)?);
     let sectors = (vds_bytes / 2048).min(MAX_VDS_SECTORS);
@@ -289,7 +306,11 @@ fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
     let mut logical = None;
     for index in 0..u64::from(sectors) {
         let descriptor = image.sector(vds_start.saturating_add(index))?;
-        match u16_at(&descriptor, 0)? {
+        let tag = u16_at(&descriptor, 0)?;
+        if matches!(tag, TAG_PARTITION | TAG_LOGICAL_VOLUME | TAG_TERMINATING) {
+            verify_tag(&descriptor, 0)?;
+        }
+        match tag {
             TAG_PARTITION => {
                 physical.push((
                     u16_at(&descriptor, 22)?,
@@ -425,6 +446,7 @@ fn parse_entry(entry: &[u8]) -> Result<Entry, UdfError> {
             )));
         }
     };
+    verify_tag(entry, 0)?;
     let flags = u16_at(entry, 34)?;
     let size = u64_at(entry, 56)?;
     let ea_len = usize::try_from(u32_at(entry, ea_len_at)?).unwrap_or(usize::MAX);
@@ -494,10 +516,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// The entry at `icb` (a partition and a block).
-    fn entry(&self, (reference, block): (u16, u32)) -> Result<Entry, UdfError> {
-        let sector = self.image.sector(self.volume.sector(reference, block)?)?;
-        parse_entry(&sector)
+    /// The entry at `icb` (a partition and a block), and its image sector.
+    fn entry(&self, (reference, block): (u16, u32)) -> Result<(Entry, u64), UdfError> {
+        let at = self.volume.sector(reference, block)?;
+        let sector = self.image.sector(at)?;
+        Ok((parse_entry(&sector)?, at))
     }
 
     /// Where `entry`'s data is, in the image.
@@ -516,6 +539,9 @@ impl Walk<'_> {
                 } => {
                     let len = u64::from(*bytes).min(left);
                     let sector = self.volume.sector(own.unwrap_or(reference), *block)?;
+                    if sector.saturating_mul(SECTOR).saturating_add(len) > self.image.len() {
+                        return Err(invalid("file data out of range"));
+                    }
                     pieces.push(Piece::At {
                         byte: sector.saturating_mul(SECTOR),
                         len,
@@ -545,7 +571,7 @@ impl Walk<'_> {
             return Ok(());
         }
         self.seen.push(icb);
-        let entry = self.entry(icb)?;
+        let (entry, entry_sector) = self.entry(icb)?;
         if entry.size > MAX_DIRECTORY_BYTES {
             return Err(invalid("folder too large"));
         }
@@ -554,6 +580,7 @@ impl Walk<'_> {
             path: prefix.to_string(),
             size: entry.size,
             pieces,
+            entry_sector,
         };
         let bytes = listing.read(self.image, 0, usize::try_from(entry.size).unwrap_or(0))?;
         for fid in identifiers(&bytes)? {
@@ -568,12 +595,13 @@ impl Walk<'_> {
             if fid.folder {
                 self.folder(fid.icb, &path, depth + 1)?;
             } else {
-                let file = self.entry(fid.icb)?;
+                let (file, entry_sector) = self.entry(fid.icb)?;
                 let pieces = self.pieces(&file, fid.icb.0)?;
                 self.files.push(DiscFile {
                     path,
                     size: file.size,
                     pieces,
+                    entry_sector,
                 });
             }
         }
@@ -597,6 +625,7 @@ fn identifiers(bytes: &[u8]) -> Result<Vec<Identifier>, UdfError> {
         if u16_at(fid, 0)? != TAG_FILE_IDENTIFIER {
             break;
         }
+        verify_tag(fid, 0)?;
         let characteristics = byte_at(fid, 18)?;
         let name_len = usize::from(byte_at(fid, 19)?);
         let icb = long_ad(fid, 20)?;
@@ -609,7 +638,7 @@ fn identifiers(bytes: &[u8]) -> Result<Vec<Identifier>, UdfError> {
         let parent = characteristics & 0x08 != 0;
         if !deleted && !parent {
             out.push(Identifier {
-                name: d_name(raw)?,
+                name: d_name(raw)?.replace('/', "_"),
                 folder: characteristics & 0x02 != 0,
                 icb: (icb.reference, icb.block),
             });
@@ -637,6 +666,30 @@ fn d_name(raw: &[u8]) -> Result<String, UdfError> {
         }
         other => Err(invalid(format!("file identifier of compression {other}"))),
     }
+}
+
+/// Checks a descriptor tag (ECMA-167 3/7.2): its checksum over the tag's bytes but its own, and the CRC of the
+/// descriptor's bytes after the tag over the length the tag gives.
+fn verify_tag(buf: &[u8], at: usize) -> Result<(), UdfError> {
+    let tag = buf
+        .get(at..at.saturating_add(16))
+        .ok_or_else(|| invalid("short tag"))?;
+    let crc_len = usize::from(u16_at(tag, 10)?);
+    let body = buf
+        .get(at + 16..at + 16 + crc_len)
+        .ok_or_else(|| invalid("short tag body"))?;
+    if crate::desc::crc_itu(body) != u16_at(tag, 8)? {
+        return Err(invalid("bad tag CRC"));
+    }
+    let sum = tag
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 4)
+        .fold(0_u8, |sum, (_, byte)| sum.wrapping_add(*byte));
+    if byte_at(tag, 4)? != sum {
+        return Err(invalid("bad tag checksum"));
+    }
+    Ok(())
 }
 
 fn expect_tag(buf: &[u8], tag: u16, what: &str) -> Result<(), UdfError> {

@@ -72,4 +72,33 @@ mod tests {
         assert_eq!(segments[1].data, vec![0x80, 0, 0]);
         assert_eq!(parse_sup(b"XX"), None);
     }
+
+    /// M6.678: a `.sup` from outside is hostile (AGENTS.md rule 1): its variants read without a panic or a hang.
+    #[test]
+    fn hostile_sup_files_never_panic() {
+        let mut sup = Vec::new();
+        for (pts, kind, data) in [
+            (90_000u32, 0x16u8, vec![1, 2, 3, 4, 5]),
+            (180_000, 0x15, vec![9; 40]),
+            (270_000, 0x80, vec![]),
+        ] {
+            sup.extend_from_slice(b"PG");
+            sup.extend_from_slice(&pts.to_be_bytes());
+            sup.extend_from_slice(&0u32.to_be_bytes());
+            sup.push(kind);
+            sup.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            sup.extend_from_slice(&data);
+        }
+        disccraft_test_support::hostile::for_each_variant(&sup, 3000, |_, variant| {
+            if let Some(segments) = parse_sup(variant) {
+                assert!(
+                    segments
+                        .iter()
+                        .map(|segment| segment.data.len())
+                        .sum::<usize>()
+                        <= variant.len()
+                );
+            }
+        });
+    }
 }

@@ -206,6 +206,7 @@ pub fn gpu_transcode_factory(
             shown: Some(source.shown),
             area: source.area,
             turn: source.turn,
+            fields: source.fields,
             colours: source
                 .colours
                 .as_ref()

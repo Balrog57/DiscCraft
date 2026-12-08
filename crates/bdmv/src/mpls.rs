@@ -869,4 +869,18 @@ mod tests {
         let bytes = write_mpls(&sample_playlist()).unwrap();
         assert!(read_mpls(&bytes[..bytes.len() - 1]).is_err());
     }
+
+    /// M6.678: a playlist of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or a hang,
+    /// as a playlist and as an outline (what importing a disc reads).
+    #[test]
+    fn hostile_playlists_never_panic() -> Result<(), BdmvError> {
+        let data = write_mpls(&sample_playlist())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_mpls(variant);
+            if let Ok(outline) = crate::outline::read_outline(variant) {
+                let _ = outline.chapters();
+            }
+        });
+        Ok(())
+    }
 }

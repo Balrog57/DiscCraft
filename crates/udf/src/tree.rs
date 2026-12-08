@@ -208,8 +208,14 @@ fn validate_path(path: &str) -> Result<Vec<&str>, UdfError> {
         if component == ".." {
             return Err(invalid("parent path component"));
         }
-        if component.chars().count() > 254 {
-            return Err(invalid("name longer than 254 characters"));
+        // M6.691: as the identifier is written (UDF 2.1.1: one byte a character for Latin-1, else two bytes a
+        // UTF-16 unit, at most 255 bytes with the compression byte): a Japanese name of more than 127 characters
+        // passed the old count of 254 characters and failed while writing as "name too long", naming no file.
+        if !crate::desc::name_fits(component) {
+            return Err(UdfError::Invalid(format!(
+                "\"{path}\": a name is too long for a disc's file system ({})",
+                crate::desc::NAME_LIMIT
+            )));
         }
         components.push(component);
     }
@@ -996,7 +1002,26 @@ fn write_file_data<W: Write>(w: &mut W, node: &Node) -> Result<(), UdfError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TreeFile, metadata_extent_bytes, write_udf250_iso, write_udf250_iso_with_dirs};
+    use super::{
+        TreeFile, metadata_extent_bytes, validate_path, write_udf250_iso,
+        write_udf250_iso_with_dirs,
+    };
+
+    /// M6.691: a name is measured as it is written (two bytes a character outside Latin-1): 127 Japanese
+    /// characters fit, 128 do not, and the refusal names the path; 254 Latin letters fit, 255 do not.
+    #[test]
+    fn a_name_is_measured_as_its_identifier_is_written() {
+        let fits = format!("BDMV/{}.txt", "あ".repeat(123));
+        assert!(validate_path(&fits).is_ok());
+        let long = format!("おまけ/{}.txt", "あ".repeat(124));
+        let error = validate_path(&long).unwrap_err().to_string();
+        assert!(error.contains("おまけ/"), "{error}");
+        assert!(validate_path(&format!("a/{}", "x".repeat(254))).is_ok());
+        assert!(validate_path(&format!("a/{}", "x".repeat(255))).is_err());
+        // An emoji is two UTF-16 units.
+        assert!(validate_path(&"🎉".repeat(63)).is_ok());
+        assert!(validate_path(&"🎉".repeat(64)).is_err());
+    }
 
     #[test]
     fn the_metadata_partition_is_at_most_one_extent() {

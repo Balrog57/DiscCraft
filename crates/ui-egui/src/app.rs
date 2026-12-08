@@ -129,6 +129,10 @@ pub struct DiscCraftApp {
     pub(crate) check_window: crate::check_window::CheckWindow,
     /// 未保存の変更の確認のあとに実行する操作。
     pub(crate) pending_action: Option<crate::confirm::PendingAction>,
+    /// M6.688: an action that ends the project, asked while a build, Transcode Now or Render of it runs (Stop / Cancel).
+    pub(crate) stop_prompt: Option<crate::confirm::PendingAction>,
+    /// M6.688: that action after Stop, run once the job has ended.
+    pub(crate) after_stop: Option<crate::confirm::PendingAction>,
     /// ビルドの前のチェックで問題が見つかり、「表示 / 無視して続行 / キャンセル」を出しているか。
     pub(crate) build_prompt: bool,
     /// 失敗したビルドのエラー。OK を押すまでダイアログに出す（M6.503）。
@@ -362,6 +366,9 @@ pub struct DiscCraftApp {
     /// The slides' pictures shown in the preview, by asset (larger than the project's thumbnails).
     pub(crate) preview_slides: std::collections::HashMap<u64, Option<egui::TextureHandle>>,
     pub(crate) menu_texture: Option<MenuTexture>,
+    /// M6.694: the menu's picture was asked for while a document of it was still being read: it is drawn again (the
+    /// picture before stays until then).
+    pub(crate) menu_texture_reading: bool,
     /// プロジェクトプレビューで再生中のタイトルに重ねる Blu-ray のポップアップメニューの絵（透明度つき。M6.624: 裏の
     /// スレッドで、タイトルが再生し始めたときから用意する）。
     pub(crate) popup_pages: crate::popup_prepare::PopupPages,
@@ -464,6 +471,19 @@ pub struct DiscCraftApp {
     pub(crate) media_pending: bool,
     pub(crate) usage_dirty: bool,
     pub(crate) check_dirty: bool,
+    /// The estimate, check and transcode status being worked out after an edit, off this thread (M6.671).
+    pub(crate) refresh_job: Option<crate::refresh::Job>,
+    /// Waits for [`Self::refresh_job`] in the pass that starts it (the headless test window: what it draws then is
+    /// what a pass drew when the work was done on this thread).
+    pub(crate) wait_refresh: bool,
+    /// How long a refresh job waits before it starts: zero (a test holds it, to see that the window goes on).
+    pub(crate) refresh_hold: std::time::Duration,
+    /// M6.694: the window's pass waits for the layered documents (PSDs) it draws, and a command reads its file when
+    /// asked, as before (the headless test window); otherwise a document not read yet is read on a thread of its
+    /// own and drawn when it is ([`disccraft_photo::NoWait`], [`Self::after_reading`]).
+    pub(crate) wait_reads: bool,
+    /// M6.694: what waits for its documents to be read on threads of their own ([`Self::after_reading`]).
+    pub(crate) pending_reads: Vec<crate::document_reads::PendingRead>,
     /// アセットごとのトランスコードステータス（`asset.transcodeStatus`）。
     pub(crate) transcode: BTreeMap<u64, crate::project_panel::TranscodeState>,
     /// The assets the running build or Transcode Now has to transcode, as they were when it started: the Progress
@@ -556,6 +576,8 @@ impl DiscCraftApp {
             recent: load_recent(),
             check_window: crate::check_window::CheckWindow::default(),
             pending_action: None,
+            stop_prompt: None,
+            after_stop: None,
             build_prompt: false,
             build_failure: None,
             film_marker_dialog: None,
@@ -673,6 +695,7 @@ impl DiscCraftApp {
             pending_text: None,
             button_clipboard: Vec::new(),
             graphic_clipboard: None,
+            menu_texture_reading: false,
             pasted_text: None,
             align_to_safe_area: false,
             distribute_to_safe_area: false,
@@ -745,6 +768,13 @@ impl DiscCraftApp {
             progress_watch: crate::build_progress::ProgressWatch::default(),
             disc_label: None,
             check_dirty: true,
+            refresh_job: None,
+            // Unit tests drive the window pass by pass and look at what it shows: they wait (M6.671).
+            wait_refresh: cfg!(test),
+            refresh_hold: std::time::Duration::ZERO,
+            // The same for the documents a pass draws and the commands read (M6.694).
+            wait_reads: cfg!(test),
+            pending_reads: Vec::new(),
         }
     }
 
@@ -777,6 +807,12 @@ impl DiscCraftApp {
     /// Draws the whole UI.
     pub fn ui(&mut self, ui: &mut Ui) {
         frame_rate_log();
+        // M6.694: the pass does not wait for a layered document (a PSD) to be read: PhotoCraft's reader takes seconds
+        // on a busy machine (photocraft#19880). What is not read yet is read on a thread of its own, and the window
+        // looks again until it is (the commands the pass runs read what they need, `run_command_for`).
+        let _no_wait = disccraft_photo::NoWait::begin(!self.wait_reads);
+        let _again = crate::document_reads::AgainWhileReading(ui.ctx().clone());
+        self.poll_reads();
         // Strings are looked up per thread; set the language before anything is drawn. The words the project makes up
         // (default names, a menu's PSD and PhotoCraft layers) follow it too (M6.433), whatever project is open.
         crate::i18n::set_current(self.language);
@@ -811,6 +847,8 @@ impl DiscCraftApp {
             ui.ctx().request_repaint();
         }
         self.poll_transcode_now(ui.ctx());
+        // M6.688: a close, open or new project that waited for the job it stopped.
+        self.resume_after_stop(ui.ctx());
         self.poll_bluray_subtitles(ui.ctx());
         // M6.621: every pass, as the other jobs (it was only while the Library's tab was drawn: with another tab of its
         // dock in front, the files copied were not taken in until the tab came back).
@@ -823,18 +861,10 @@ impl DiscCraftApp {
         if (self.usage_dirty || self.check_dirty || transcode_due || self.media_pending)
             && !self.wait_for_media(ui.ctx())
         {
-            if self.usage_dirty {
-                self.refresh_usage();
-            }
-
-            if self.check_dirty {
-                self.refresh_check();
-            }
-
-            if transcode_due {
-                self.refresh_transcode();
-            }
+            // M6.671: on a snapshot of the project, off this thread.
+            self.start_refresh(ui.ctx(), transcode_due);
         }
+        self.finish_refresh(false);
 
         // The window's ground under the menu bar, in the look on screen (M6.480).
         ui.painter()
@@ -885,6 +915,7 @@ impl DiscCraftApp {
         self.recovery_ui(ui);
         self.show_welcome(ui);
         self.show_confirm(ui);
+        self.show_stop_prompt(ui);
         self.show_build_prompt(ui);
         self.show_build_failure(ui);
         self.show_writer_prompt(ui);
@@ -1195,7 +1226,9 @@ impl DiscCraftApp {
         _save_as: bool,
         after: Option<crate::confirm::PendingAction>,
     ) {
+        let unsaved_cache = self.unsaved_cache();
         let result = self.session.save(Some(path));
+        self.adopt_cache(unsaved_cache);
         self.saved(result);
         if !self.session.dirty
             && let Some(action) = after
@@ -1223,13 +1256,34 @@ impl DiscCraftApp {
             self.status = error.to_string();
             return;
         }
-        match self.session.save(Some(path)) {
+        let unsaved_cache = self.unsaved_cache();
+        let result = self.session.save(Some(path));
+        self.adopt_cache(unsaved_cache);
+        match result {
             Ok(saved) => {
                 self.status = tlf!("Saved: {path}", path = saved.display());
                 self.remember(&saved);
             }
             Err(error) => self.status = error,
         }
+    }
+
+    /// M6.636: the cache of a project not saved yet (beside the build's output), before its first save.
+    fn unsaved_cache(&self) -> Option<PathBuf> {
+        if self.session.path.is_some() {
+            return None;
+        }
+        self.cache_options()
+            .map(|options| disccraft_build::cache_dir(&options))
+    }
+
+    /// M6.636: once saved, the project takes the transcodes its builds kept beside the output (`unsaved`) into its
+    /// own cache beside the project file.
+    fn adopt_cache(&self, unsaved: Option<PathBuf>) {
+        let (Some(old), Some(new)) = (unsaved, self.project_cache()) else {
+            return;
+        };
+        let _ = disccraft_build::adopt_output_cache(&old, &new);
     }
 
     pub(crate) fn undo(&mut self) {
@@ -1499,6 +1553,9 @@ impl DiscCraftApp {
 
     /// [`Self::run_command`], with the error's text (M9.74: the control channel passes it on).
     pub(crate) fn run_command_for(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // M6.694: a command reads the documents it needs, waiting for them, inside the window's pass too (a file it
+        // reads for the first time is read beforehand on a thread of its own: `after_reading`).
+        let _wait = disccraft_photo::NoWait::begin(false);
         match self.session.execute(id, &params) {
             Ok(value) => {
                 crate::help::log(id);
@@ -1528,10 +1585,15 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn run_query(&mut self, id: &str, params: Value) -> Option<Value> {
+        let misses = disccraft_photo::misses();
         match self.session.execute(id, &params) {
             Ok(value) => Some(value),
             Err(error) => {
-                self.status = error;
+                // M6.694: a document still being read (the pass does not wait for it) is no error: the window asks
+                // again once it is read.
+                if disccraft_photo::misses() == misses {
+                    self.status = error;
+                }
                 None
             }
         }
@@ -1577,11 +1639,76 @@ impl DiscCraftApp {
 
     /// 編集のたびに自動で走る容量の見積もり。ステータスバーの表示は変えない（失敗したときはエラーを残す）。
     pub(crate) fn refresh_usage(&mut self) {
+        self.cancel_refresh();
         self.usage_dirty = false;
         // A query: through `run_command` it would mark the project edited and start the check, which started
         // this again, on every frame.
         if let Some(value) = self.run_query("disc.usage", json!({})) {
             self.usage = parse_usage(&value);
+        }
+    }
+
+    /// Starts working out what an edit left due (the estimate, the check, the transcode status) on a snapshot of the
+    /// project, off this thread (M6.671); after the job running, when one is.
+    fn start_refresh(&mut self, ctx: &egui::Context, transcode_due: bool) {
+        if self.refresh_job.is_some() {
+            return;
+        }
+        let want = crate::refresh::Want {
+            usage: self.usage_dirty,
+            check: self.check_dirty,
+            transcode: transcode_due.then(|| self.transcode_params()),
+            hold: self.refresh_hold,
+        };
+        if !want.any() {
+            return;
+        }
+        self.usage_dirty = false;
+        self.check_dirty = false;
+        self.refresh_job = Some(crate::refresh::start(
+            self.session.project.clone(),
+            self.session.path.clone(),
+            want,
+            ctx,
+        ));
+        if self.wait_refresh {
+            self.finish_refresh(true);
+        }
+    }
+
+    /// Takes the answers of the job started by [`Self::start_refresh`] when they are ready (`block`: waits for
+    /// them).
+    pub(crate) fn finish_refresh(&mut self, block: bool) {
+        let Some(answers) = self.refresh_job.as_ref().and_then(|job| job.answers(block)) else {
+            return;
+        };
+        self.refresh_job = None;
+        let Some(answers) = answers else {
+            return;
+        };
+        match answers.usage {
+            Some(Ok(value)) => self.usage = parse_usage(&value),
+            Some(Err(error)) => self.status = error,
+            None => {}
+        }
+        match answers.check {
+            Some(Ok(value)) => self.problems = parse_problems(&value),
+            Some(Err(error)) => self.status = error,
+            None => {}
+        }
+        match answers.transcode {
+            Some(Ok(value)) => self.apply_transcode(&value),
+            Some(Err(error)) => self.status = error,
+            None => {}
+        }
+    }
+
+    /// Gives up the job running (what it was to work out is due again): something is worked out at once instead.
+    pub(crate) fn cancel_refresh(&mut self) {
+        if let Some(job) = self.refresh_job.take() {
+            self.usage_dirty |= job.want.usage;
+            self.check_dirty |= job.want.check;
+            self.transcode_dirty |= job.want.transcode.is_some();
         }
     }
 
@@ -1593,6 +1720,7 @@ impl DiscCraftApp {
 
     /// 編集のたびに自動で走るチェック。ステータスバーの表示（保存しました など）は変えない。
     pub(crate) fn refresh_check(&mut self) {
+        self.cancel_refresh();
         self.check_dirty = false;
         // A query, as `refresh_usage`. When it fails, the error stays in the status bar.
         if let Some(value) = self.run_query("project.check", json!({})) {
@@ -2674,6 +2802,67 @@ mod refresh_tests {
     /// The automatic estimate and check leave nothing to do behind them. They used to run through the editing
     /// path, which marked the project edited again, so each started the other (and the transcode status) on
     /// every frame drawn.
+    /// M6.671: after an edit the window is drawn again at once; the estimate, the check and the transcode status
+    /// are worked out on a snapshot of the project off its thread (they took a few hundred milliseconds of every
+    /// edit's pass), come in a later pass, and are what working them out here gives.
+    #[test]
+    fn an_edit_is_estimated_and_checked_off_the_windows_thread() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.wait_refresh = false;
+        let _ = window.pass(Vec::new());
+        window.app.finish_refresh(true);
+        // The job takes long (held a second): the pass after the edit does not wait for it.
+        window.app.refresh_hold = std::time::Duration::from_millis(1000);
+        let _ = window.run("menu.create", serde_json::json!({}));
+        let started = std::time::Instant::now();
+        let _ = window.pass(Vec::new());
+        let _ = window.pass(Vec::new());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(800),
+            "the window waited {:?} for the check",
+            started.elapsed()
+        );
+        assert!(
+            window.app.refresh_job.is_some(),
+            "nothing is being worked out"
+        );
+        assert!(!window.app.usage_dirty && !window.app.check_dirty);
+        window.app.refresh_hold = std::time::Duration::ZERO;
+        window.app.finish_refresh(true);
+        assert!(window.app.refresh_job.is_none());
+        let (usage, problems) = (
+            format!("{:?}", window.app.usage),
+            format!("{:?}", window.app.problems),
+        );
+        // What the window's own session works out now.
+        window.app.refresh_usage();
+        window.app.refresh_check();
+        assert_eq!(usage, format!("{:?}", window.app.usage));
+        assert_eq!(problems, format!("{:?}", window.app.problems));
+        assert!(
+            problems.contains("code"),
+            "the check found nothing to say: {problems}"
+        );
+    }
+
+    /// M6.671: a check asked for at once gives up the job running, and what that job was to work out is due again.
+    #[test]
+    fn a_check_asked_for_gives_up_the_job_running() {
+        let mut window = crate::ui_test::Window::new();
+        window.app.wait_refresh = false;
+        window.app.refresh_hold = std::time::Duration::from_millis(300);
+        let _ = window.run("menu.create", serde_json::json!({}));
+        let _ = window.pass(Vec::new());
+        assert!(window.app.refresh_job.is_some());
+        window.app.refresh_check();
+        assert!(window.app.refresh_job.is_none());
+        assert!(
+            window.app.usage_dirty,
+            "the estimate the job was to make is due again"
+        );
+        assert!(!window.app.check_dirty);
+    }
+
     #[test]
     fn the_automatic_estimate_and_check_do_not_start_each_other() {
         let mut app = DiscCraftApp::new(&egui::Context::default());

@@ -49,6 +49,8 @@ pub fn fixtures() -> PathBuf {
 /// still writing (craft-media-testkit's).
 pub use craft_media_testkit::temp_path;
 
+pub mod hostile;
+
 /// A new, empty folder of the temporary folder for a test (`disccraft-<name>-<process>-<n>`), removed with what is in
 /// it when the value is dropped: at the end of the test, and when it fails as well (M6.629: the tests used to leave
 /// thousands of folders behind). It reads as the folder's path (`dir.join("a.mp4")`, `&dir` where a `&Path` is

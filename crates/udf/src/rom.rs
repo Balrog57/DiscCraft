@@ -107,7 +107,14 @@ fn check_name(name: &str, path: &str) -> Result<(), UdfError> {
     } else {
         name.chars().count() > MAX_NAME_CHARS_8
     };
-    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) || too_long {
+    if too_long {
+        // M6.691: said as the Blu-ray image and the build's own check say it.
+        return Err(invalid(format!(
+            "DVD-ROM content: \"{path}\": a name is too long for a disc's file system ({})",
+            crate::desc::NAME_LIMIT
+        )));
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) {
         return Err(invalid(format!(
             "DVD-ROM content: \"{path}\" has a name that cannot be written"
         )));
