@@ -57,6 +57,7 @@ mod picture;
 mod pixel_aspect;
 mod plane_colour;
 mod pulldown;
+mod rate;
 mod raw_ac3;
 mod resample;
 mod session;

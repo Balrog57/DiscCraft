@@ -161,7 +161,8 @@ extension decides.
 
 ### Audio
 
-WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion.
+WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion. Sound
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation).
 
 > **Details**
 >

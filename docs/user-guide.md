@@ -394,7 +394,8 @@ A long sound file is not read into memory when it is opened: the part being play
 An MPEG-2 `.m2v` is also read from the file a picture at a
 time.
 
-A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted. On a DVD
+A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted (sound
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble). On a DVD
 a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it takes 4.6 Mbps, which comes off the video's
 bit rate, and Check Project warns when it and a video used as it is pass the limit together). A 20-bit WAV goes on
 as 24-bit.

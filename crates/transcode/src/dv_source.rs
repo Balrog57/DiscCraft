@@ -1200,11 +1200,12 @@ mod tests {
         let sound = source.audio(1_000, 200, 32_000).unwrap();
         assert!(sound.channels[0].iter().all(|&v| v == level));
         assert!(sound.channels[1].iter().all(|&v| v == -level));
-        // Asked at 48 kHz (a DVD's rate): converted.
+        // Asked at 48 kHz (a DVD's rate): converted. M6.722: band-limited, so the first 60 frames (the filter's
+        // reach, 40 samples at 32 kHz) ring from the silence before the start.
         let sound = source.audio(0, 4_000, 48_000).unwrap();
         assert_eq!(sound.channels[0].len(), 4_000);
         assert!(
-            sound.channels[0][10..3_990]
+            sound.channels[0][64..3_990]
                 .iter()
                 .all(|&v| (v - level).abs() < 1e-6)
         );

@@ -62,7 +62,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--picture-quality <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
         .to_string()
 }
 

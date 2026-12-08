@@ -1588,10 +1588,10 @@ dependencies = [
 [[package]]
 name = "craft-audio"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
  "craft-media",
- "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c)",
+ "craft-xml 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155)",
  "log",
  "rayon",
  "serde",
@@ -2494,7 +2494,7 @@ dependencies = [
 [[package]]
 name = "craft-jpeg"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -2598,7 +2598,7 @@ dependencies = [
 [[package]]
 name = "craft-media"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
  "chrono",
  "serde",
@@ -3047,7 +3047,7 @@ dependencies = [
 [[package]]
 name = "craft-snappy"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -3562,9 +3562,9 @@ dependencies = [
 [[package]]
 name = "craft-video"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
- "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c)",
+ "craft-jpeg 0.1.0 (git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155)",
  "craft-media",
  "craft-snappy",
  "rav1e",
@@ -3693,7 +3693,7 @@ dependencies = [
 [[package]]
 name = "craft-xml"
 version = "0.1.0"
-source = "git+https://github.com/mOqOm/craft-libs?rev=8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c#8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c"
+source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",
@@ -3703,7 +3703,7 @@ dependencies = [
 [[package]]
 name = "craft-xml"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
+source = "git+https://github.com/mOqOm/craft-libs?rev=ed25213b1a75796e09bd41c40a83ed62309ac155#ed25213b1a75796e09bd41c40a83ed62309ac155"
 dependencies = [
  "quick-xml 0.41.0",
  "serde",

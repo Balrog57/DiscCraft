@@ -179,6 +179,72 @@ impl Source {
         frames: usize,
         sample_rate: u32,
     ) -> Result<AudioBuffer, TranscodeError> {
+        // M6.722: sound at another rate is read at its own and converted here (`crate::rate`), not by the reader's
+        // linear interpolation.
+        let (own, channels) =
+            self.media
+                .info()
+                .audio_streams
+                .get(self.stream)
+                .map_or((0, 0), |stream| {
+                    (
+                        stream.sample_rate,
+                        usize::try_from(stream.channels).unwrap_or(0),
+                    )
+                });
+        let Some(conversion) = crate::rate::conversion(own, sample_rate).filter(|_| frames > 0)
+        else {
+            return self.native_audio(start, frames, sample_rate);
+        };
+        let (first, count) = conversion.input_span(start, frames).ok_or_else(|| {
+            TranscodeError::Unsupported("audio position out of range".to_string())
+        })?;
+        // Nothing before the file's start is asked for.
+        let from = first.max(0);
+        let skip = usize::try_from(from.saturating_sub(first))
+            .unwrap_or(usize::MAX)
+            .min(count);
+        let wanted = count - skip;
+        let native = if wanted == 0 {
+            AudioBuffer::silence(own, channels, 0)
+        } else {
+            self.native_audio(from, wanted, own)?
+        };
+        let got = native.frames();
+        let input: Vec<Vec<f32>> = native
+            .channels
+            .into_iter()
+            .map(|samples| {
+                let mut padded = vec![0.0f32; skip];
+                padded.extend(samples);
+                padded
+            })
+            .collect();
+        // A read that comes back short ends the sound there.
+        let end =
+            (got < wanted).then(|| u64::try_from(from).unwrap_or(0).saturating_add(got as u64));
+        let mut made = conversion.convert(start, frames, first, &input, end);
+        if let Some(end) = end {
+            let kept = usize::try_from(conversion.frames_before(start, end))
+                .unwrap_or(usize::MAX)
+                .min(frames);
+            for samples in &mut made {
+                samples.truncate(kept);
+            }
+        }
+        Ok(AudioBuffer {
+            sample_rate,
+            channels: made,
+        })
+    }
+
+    /// The sound from frame `start` as the reader gives it at `sample_rate`.
+    fn native_audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, TranscodeError> {
         if self.stream == 0 {
             self.media.audio(start, frames, sample_rate)
         } else {

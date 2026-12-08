@@ -223,11 +223,13 @@ type_complexity = "allow"
 # weights, adaptive quantisation 0.15); M12.66: PR #5351's second commit, one-pass rate control that splits its bits
 # between P and B pictures as the GOP really codes them (short GOPs). M9.122: storytold/craft-libs main 382efc16 merged into
 # the fork (8ca4966e, no conflicts). M9.123: the direct crates moved to craft-libs main 799d5cfc; its changes touch none
-# of these three crates, so the fork stays on 382efc16.
+# of these three crates, so the fork stays on 382efc16. M9.124: and the fork's AC-3 encoder quality work (ed25213b, seven
+# commits on craft-audio: short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas, the band
+# widened at higher rates, the whole band in short blocks; ViSQOL at 192 kbit/s stereo 3.63 → 4.71, ffmpeg's 4.66).
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "8ca4966ebcd74d2edd41bd1c7f6c481211f5f79c" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one

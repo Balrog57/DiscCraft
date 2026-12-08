@@ -89,7 +89,9 @@ field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2
 seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660), and one-pass H.264
 VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
 quality work: two-pass VBR, rate-distortion quantisation, intra block size by cost, VBR that holds its rate when pictures
-repeat, the macroblock tree and a strict B-pyramid (craft-libs pull request #5470). Its vendored Hayro crates (with the vello and
+repeat, the macroblock tree and a strict B-pyramid (craft-libs pull request #5470), and AC-3 encoder quality work:
+short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas and a wider coded band at the
+higher bit rates (branch ac3-quality). Its vendored Hayro crates (with the vello and
 linesweeper crates they draw with) are patched to revision f8b06067d2eaad5253971e5210f02a0081750147 (the one PhotoCraft uses) in Cargo.toml.
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia

@@ -2,7 +2,7 @@
 
 [English](open-issues.md) | 日本語
 
-DiscCraft がまだできないこと、予定していること、確認に協力してほしいことの一覧。2026-12-06 時点（0.1.0 のアルファ）。
+DiscCraft がまだできないこと、予定していること、確認に協力してほしいことの一覧。2026-12-09 時点（0.1.0 のアルファ）。
 動いた / 動かなかったの報告を歓迎します。
 
 状態の言葉の意味:
@@ -68,6 +68,7 @@ DiscCraft は VIDEO_TS / BDMV のフォルダーと ISO イメージを書き出
 | 取り込み待ち | Blu-ray の H.264 を CPU で変換したときの画質がはっきり良くなった: 2 パスが同じ大きさで 1 パスより良くなり（前は悪かった）、各ブロックのレベルをビットと誤差で選び、I ピクチャーのブロックの大きさを費用で選ぶ。後の絵に参照されるブロックを細かく量子化し、各グループのまん中の B ピクチャーを参照にする（厳密な B ピラミッド）。実写の 1080p で、8 Mbit/s の 2 パスは元から −21.4 % → −8.9 %（Encore は −12.4 %）、25 Mbit/s は −4.0 % → −2.1 %（Encore は −2.2 %）。29.97 や 23.976 のビデオから作る 720p 59.94（同じ絵の繰り返し）はビットレートの 4 分の 1 しか使わなかったが、全部使うようになった。変換の時間は 1.5 倍ほど。B ピラミッドは実機のプレーヤーではまだ試していない。フォークで動いている。craft-libs に [issue #5469](https://github.com/storytold/craft-libs/issues/5469) とドラフトの [PR #5470](https://github.com/storytold/craft-libs/pull/5470)（#2537 と #5351 の上に積んだもの）を出した（DiscCraft とは別のセッションで書いた） |
 | 取り込み待ち | Ogg（Vorbis、Opus）の音声も、開くときに全部デコードせず少しずつ読む（ほかの音声ファイルは 0.1.0-alpha.20 から）。craft-libs のデコーダーのシークのずれ（Vorbis は半ブロック後の音、Opus はシーク直後が不正確）を直したフォークで動いている。craft-libs に [issue #4656](https://github.com/storytold/craft-libs/issues/4656) / [PR #4662](https://github.com/storytold/craft-libs/pull/4662)、[issue #4657](https://github.com/storytold/craft-libs/issues/4657) / [PR #4660](https://github.com/storytold/craft-libs/pull/4660) |
 | 取り込み待ち | ffmpeg で作った Matroska（`.mkv`）の PCM の音が、約 21 ms ごとに少し飛んだり重なったりしなくなった（FilmCraft の MKV の読み取りが、ミリ秒に丸めたブロックの時刻にそのまま置いていた: 48 kHz で 64 ms ごとに 16 サンプルの重なり 2 つと 32 サンプルの無音 1 つ）。FilmCraft のフォークで直っている。FilmCraft に [issue #5681](https://github.com/storytold/filmcraft/issues/5681) と [プルリクエスト #5682](https://github.com/storytold/filmcraft/pull/5682) を出した。同じ置き方の FLAC の Matroska もフォークで直っている（[issue #5684](https://github.com/storytold/filmcraft/issues/5684)、[プルリクエスト #5685](https://github.com/storytold/filmcraft/pull/5685)）。Vorbis の Matroska は残り |
+| 取り込み待ち | AC-3（Dolby Digital）の変換の音質: ステレオ 192 kbit/s で、変換前の音に対する下がり方が平均 −29 % から −0.6 % に（[音質の比べ](audio-quality.ja.md)）。音の立ち上がりだけの短い変換、ステレオの和と差の符号化、0 ビットの帯のディザー、高いビットレートでの帯域の拡大。craft-libs の craft-audio を直したフォークで動いている。craft-libs に出す準備をしている |
 
 ## 5. タイムライン・メニュー・パネル
 
@@ -94,6 +95,7 @@ DiscCraft は VIDEO_TS / BDMV のフォルダーと ISO イメージを書き出
 |---|---|
 | 実機 | 家庭用の DVD / Blu-ray プレーヤーでの再生 |
 | 実機 | 0.1.0-alpha.25 で変わった映像の作り: DVD の変換の GOP を開いた GOP に（チャプターとレイヤーの切れ目は閉じたまま）、Blu-ray の H.264 の B ピラミッド（まん中の B ピクチャーを参照に）。ffmpeg と DiscCraft のデコーダー、ソフトウェアのプレーヤーでは確かめた。家庭用のプレーヤーでの確認を歓迎します |
+| 実機 | 0.1.0-alpha.26 で変わった AC-3 の作り: 音の立ち上がりでの短い変換（ブロックの切り替え）と、ステレオの和と差の符号化（rematrixing）。どちらも AC-3 の規格のもので、ffmpeg のデコーダーと Google の ViSQOL では確かめた。家庭用のプレーヤーと AV アンプでの確認を歓迎します |
 | 実機 | VLC は Blu-ray のハイライトを置いた位置より少し横に広く描き、DVD のメニューのサブピクチャはハイライトの部分しか描かない。VLC 自身の動きと思われる |
 | 実機 | Blu-ray のポップアップを開くと動画が一瞬止まる、という報告（PowerDVD で ISO を再生したとき）。0.1.0-alpha.24 で、プロジェクトプレビューで初めて開いたときの止まりを直し、ディスクの作りを Encore CS6 の出力にそろえた。焼いたディスクと Leawo Blu-ray Player では止まらない。0.1.0-alpha.24 の ISO を PowerDVD で確かめてもらうのを待っている |
 | 実機 | 焼いた Blu-ray を再生中にチャプターを選ぶと、画質がわずかに落ちるという報告。映像のデータは素材と Encore CS6 の出力と同じバイトなので、プレーヤーの側の動きとみている。落ち方（一瞬かずっとか、何と比べてか）と、使ったプレーヤーを聞いている |
