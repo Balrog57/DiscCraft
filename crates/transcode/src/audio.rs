@@ -9,7 +9,8 @@ use crate::{Standard, TranscodeError};
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
 const CHUNK_FRAMES: usize = 48_000;
 const CENTER_WEIGHT: f32 = 0.707;
-const CENTER_SCALE: f32 = 1.0 / 1.707;
+/// A surround channel's part of its side of the stereo: −3 dB, as the centre (ITU-R BS.775's Lo / Ro downmix).
+const SURROUND_WEIGHT: f32 = 0.707;
 
 /// Extract and downmix source audio to a 48 kHz stereo WAV file, as long as `frames` pictures of `standard` (film's
 /// 23.976 a second with `film`).
@@ -297,11 +298,53 @@ fn stereo_at(buffer: &AudioBuffer, frame: usize) -> [f32; 2] {
             [value, value]
         }
         2 => [channel(buffer, 0, frame), channel(buffer, 1, frame)],
-        _ => {
-            let left = channel(buffer, 0, frame) + CENTER_WEIGHT * channel(buffer, 2, frame);
-            let right = channel(buffer, 1, frame) + CENTER_WEIGHT * channel(buffer, 2, frame);
-            [left * CENTER_SCALE, right * CENTER_SCALE]
+        count => {
+            let centre = CENTER_WEIGHT * channel(buffer, 2, frame);
+            let mut left = channel(buffer, 0, frame) + centre;
+            let mut right = channel(buffer, 1, frame) + centre;
+            // The gain of a full-scale sound in every channel of one side, which the sum is divided by so it never
+            // clips (as before for the centre alone).
+            let mut gain = 1.0 + CENTER_WEIGHT;
+            let (pairs, back_centre) = surrounds(count);
+            // Two pairs (7.1's back and side) share one surround's part.
+            let share = if pairs.len() > 1 {
+                SURROUND_WEIGHT * std::f32::consts::FRAC_1_SQRT_2
+            } else {
+                SURROUND_WEIGHT
+            };
+            for &(on_left, on_right) in pairs {
+                left += share * channel(buffer, on_left, frame);
+                right += share * channel(buffer, on_right, frame);
+                gain += share;
+            }
+            if let Some(index) = back_centre {
+                let value = share * std::f32::consts::FRAC_1_SQRT_2 * channel(buffer, index, frame);
+                left += value;
+                right += value;
+                gain += share * std::f32::consts::FRAC_1_SQRT_2;
+            }
+            [left / gain, right / gain]
         }
+    }
+}
+
+/// M6.724: the surround channels of a source of `count` channels, as pairs (left, right), and the back centre of 6.1,
+/// in the order the decoders give the channels: WAV's (front left, front right, centre, LFE, then the back and the
+/// side ones). Measured for WAV, FLAC, ALAC, AAC, Opus, Vorbis and AC-3 in Matroska and MP4 (the test
+/// `a_five_one_source_keeps_its_surrounds_in_stereo`). Before, the stereo took only the fronts and the centre: the
+/// surrounds were lost. Three and four channels do not tell which they are (2.1 or 3.0, quad or 3.1), so of them only
+/// the third is taken, as the centre, as before. The LFE is left out, as ITU-R BS.775's downmix does.
+fn surrounds(count: usize) -> (&'static [(usize, usize)], Option<usize>) {
+    match count {
+        // 5.0: front left, front right, centre, back left, back right.
+        5 => (&[(3, 4)], None),
+        // 5.1.
+        6 => (&[(4, 5)], None),
+        // 6.1: the back centre, then the sides.
+        7 => (&[(5, 6)], Some(4)),
+        // 7.1: the backs, then the sides.
+        8 => (&[(4, 5), (6, 7)], None),
+        _ => (&[], None),
     }
 }
 
@@ -402,6 +445,168 @@ mod tests {
         assert!((left - 1.0).abs() < 1e-3);
         assert!((right - 1.0).abs() < 1e-3);
         Ok(())
+    }
+
+    /// M6.724: 5.1's surrounds go to their sides at −3 dB (they were lost), the LFE nowhere, and nothing clips.
+    #[test]
+    fn five_one_folds_its_surrounds() {
+        let one = |index: usize| {
+            let mut channels = vec![vec![0.0_f32]; 6];
+            channels[index] = vec![1.0];
+            stereo_at(
+                &AudioBuffer {
+                    sample_rate: 48_000,
+                    channels,
+                },
+                0,
+            )
+        };
+        let gain = 1.0 + 0.707 + 0.707;
+        let [left, right] = one(4);
+        assert!((left - 0.707 / gain).abs() < 1e-4, "{left}");
+        assert!(right.abs() < 1e-6);
+        let [left, right] = one(5);
+        assert!(left.abs() < 1e-6);
+        assert!((right - 0.707 / gain).abs() < 1e-4, "{right}");
+        assert_eq!(one(3), [0.0, 0.0], "the LFE is left out");
+        let [left, right] = one(2);
+        assert!((left - right).abs() < 1e-6 && (left - 0.707 / gain).abs() < 1e-4);
+        let full = stereo_at(
+            &AudioBuffer {
+                sample_rate: 48_000,
+                channels: vec![vec![1.0]; 6],
+            },
+            0,
+        );
+        assert!(
+            full.iter().all(|side| (side - 1.0).abs() < 1e-4),
+            "{full:?}"
+        );
+    }
+
+    /// M6.724: a 5.1 source made by ffmpeg (the oracle) in the formats whose decoders give its channels: each
+    /// surround's tone comes out on its own side of the converted stereo, with the front's, and the centre's on both.
+    /// Checks the channel order [`super::surrounds`] counts on.
+    #[test]
+    fn a_five_one_source_keeps_its_surrounds_in_stereo() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("fold-five-one").unwrap();
+        // Front left 300 Hz, front right 500, centre 700, LFE 60, surround left 1100, surround right 1300.
+        let six = "aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*500*t)|0.3*sin(2*PI*700*t)|0.3*sin(2*PI*60*t)|\
+                   0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1300*t):s=48000:d=2:c=5.1";
+        let level = |samples: &[f32], freq: f64| {
+            let w = std::f64::consts::TAU * freq / 48_000.0;
+            let c = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+            for &x in samples {
+                let s0 = f64::from(x) + c * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - c * s1 * s2).sqrt() * 2.0 / samples.len() as f64
+        };
+        for (name, codec) in [
+            ("six.m4a", ["-c:a", "aac", "-b:a", "384k"]),
+            ("six.mka", ["-c:a", "libopus", "-b:a", "384k"]),
+            ("six.flac", ["-c:a", "flac", "-sample_fmt", "s16"]),
+        ] {
+            let source = dir.join(name);
+            let made = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", six])
+                .args(codec)
+                .arg(&source)
+                .status()
+                .unwrap();
+            if !made.success() {
+                eprintln!("skipped {name}: ffmpeg could not make it");
+                continue;
+            }
+            let wav = dir.join(format!("{name}.wav"));
+            crate::transcode_audio(&source, &wav, Some(1.5)).unwrap();
+            let bytes = std::fs::read(&wav).unwrap();
+            let data = bytes.windows(4).position(|tag| tag == b"data").unwrap() + 8;
+            // Half a second from the middle, past the codecs' start.
+            let frames: Vec<[f32; 2]> = bytes[data..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .skip(24_000)
+                .take(24_000)
+                .map(|&[l0, l1, r0, r1]| {
+                    let side = |low, high| f32::from(i16::from_le_bytes([low, high])) / 32768.0;
+                    [side(l0, l1), side(r0, r1)]
+                })
+                .collect();
+            let left: Vec<f32> = frames.iter().map(|frame| frame[0]).collect();
+            let right: Vec<f32> = frames.iter().map(|frame| frame[1]).collect();
+            // 0.3 at 0.707 / 2.414 is about 0.088.
+            for (side, has, lacks) in [
+                ("left", &left, [500.0, 1300.0]),
+                ("right", &right, [300.0, 1100.0]),
+            ] {
+                let surround = if side == "left" { 1100.0 } else { 1300.0 };
+                let front = if side == "left" { 300.0 } else { 500.0 };
+                for freq in [front, surround, 700.0] {
+                    assert!(
+                        level(has, freq) > 0.05,
+                        "{name} {side} {freq} Hz: {}",
+                        level(has, freq)
+                    );
+                }
+                for freq in lacks {
+                    assert!(
+                        level(has, freq) < 0.01,
+                        "{name} {side} has {freq} Hz: {}",
+                        level(has, freq)
+                    );
+                }
+                assert!(level(has, 60.0) < 0.01, "{name} {side} has the LFE");
+            }
+        }
+    }
+
+    /// M6.724: 7.1's back and side surrounds share one surround's part; 6.1's back centre goes to both sides.
+    #[test]
+    fn seven_one_and_six_one_fold_their_surrounds() {
+        let full = |count: usize| {
+            stereo_at(
+                &AudioBuffer {
+                    sample_rate: 48_000,
+                    channels: vec![vec![1.0]; count],
+                },
+                0,
+            )
+        };
+        for count in [5, 7, 8] {
+            let sides = full(count);
+            assert!(
+                sides.iter().all(|side| (side - 1.0).abs() < 1e-4),
+                "{count}: {sides:?}"
+            );
+        }
+        let mut channels = vec![vec![0.0_f32]; 8];
+        channels[6] = vec![1.0];
+        let [left, right] = stereo_at(
+            &AudioBuffer {
+                sample_rate: 48_000,
+                channels,
+            },
+            0,
+        );
+        assert!(left > 0.15 && right.abs() < 1e-6, "{left} {right}");
+        let mut channels = vec![vec![0.0_f32]; 7];
+        channels[4] = vec![1.0];
+        let [left, right] = stereo_at(
+            &AudioBuffer {
+                sample_rate: 48_000,
+                channels,
+            },
+            0,
+        );
+        assert!(left > 0.1 && (left - right).abs() < 1e-6, "{left} {right}");
     }
 
     #[test]

@@ -8,10 +8,11 @@ What changed in each version of DiscCraft. The files for each system are on [Git
 
 ### Sound
 
-- AC-3 (Dolby Digital) conversion sounds far better. At 192 kbit/s stereo the loss against the source went from −29 % to −0.6 % on average (ffmpeg's AC-3: −1.8 %); a quiet piece that lost 51 % now loses 0.2 %. Short transforms only where a sound starts, stereo coded as sum and difference, dither for bands left with no bits, a wider band at higher bit rates (work on craft-libs' craft-audio, used from a fork). Mono at 96 kbit/s and 5.1 use the same encoder
+- AC-3 (Dolby Digital) conversion sounds far better. At 192 kbit/s stereo the loss against the source went from −29 % to −0.6 % on average (ffmpeg's AC-3: −1.8 %); a quiet piece that lost 51 % now loses 0.2 %. Short transforms only where a sound starts, stereo coded as sum and difference, dither for bands left with no bits, a wider band at higher bit rates (work on craft-libs' craft-audio, used from a fork). Mono at 96 kbit/s uses the same encoder
 - Sound not at 48 kHz (a CD's 44.1 kHz, DV's 32 kHz and so on) lost treble when it was made 48 kHz (for 44.1 kHz sound, 1.4 dB off 8 to 12 kHz and 4.9 dB off 18 to 20 kHz); fixed. Linear interpolation between two samples gave way to band-limited interpolation (scoring the same as ffmpeg's soxr at its highest precision). It applies to converted sound files, the sound of videos and the monitor
+- Converting 5.1 or 7.1 sound threw away the surround channels when it was made stereo; fixed. The surrounds are mixed into their sides at −3 dB (ITU-R BS.775's Lo / Ro; the centre at −3 dB too, the LFE left out). The monitor plays it the same way
 - Converting 16-bit sound (FLAC and others) made every sample above half scale 1 smaller; fixed. The values come through as they were
-- Projects built with an earlier version get their AC-3 made again by the new encoder at the next build (quick: the converted sound is used as it is). For the 48 kHz and 16-bit fixes to reach a source converted before, use **Revert to Original** on it
+- Projects built with an earlier version get their AC-3 made again by the new encoder at the next build (quick: the converted sound is used as it is). For the 48 kHz, surround and 16-bit fixes to reach a source converted before, use **Revert to Original** on it
 - Matroska (.mkv) PCM and FLAC sound had small overlaps and gaps at the joins of its blocks (for PCM every 64 ms at 48 kHz); fixed (FilmCraft's fork; upstream pull requests #5682 and #5685)
 
 ### Picture quality

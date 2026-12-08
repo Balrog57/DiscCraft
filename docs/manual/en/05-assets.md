@@ -162,7 +162,9 @@ extension decides.
 ### Audio
 
 WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion. Sound
-not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation).
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation). Converted 5.1 or
+7.1 sound becomes stereo with its surrounds mixed into their sides too (the centre and the surrounds at −3 dB; the LFE is
+left out).
 
 > **Details**
 >
