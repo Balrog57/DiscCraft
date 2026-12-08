@@ -35,7 +35,7 @@ pub(crate) fn read_vobsub(idx: &Path) -> Result<VobSub, DvdError> {
 
 /// [`read_vobsub`] of the `.idx`'s `text` and the `.sub`'s bytes (`idx` names the file in errors). Both come from
 /// outside (AGENTS.md rule 1, M6.678): times add without overflowing, a stream index past the 32 subpicture streams
-/// is refused, and each subpicture is looked for only near its file position.
+/// is refused, and each subpicture is looked for only near its file position ([`units_of`]).
 fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> {
     let sub_path: PathBuf = idx.with_extension("sub");
     let mut palette = None;
@@ -88,14 +88,8 @@ fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> 
         .checked_add(0x20)
         .filter(|substream| *substream <= 0x3F)
         .ok_or_else(|| invalid(idx, "bad stream index"))?;
-    let units = entries
-        .into_iter()
-        .map(|(ms, pos)| {
-            read_spu(sub, pos, substream)
-                .map(|spu| (ms, spu))
-                .ok_or_else(|| invalid(&sub_path, &format!("no subpicture at {pos:#x}")))
-        })
-        .collect::<Result<_, _>>()?;
+    let units = units_of(sub, entries, substream)
+        .map_err(|pos| invalid(&sub_path, &format!("no subpicture at {pos:#x}")))?;
     Ok(VobSub {
         palette,
         language,
@@ -297,71 +291,163 @@ fn parse_language(text: &str) -> Option<[u8; 2]> {
     }
 }
 
-/// The subpicture unit of `substream` that starts in the pack at `pos` of the `.sub` (an MPEG program stream),
-/// gathered from as many PES packets as it spans.
-fn read_spu(sub: &[u8], pos: usize, substream: u8) -> Option<Vec<u8>> {
-    let mut spu: Vec<u8> = Vec::new();
-    let mut size: Option<usize> = None;
+/// Each `(time, file position)` entry's subpicture unit of `substream` in the `.sub`, in the entries' order (M6.704).
+/// A unit belongs to the entry whose position it starts at or after and before the next entry's position (a unit
+/// starting there is the next entry's); entries at the same position take the units starting there in turn. An entry
+/// without its unit (a damaged or cut `.sub`) is left out rather than given a later entry's unit; when no entry has
+/// one, the error is the first entry's position.
+fn units_of(
+    sub: &[u8],
+    entries: Vec<(i64, usize)>,
+    substream: u8,
+) -> Result<Vec<(i64, Vec<u8>)>, usize> {
+    let mut positions: Vec<usize> = entries.iter().map(|&(_, pos)| pos).collect();
+    positions.sort_unstable();
+    let groups: Vec<&[usize]> = positions.chunk_by(|a, b| a == b).collect();
+    let mut found: std::collections::BTreeMap<usize, std::vec::IntoIter<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for (at, group) in groups.iter().enumerate() {
+        let Some(&pos) = group.first() else { continue };
+        let limit = groups
+            .get(at + 1)
+            .and_then(|next| next.first())
+            .copied()
+            .unwrap_or(usize::MAX);
+        found.insert(
+            pos,
+            read_units(sub, pos, limit, group.len(), substream).into_iter(),
+        );
+    }
+    let first = entries.first().map(|&(_, pos)| pos);
+    let units: Vec<(i64, Vec<u8>)> = entries
+        .into_iter()
+        .filter_map(|(ms, pos)| Some((ms, found.get_mut(&pos)?.next()?)))
+        .collect();
+    match first {
+        Some(pos) if units.is_empty() => Err(pos),
+        _ => Ok(units),
+    }
+}
+
+/// The first `count` subpicture units of `substream` that start at or after `pos` of the `.sub` (an MPEG program
+/// stream) and before `limit`, each gathered from as many PES packets as it spans. A unit's later packets may lie
+/// past `limit` (other streams' packs come between), but not past [`MOST_UNIT_SPAN`] from `pos`. A PES packet whose
+/// PTS_DTS_flags are `01` (forbidden, ITU-T H.222.0 2.4.3.7) is not read, and a unit it falls in is dropped; a unit
+/// shorter than its own header is dropped. A packet with a PTS other than the open unit's starts a new unit (a PTS
+/// belongs to the access unit that begins in its packet, H.222.0 2.4.3.7): the open one, still missing bytes, is
+/// damaged and dropped (M6.709: before, the new unit's bytes completed it, a garbled subpicture on the disc).
+fn read_units(sub: &[u8], pos: usize, limit: usize, count: usize, substream: u8) -> Vec<Vec<u8>> {
+    let mut units = Vec::new();
+    // The unit being gathered, when one has started, and the PTS of its first packet.
+    let mut spu: Option<Vec<u8>> = None;
+    let mut spu_pts: Option<u64> = None;
     let mut at = pos;
     // A unit is at most 64 KB, in packs of 2 KB that the other 31 subpicture streams' packs may come between: past
     // that it is not this unit (M6.678: without the bound each timestamp of a stream the `.sub` does not have read
     // to the end of the file, a hang for a long `.idx`).
     let end = sub.len().min(pos.saturating_add(MOST_UNIT_SPAN));
-    while at.saturating_add(4) <= end {
-        if sub.get(at..at + 3)? != [0, 0, 1] {
+    while units.len() < count && at.saturating_add(4) <= end {
+        if spu.is_none() && at >= limit {
+            break;
+        }
+        if sub.get(at..at + 3) != Some(&[0, 0, 1][..]) {
             at += 1;
             continue;
         }
-        let code = *sub.get(at + 3)?;
+        let Some(&code) = sub.get(at + 3) else { break };
         match code {
             0xBA => {
                 // Pack header: MPEG-2 (14 bytes + stuffing) or MPEG-1 (12 bytes).
-                let mpeg2 = sub.get(at + 4)? & 0xC0 == 0x40;
-                at += if mpeg2 {
-                    14 + usize::from(sub.get(at + 13)? & 7)
+                let Some(&first) = sub.get(at + 4) else { break };
+                at += if first & 0xC0 == 0x40 {
+                    let Some(&stuffing) = sub.get(at + 13) else {
+                        break;
+                    };
+                    14 + usize::from(stuffing & 7)
                 } else {
                     12
                 };
             }
-            0xB9 => return finish(spu, size),
+            0xB9 => break,
             _ => {
-                let length =
-                    usize::from(u16::from_be_bytes([*sub.get(at + 4)?, *sub.get(at + 5)?]));
-                let body = sub.get(at + 6..at + 6 + length)?;
-                if code == 0xBD {
-                    let header = usize::from(*body.get(2)?) + 3;
-                    if body.get(header) == Some(&substream) {
-                        let payload = body.get(header + 1..)?;
-                        if size.is_none() {
-                            size = Some(usize::from(u16::from_be_bytes([
-                                *payload.first()?,
-                                *payload.get(1)?,
-                            ])));
-                        }
-                        spu.extend_from_slice(payload);
-                        if size.is_some_and(|size| spu.len() >= size) {
-                            return finish(spu, size);
-                        }
+                let Some(length) = sub
+                    .get(at + 4..at + 6)
+                    .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+                else {
+                    break;
+                };
+                let Some(body) = sub.get(at + 6..at + 6 + length) else {
+                    break;
+                };
+                let packet_at = at;
+                at += 6 + length;
+                if code != 0xBD {
+                    continue;
+                }
+                let Some(header) = body.get(2).map(|&len| usize::from(len) + 3) else {
+                    continue;
+                };
+                if body.get(header) != Some(&substream) {
+                    continue;
+                }
+                if body.get(1).is_some_and(|flags| flags >> 6 == 0b01) {
+                    spu = None;
+                    continue;
+                }
+                let Some(payload) = body.get(header + 1..) else {
+                    continue;
+                };
+                let pts = pes_pts(body);
+                if spu.is_some() && pts.is_some() && pts != spu_pts {
+                    spu = None;
+                    if packet_at >= limit {
+                        break;
                     }
                 }
-                at += 6 + length;
+                if spu.is_none() {
+                    spu_pts = pts;
+                }
+                let gathered = spu.get_or_insert_with(Vec::new);
+                gathered.extend_from_slice(payload);
+                let Some(size) = gathered
+                    .get(..2)
+                    .map(|bytes| usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+                else {
+                    continue;
+                };
+                // A finished unit; one shorter than its header is dropped.
+                if gathered.len() >= size
+                    && let Some(mut unit) = spu.take()
+                    && size >= 4
+                {
+                    unit.truncate(size);
+                    units.push(unit);
+                }
             }
         }
     }
-    finish(spu, size)
+    units
+}
+
+/// The PTS of a PES packet whose `body` follows its length field, when its PTS_DTS_flags say it has one (`10` or
+/// `11`; ITU-T H.222.0 2.4.3.6: 3 + 15 + 15 bits between marker bits).
+fn pes_pts(body: &[u8]) -> Option<u64> {
+    if body.get(1).is_none_or(|flags| flags >> 7 == 0) {
+        return None;
+    }
+    let p = body.get(3..8)?;
+    Some(
+        (u64::from(p[0] & 0x0E) << 29)
+            | (u64::from(p[1]) << 22)
+            | (u64::from(p[2] & 0xFE) << 14)
+            | (u64::from(p[3]) << 7)
+            | u64::from(p[4] >> 1),
+    )
 }
 
 /// How far past its file position a subpicture unit's packets are looked for: 32 streams' worth of the 33 packs of
 /// 2,048 bytes a 64 KB unit can take.
 const MOST_UNIT_SPAN: usize = 32 * 33 * 2048;
-
-fn finish(mut spu: Vec<u8>, size: Option<usize>) -> Option<Vec<u8>> {
-    let size = size?;
-    (spu.len() >= size).then(|| {
-        spu.truncate(size);
-        spu
-    })
-}
 
 /// The colour indices a subpicture unit sets (its SET_COLOR commands, `0x03`), with where each is in the unit, so
 /// they can be moved to other palette entries: (byte offset, high nibble?) for each of the four.
@@ -480,7 +566,7 @@ fn ycrcb([r, g, b]: [u8; 3]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaletteBuilder, colour_positions, parse_palette, parse_signed_ms, read_spu};
+    use super::{PaletteBuilder, colour_positions, parse_palette, parse_signed_ms, read_units};
 
     /// A minimal SPU: header, 4 bytes of "pixels", a DCSQ with SET_COLOR 0x1234, then end.
     fn spu() -> Vec<u8> {
@@ -535,8 +621,8 @@ mod tests {
             sub.extend_from_slice(&[0x81, 0x00, 0x00, 0x20]);
             sub.extend_from_slice(chunk);
         }
-        assert_eq!(read_spu(&sub, 0, 0x20), Some(unit));
-        assert_eq!(read_spu(&sub, 0, 0x21), None);
+        assert_eq!(read_units(&sub, 0, usize::MAX, 1, 0x20), vec![unit]);
+        assert!(read_units(&sub, 0, usize::MAX, 1, 0x21).is_empty());
     }
 
     /// M6.551: a VobSub unit with the forced start command (shown with subtitles off on a DVD) becomes a PGS display
@@ -735,7 +821,7 @@ id: en, index: {index}
                 .ok(),
             Some(1)
         );
-        assert_eq!(read_spu(&sub, usize::MAX, 0x20), None);
+        assert!(read_units(&sub, usize::MAX, usize::MAX, 1, 0x20).is_empty());
     }
 
     /// M6.678: each timestamp's unit is looked for near its file position only. Before, 3,000 timestamps at position
@@ -751,6 +837,131 @@ id: en, index: {index}
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// A 2,048-byte pack: an MPEG-2 pack header, a private stream 1 PES packet for each (substream, PTS_DTS_flags,
+    /// payload), then a padding packet.
+    fn pack(packets: &[(u8, u8, &[u8])]) -> Vec<u8> {
+        let mut pack = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8];
+        for &(substream, flags, payload) in packets {
+            let pts: &[u8] = if flags == 0 { &[] } else { &[0x21, 0, 1, 0, 1] };
+            let length = (3 + pts.len() + 1 + payload.len()) as u16;
+            pack.extend_from_slice(&[0, 0, 1, 0xBD]);
+            pack.extend_from_slice(&length.to_be_bytes());
+            pack.extend_from_slice(&[0x81, flags << 6, pts.len() as u8]);
+            pack.extend_from_slice(pts);
+            pack.push(substream);
+            pack.extend_from_slice(payload);
+        }
+        let padding = (2048 - pack.len() - 6) as u16;
+        pack.extend_from_slice(&[0, 0, 1, 0xBE]);
+        pack.extend_from_slice(&padding.to_be_bytes());
+        pack.resize(2048, 0xFF);
+        pack
+    }
+
+    /// [`spu`] told apart by `tag` (its first byte of pixels).
+    fn tagged(tag: u8) -> Vec<u8> {
+        let mut unit = spu();
+        unit[4] = tag;
+        unit
+    }
+
+    /// The units read for an `.idx` of stream 0 with a timestamp at each of `positions` (the n-th at n seconds).
+    fn units_at(positions: &[usize], sub: &[u8]) -> Option<Vec<(i64, Vec<u8>)>> {
+        let mut text = format!(
+            "palette: {}
+id: en, index: 0
+",
+            ["ff0000"; 16].join(", ")
+        );
+        for (n, pos) in positions.iter().enumerate() {
+            text.push_str(&format!(
+                "timestamp: 00:00:{n:02}:000, filepos: {pos:09x}
+"
+            ));
+        }
+        super::parse_vobsub(&text, sub, std::path::Path::new("t.idx"))
+            .ok()
+            .map(|vobsub| vobsub.units)
+    }
+
+    /// M6.704: a unit starting at the next entry's position is that entry's. Before, an entry whose pack had no unit
+    /// of its stream took the next entry's unit (shown twice, the first time early).
+    #[test]
+    fn a_unit_starting_at_the_next_entry_is_not_taken() {
+        let (a, b) = (tagged(1), tagged(2));
+        let sub = [pack(&[(0x21, 2, &a)]), pack(&[(0x20, 2, &b)])].concat();
+        assert_eq!(units_at(&[0, 0x800], &sub), Some(vec![(1000, b)]));
+    }
+
+    /// M6.713: with `.idx` positions out of order, an entry's unit is looked for only up to the smallest position
+    /// above its own, so an entry whose pack has no unit does not take a later entry's (the same check as the
+    /// craft-captions review on #4669).
+    #[test]
+    fn positions_out_of_order_keep_each_unit_with_its_entry() {
+        let (a, b) = (tagged(1), tagged(2));
+        let sub = [
+            pack(&[(0x21, 2, &a)]),
+            pack(&[(0x20, 2, &b)]),
+            pack(&[(0x21, 2, &a)]),
+        ]
+        .concat();
+        assert_eq!(units_at(&[0, 0x1000, 0x800], &sub), Some(vec![(2000, b)]));
+    }
+
+    /// M6.704: entries at the same position take the units starting there in turn (before, each took the first).
+    #[test]
+    fn entries_in_one_pack_take_its_units_in_turn() {
+        let (a, b) = (tagged(1), tagged(2));
+        let sub = pack(&[(0x20, 2, &a), (0x20, 2, &b)]);
+        assert_eq!(units_at(&[0, 0], &sub), Some(vec![(0, a), (1000, b)]));
+    }
+
+    /// M6.704: an entry whose unit is missing (here a `.sub` cut in its pack) is left out; before, the whole VobSub was
+    /// refused. With no unit at all it still is.
+    #[test]
+    fn an_entry_without_its_unit_is_left_out() {
+        let (a, b) = (tagged(1), tagged(2));
+        let mut sub = [pack(&[(0x20, 2, &a)]), pack(&[(0x20, 2, &b)])].concat();
+        sub.truncate(0x800 + 30);
+        assert_eq!(units_at(&[0, 0x800], &sub), Some(vec![(0, a)]));
+        assert_eq!(units_at(&[0x800], &sub), None);
+    }
+
+    /// M6.704: a PES packet whose PTS_DTS_flags are `01` (forbidden) is not read, and a unit it is part of is dropped.
+    #[test]
+    fn a_packet_with_forbidden_pts_flags_is_not_read() {
+        let (a, b) = (tagged(1), tagged(2));
+        let sub = [pack(&[(0x20, 1, &a)]), pack(&[(0x20, 2, &b)])].concat();
+        assert_eq!(units_at(&[0, 0x800], &sub), Some(vec![(1000, b)]));
+        let (head, tail) = a.split_at(8);
+        let split = pack(&[(0x20, 2, head), (0x20, 1, tail)]);
+        assert_eq!(units_at(&[0], &split), None);
+    }
+
+    /// `pack`'s first PES packet with the PTS `pts` (below 2^15) instead of 0.
+    fn timed(mut pack: Vec<u8>, pts: u16) -> Vec<u8> {
+        let low = ((u32::from(pts) << 1) | 1) as u16;
+        pack[26..28].copy_from_slice(&low.to_be_bytes());
+        pack
+    }
+
+    /// M6.709: a unit cut short (its last packet lost) is dropped when the next unit's first packet, with its own
+    /// PTS, comes. Before, that packet's bytes completed the cut unit: a garbled subpicture at its time. A packet
+    /// that carries the open unit's own PTS still continues it.
+    #[test]
+    fn a_cut_unit_does_not_take_the_next_units_bytes() {
+        let (a, b) = (tagged(1), tagged(2));
+        let (head, tail) = a.split_at(8);
+        let cut = [
+            pack(&[(0x20, 2, head)]),
+            timed(pack(&[(0x20, 2, &b)]), 9000),
+        ]
+        .concat();
+        assert_eq!(units_at(&[0, 0x800], &cut), Some(vec![(1000, b)]));
+        let whole = [pack(&[(0x20, 2, head)]), pack(&[(0x20, 2, tail)])].concat();
+        assert_eq!(units_at(&[0], &whole), Some(vec![(0, a)]));
     }
 
     /// M6.678: a VobSub from outside is hostile (AGENTS.md rule 1): its `.idx` and `.sub` variants read, decode and

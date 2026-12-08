@@ -14,6 +14,7 @@
 )]
 
 mod bd_chapters;
+mod check_disc;
 mod inspect;
 
 use clap::{Parser, Subcommand};
@@ -127,6 +128,15 @@ enum Sub {
         /// Print the chapters as an OGM chapter file (CHAPTER01=00:00:00.000 / CHAPTER01NAME=...)
         #[arg(long)]
         ogm: bool,
+    },
+    /// Check the structure of a built disc (M6.710): a DVD-Video or Blu-ray (HDMV) disc's folder, its VIDEO_TS or
+    /// BDMV folder, a disc image (.iso) or a DDP image's folder. Lists each broken reference or bound with its file and
+    /// object, and exits with 1 when there is an error. Nothing is written
+    CheckDisc {
+        path: PathBuf,
+        /// Print JSON (what was checked, and each problem's severity, kind, file, object and message)
+        #[arg(long)]
+        json: bool,
     },
     /// Read the disc in a recorder back and compare it with a disc image, sector by sector (M9.38)
     Verify {
@@ -268,6 +278,7 @@ fn run(cli: Cli) -> Result<(), String> {
             erase,
             no_verify,
         } => burn_image(&image, recorder.as_deref(), speed, (erase, !no_verify)),
+        Sub::CheckDisc { path, json } => check_disc::run(&path, json),
         Sub::Verify { image, recorder } => verify_disc(&image, recorder.as_deref()),
         Sub::DiscInfo { recorder } => disc_info(recorder.as_deref()),
         Sub::DiscLabel {

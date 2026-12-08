@@ -551,7 +551,7 @@ impl Preview {
             "right" => vm.press(Key::Right),
             "enter" => vm.press(Key::Enter),
             "finish" => match vm.location() {
-                Location::Menu { .. } => vm.time_out_menu(),
+                Location::Menu { .. } | Location::VtsMenu { .. } => vm.time_out_menu(),
                 _ => vm.finish_title(),
             },
             "menu" => vm.menu_key(),
@@ -711,6 +711,10 @@ fn location_value(location: Location) -> Value {
     match location {
         Location::Stopped => Value::String("stopped".to_string()),
         Location::Menu { pgcn, button } => json!({ "menu": { "pgcn": pgcn, "button": button } }),
+        // M6.715: a title set's menu, on another tool's disc (DiscCraft keeps its menus in the VMGM).
+        Location::VtsMenu { vts, pgcn, button } => {
+            json!({ "vtsMenu": { "vts": vts, "pgcn": pgcn, "button": button } })
+        }
         Location::Title { title, chapter } => {
             json!({ "title": { "title": title, "chapter": chapter } })
         }
@@ -950,6 +954,7 @@ mod tests {
     fn sample_disc() -> DiscModel {
         DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
             vmgm: vec![MenuPgcModel {
@@ -976,6 +981,7 @@ mod tests {
                     },
                 ],
                 default_button: 0,
+                cell_commands: Vec::new(),
             }],
             titles: vec![TitleModel {
                 prohibited_ops: 0,
@@ -984,6 +990,7 @@ mod tests {
                 chapters: 2,
                 // MENU: JumpSS VMGM pgcn 1.
                 menu_remote: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
+                cell_commands: Vec::new(),
             }],
         }
     }
@@ -1059,6 +1066,7 @@ mod tests {
                 ],
                 chapters: 1,
                 menu_remote: Vec::new(),
+                cell_commands: Vec::new(),
             },
             TitleModel {
                 prohibited_ops: 0,
@@ -1071,6 +1079,7 @@ mod tests {
                 ],
                 chapters: 1,
                 menu_remote: Vec::new(),
+                cell_commands: Vec::new(),
             },
         ];
         let mut preview = Preview::with_model(disc)?;

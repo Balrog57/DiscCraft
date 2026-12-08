@@ -24,8 +24,12 @@ pub use hd_budget::{HdBudget, hd_budget, hd_default_kbps};
 pub(crate) const LPCM_STEREO_BITRATE: u32 = 1_536_000;
 /// The bitrate of transcoded audio: AC-3 stereo at 192 kbit/s (Dolby Digital, as Encore transcodes a soundtrack).
 pub(crate) const AC3_STEREO_BITRATE: u32 = disccraft_ac3enc::STEREO_KBPS * 1000;
-/// The version of the AC-3 soundtracks in the cache (made from the cached WAVs).
-const AC3_CACHE_VERSION: &str = "ac3-1";
+/// The version of the AC-3 soundtracks in the cache (made from the cached WAVs). A new one whenever the encoder
+/// makes other sound, so a project built before is encoded again from its WAVs (quick: the WAVs stay): `ac3-2` is
+/// M9.124's encoder.
+const AC3_CACHE_VERSION: &str = "ac3-2";
+/// The versions before [`AC3_CACHE_VERSION`]: their soundtracks go when the new one is made.
+const OLD_AC3_CACHE_VERSIONS: [&str; 1] = ["ac3-1"];
 
 /// Maximum video bitrate accepted by the program stream muxer.
 pub(crate) const MAX_MUX_VIDEO_BITRATE: u32 = 9_800_000;
@@ -4180,7 +4184,8 @@ fn transcode_audio_to_cache(
 }
 
 /// The AC-3 soundtrack made from a cached transcode's WAV (Dolby Digital, as Encore transcodes audio), cached next to
-/// it: `{wav stem}.ac3-1.ac3`, written through a part file so an interrupted encode is never taken for a finished one.
+/// it: `{wav stem}.ac3-2.ac3`, written through a part file so an interrupted encode is never taken for a finished one.
+/// One made by an encoder before ([`OLD_AC3_CACHE_VERSIONS`]) is not used, and goes when the new one is there.
 ///
 /// # Errors
 ///
@@ -4208,6 +4213,9 @@ pub(crate) fn ac3_soundtrack(wav: &Path) -> Result<PathBuf, DvdError> {
     if let Err(err) = fs::rename(&part, &out) {
         fs::remove_file(&part).unwrap_or(());
         return Err(crate::io_error(&part, err));
+    }
+    for old in OLD_AC3_CACHE_VERSIONS {
+        fs::remove_file(wav.with_file_name(format!("{stem}.{old}.ac3"))).unwrap_or(());
     }
     Ok(out)
 }
@@ -4240,6 +4248,49 @@ fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// M6.723: a soundtrack made by the AC-3 encoder before M9.124 (`ac3-1`) is not used again: the cached WAV is
+    /// encoded anew, and the old soundtrack goes.
+    #[test]
+    fn an_older_encoders_soundtrack_is_made_again() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("ac3-again")?;
+        // A tenth of a second of a 1 kHz tone, stereo, 48 kHz, 16 bits.
+        let frames = 4_800_u32;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 2, 0]);
+        wav.extend_from_slice(&48_000_u32.to_le_bytes());
+        wav.extend_from_slice(&192_000_u32.to_le_bytes());
+        wav.extend_from_slice(&[4, 0, 16, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(frames * 4).to_le_bytes());
+        for frame in 0..frames {
+            let phase = f64::from(frame) * std::f64::consts::TAU * 1_000.0 / 48_000.0;
+            let sample = (phase.sin() * 8_000.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        let source = dir.join("sound.wav");
+        fs::write(&source, wav)?;
+        let old = dir.join("sound.ac3-1.ac3");
+        fs::write(&old, b"made by the encoder before")?;
+
+        let made = super::ac3_soundtrack(&source)?;
+        assert_eq!(made, dir.join("sound.ac3-2.ac3"));
+        assert_eq!(
+            fs::read(&made)?.get(..2),
+            Some(&[0x0B, 0x77][..]),
+            "an AC-3 frame"
+        );
+        assert!(!old.exists(), "the old soundtrack goes");
+        // The next build takes the new one as it is.
+        let stamp = fs::metadata(&made)?.modified()?;
+        assert_eq!(super::ac3_soundtrack(&source)?, made);
+        assert_eq!(fs::metadata(&made)?.modified()?, stamp);
+        Ok(())
+    }
+
     /// A clip moved along its track: its WAV gets that much silence in front, sample for sample.
     #[test]
     fn a_moved_audio_clip_starts_with_silence() {

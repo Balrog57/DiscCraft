@@ -13,8 +13,9 @@
 //!
 //! Sound is decoded forward from where it is asked for: a read that continues the last one goes on decoding, any other
 //! seeks, sample-exact. A few readers are kept, so the monitor playing a file and its waveform being drawn do not make
-//! each other seek. A rate other than the file's is interpolated linearly between the file's samples, each output
-//! sample placed exactly (its position in the file a fraction of whole numbers), as the media reader did.
+//! each other seek. A rate other than the file's is made by band-limited interpolation (`crate::rate`, M6.722; it was
+//! linear between two samples, as the media reader's), each output sample placed exactly (its position in the file a
+//! fraction of whole numbers).
 
 use std::fs::File;
 use std::path::Path;
@@ -194,9 +195,10 @@ impl SoundFile {
 }
 
 impl SoundFile {
-    /// [`SoundFile::read`] at a rate other than the file's: output frame `k` is the file's frame `k` × file rate /
-    /// `rate`, linearly interpolated between the two frames around it. Each sample is placed by its own frame number,
-    /// so the sound is the same however it is cut into reads.
+    /// [`SoundFile::read`] at a rate other than the file's: output frame `k` sits at the file's frame `k` × file rate
+    /// / `rate` and is made by band-limited interpolation around it (`crate::rate`, M6.722; it was linear between the
+    /// two frames around it). Each sample is placed by its own frame number, so the sound is the same however it is
+    /// cut into reads.
     fn converted(
         &self,
         reader: &mut Reader,
@@ -204,37 +206,13 @@ impl SoundFile {
         frames: usize,
         rate: u32,
     ) -> Result<Vec<Vec<f32>>, MediaError> {
-        let (own, rate) = (i128::from(self.rate), i128::from(rate));
-        let last = i128::from(start) + i128::try_from(frames).unwrap_or(i128::MAX) - 1;
-        let first_source = (i128::from(start) * own).div_euclid(rate);
-        let last_source = (last * own).div_euclid(rate) + 1;
-        let source_frames = usize::try_from(last_source - first_source + 1)
-            .map_err(|_| MediaError::Decode("sound read too long".to_string()))?;
-        let first_source = i64::try_from(first_source)
-            .map_err(|_| MediaError::Decode("sound position out of range".to_string()))?;
-        let source = reader.read(first_source, source_frames, (self.channels, self.frames))?;
-        let positions: Vec<(usize, f32)> = (0..frames)
-            .map(|index| {
-                let numerator = (i128::from(start) + index as i128) * own;
-                let whole = numerator.div_euclid(rate);
-                let part = numerator.rem_euclid(rate) as f64 / rate as f64;
-                let at = usize::try_from(whole - i128::from(first_source)).unwrap_or(usize::MAX);
-                (at, part as f32)
-            })
-            .collect();
-        Ok(source
-            .iter()
-            .map(|samples| {
-                positions
-                    .iter()
-                    .map(|&(at, part)| {
-                        let a = samples.get(at).copied().unwrap_or(0.0);
-                        let b = samples.get(at.saturating_add(1)).copied().unwrap_or(a);
-                        a + (b - a) * part
-                    })
-                    .collect()
-            })
-            .collect())
+        let conversion = crate::rate::conversion(self.rate, rate)
+            .ok_or_else(|| MediaError::Decode("no sound rate to convert".to_string()))?;
+        let (first, count) = conversion
+            .input_span(start, frames)
+            .ok_or_else(|| MediaError::Decode("sound position out of range".to_string()))?;
+        let source = reader.read(first, count, (self.channels, self.frames))?;
+        Ok(conversion.convert(start, frames, first, &source, Some(self.frames)))
     }
 }
 
@@ -478,8 +456,8 @@ mod tests {
     }
 
     /// M6.583: a sound file read a block at a time sounds as the media reader made it when it decoded the file whole:
-    /// the same length, rate and channels and the same samples (bit for bit at the file's rate, within float rounding
-    /// at another), and as ffmpeg decodes it; a read anywhere gives what reading from the start gives there, and the
+    /// the same length, rate and channels and the same samples at the file's rate (bit for bit), and as ffmpeg decodes
+    /// it (at 48 kHz); a read anywhere gives what reading from the start gives there, and the
     /// sound at another rate is the same however it is cut into reads. A raw AC-3 file, which the media reader does
     /// not open, is checked against ffmpeg alone.
     #[test]
@@ -528,17 +506,18 @@ mod tests {
                     was.audio_streams[0].channels, info.audio_streams[0].channels,
                     "{name}"
                 );
-                for (channel, (want, got)) in read_all(&*old, 48_000, 12_000)
+                // At the file's own rate: at another, the media reader interpolates linearly and this reader does
+                // not (M6.722).
+                let rate = info.audio_streams[0].sample_rate;
+                for (channel, (want, got)) in read_all(&*old, rate, 12_000)
                     .iter()
-                    .zip(&sound)
+                    .zip(&read_all(&*new_source(&path), rate, 12_000))
                     .enumerate()
                 {
                     let snr = snr(want, got);
-                    let least = if info.audio_streams[0].sample_rate == 48_000 {
-                        200.0
-                    } else {
-                        75.0
-                    };
+                    // M9.122: craft-audio decodes Ogg Vorbis with its own decoder (craft-libs #2734), the media
+                    // reader another: the same sound within float rounding (139 dB, far past 16 bits' 98 dB).
+                    let least = if name.ends_with(".ogg") { 120.0 } else { 200.0 };
                     assert!(
                         snr >= least,
                         "{name} channel {channel}: {snr:.1} dB from the media reader"
@@ -563,8 +542,7 @@ mod tests {
                     assert!(snr > least, "{name} channel {channel} at {at}: {snr:.1} dB");
                 }
             }
-            // Before the start and past the end: silence, the read as long as asked (at another rate than the file's,
-            // the last frame before the start leans towards the first sample).
+            // Before the start and past the end: silence, the read as long as asked.
             let edge = fresh.audio(-100, 200, 48_000).unwrap();
             assert!(
                 edge.channels

@@ -1,7 +1,8 @@
 //! M6.410 check: DV, the video of camcorders and of the AVI files a computer captured from them, makes a DVD. An NTSC
 //! DV AVI (a DV stream and the sound as a PCM stream: type 2), an NTSC DV MXF (M6.570) and a PAL 16:9 raw DV file are
 //! built into DVDs whose video keeps the fields in their order (the lower first, as DV's) and the picture's shape, with
-//! the sound as AC-3. Made and decoded by ffmpeg (the outside oracle) when it is installed.
+//! the sound as AC-3. DVCPRO HD (M6.712) makes a 16:9 DVD and an HD Blu-ray. Made and decoded by ffmpeg (the outside
+//! oracle) when it is installed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -26,6 +27,8 @@ fn dv_fixture(
         return path;
     }
     std::fs::create_dir_all(fixtures()).unwrap();
+    // Made beside it and moved into place: two tests share a fixture, and one must not read it half written.
+    let part = disccraft_test_support::temp_path(&path);
     let ok = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
         .arg(format!("testsrc2=size={size}:rate={rate}*2"))
@@ -43,11 +46,15 @@ fn dv_fixture(
             "-t", "2", "-c:v", "dvvideo", "-flags", "+ildct", "-pix_fmt", pixels, "-aspect", aspect,
         ])
         .args(["-c:a", "pcm_s16le", "-f", format])
-        .arg(&path)
+        .arg(&part)
         .status()
         .unwrap()
         .success();
     assert!(ok, "ffmpeg could not make {name}");
+    if std::fs::rename(&part, &path).is_err() {
+        let _ = std::fs::remove_file(&part);
+        assert!(path.is_file(), "{name} could not be moved into place");
+    }
     path
 }
 
@@ -370,4 +377,162 @@ fn an_ntsc_dv_mkv_makes_a_dvd() {
     assert!(streams.contains("bottom first"), "{streams}");
     assert!(streams.contains("Audio: ac3"), "{streams}");
     let _ = std::fs::remove_dir_all(video_ts.parent().unwrap().parent().unwrap());
+}
+
+/// One second of moving picture as DVCPRO HD (M6.712) of `size` at `rate` frames a second (interlaced: fields at twice
+/// the rate, the upper first), in the container `format`, with a stereo tone.
+fn dvcpro_hd_fixture(
+    ffmpeg: &Path,
+    name: &str,
+    (size, rate, interlaced): (&str, &str, bool),
+    format: &str,
+) -> PathBuf {
+    let path = fixtures().join(name);
+    if path.is_file() {
+        return path;
+    }
+    std::fs::create_dir_all(fixtures()).unwrap();
+    let part = disccraft_test_support::temp_path(&path);
+    let (source, video) = if interlaced {
+        (
+            format!("testsrc2=size={size}:rate={rate}*2"),
+            "[0]tinterlace=mode=interleave_top,setfield=tff[v];[1][2]amerge=inputs=2[a]",
+        )
+    } else {
+        (
+            format!("testsrc2=size={size}:rate={rate}"),
+            "[0]null[v];[1][2]amerge=inputs=2[a]",
+        )
+    };
+    let mut command = Command::new(ffmpeg);
+    let _ = command
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000"])
+        .args(["-filter_complex", video, "-map", "[v]", "-map", "[a]"])
+        .args(["-t", "1", "-c:v", "dvvideo", "-pix_fmt", "yuv422p"]);
+    if interlaced {
+        let _ = command.args(["-flags", "+ildct"]);
+    }
+    let ok = command
+        .args(["-c:a", "pcm_s16le", "-f", format])
+        .arg(&part)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg could not make {name}");
+    if std::fs::rename(&part, &path).is_err() {
+        let _ = std::fs::remove_file(&part);
+        assert!(path.is_file(), "{name} could not be moved into place");
+    }
+    path
+}
+
+/// DVCPRO HD 1080/50i in MXF (a P2 card's kind, M6.712) makes a 16:9 PAL DVD: its 1 440 x 1 080 picture brought down
+/// to the whole 720 x 576 frame, its fields in the order the frames say, and its sound as AC-3.
+#[test]
+fn a_dvcpro_hd_1080_mxf_makes_a_wide_dvd() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let video = dvcpro_hd_fixture(
+        &ffmpeg,
+        "dvcprohd_build_1080i50.mxf",
+        ("1440x1080", "25", true),
+        "mxf",
+    );
+    let probe = disccraft_transcode::probe_video(&video).unwrap();
+    assert!(probe.wide, "DVCPRO HD is 16:9");
+    let order = match disccraft_transcode::field_type(&video) {
+        Some(disccraft_transcode::FieldType::UpperFirst) => "top first",
+        Some(disccraft_transcode::FieldType::LowerFirst) => "bottom first",
+        other => panic!("the fields of {}: {other:?}", video.display()),
+    };
+    let project = project_of(&video, VideoStandard::Pal, true);
+    let video_ts = build_folder(&project, "dvcprohd-dvd");
+    let streams = streams_after_decoding(&ffmpeg, &video_ts);
+    assert!(streams.contains("mpeg2video"), "{streams}");
+    assert!(streams.contains("720x576"), "{streams}");
+    assert!(
+        streams.contains("DAR 16:9"),
+        "the whole frame, not letterboxed: {streams}"
+    );
+    assert!(streams.contains(order), "{order}: {streams}");
+    assert!(streams.contains("Audio: ac3"), "{streams}");
+    let _ = std::fs::remove_dir_all(video_ts.parent().unwrap().parent().unwrap());
+}
+
+/// DVCPRO HD 720/60p in a QuickTime movie (`dvhp`, as Final Cut wrote it; M6.712) makes a 720p 59.94 Blu-ray: its
+/// 960 x 720 picture shown 16:9 at 1 280 x 720, every frame of it, with its sound.
+#[test]
+fn a_dvcpro_hd_720_movie_makes_an_hd_blu_ray() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), disccraft_test_support::ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let video = dvcpro_hd_fixture(
+        &ffmpeg,
+        "dvcprohd_build_720p60.mov",
+        ("960x720", "60000/1001", false),
+        "mov",
+    );
+    let probe = disccraft_transcode::probe_video(&video).unwrap();
+    assert!(probe.wide, "DVCPRO HD is 16:9");
+    assert!((probe.fps - 59.94).abs() < 0.01, "{} fps", probe.fps);
+    let mut project = project_of(&video, VideoStandard::Ntsc, true);
+    project.settings.kind = disccraft_project::DiscKind::BluRay;
+    project.settings.bd_video = disccraft_project::BdVideo::Hd720p59;
+    let dir = std::env::temp_dir().join(format!("disccraft-dvcprohd-bd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = build(
+        &project,
+        &BuildOptions {
+            output: OutputKind::Folder,
+            path: dir.join("out"),
+            cache: Some(dir.join("cache")),
+            audio_language: Some("en".to_owned()),
+            project_cache: None,
+        },
+    )
+    .unwrap();
+    // The title's clip: the biggest stream (the others are the menus').
+    let clip = std::fs::read_dir(dir.join("out").join("BDMV").join("STREAM"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .max_by_key(|path| std::fs::metadata(path).map_or(0, |meta| meta.len()))
+        .unwrap();
+    let decoded = Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&clip)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        decoded.status.success() && decoded.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    let probed = Command::new(&ffprobe)
+        .args(["-v", "error", "-count_frames", "-show_entries"])
+        .args(["stream=codec_type,width,height,r_frame_rate,sample_aspect_ratio,nb_read_frames"])
+        .args(["-of", "compact"])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    let streams = String::from_utf8_lossy(&probed.stdout);
+    let video_line = streams
+        .lines()
+        .find(|line| line.contains("codec_type=video"))
+        .unwrap_or_default();
+    assert!(video_line.contains("width=1280"), "{streams}");
+    assert!(video_line.contains("height=720"), "{streams}");
+    assert!(video_line.contains("r_frame_rate=60000/1001"), "{streams}");
+    assert!(
+        video_line.contains("nb_read_frames=60"),
+        "every frame: {streams}"
+    );
+    assert!(streams.contains("codec_type=audio"), "{streams}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

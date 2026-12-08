@@ -1,9 +1,9 @@
 //! Rule 1 (AGENTS.md): DV bytes are hostile. Frames ffmpeg makes (525/60 4:1:1, 625/50 4:2:0, DV50 4:2:2, with
-//! sound) are damaged every way a file can be (truncations at every DIF block of the header section and about 150
-//! more, the IDs and first packs of the header, subcode and VAUX
-//! blocks set to 0x00, 0xFF and flipped, each AAUX pack byte
-//! of the first sequence changed, seeded random changes) and the reader must answer each with a header, a picture of
-//! a DV size and sound of a DV rate, or an error: no panic, no hang. ffmpeg makes the frames; skipped without it.
+//! sound; DVCPRO HD 1080/60i and 1080/50i with sound, 720/60p without, M6.712) are damaged every way a file can be
+//! (truncations at every DIF block of the header section and about 150 more, the IDs and first packs of the header,
+//! subcode and VAUX blocks set to 0x00, 0xFF and flipped, each AAUX pack byte of the first sequence changed, seeded
+//! random changes) and the reader must answer each with a header, a picture of a DV size and sound of a DV rate, or
+//! an error: no panic, no hang. ffmpeg makes the frames; skipped without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -77,30 +77,23 @@ fn corruptions(frame: &[u8], random: usize, seed: u64) -> Vec<Vec<u8>> {
     out
 }
 
-/// The first frame of a DV file ffmpeg makes.
+/// The first frame of a DV file ffmpeg makes (with sound but for 720 lines, which ffmpeg writes without).
 fn first_frame(dir: &TempDir, name: &str, size: &str, rate: &str, pixels: &str) -> Option<Vec<u8>> {
     let ffmpeg = ffmpeg()?;
     let path = dir.join(format!("{name}.dv"));
-    let status = Command::new(ffmpeg)
+    let sound = !size.ends_with("x720");
+    let mut command = Command::new(ffmpeg);
+    let _ = command
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!("testsrc2=size={size}:rate={rate}"))
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
-        .args([
-            "-frames:v",
-            "3",
-            "-c:v",
-            "dvvideo",
-            "-pix_fmt",
-            pixels,
-            "-c:a",
-            "pcm_s16le",
-            "-ac",
-            "2",
-        ])
-        .args(["-f", "dv"])
-        .arg(&path)
-        .status()
-        .ok()?;
+        .arg(format!("testsrc2=size={size}:rate={rate}"));
+    if sound {
+        let _ = command.args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]);
+    }
+    let _ = command.args(["-frames:v", "3", "-c:v", "dvvideo", "-pix_fmt", pixels]);
+    if sound {
+        let _ = command.args(["-c:a", "pcm_s16le", "-ac", "2"]);
+    }
+    let status = command.args(["-f", "dv"]).arg(&path).status().ok()?;
     assert!(status.success(), "ffmpeg made no {name}");
     let bytes = std::fs::read(&path).unwrap();
     let frame = disccraft_dv::header(&bytes).unwrap().frame_bytes();
@@ -113,7 +106,7 @@ fn read_safely(frame: &[u8]) {
     let _ = disccraft_dv::header(frame);
     if let Ok(picture) = disccraft_dv::decode_video(frame) {
         assert!(
-            picture.width <= 960 && picture.height <= 1080,
+            picture.width <= 1_440 && picture.height <= 1_080,
             "{}x{}",
             picture.width,
             picture.height
@@ -123,7 +116,7 @@ fn read_safely(frame: &[u8]) {
             picture.y.len() <= pixels && picture.cb.len() <= pixels && picture.cr.len() <= pixels
         );
     }
-    for pair in 0..3 {
+    for pair in 0..5 {
         if let Ok(Some(audio)) = disccraft_dv::decode_audio_pair(frame, pair) {
             assert!(
                 matches!(audio.sample_rate, 32_000 | 44_100 | 48_000),
@@ -153,6 +146,9 @@ fn damaged_dv_frames_are_refused_or_read_safely() {
         ("ntsc", "720x480", "30000/1001", "yuv411p", 60),
         ("pal", "720x576", "25", "yuv420p", 60),
         ("dv50", "720x480", "30000/1001", "yuv422p", 30),
+        ("hd1080i60", "1280x1080", "30000/1001", "yuv422p", 20),
+        ("hd1080i50", "1440x1080", "25", "yuv422p", 20),
+        ("hd720p60", "960x720", "60000/1001", "yuv422p", 20),
     ];
     for (name, size, rate, pixels, random) in cases {
         let Some(frame) = first_frame(&dir, name, size, rate, pixels) else {

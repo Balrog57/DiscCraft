@@ -67,6 +67,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
             buttons,
             default_button: 0,
             prohibited_ops: nav_menu.prohibited_ops | crate::UOP_TIME_PLAY,
+            cell_commands: Vec::new(),
         });
     }
     for hidden in &nav.hidden {
@@ -77,6 +78,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
             buttons: Vec::new(),
             default_button: 0,
             prohibited_ops: crate::UOP_TIME_PLAY,
+            cell_commands: Vec::new(),
         });
     }
     let title_menu = nav
@@ -126,6 +128,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 chapters,
                 menu_remote: title_nav.menu_remote.clone(),
                 prohibited_ops: title_nav.prohibited_ops,
+                cell_commands: Vec::new(),
             },
         )?;
         for extra in nav
@@ -142,6 +145,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                         .map_err(|_| DvdError::Unsupported("too many programs".to_string()))?,
                     menu_remote: title_nav.menu_remote.clone(),
                     prohibited_ops: extra.prohibited_ops,
+                    cell_commands: Vec::new(),
                 },
             )?;
         }
@@ -169,6 +173,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 // Slideshows have no menu remote.
                 menu_remote: Vec::new(),
                 prohibited_ops: 0,
+                cell_commands: Vec::new(),
             },
         )?;
     }
@@ -201,6 +206,8 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
         first_play: nav.first_play.clone(),
         vmgm,
         titles,
+        // DiscCraft's title sets have only a command-only root menu (each title's menu remote).
+        title_sets: Vec::new(),
     })
 }
 

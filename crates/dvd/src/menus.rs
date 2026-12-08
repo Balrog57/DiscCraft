@@ -217,6 +217,7 @@ fn build_still_menu_vob(
         first_sector: layout.first_sector,
         last_vobu_start: layout.first_sector,
         last_sector: layout.last_sector,
+        command: 0,
     };
 
     let pgc = Pgc {
@@ -1072,6 +1073,7 @@ fn build_motion_pgc(
             first_sector: cell_layout.first_sector,
             last_vobu_start: cell_layout.last_vobu_start,
             last_sector: cell_layout.last_sector,
+            command: 0,
         });
         addresses.push(CellAddress {
             vob_id,

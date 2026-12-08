@@ -290,7 +290,8 @@ switches as well.
   does not play in the monitor); Dolby TrueHD and DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
   they are taken out of the disc after the timeline is made, while you go on working (the status bar shows how far;
   the first time, reading a disc in a drive through takes some minutes). In a DVD project the build turns them into
-  DVD subtitles (four-color pictures). Encrypted discs cannot be read. The timeline shows at once; the clips are opened in the
+  DVD subtitles (four-color pictures). Encrypted discs cannot be read, nor the HEVC playlists of an Ultra HD Blu-ray
+  (the list says so). The timeline shows at once; the clips are opened in the
   background, so their pictures may take a minute to appear.
   With **Make the disc's menu a menu too** (on at first), the first menu the disc shows becomes a motion menu of
   the project: its picture is the first 30 seconds of the disc's menu video, with its music, and each of its
@@ -393,7 +394,9 @@ A long sound file is not read into memory when it is opened: the part being play
 An MPEG-2 `.m2v` is also read from the file a picture at a
 time.
 
-A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted. On a DVD
+A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted (sound
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble; converted 5.1 or 7.1 sound becomes stereo with
+its surrounds mixed into their sides). On a DVD
 a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it takes 4.6 Mbps, which comes off the video's
 bit rate, and Check Project warns when it and a video used as it is pass the limit together). A 20-bit WAV goes on
 as 24-bit.
@@ -416,7 +419,10 @@ movie (`.mov`, as iMovie and Final Cut wrote it), in a Matroska file (`.mkv`) or
 with its fields kept in their order (the lower field first). A type 2 AVI's sound is its PCM stream. The sound inside the
 DV frames (a type 1 AVI, a raw DV file) is read whichever way the camera recorded it: 16-bit (48, 44.1 or 32 kHz) or
 12-bit 32 kHz. A camcorder's 12-bit sound 2 (the pair kept for audio dubbing), when it was recorded, is the file's second
-sound stream. DVCPRO50 (4:2:2, 50 Mb/s) is read too (its CH3 / CH4 are the second sound stream); DVCPRO HD is not.
+sound stream. DVCPRO50 (4:2:2, 50 Mb/s) is read too (its CH3 / CH4 are the second sound stream), and DVCPRO HD (100 Mb/s:
+1080/60i, 1080/50i, 720/60p, 720/50p): its horizontally squeezed picture (1280 × 1080, 1440 × 1080, 960 × 720) is shown
+16:9, scaled down for a DVD and kept HD on a Blu-ray, and its pairs CH1 / CH2 to CH7 / CH8 are the first to fourth sound
+streams.
 
 MPEG-1 and MPEG-2 video in an AVI (as some capture cards and converters wrote it) is read too, with the AVI's sound,
 and converted for the disc.
@@ -1170,7 +1176,7 @@ Build panel's check list, its result and the layer break check (a tick for a goo
 
 | Category | What it looks at |
 |---|---|
-| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist |
+| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist, buttons the arrow keys cannot reach from the button a menu opens on, menus whose links lead only to other menus |
 | First play | Whether First Play is set |
 | Orphans | Timelines and menus no item leads to |
 | End actions | Items whose end action is not set |
@@ -1655,6 +1661,13 @@ authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2
   otherwise such a button leaves the title for that page's menu, as before)
 - HD (1080p, 720p) is H.264, and clips are joined at IDR pictures, so trims come out exactly where you
   cut them (on a DVD a converted clip is too; MPEG-2 that goes on the disc as it is is cut at a GOP start).
+- To give the disc a video's frame rate, choose an HD format in the **Disc** panel, then right-click the video
+  asset in **Project** and choose **Same as Source Frame Rate**: the disc takes the format at that size with the
+  video's frame rate (one **Edit ▸ Undo** takes it back). At 1080 lines a 29.97 or 25 frames/s video takes
+  1080i59.94 or 1080i50, the Blu-ray formats at those rates, which carry its progressive frames as two fields each;
+  a rate no format has at that size (50 or 59.94 at 1080 lines, 30) is refused, and so is a video whose pictures
+  are not evenly timed (MPEG-2 with soft pulldown). A variable-frame-rate file is taken at the rate it declares,
+  so use a fixed-rate video as the reference. The clips themselves are imported and transcoded as before.
 - A DTS file goes on a Blu-ray as it is (its core), as on a DVD.
 - Subtitles on an HD or PAL Blu-ray need 5 frames between one subtitle and the next on the same track; the
   check reports it (**Subtitle Spacing**).

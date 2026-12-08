@@ -105,6 +105,11 @@ impl Source {
         }
     }
 
+    /// The source has a known uneven video timeline (for example, MPEG soft pulldown).
+    pub(crate) fn has_uneven_video_timing(&self) -> bool {
+        self.timing.is_some()
+    }
+
     /// Return whether the source has the audio stream it reads.
     pub(crate) fn has_audio(&self) -> bool {
         self.media.info().audio_streams.len() > self.stream
@@ -169,6 +174,72 @@ impl Source {
 
     /// Request decoded audio starting at `start` sample frames.
     pub(crate) fn audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, TranscodeError> {
+        // M6.722: sound at another rate is read at its own and converted here (`crate::rate`), not by the reader's
+        // linear interpolation.
+        let (own, channels) =
+            self.media
+                .info()
+                .audio_streams
+                .get(self.stream)
+                .map_or((0, 0), |stream| {
+                    (
+                        stream.sample_rate,
+                        usize::try_from(stream.channels).unwrap_or(0),
+                    )
+                });
+        let Some(conversion) = crate::rate::conversion(own, sample_rate).filter(|_| frames > 0)
+        else {
+            return self.native_audio(start, frames, sample_rate);
+        };
+        let (first, count) = conversion.input_span(start, frames).ok_or_else(|| {
+            TranscodeError::Unsupported("audio position out of range".to_string())
+        })?;
+        // Nothing before the file's start is asked for.
+        let from = first.max(0);
+        let skip = usize::try_from(from.saturating_sub(first))
+            .unwrap_or(usize::MAX)
+            .min(count);
+        let wanted = count - skip;
+        let native = if wanted == 0 {
+            AudioBuffer::silence(own, channels, 0)
+        } else {
+            self.native_audio(from, wanted, own)?
+        };
+        let got = native.frames();
+        let input: Vec<Vec<f32>> = native
+            .channels
+            .into_iter()
+            .map(|samples| {
+                let mut padded = vec![0.0f32; skip];
+                padded.extend(samples);
+                padded
+            })
+            .collect();
+        // A read that comes back short ends the sound there.
+        let end =
+            (got < wanted).then(|| u64::try_from(from).unwrap_or(0).saturating_add(got as u64));
+        let mut made = conversion.convert(start, frames, first, &input, end);
+        if let Some(end) = end {
+            let kept = usize::try_from(conversion.frames_before(start, end))
+                .unwrap_or(usize::MAX)
+                .min(frames);
+            for samples in &mut made {
+                samples.truncate(kept);
+            }
+        }
+        Ok(AudioBuffer {
+            sample_rate,
+            channels: made,
+        })
+    }
+
+    /// The sound from frame `start` as the reader gives it at `sample_rate`.
+    fn native_audio(
         &self,
         start: i64,
         frames: usize,
@@ -259,7 +330,7 @@ impl Source {
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
-                (picture_length(path, media), None)
+                (picture_length(path, dv_pixel_aspect(path, media)), None)
             };
 
         let source = Self {
@@ -296,7 +367,30 @@ fn picture_length(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSour
     Arc::new(PictureLength { media, info })
 }
 
-/// A media source with its length cut to its picture's ([`picture_length`]); everything else is the source's own.
+/// DV in a QuickTime movie that gives no shape for its pixels but square (M6.712): the media reader takes them for
+/// square, which made DVCPRO HD's 16:9 picture (1 280 or 960 pixels a line) a narrow one; the DV frames' own pixel
+/// aspect ratio instead ([`crate::dv_source::quicktime_pixel_aspect`]). Only a video track whose codec the media
+/// reader does not know is looked at (DV is not one it knows). Anything else is left as it is.
+fn dv_pixel_aspect(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    let Some(video) = media.info().video.as_ref() else {
+        return media;
+    };
+    if video.par != (1, 1) || video.codec != "unknown" {
+        return media;
+    }
+    let Some(par) = crate::dv_source::quicktime_pixel_aspect(path) else {
+        return media;
+    };
+    let mut info = media.info().clone();
+    if let Some(video) = info.video.as_mut() {
+        video.par = par;
+        "DV".clone_into(&mut video.codec);
+    }
+    Arc::new(PictureLength { media, info })
+}
+
+/// A media source with its media info changed: its length cut to its picture's ([`picture_length`]), or DV's pixel
+/// aspect ratio ([`dv_pixel_aspect`]); everything else is the source's own.
 struct PictureLength {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,

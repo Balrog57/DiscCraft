@@ -10,7 +10,8 @@
 //!
 //! Methods (`params` an object):
 //! - `ping`: `{app, version}`.
-//! - `status`: the project's file, whether it has unsaved changes, the status bar's text, the interface language.
+//! - `status`: the project's file, whether it has unsaved changes, the status bar's text, the interface language,
+//!   whether the timeline viewer plays (`playing`, M6.711: what a real Space did, seen from outside).
 //! - `command` (or the Craft apps' `engine.execute`) `{command, params}`: an engine command, as `disccraft-cli exec`
 //!   and the headless MCP run it, but on the window's project (undoable there, and the window shows the change).
 //! - `inspect`: `project.inspect` and `project.check` of the window's project.
@@ -164,6 +165,7 @@ impl crate::app::DiscCraftApp {
                 "unsaved": self.session.dirty,
                 "status": self.status,
                 "language": self.language.code(),
+                "playing": self.is_playing(),
             }))),
             "command" | "engine.execute" => now(self.control_command(params)),
             "inspect" => {
@@ -438,6 +440,7 @@ mod tests {
         assert!(replies[0].is_ok(), "{replies:?}");
         assert_eq!(app.session.project.menus.len(), menus + 2);
         assert_eq!(replies[1].as_ref().unwrap()["unsaved"], true);
+        assert_eq!(replies[1].as_ref().unwrap()["playing"], false);
         assert!(replies[2].is_err());
         assert!(replies[3].as_ref().unwrap_err().contains("unknown method"));
         // The window's own Undo takes them back.

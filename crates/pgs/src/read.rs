@@ -23,6 +23,9 @@ const MAX_OBJECT_DATA: usize = 4 * 1024 * 1024;
 /// (1920 x 1080; 3840 x 2160 on an Ultra HD disc). Run-length data of a few bytes a line can claim any size, so a
 /// larger one would decode to gigabytes from the 4 MB above.
 const MAX_OBJECT_SIDE: u16 = 4096;
+/// The most pixels of all the objects read from one stream together (M6.705): each object's side is bounded above,
+/// but 4,096 objects of 4,096 x 4,096 would still be 64 GiB. This is 32 screens of 1920 x 1080.
+const MAX_TOTAL_PIXELS: u64 = 64 * 1024 * 1024;
 /// The first fragment of a composition's data.
 const FIRST_IN_SEQUENCE: u8 = 0x80;
 /// The last fragment of a composition's data.
@@ -63,7 +66,13 @@ pub fn segments(data: &[u8]) -> Vec<(u8, &[u8])> {
 /// graphics plane can be, is left out.
 #[must_use]
 pub fn objects(stream: &[u8]) -> Vec<IgObject> {
+    objects_within(stream, MAX_TOTAL_PIXELS)
+}
+
+/// [`objects`], the ones that would take all of them past `max_pixels` left out.
+fn objects_within(stream: &[u8], max_pixels: u64) -> Vec<IgObject> {
     let mut out: Vec<IgObject> = Vec::new();
+    let mut total_pixels = 0_u64;
     // The object being joined: its id, size and data so far.
     let mut open: Option<(u16, u16, u16, Vec<u8>)> = None;
     for (kind, body) in segments(stream) {
@@ -102,8 +111,12 @@ pub fn objects(stream: &[u8]) -> Vec<IgObject> {
             && width <= MAX_OBJECT_SIDE
             && height <= MAX_OBJECT_SIDE
             && !out.iter().any(|object| object.id == id)
+            && let Some(total) = total_pixels
+                .checked_add(u64::from(width) * u64::from(height))
+                .filter(|total| *total <= max_pixels)
             && let Ok(pixels) = crate::rle::rle_decode(width, height, &data)
         {
+            total_pixels = total;
             out.push(IgObject {
                 id,
                 width,
@@ -546,6 +559,27 @@ mod tests {
 
     /// M6.678: a graphics stream of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or
     /// a hang, whatever is asked of it.
+    /// M6.705: the objects of a stream hold at most so many pixels together; those past it are left out (before,
+    /// only each object's sides were bounded).
+    #[test]
+    fn objects_hold_at_most_so_many_pixels_together() {
+        use crate::rle::rle_encode;
+        use crate::segment::ods;
+        let rle = rle_encode(100, 100, &[1u8; 100 * 100]).unwrap();
+        let mut stream = Vec::new();
+        for id in 0..10u16 {
+            for segment in ods(id, 0, 100, 100, &rle).unwrap() {
+                stream.extend(segment);
+            }
+        }
+        assert_eq!(super::objects(&stream).len(), 10);
+        let ids: Vec<u16> = super::objects_within(&stream, 35_000)
+            .iter()
+            .map(|object| object.id)
+            .collect();
+        assert_eq!(ids, [0, 1, 2]);
+    }
+
     #[test]
     fn hostile_graphics_streams_never_panic() {
         let composition = InteractiveComposition {

@@ -70,8 +70,8 @@ fn dv_file(
     path
 }
 
-/// ffmpeg's decoding of `path`: raw planar Y'CbCr frames, and the sound as 16-bit stereo.
-fn ffmpeg_decoded(ffmpeg: &Path, path: &Path, pixels: &str) -> (Vec<u8>, Vec<i16>) {
+/// ffmpeg's decoding of `path`: raw planar Y'CbCr frames, and (`sound`) the sound as 16-bit stereo.
+fn ffmpeg_decoded(ffmpeg: &Path, path: &Path, pixels: &str, sound: bool) -> (Vec<u8>, Vec<i16>) {
     let video = Command::new(ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(path)
@@ -79,6 +79,9 @@ fn ffmpeg_decoded(ffmpeg: &Path, path: &Path, pixels: &str) -> (Vec<u8>, Vec<i16
         .output()
         .unwrap();
     assert!(video.status.success());
+    if !sound {
+        return (video.stdout, Vec::new());
+    }
     let audio = Command::new(ffmpeg)
         .args(["-v", "error", "-i"])
         .arg(path)
@@ -152,7 +155,7 @@ fn compare(ffmpeg: &Path, path: &Path, system: System, sampling: Sampling, wide:
         Sampling::C420 => "yuv420p",
         Sampling::C422 => "yuv422p",
     };
-    let (video, sound) = ffmpeg_decoded(ffmpeg, path, pixels);
+    let (video, sound) = ffmpeg_decoded(ffmpeg, path, pixels, true);
     let (chroma_width, chroma_height) = match sampling {
         Sampling::C411 => (width / 4, height),
         Sampling::C420 => (width / 2, height / 2),
@@ -541,4 +544,188 @@ fn dvcpro50s_second_pair_decodes_as_ffmpeg_decodes_it() {
     }
     assert_eq!(ours.len(), theirs.len());
     assert!(ours == theirs, "CH3 / CH4 differ from ffmpeg's");
+}
+
+/// A raw DVCPRO HD file made by ffmpeg (M6.712): 1 second of moving test picture of `size` (the coded size: 1280x1080,
+/// 1440x1080 or 960x720) at `rate`, with `pairs` stereo pairs of 48 kHz tone (ffmpeg writes no sound with 720 lines).
+/// `interlaced`: fields of a picture at twice the rate, the upper first, coded with the field DCT where the encoder
+/// finds it better.
+fn hd_file(
+    ffmpeg: &Path,
+    name: &str,
+    size: &str,
+    rate: &str,
+    interlaced: bool,
+    pairs: usize,
+) -> PathBuf {
+    let path = fixtures().join(name);
+    if path.is_file() {
+        return path;
+    }
+    std::fs::create_dir_all(fixtures()).unwrap();
+    let part = temp_path(&path);
+    let mut command = Command::new(ffmpeg);
+    let _ = command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+    let video = if interlaced {
+        let _ = command.arg(format!("testsrc2=size={size}:rate={rate}*2"));
+        "[0]tinterlace=mode=interleave_top,setfield=tff[v]"
+    } else {
+        let _ = command.arg(format!("testsrc2=size={size}:rate={rate}"));
+        "[0]null[v]"
+    };
+    for pair in 0..pairs {
+        let (left, right) = (440 * (pair + 1), 660 * (pair + 1));
+        let _ = command.args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("aevalsrc=exprs=sin(2*PI*{left}*t)/2|sin(2*PI*{right}*t)/3:s=48000"),
+        ]);
+    }
+    let _ = command.args(["-filter_complex", video, "-map", "[v]"]);
+    for pair in 0..pairs {
+        let _ = command.args(["-map", &format!("{}:a", pair + 1)]);
+    }
+    let _ = command.args(["-t", "1", "-c:v", "dvvideo", "-pix_fmt", "yuv422p"]);
+    if interlaced {
+        let _ = command.args(["-flags", "+ildct"]);
+    }
+    let ok = command
+        .args(["-c:a", "pcm_s16le", "-f", "dv"])
+        .arg(&part)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg could not make {name}");
+    if std::fs::rename(&part, &path).is_err() {
+        let _ = std::fs::remove_file(&part);
+        assert!(path.is_file(), "{name} could not be moved into place");
+    }
+    path
+}
+
+/// How many macro blocks of a DVCPRO HD frame are coded with the field DCT: the mode bit after the 9-bit DC of the
+/// first DCT block of each compressed macro block (ST 370 Fig. 37).
+fn field_macro_blocks(frame: &[u8]) -> usize {
+    frame
+        .as_chunks::<80>()
+        .0
+        .iter()
+        .filter(|block| block[0] >> 5 == 4 && block[5] & 0x40 != 0)
+        .count()
+}
+
+/// Decodes every frame of the DVCPRO HD file `path` and compares it with ffmpeg's decoding: the pictures (4:2:2 of
+/// the coded size), the header, and the sound of each of its `pairs` stereo pairs. The lowest PSNR.
+fn compare_hd(
+    ffmpeg: &Path,
+    path: &Path,
+    (width, height): (usize, usize),
+    rate: (u32, u32),
+    pairs: usize,
+) -> f64 {
+    let bytes = std::fs::read(path).unwrap();
+    let header = disccraft_dv::header(&bytes).unwrap();
+    assert!(header.hd.is_some(), "not DVCPRO HD");
+    assert_eq!((header.width(), header.height()), (width, height));
+    assert_eq!(header.frame_rate(), rate);
+    assert_eq!(header.sampling, Sampling::C422);
+    assert!(header.wide);
+    let frame_bytes = header.frame_bytes();
+    assert_eq!(bytes.len() % frame_bytes, 0);
+    let frames = bytes.len() / frame_bytes;
+    let (video, _) = ffmpeg_decoded(ffmpeg, path, "yuv422p", pairs > 0);
+    let picture_bytes = 2 * width * height;
+    assert_eq!(video.len(), frames * picture_bytes, "ffmpeg's frame count");
+    let mut lowest = f64::MAX;
+    let mut field = 0;
+    let mut ours: Vec<Vec<i16>> = vec![Vec::new(); pairs];
+    for (index, frame) in bytes.chunks_exact(frame_bytes).enumerate() {
+        assert!(disccraft_dv::sniff(frame));
+        assert_eq!(disccraft_dv::header(frame).unwrap().hd, header.hd);
+        field += field_macro_blocks(frame);
+        let picture = disccraft_dv::decode_video(frame).unwrap();
+        assert_eq!(
+            (picture.width, picture.height, picture.layout),
+            (width, height, Layout::Yuv422)
+        );
+        let theirs = &video[index * picture_bytes..(index + 1) * picture_bytes];
+        let (y, rest) = theirs.split_at(width * height);
+        let (cb, cr) = rest.split_at(width / 2 * height);
+        let (py, pb, pr) = (
+            psnr(&picture.y, y),
+            psnr(&picture.cb, cb),
+            psnr(&picture.cr, cr),
+        );
+        assert!(
+            py > 45.0 && pb > 45.0 && pr > 45.0,
+            "frame {index}: Y {py:.1} Cb {pb:.1} Cr {pr:.1} dB"
+        );
+        lowest = lowest.min(py).min(pb).min(pr);
+        for (pair, samples) in ours.iter_mut().enumerate() {
+            let audio = disccraft_dv::decode_audio_pair(frame, pair)
+                .unwrap()
+                .unwrap();
+            assert_eq!((audio.sample_rate, audio.bits), (48_000, 16));
+            for i in 0..audio.channels[0].len() {
+                samples.push(audio.channels[0][i]);
+                samples.push(audio.channels[1][i]);
+            }
+        }
+        assert!(
+            disccraft_dv::decode_audio_pair(frame, pairs)
+                .unwrap()
+                .is_none(),
+            "a pair ffmpeg did not write"
+        );
+    }
+    eprintln!(
+        "{}: {frames} frames, {field} macro blocks field DCT, lowest PSNR {lowest:.1} dB",
+        path.display()
+    );
+    for (pair, samples) in ours.iter().enumerate() {
+        let theirs = ffmpeg_sound(ffmpeg, path, pair);
+        assert_eq!(samples.len(), theirs.len(), "pair {pair}: samples");
+        assert!(
+            *samples == theirs,
+            "pair {pair}: the sound differs from ffmpeg's"
+        );
+    }
+    lowest
+}
+
+/// DVCPRO HD (SMPTE ST 370, M6.712): 1080/60i (1280 × 1080, with the field DCT) and 1080/50i (1440 × 1080, two stereo
+/// pairs: CH1 to CH4), each picture and sample as ffmpeg decodes it.
+#[test]
+fn dvcpro_hd_1080_decodes_as_ffmpeg_decodes_it() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found: skipped");
+        return;
+    };
+    let path = hd_file(
+        &ffmpeg,
+        "dvhd_1080i60.dv",
+        "1280x1080",
+        "30000/1001",
+        true,
+        1,
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(field_macro_blocks(&bytes) > 1_000, "the field DCT is used");
+    let _ = compare_hd(&ffmpeg, &path, (1_280, 1_080), (30_000, 1_001), 1);
+    let path = hd_file(&ffmpeg, "dvhd_1080i50.dv", "1440x1080", "25", false, 2);
+    let _ = compare_hd(&ffmpeg, &path, (1_440, 1_080), (25, 1), 2);
+}
+
+/// DVCPRO HD 720/60p and 720/50p (960 × 720): each 240 000 / 288 000-byte picture as ffmpeg decodes it.
+#[test]
+fn dvcpro_hd_720_decodes_as_ffmpeg_decodes_it() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found: skipped");
+        return;
+    };
+    let path = hd_file(&ffmpeg, "dvhd_720p60.dv", "960x720", "60000/1001", false, 0);
+    let _ = compare_hd(&ffmpeg, &path, (960, 720), (60_000, 1_001), 0);
+    let path = hd_file(&ffmpeg, "dvhd_720p50.dv", "960x720", "50", false, 0);
+    let _ = compare_hd(&ffmpeg, &path, (960, 720), (50, 1), 0);
 }

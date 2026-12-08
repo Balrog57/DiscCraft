@@ -542,6 +542,8 @@ prints, made from DiscCraft's commands.
   `{"aspect": "4:3"|"16:9"}`
 - `disc.setBlurayVideo` — Set Blu-ray Video (Disc)  
   `{"video": "sd"|"1080p23.976"|"1080p24"|"1080i59.94"|"1080i50"|"1440p23.976"|"1440p24"|"1440i59.94"|"1440i50"|"720p59.94"|"720p50"|"720p23.976"|"720p24"}`
+- `disc.matchSourceFrameRate` — Same as Source Frame Rate (Disc)  
+  `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Set Blu-ray Codec (Disc)  
   `{"codec": "auto"|"h264"|"mpeg2"}`
 - `disc.setCapacity` — Set Capacity (Disc)  
@@ -558,7 +560,7 @@ prints, made from DiscCraft's commands.
 ## 25.18 Blu-ray discs (`bluray`)
 
 - `bluray.playlists` — Blu-ray Playlists (File ▸ Import); not undoable  
-  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}`
+  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "hevc"?, "error"?}]}`
 
 ## 25.19 FilmCraft (`filmcraft`)
 

@@ -27,6 +27,9 @@ const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 32;
 /// The most bytes of a folder's identifiers read.
 const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
+/// The most bytes of folders' identifiers one listing reads, both copies of the metadata together, a folder counting
+/// at least a sector (M6.706).
+const MAX_LISTING_BYTES: u64 = 256 * 1024 * 1024;
 /// The most bytes one read returns.
 const MAX_READ: usize = 256 * 1024 * 1024;
 
@@ -250,6 +253,15 @@ enum Partition {
 struct Volume {
     partitions: Vec<Partition>,
     file_set: (u16, u32),
+    /// Whether it has a metadata partition (whose mirror can be read instead).
+    has_metadata: bool,
+}
+
+/// Which copy of a metadata partition is read: the metadata file's, or its mirror's (UDF 2.50 2.2.13.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetadataCopy {
+    Main,
+    Mirror,
 }
 
 impl Volume {
@@ -278,7 +290,38 @@ impl Volume {
 ///
 /// When the image cannot be read or is not UDF as ECMA-167 has it.
 pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
-    let volume = read_volume(image)?;
+    list_files_within(image, MAX_LISTING_BYTES)
+}
+
+/// [`list_files`], reading at most `budget` bytes of folders' identifiers. M6.706: when the metadata partition's
+/// main copy cannot be listed, the listing is made again from its mirror (UDF 2.50 2.2.13: the same folders and
+/// entries, kept for this), within what is left of the budget; when that fails too, the error is the main copy's,
+/// or the mirror's when the image could not be read.
+fn list_files_within(image: &ImageSource, budget: u64) -> Result<Vec<DiscFile>, UdfError> {
+    let mut budget = budget;
+    let main_error = match read_volume(image, MetadataCopy::Main)
+        .and_then(|volume| list_volume(image, &volume, &mut budget))
+    {
+        Ok(files) => return Ok(files),
+        Err(error) => error,
+    };
+    match read_volume(image, MetadataCopy::Mirror) {
+        Ok(volume) if volume.has_metadata => {
+            list_volume(image, &volume, &mut budget).map_err(|error| match error {
+                UdfError::Io { .. } => error,
+                _ => main_error,
+            })
+        }
+        _ => Err(main_error),
+    }
+}
+
+/// The files of `volume`, its folders' identifiers counted against `budget`.
+fn list_volume(
+    image: &ImageSource,
+    volume: &Volume,
+    budget: &mut u64,
+) -> Result<Vec<DiscFile>, UdfError> {
     let (reference, block) = volume.file_set;
     let fsd = image.sector(volume.sector(reference, block)?)?;
     expect_tag(&fsd, TAG_FILE_SET, "file set descriptor")?;
@@ -286,16 +329,17 @@ pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
     let root = long_ad(&fsd, 400)?;
     let mut walk = Walk {
         image,
-        volume: &volume,
+        volume,
         files: Vec::new(),
-        seen: Vec::new(),
+        seen: std::collections::HashSet::new(),
+        budget,
     };
     walk.folder((root.reference, root.block), "", 0)?;
     Ok(walk.files)
 }
 
-/// The image's anchor, volume descriptors and partition maps.
-fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
+/// The image's anchor, volume descriptors and partition maps, a metadata partition through its `copy`.
+fn read_volume(image: &ImageSource, copy: MetadataCopy) -> Result<Volume, UdfError> {
     let anchor = image.sector(ANCHOR_SECTOR)?;
     expect_tag(&anchor, TAG_ANCHOR, "anchor volume descriptor pointer")?;
     verify_tag(&anchor, 0)?;
@@ -336,13 +380,22 @@ fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
         };
         partitions.push(match map {
             Map::Physical(number) => Partition::Physical(start(*number)?),
-            Map::Metadata { number, file } => {
+            Map::Metadata {
+                number,
+                file,
+                mirror,
+            } => {
                 let base = start(*number)?;
-                Partition::Metadata(metadata_stretches(image, base, *file)?)
+                let entry = match copy {
+                    MetadataCopy::Main => *file,
+                    MetadataCopy::Mirror => *mirror,
+                };
+                Partition::Metadata(metadata_stretches(image, base, entry)?)
             }
         });
     }
     Ok(Volume {
+        has_metadata: maps.iter().any(|map| matches!(map, Map::Metadata { .. })),
         partitions,
         file_set: (file_set.reference, file_set.block),
     })
@@ -351,7 +404,12 @@ fn read_volume(image: &ImageSource) -> Result<Volume, UdfError> {
 /// A partition map of the logical volume descriptor.
 enum Map {
     Physical(u16),
-    Metadata { number: u16, file: u32 },
+    /// The physical partition it is in, and the blocks there of the metadata file's and its mirror's entries.
+    Metadata {
+        number: u16,
+        file: u32,
+        mirror: u32,
+    },
 }
 
 /// The partition maps (ECMA-167 3/10.7; UDF 2.50 2.2.10).
@@ -379,6 +437,7 @@ fn partition_maps(logical: &[u8]) -> Result<Vec<Map>, UdfError> {
                 maps.push(Map::Metadata {
                     number: u16_at(logical, at + 38)?,
                     file: u32_at(logical, at + 40)?,
+                    mirror: u32_at(logical, at + 44)?,
                 });
             }
             other => return Err(invalid(format!("partition map type {other}"))),
@@ -512,7 +571,9 @@ struct Walk<'a> {
     volume: &'a Volume,
     files: Vec<DiscFile>,
     /// The entries walked into (a folder that holds itself is not walked again).
-    seen: Vec<(u16, u32)>,
+    seen: std::collections::HashSet<(u16, u32)>,
+    /// What is left of the bytes of folders' identifiers the listing may read.
+    budget: &'a mut u64,
 }
 
 impl Walk<'_> {
@@ -567,14 +628,17 @@ impl Walk<'_> {
 
     /// Lists the folder whose entry is at `icb`, its files' paths under `prefix`.
     fn folder(&mut self, icb: (u16, u32), prefix: &str, depth: usize) -> Result<(), UdfError> {
-        if depth > MAX_DEPTH || self.seen.contains(&icb) {
+        if depth > MAX_DEPTH || !self.seen.insert(icb) {
             return Ok(());
         }
-        self.seen.push(icb);
         let (entry, entry_sector) = self.entry(icb)?;
         if entry.size > MAX_DIRECTORY_BYTES {
             return Err(invalid("folder too large"));
         }
+        *self.budget = self
+            .budget
+            .checked_sub(entry.size.max(SECTOR))
+            .ok_or_else(|| invalid("folders too large"))?;
         let pieces = self.pieces(&entry, icb.0)?;
         let listing = DiscFile {
             path: prefix.to_string(),
@@ -743,7 +807,7 @@ fn io_error(path: &Path, error: &std::io::Error) -> UdfError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscFile, ImageSource, list_files};
+    use super::{DiscFile, ImageSource, list_files, list_files_within};
     use crate::image::{ImageFile, write_dvd_iso};
     use crate::tree::{TreeFile, write_udf250_iso};
     use std::error::Error;
@@ -818,6 +882,115 @@ mod tests {
         );
         assert!(stream.read_all(&image, 100).is_err(), "over the limit");
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A Blu-ray image of `contents` written in `dir`, as bytes.
+    fn blu_ray_image(
+        dir: &std::path::Path,
+        contents: &[(&str, Vec<u8>)],
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut files = Vec::new();
+        for (index, (path, data)) in contents.iter().enumerate() {
+            let source = dir.join(format!("source{index}"));
+            std::fs::write(&source, data)?;
+            files.push(TreeFile {
+                path: (*path).to_string(),
+                source,
+            });
+        }
+        let iso = dir.join("disc.iso");
+        write_udf250_iso(&files, "DISC", &iso, 0)?;
+        Ok(std::fs::read(&iso)?)
+    }
+
+    /// The sectors of `image` with the descriptor tag `tag` (and, for a file entry, the file type `file_type`).
+    fn tagged(image: &[u8], tag: u16, file_type: Option<u8>) -> Vec<usize> {
+        image
+            .as_chunks::<2048>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, sector)| {
+                u16::from_le_bytes([sector[0], sector[1]]) == tag
+                    && file_type.is_none_or(|kind| sector[27] == kind)
+            })
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// `image` with the sectors `sectors` zeroed, written as `name` in `dir`.
+    fn damaged(
+        dir: &std::path::Path,
+        image: &[u8],
+        sectors: &[usize],
+        name: &str,
+    ) -> Result<ImageSource, Box<dyn Error>> {
+        let mut image = image.to_vec();
+        for n in sectors {
+            image[n * 2048..(n + 1) * 2048].fill(0);
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &image)?;
+        Ok(ImageSource::open(&[path])?)
+    }
+
+    /// M6.706: when the metadata partition's main copy is damaged (its file set descriptor, or the metadata file's
+    /// entry), the files are listed from its mirror (UDF 2.50 2.2.13); before, the image did not list. With both
+    /// copies damaged it is still an error, the main copy's.
+    #[test]
+    fn a_blu_ray_image_lists_from_the_metadata_mirror() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("udf-browse-mirror")?;
+        let contents = [
+            ("BDMV/index.bdmv", bytes(120, 1)),
+            ("BDMV/STREAM/00000.m2ts", bytes(5000, 2)),
+        ];
+        let whole = blu_ray_image(dir.path(), &contents)?;
+        let file_sets = tagged(&whole, 256, None);
+        let metadata_file = tagged(&whole, 266, Some(250));
+        assert_eq!((file_sets.len(), metadata_file.len()), (2, 1));
+        for (sectors, name) in [
+            (&file_sets[..1], "fsd.iso"),
+            (&metadata_file[..], "file.iso"),
+        ] {
+            let image = damaged(dir.path(), &whole, sectors, name)?;
+            let listed = list_files(&image)?;
+            assert_eq!(listed.len(), contents.len(), "{name}");
+            for (path, data) in &contents {
+                assert_eq!(
+                    &find(&listed, path)?.read_all(&image, 1 << 20)?,
+                    data,
+                    "{name}"
+                );
+            }
+        }
+        let error = list_files(&damaged(dir.path(), &whole, &file_sets, "both.iso")?)
+            .err()
+            .ok_or("listed with both copies damaged")?;
+        assert!(error.to_string().contains("file set descriptor"), "{error}");
+        Ok(())
+    }
+
+    /// M6.706: a listing reads at most its budget of folders' identifiers (a folder counting at least a sector), the
+    /// main copy's and the mirror's together.
+    #[test]
+    fn a_listing_reads_its_folders_within_a_budget() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("udf-browse-budget")?;
+        let contents = [
+            ("BDMV/index.bdmv", bytes(120, 1)),
+            ("BDMV/STREAM/00000.m2ts", bytes(5000, 2)),
+        ];
+        let whole = blu_ray_image(dir.path(), &contents)?;
+        let image = damaged(dir.path(), &whole, &[], "whole.iso")?;
+        // Three folders: the root, BDMV and STREAM.
+        assert!(list_files_within(&image, 3 * 2048).is_ok());
+        assert!(list_files_within(&image, 3 * 2048 - 1).is_err());
+        // The main copy's files' entries damaged: its listing reads at least the root and BDMV before it fails, and
+        // the mirror's then has too little left.
+        let main_files: Vec<usize> = tagged(&whole, 266, Some(5)).into_iter().take(2).collect();
+        let image = damaged(dir.path(), &whole, &main_files, "files.iso")?;
+        assert!(list_files_within(&image, 3 * 2048).is_err());
+        assert_eq!(list_files_within(&image, 6 * 2048)?.len(), contents.len());
         Ok(())
     }
 

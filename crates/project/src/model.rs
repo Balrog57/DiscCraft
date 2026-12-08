@@ -330,6 +330,23 @@ impl BdVideo {
         *self == BdVideo::Sd
     }
 
+    /// A profile with the same coded dimensions and the source's exact frame rate (M6.701, from GitHub PR #44): at
+    /// 1080 lines a 29.97 or 25 frames/s source takes 1080i59.94 / 1080i50 (the Blu-ray formats at those rates carry
+    /// progressive frames as two fields each); a rate no format has at that size (50 or 59.94 at 1080, 30) has none.
+    pub fn with_source_frame_rate(self, num: u32, den: u32) -> Option<Self> {
+        let (_, height, ..) = self.hd()?;
+        let width = self.video_width()?;
+        if num == 0 || den == 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|video| {
+            video.video_width() == Some(width)
+                && video.hd().is_some_and(|(_, h, n, d)| {
+                    h == height && u64::from(n) * u64::from(den) == u64::from(num) * u64::from(d)
+                })
+        })
+    }
+
     /// The name in project files and commands.
     pub fn id(self) -> &'static str {
         match self {
@@ -2626,6 +2643,50 @@ mod render_quality_tests {
 
 #[cfg(test)]
 mod tests {
+    /// M6.701: "Same as Source Frame Rate" keeps the format's size and takes the source's exact rate: 23.976 is not
+    /// 24, a 29.97 or 25 frames/s source at 1080 lines takes the interlaced format at that rate (1440-wide stays
+    /// 1440-wide), and a rate no format has at that size (50 or 59.94 at 1080, 30, 0) or an SD disc has none.
+    #[test]
+    fn a_format_takes_the_source_rate_at_its_size() {
+        use super::BdVideo;
+        assert_eq!(
+            BdVideo::Hd720p50.with_source_frame_rate(24_000, 1001),
+            Some(BdVideo::Hd720p23)
+        );
+        assert_eq!(
+            BdVideo::Hd720p50.with_source_frame_rate(24, 1),
+            Some(BdVideo::Hd720p24)
+        );
+        assert_eq!(
+            BdVideo::Hd720p23.with_source_frame_rate(60_000, 1001),
+            Some(BdVideo::Hd720p59)
+        );
+        assert_eq!(
+            BdVideo::Hd1080p24.with_source_frame_rate(30_000, 1001),
+            Some(BdVideo::Hd1080i59)
+        );
+        assert_eq!(
+            BdVideo::Hd1080p23.with_source_frame_rate(25, 1),
+            Some(BdVideo::Hd1080i50)
+        );
+        assert_eq!(
+            BdVideo::Hd1080i59.with_source_frame_rate(48_000, 2002),
+            Some(BdVideo::Hd1080p23)
+        );
+        assert_eq!(
+            BdVideo::Hd1440p24.with_source_frame_rate(30_000, 1001),
+            Some(BdVideo::Hd1440i59)
+        );
+        for (num, den) in [(60_000, 1001), (50, 1), (30, 1), (0, 1), (24, 0)] {
+            assert_eq!(
+                BdVideo::Hd1080p24.with_source_frame_rate(num, den),
+                None,
+                "{num}/{den}"
+            );
+        }
+        assert_eq!(BdVideo::Sd.with_source_frame_rate(24_000, 1001), None);
+    }
+
     /// M13.17: chapters for levels 6 and 4 make three versions: 6 to 8 plays both chapters, 4 and 5 the first's
     /// alternative, 1 to 3 both alternatives; each version's parental ID has a bit for each of its levels. A chapter
     /// for level 8 alone makes two; none, none. An out-of-range chapter, a level 1 and a sound are problems.

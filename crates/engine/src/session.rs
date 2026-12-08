@@ -45,6 +45,15 @@ pub struct Session {
     /// The language of the words DiscCraft makes up for the project (M6.433), kept on every project the session
     /// holds (an undo brings back a snapshot taken before the language changed).
     words: disccraft_project::Words,
+    /// An undo group open ([`Session::begin_undo_group`], M6.697): what changes while it is open is one step.
+    group: Option<UndoGroup>,
+}
+
+/// An open undo group: how deep it is nested, and whether a change in it has made its step yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct UndoGroup {
+    depth: u32,
+    stepped: bool,
 }
 
 impl Session {
@@ -85,6 +94,7 @@ impl Session {
             undo_details: Vec::new(),
             redo_details: Vec::new(),
             words: disccraft_project::Words::default(),
+            group: None,
         })
     }
 
@@ -179,7 +189,17 @@ impl Session {
                         ));
                     }
 
-                    if self.project != snapshot {
+                    // M6.697: in an undo group, the group's first change makes its step; the later ones go into it.
+                    let in_step = self.group.is_some_and(|group| group.stepped);
+                    if self.project != snapshot && in_step {
+                        self.redo.clear();
+                        self.redo_labels.clear();
+                        self.redo_details.clear();
+                        self.changed();
+                    } else if self.project != snapshot {
+                        if let Some(group) = self.group.as_mut() {
+                            group.stepped = true;
+                        }
                         self.undo.push(snapshot);
                         self.undo_labels.push(spec.label);
                         self.undo_details.push(None);
@@ -207,6 +227,40 @@ impl Session {
             }
         } else {
             (spec.run)(self, params)
+        }
+    }
+
+    /// Opens an undo group (M6.697): the commands run until [`Session::end_undo_group`] that change the project make
+    /// one step, named after the first of them: one Edit ▸ Undo takes back all that one thing the user did changed (an
+    /// import of several files, a menu imported with the Title button and First Play set to it), one Redo does it all
+    /// again. Groups nest: the outermost one is the step. An undo or redo in a group ends its step (what changes after
+    /// it is a new step).
+    pub fn begin_undo_group(&mut self) {
+        match self.group.as_mut() {
+            Some(group) => group.depth = group.depth.saturating_add(1),
+            None => {
+                self.group = Some(UndoGroup {
+                    depth: 1,
+                    stepped: false,
+                })
+            }
+        }
+    }
+
+    /// Closes the undo group [`Session::begin_undo_group`] opened (the outermost one closes the step).
+    pub fn end_undo_group(&mut self) {
+        if let Some(group) = self.group.as_mut() {
+            group.depth = group.depth.saturating_sub(1);
+            if group.depth == 0 {
+                self.group = None;
+            }
+        }
+    }
+
+    /// The step an open undo group made is over: what changes next makes a new one.
+    fn end_group_step(&mut self) {
+        if let Some(group) = self.group.as_mut() {
+            group.stepped = false;
         }
     }
 
@@ -294,6 +348,7 @@ impl Session {
         self.project = previous;
         self.project.words = self.words;
         self.changed();
+        self.end_group_step();
         Ok(())
     }
 
@@ -313,6 +368,7 @@ impl Session {
         self.project = next;
         self.project.words = self.words;
         self.changed();
+        self.end_group_step();
         Ok(())
     }
 
@@ -326,6 +382,7 @@ impl Session {
         self.redo_labels.clear();
         self.undo_details.clear();
         self.redo_details.clear();
+        self.end_group_step();
         self.document = next_document();
     }
 }
@@ -512,6 +569,63 @@ mod tests {
         fs::write(&movie2, b"fake")?;
         session.execute("asset.import", &obj(&[("path", string_value(&movie2))]))?;
         assert!(!session.can_redo());
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// M6.697: what changes while an undo group is open is one step, named after its first command: one undo takes
+    /// it all back to the project before it, one redo brings it all again; groups nest, a group that changes nothing
+    /// makes no step, and an undo inside a group ends its step.
+    #[test]
+    fn an_undo_group_is_one_step() -> Result<(), Box<dyn Error>> {
+        let dir = temp_dir("undo_group")?;
+        let movies: Vec<_> = (0..3).map(|n| dir.join(format!("movie{n}.mp4"))).collect();
+        for movie in &movies {
+            fs::write(movie, b"fake")?;
+        }
+        let import = |session: &mut Session, movie: &std::path::Path| {
+            session.execute("asset.import", &obj(&[("path", string_value(movie))]))
+        };
+        let mut session = Session::new();
+        let empty = session.project.clone();
+
+        session.begin_undo_group();
+        import(&mut session, &movies[0])?;
+        session.begin_undo_group();
+        import(&mut session, &movies[1])?;
+        session.end_undo_group();
+        session.execute("timeline.create", &obj(&[("asset", Value::from(1_u64))]))?;
+        session.end_undo_group();
+        let after = session.project.clone();
+        assert_eq!(after.assets.len(), 2);
+        assert_eq!(after.timelines.len(), 1);
+        assert_eq!(session.undo_depth(), 1);
+        assert_eq!(session.undo_labels(), ["Import Asset"]);
+
+        session.undo()?;
+        assert_eq!(session.project, empty);
+        assert!(!session.can_undo());
+        session.redo()?;
+        assert_eq!(session.project, after);
+        assert_eq!(session.undo_depth(), 1);
+
+        // A group with nothing changed in it makes no step; after the group, each command is its own step again.
+        session.begin_undo_group();
+        session.end_undo_group();
+        assert_eq!(session.undo_depth(), 1);
+        import(&mut session, &movies[2])?;
+        assert_eq!(session.undo_depth(), 2);
+
+        // An undo inside a group ends its step: what changes after it is a step of its own.
+        session.begin_undo_group();
+        session.undo()?;
+        assert_eq!(session.project, after);
+        import(&mut session, &movies[2])?;
+        session.end_undo_group();
+        assert_eq!(session.undo_depth(), 2);
+        session.undo()?;
+        assert_eq!(session.project, after);
 
         fs::remove_dir_all(dir)?;
         Ok(())

@@ -91,7 +91,10 @@ impl DiscCraftApp {
             });
         self.pending_reads = waiting;
         for read in done {
+            // M6.697: what waited for its documents is one Edit ▸ Undo, as it would have been at once.
+            self.session.begin_undo_group();
             (read.then)(self);
+            self.session.end_undo_group();
         }
     }
 }
@@ -170,7 +173,7 @@ mod tests {
 
     /// M6.694: File ▸ Import ▸ Menu… with a PSD that takes 6 s to read: the window goes on (no pass waits for the
     /// read), says it is reading the file, and makes the menu once the file is read, once, as the import did before
-    /// (the same steps to undo: the menu, then the title button and First Play when they were not set).
+    /// (M6.697: one step to undo, the menu with the title button and First Play when they were not set).
     #[test]
     fn a_menu_is_imported_while_the_window_goes_on() {
         let dir = disccraft_test_support::TempDir::new("read-import").unwrap();
@@ -271,17 +274,26 @@ mod tests {
         );
         assert_eq!(window.app.status, status, "no error is said");
         assert!(window.app.menu_texture_due(hash), "looked at again");
-        let started = Instant::now();
-        while !disccraft_photo::is_read(&path) {
-            assert!(started.elapsed().as_secs() < 60, "the read ends");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The read started with its 6 s; the reads after it (below) do not wait.
         disccraft_photo::slow_reads_for_tests("Edited menu.psd", Duration::ZERO);
-        {
-            let _pass = disccraft_photo::NoWait::begin(true);
-            window.app.render_menu_texture(&ctx, &menu, hash);
+        // M6.720: the other tests of this binary read big documents at the same time, and the cache of read
+        // documents (512 MB; this one is some 180 MB) may let this one go between its read and the pass: the pass
+        // then starts its read again, as the window does, and draws the picture once that read is done.
+        let started = Instant::now();
+        loop {
+            while !disccraft_photo::is_read(&path) {
+                assert!(started.elapsed().as_secs() < 60, "the read ends");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            {
+                let _pass = disccraft_photo::NoWait::begin(true);
+                window.app.render_menu_texture(&ctx, &menu, hash);
+            }
+            if !window.app.menu_texture_reading {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 60, "drawn from the read file");
         }
-        assert!(!window.app.menu_texture_reading, "drawn from the read file");
         assert!(!window.app.menu_texture_due(hash));
     }
 }
