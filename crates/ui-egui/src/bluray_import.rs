@@ -142,6 +142,11 @@ fn rows(found: &Value) -> Vec<Row> {
                         .get("missing")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    // M6.721 (GitHub PR #46): an Ultra HD Blu-ray's playlist is not imported.
+                    let hevc = playlist
+                        .get("hevc")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let audio = playlist
                         .get("audio")
                         .and_then(Value::as_array)
@@ -182,10 +187,13 @@ fn rows(found: &Value) -> Vec<Row> {
                             .and_then(Value::as_array)
                             .map_or(0, Vec::len),
                         audio,
-                        problem: match (error, missing) {
-                            (Some(error), _) => Some(error.to_owned()),
-                            (None, true) => Some(tl!("Clip files are missing").to_owned()),
-                            (None, false) => None,
+                        problem: match (error, hevc, missing) {
+                            (Some(error), _, _) => Some(error.to_owned()),
+                            (None, true, _) => Some(
+                                tl!("HEVC video (Ultra HD Blu-ray) is not imported").to_owned(),
+                            ),
+                            (None, false, true) => Some(tl!("Clip files are missing").to_owned()),
+                            (None, false, false) => None,
                         },
                     })
                 })
@@ -522,6 +530,7 @@ impl DiscCraftApp {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::{length_text, rows};
+    use crate::i18n::tl;
     use serde_json::json;
 
     #[test]
@@ -536,14 +545,21 @@ mod tests {
                  "subtitles": ["jpn"], "missing": false},
                 {"playlist": 2, "seconds": 10.0, "chapters": 1, "clips": ["00009"], "audio": [], "missing": true},
                 {"playlist": 3, "error": "truncated at byte 12"},
+                {"playlist": 4, "seconds": 60.0, "chapters": 1, "clips": ["00004"], "audio": [], "missing": false,
+                 "hevc": true},
             ]
         }));
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 4);
         assert_eq!(listed[0].clips, 2);
         assert!(listed[0].audio.starts_with("jpn LPCM, jpn DTS-HD MA"));
         assert!(listed[0].problem.is_none());
         assert!(listed[1].problem.is_some());
         assert_eq!(listed[2].problem.as_deref(), Some("truncated at byte 12"));
+        // M6.721: an Ultra HD Blu-ray's playlist says why it is not imported.
+        assert_eq!(
+            listed[3].problem.as_deref(),
+            Some(tl!("HEVC video (Ultra HD Blu-ray) is not imported"))
+        );
     }
 
     /// The texts painted in a frame and where.

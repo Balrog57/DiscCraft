@@ -47,7 +47,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Blu-ray Playlists",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}"#,
+        params: r#"{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "hevc"?, "error"?}]}"#,
         enabled: always_enabled,
         run: run_playlists,
         journal: false,
@@ -222,6 +222,20 @@ fn dts_core(coding: u8) -> bool {
     matches!(coding, 0x82 | 0x85 | 0x86)
 }
 
+/// M6.721 (GitHub PR #46): the stream coding type of HEVC video, the stream type ITU-T H.222.0 gives HEVC
+/// (Table 2-34), as a playlist names MPEG-2 (0x02) and H.264 (0x1B) video by theirs. Only an Ultra HD Blu-ray carries
+/// it, and its playlists are not read (their extensions have no public specification): such a playlist is refused
+/// with that reason, not with whatever fails later.
+const HEVC_VIDEO: u8 = 0x24;
+
+/// Whether a play item of `outline` plays HEVC video (an Ultra HD Blu-ray's).
+fn plays_hevc(outline: &Outline) -> bool {
+    outline
+        .items
+        .iter()
+        .any(|item| item.video.is_some_and(|(coding, _)| coding == HEVC_VIDEO))
+}
+
 /// The name of an audio coding type.
 fn audio_format(coding: u8) -> &'static str {
     match coding {
@@ -304,6 +318,7 @@ fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
                         .map(|item| item.subtitles.iter().map(OutlineStream::language_code).collect::<Vec<_>>())
                         .unwrap_or_default(),
                     "missing": missing,
+                    "hevc": plays_hevc(outline),
                 })
             }
             Err(error) => serde_json::json!({"playlist": number, "error": error}),
@@ -354,6 +369,11 @@ pub(crate) fn outline_of(disc: &Disc, number: u32) -> Result<Outline, String> {
         .map_err(|error| format!("playlist {number:05}: {error}"))?;
     if outline.items.is_empty() {
         return Err(format!("playlist {number:05} plays nothing"));
+    }
+    if plays_hevc(&outline) {
+        return Err(format!(
+            "playlist {number:05} plays HEVC video (an Ultra HD Blu-ray), which DiscCraft does not import"
+        ));
     }
     if outline.items.len() > MAX_TIMELINE_CLIPS {
         return Err(format!(
@@ -1119,4 +1139,86 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
         ("assets", Value::from(imported.assets)),
         ("existing", Value::from(imported.existing)),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use std::path::Path;
+
+    use disccraft_bdmv::mpls::{PlayItem, PlayList, StnTable, write_mpls};
+    use disccraft_bdmv::{Stream, StreamCoding};
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// A Blu-ray folder at `dir` with one playlist of a minute of one clip (an empty clip file: only the playlist is
+    /// read), its video stream's coding type set to `coding`.
+    fn disc_of_video(dir: &Path, coding: u8) {
+        let bdmv = dir.join("BDMV");
+        std::fs::create_dir_all(bdmv.join("PLAYLIST")).unwrap();
+        std::fs::create_dir_all(bdmv.join("STREAM")).unwrap();
+        std::fs::write(bdmv.join("STREAM").join("00001.m2ts"), b"").unwrap();
+        let playlist = PlayList {
+            items: vec![PlayItem {
+                clip: *b"00001",
+                in_time: 0,
+                out_time: 45_000 * 60,
+                streams: StnTable {
+                    video: vec![Stream {
+                        pid: 0x1011,
+                        coding: StreamCoding::H264Video {
+                            video_format: 6,
+                            frame_rate: 1,
+                            aspect: 3,
+                        },
+                    }],
+                    ..StnTable::default()
+                },
+                ..PlayItem::default()
+            }],
+            ..PlayList::default()
+        };
+        let mut bytes = write_mpls(&playlist).unwrap();
+        // The video stream's entry (the main clip's PID 0x1011) and its attributes: their length, then the coding type.
+        let entry = [0x09, 0x01, 0x10, 0x11, 0, 0, 0, 0, 0, 0, 0x05, 0x1B];
+        let at = bytes
+            .windows(entry.len())
+            .position(|window| window == entry)
+            .unwrap();
+        bytes[at + entry.len() - 1] = coding;
+        std::fs::write(bdmv.join("PLAYLIST").join("00001.mpls"), bytes).unwrap();
+    }
+
+    /// M6.721 (GitHub PR #46): a playlist of HEVC video (an Ultra HD Blu-ray's) is listed as one, and importing it
+    /// says why it is not imported; the same playlist of H.264 video is not.
+    #[test]
+    fn an_ultra_hd_playlist_is_refused_for_its_hevc_video() {
+        let dir = disccraft_test_support::TempDir::new("bluray-hevc").unwrap();
+        disc_of_video(&dir.join("uhd"), 0x24);
+        disc_of_video(&dir.join("hd"), 0x1B);
+        let mut session = Session::new();
+        let path = |name: &str| json!({ "path": dir.join(name).to_string_lossy() });
+
+        let listed = session.execute("bluray.playlists", &path("uhd")).unwrap();
+        assert_eq!(listed["playlists"][0]["hevc"], true, "{listed}");
+        assert_eq!(listed["playlists"][0]["seconds"], 60.0, "{listed}");
+        let error = session
+            .execute("timeline.importBluray", &path("uhd"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("HEVC") && error.contains("Ultra HD"),
+            "{error}"
+        );
+        assert!(session.project.timelines.is_empty());
+
+        let listed = session.execute("bluray.playlists", &path("hd")).unwrap();
+        assert_eq!(listed["playlists"][0]["hevc"], false, "{listed}");
+        let error = session
+            .execute("timeline.importBluray", &path("hd"))
+            .map_or_else(|error| error.to_string(), |_| String::new());
+        assert!(!error.contains("HEVC"), "{error}");
+    }
 }

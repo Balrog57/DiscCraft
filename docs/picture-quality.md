@@ -100,6 +100,57 @@ ffmpeg (its defaults and its best settings, given time). Same material and bit r
 - In the two SD → Blu-ray rows DiscCraft makes one pass and ffmpeg two (ffmpeg's one pass: −17.6 % and −41.1 %).
 - Encore's DVDs could not be lined up with a reference because of their different picture shape, so they show "—".
 
+## Looking at the pictures
+
+Not only figures: the pictures themselves, side by side. The same place (320 x 180 pixels) of the same frame (frame
+101 of 144) is cut out and enlarged twice, pixel for pixel (8 December 2026, as of M9.122).
+
+- Order: top left the source, top right DiscCraft, bottom left ffmpeg defaults, bottom right ffmpeg best.
+- Material: the waterfall and the smithy from the test footage the Swedish public broadcaster SVT publishes under
+  CC BY 4.0 (SVT Open Content Video Test Suite 2022 – Natural Complexity). The first 144 frames of the 4K 50p
+  footage are scaled to 1920 x 1080 and taken as 23.976-frame video. This is other material than in the tables above.
+- The settings are the tables' (DVD at 4 Mbps 2-pass, 16:9, film; Blu-ray H.264 at 8 Mbps 2-pass). The DVD is scaled
+  up to 1920 x 1080 (Lanczos), as a player shows it, before the cut.
+- The figures in the tables are the VMAF drop over all 144 frames of that material (the DVD measured fairly, as the
+  rows marked * above).
+
+### Waterfall (very hard to compress)
+
+![Waterfall: HD video → DVD (4 Mbps, 2-pass)](picture-quality/waterfall-dvd.png)
+
+![Waterfall: HD → Blu-ray H.264 (8 Mbps, 2-pass)](picture-quality/waterfall-bluray.png)
+
+| How the disc is made | DiscCraft | ffmpeg defaults | ffmpeg best |
+|---|---|---|---|
+| HD video → DVD (4 Mbps, 2-pass) * | −48.1 % | −51.8 % | **−47.6 %** |
+| HD → Blu-ray H.264 (8 Mbps, 2-pass) | −28.0 % | −28.6 % | **−27.0 %** |
+
+- Falling water and leaves in the wind break up badly in every way of making the disc. The DVD loses −14.7 % from the
+  change of size alone.
+- On Blu-ray, x264 keeps more of the spray's fine detail and DiscCraft's picture is smoother (SSIM: DiscCraft 0.815,
+  x264 defaults 0.846).
+
+### Smithy (easy to compress)
+
+![Smithy: HD video → DVD (4 Mbps, 2-pass)](picture-quality/smithy-dvd.png)
+
+![Smithy: HD → Blu-ray H.264 (8 Mbps, 2-pass)](picture-quality/smithy-bluray.png)
+
+| How the disc is made | DiscCraft | ffmpeg defaults | ffmpeg best |
+|---|---|---|---|
+| HD video → DVD (4 Mbps, 2-pass) * | **−34.0 %** | −40.4 % | −36.7 % |
+| HD → Blu-ray H.264 (8 Mbps, 2-pass) | **−9.9 %** | −11.0 % | −11.2 % |
+
+- At DVD size the sign cannot be read in any of them.
+- On Blu-ray, x264's defaults keep a little more of the fine grain of the wood and the letters, and DiscCraft's
+  picture is smoother. DiscCraft is ahead by VMAF and PSNR (34.78 dB against 33.90 dB), x264's defaults by SSIM (0.963
+  against 0.956).
+
+Footage: SVT Open Content Video Test Suite 2022 – Natural Complexity (© Sveriges Television AB,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/).
+The pictures here are scaled, encoded, cut out and enlarged, and are under the same CC BY 4.0
+(`docs/picture-quality/LICENSE.txt`).
+
 ## PAL (25 / 50)
 
 The tables above are NTSC material (29.97 / 23.976). PAL material was made from the same 50p footage and compared the

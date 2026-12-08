@@ -274,17 +274,26 @@ mod tests {
         );
         assert_eq!(window.app.status, status, "no error is said");
         assert!(window.app.menu_texture_due(hash), "looked at again");
-        let started = Instant::now();
-        while !disccraft_photo::is_read(&path) {
-            assert!(started.elapsed().as_secs() < 60, "the read ends");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The read started with its 6 s; the reads after it (below) do not wait.
         disccraft_photo::slow_reads_for_tests("Edited menu.psd", Duration::ZERO);
-        {
-            let _pass = disccraft_photo::NoWait::begin(true);
-            window.app.render_menu_texture(&ctx, &menu, hash);
+        // M6.720: the other tests of this binary read big documents at the same time, and the cache of read
+        // documents (512 MB; this one is some 180 MB) may let this one go between its read and the pass: the pass
+        // then starts its read again, as the window does, and draws the picture once that read is done.
+        let started = Instant::now();
+        loop {
+            while !disccraft_photo::is_read(&path) {
+                assert!(started.elapsed().as_secs() < 60, "the read ends");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            {
+                let _pass = disccraft_photo::NoWait::begin(true);
+                window.app.render_menu_texture(&ctx, &menu, hash);
+            }
+            if !window.app.menu_texture_reading {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 60, "drawn from the read file");
         }
-        assert!(!window.app.menu_texture_reading, "drawn from the read file");
         assert!(!window.app.menu_texture_due(hash));
     }
 }

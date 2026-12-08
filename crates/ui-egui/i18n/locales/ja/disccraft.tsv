@@ -1697,6 +1697,7 @@ xmp:tiff	Copyright	著作権
 	Clips	クリップ
 	{stream} (not read)	{stream} (読み込まない)
 	Clip files are missing	クリップのファイルが見つかりません
+	HEVC video (Ultra HD Blu-ray) is not imported	HEVC の映像（Ultra HD Blu-ray）は読み込みません
 	Show playlists shorter than a minute	1 分未満のプレイリストを表示
 	The playlist's clips are laid out in order with its chapters, the sound DiscCraft reads (LPCM, AC-3) and its subtitles (PG). Encrypted discs cannot be read; a disc image is read once it is mounted as a drive.	プレイリストのクリップを、チャプター、DiscCraft が読める音声 (LPCM、AC-3)、字幕 (PG) と一緒に順に並べます。暗号化されたディスクは読めません。ディスクイメージはドライブとしてマウントすると読めます。
 	Imported playlist {playlist} of the Blu-ray: {clips} clips, {chapters} chapters, {tracks} audio tracks	Blu-ray のプレイリスト {playlist} を読み込みました: クリップ {clips} 個、チャプター {chapters} 個、オーディオトラック {tracks} 本

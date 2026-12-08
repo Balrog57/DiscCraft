@@ -15,9 +15,10 @@ filmcraft-codecs
 filmcraft-project
 filmcraft-format
 
-Pinned revision: 1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339, taken from the fork https://github.com/mOqOm/filmcraft
-(branch disccraft, commit 911e594d023ac297cfb378e97551467f14f99d5f, under the same licences), which adds to that revision
-FilmCraft pull request #5682 (Matroska PCM blocks placed back to back, not at their millisecond timestamps).
+Pinned revision: d459bb3f9ac6831c398013631f2c91872a001459, taken from the fork https://github.com/mOqOm/filmcraft
+(branch disccraft, commit 67f88f5d251299c3323d3f802228fdf80656c828, under the same licences), which adds to that revision
+FilmCraft pull requests #5682 and #5685 (Matroska PCM blocks and FLAC frames placed back to back, not at their
+millisecond timestamps).
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
 FilmCraft up to a9429d82d2e5b87539eb38926d5fc0f2ddcd7724):
@@ -44,21 +45,21 @@ the check's result window shows)
 
 This product includes software from PhotoCraft (https://github.com/storytold/photocraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: photocraft-io, photocraft-doc, photocraft-compose, photocraft-geom, photocraft-raster, photocraft-algo, photocraft-text.
-Pinned revision: 4bed49cff38e8512fd6af2ed5f7451d00624c134
+Pinned revision: a1151e894f4a9732491bae50c982af28f1711ec8
 
 This product includes software from EffectCraft (https://github.com/storytold/effectcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: effectcraft-engine, effectcraft-host (and, through them, EffectCraft's project, render, media and export crates).
-Pinned revision: a11548f9096fc4b557cb131b2b833e27ae871897
+Pinned revision: 43bdbfdff5bf9e06d7d5f30ad2f66c2ee76034a7
 
 This product includes software from SoundCraft (https://github.com/storytold/soundcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: soundcraft-engine, soundcraft-dsp.
-Pinned revision: a67a0632809021f7745cd20ddfb0ef1389759717
+Pinned revision: 19565eaff5ef256f4299004d12f4027f0e39d93d
 
 This product includes software from craft-libs (https://github.com/storytold/craft-libs), licensed under the MIT License
 or the Apache License 2.0, at your option. FilmCraft, PhotoCraft, EffectCraft and SoundCraft pull in its crates at their own
 revisions. DiscCraft uses directly craft-audio (its AC-3 encoder, which makes the transcoded soundtracks Dolby Digital, and its
 AC-3 decoder, with which a raw AC-3 file is heard in the monitor, and its streaming decoder, which reads AIFF, AAC,
-MPEG audio, AC-3 and FLAC files a block at a time; revision d3eec80ea2925008f6ac10e5cd5f6206f7c96c00), craft-video (its H.264 encoder, formerly FilmCraft's
+MPEG audio, AC-3 and FLAC files a block at a time; revision 382efc16c5464ec490f5563e90e3b335c69246e8), craft-video (its H.264 encoder, formerly FilmCraft's
 filmcraft-h264enc, which makes the HD Blu-ray video, and, only in a build with the transcode crate's `hevc` feature,
 its HEVC encoder for Ultra HD video; the same revision; in tests also its MPEG-2 decoder), craft-media
 (its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are, and its
@@ -89,7 +90,7 @@ seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull reque
 VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
 quality work: two-pass VBR, rate-distortion quantisation, intra block size by cost, VBR that holds its rate when pictures
 repeat, the macroblock tree and a strict B-pyramid (craft-libs pull request #5470). Its vendored Hayro crates (with the vello and
-linesweeper crates they draw with) are patched to revision fc3262f68babdb19a98a89c415c84c6b327073d3 (the one PhotoCraft uses) in Cargo.toml.
+linesweeper crates they draw with) are patched to revision f8b06067d2eaad5253971e5210f02a0081750147 (the one PhotoCraft uses) in Cargo.toml.
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia
 (https://github.com/pdeljanov/Symphonia), licensed under the Mozilla Public License 2.0 and used unmodified; its source

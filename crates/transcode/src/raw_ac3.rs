@@ -17,6 +17,7 @@ use std::path::Path;
 
 use craft_audio::ac3::{Decoder, parse_header};
 
+use crate::audio::sample_to_i16;
 use crate::{TranscodeError, io_error};
 
 /// The most bytes of one syncframe: AC-3's is 1920 words at 32 kHz (Table 5.18), E-AC-3's `frmsiz` counts up to
@@ -166,9 +167,8 @@ pub(crate) fn decode_to_wav(input: &Path, out: &Path) -> Result<(), TranscodeErr
                     left += sample * to_left;
                     right += sample * to_right;
                 }
-                // `as` saturates.
-                let left = ((left.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes();
-                let right = ((right.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes();
+                let left = sample_to_i16(left).to_le_bytes();
+                let right = sample_to_i16(right).to_le_bytes();
                 *out = [left[0], left[1], right[0], right[1]];
             }
         }

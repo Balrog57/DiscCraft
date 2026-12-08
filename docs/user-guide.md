@@ -290,7 +290,8 @@ switches as well.
   does not play in the monitor); Dolby TrueHD and DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
   they are taken out of the disc after the timeline is made, while you go on working (the status bar shows how far;
   the first time, reading a disc in a drive through takes some minutes). In a DVD project the build turns them into
-  DVD subtitles (four-color pictures). Encrypted discs cannot be read. The timeline shows at once; the clips are opened in the
+  DVD subtitles (four-color pictures). Encrypted discs cannot be read, nor the HEVC playlists of an Ultra HD Blu-ray
+  (the list says so). The timeline shows at once; the clips are opened in the
   background, so their pictures may take a minute to appear.
   With **Make the disc's menu a menu too** (on at first), the first menu the disc shows becomes a motion menu of
   the project: its picture is the first 30 seconds of the disc's menu video, with its music, and each of its

@@ -560,7 +560,7 @@ prints, made from DiscCraft's commands.
 ## 25.18 Blu-ray discs (`bluray`)
 
 - `bluray.playlists` — Blu-ray Playlists (File ▸ Import); not undoable  
-  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}`
+  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "hevc"?, "error"?}]}`
 
 ## 25.19 FilmCraft (`filmcraft`)
 

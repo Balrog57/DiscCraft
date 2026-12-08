@@ -313,21 +313,15 @@ fn channel(buffer: &AudioBuffer, index: usize, frame: usize) -> f32 {
         .unwrap_or(0.0)
 }
 
-fn sample_to_i16(value: f32) -> i16 {
+/// A sample (1.0 = full scale) as 16-bit PCM. The scale is 32768, the one the decoders and the AC-3
+/// encoder read 16-bit samples with, so a 16-bit source comes back bit-exact (M6.720: it was 32767,
+/// which took 1 off every sample above half scale).
+pub(crate) fn sample_to_i16(value: f32) -> i16 {
     if !value.is_finite() {
         return 0;
     }
-
-    let clamped = value.clamp(-1.0, 1.0);
-    let rounded = (clamped * 32767.0).round();
-
-    if rounded >= 32767.0 {
-        32767
-    } else if rounded <= -32767.0 {
-        -32767
-    } else {
-        rounded as i16
-    }
+    // `as` saturates; the clamp only keeps the intent visible.
+    (value * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
 #[cfg(test)]
@@ -414,9 +408,23 @@ mod tests {
     fn sample_clamping() {
         assert_eq!(sample_to_i16(1.0), 32767);
         assert_eq!(sample_to_i16(2.0), 32767);
-        assert_eq!(sample_to_i16(-1.0), -32767);
-        assert_eq!(sample_to_i16(-2.0), -32767);
+        assert_eq!(sample_to_i16(-1.0), -32768);
+        assert_eq!(sample_to_i16(-2.0), -32768);
         assert_eq!(sample_to_i16(f32::NAN), 0);
         assert_eq!(sample_to_i16(f32::INFINITY), 0);
+        assert_eq!(sample_to_i16(f32::NEG_INFINITY), 0);
+    }
+
+    /// M6.720: every 16-bit value read as value / 32768 comes back as itself (with 32767 as the
+    /// scale, every sample above half scale lost 1).
+    #[test]
+    fn sixteen_bit_samples_come_back_bit_exact() {
+        for value in i16::MIN..=i16::MAX {
+            assert_eq!(
+                sample_to_i16(f32::from(value) / 32768.0),
+                value,
+                "sample {value}"
+            );
+        }
     }
 }

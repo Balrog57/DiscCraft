@@ -534,7 +534,11 @@ mod tests {
                     .enumerate()
                 {
                     let snr = snr(want, got);
-                    let least = if info.audio_streams[0].sample_rate == 48_000 {
+                    // M9.122: craft-audio decodes Ogg Vorbis with its own decoder (craft-libs #2734), the media
+                    // reader another: the same sound within float rounding (139 dB, far past 16 bits' 98 dB).
+                    let least = if name.ends_with(".ogg") {
+                        120.0
+                    } else if info.audio_streams[0].sample_rate == 48_000 {
                         200.0
                     } else {
                         75.0

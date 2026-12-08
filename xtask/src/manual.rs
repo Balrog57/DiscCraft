@@ -504,6 +504,7 @@ fn picture_quality_html(text: &str, lang: &str) -> String {
     format!(
         "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{PICTURE_QUALITY_CSS}</style></head>\n<body>\n<main>\n{page}\n</main>\n</body></html>\n",
         title = escape(&title),
+        page = figures(&page),
     )
 }
 
@@ -523,6 +524,11 @@ fn picture_quality(root: &Path, version: &str) -> Result<()> {
             .map_err(|error| format!("{}: {error}", source.display()))?;
         let out = root.join("target").join("picture-quality").join(lang);
         std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+        // The pictures the page shows (docs/picture-quality/), beside the page as the Markdown links them.
+        let pictures = root.join("docs").join("picture-quality");
+        if pictures.is_dir() {
+            copy_tree(&pictures, &out.join("picture-quality"))?;
+        }
         let page = out.join("picture-quality.html");
         std::fs::write(&page, picture_quality_html(&text, lang))
             .map_err(|error| format!("{}: {error}", page.display()))?;
@@ -2255,6 +2261,10 @@ mod tests {
         );
         assert!(!japanese.contains("x.md"));
         assert!(japanese.contains("<html lang=\"ja\">"));
+        // A picture alone in its paragraph is a figure with its words as the caption.
+        let pictured = picture_quality_html("# T\n\n![A waterfall](picture-quality/a.png)\n", "en");
+        assert!(pictured.contains("<figure><img src=\"picture-quality/a.png\""));
+        assert!(pictured.contains("<figcaption>A waterfall</figcaption></figure>"));
     }
 
     #[test]
