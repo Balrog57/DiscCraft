@@ -155,7 +155,7 @@ clippy, the tests, the crates' layers, the assets' licences, and the manual's li
 ffmpeg installed, the tests that compare DiscCraft's output with ffmpeg run too (without it only those comparisons are
 skipped).
 
-The [user manual](docs/manual/en/README.md) explains how to use it. What is not done yet is in [open issues](docs/open-issues.md). What changed in each version is in the [changelog](CHANGELOG.md).
+The [user manual](docs/manual/en/README.md) explains how to use it. What is not done yet is in [open issues](docs/open-issues.md). What changed in each version is in the [changelog](CHANGELOG.md). How the converted video compares with the source and with other ways of making the disc is in [picture quality](docs/picture-quality.md).
 
 ## Driving it from an AI agent (MCP)
 
