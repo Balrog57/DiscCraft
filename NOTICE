@@ -45,7 +45,7 @@ the check's result window shows)
 
 This product includes software from PhotoCraft (https://github.com/storytold/photocraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: photocraft-io, photocraft-doc, photocraft-compose, photocraft-geom, photocraft-raster, photocraft-algo, photocraft-text.
-Pinned revision: a1151e894f4a9732491bae50c982af28f1711ec8
+Pinned revision: 892970771c8b07b26d0aac62b40eadcff07bed2e
 
 This product includes software from EffectCraft (https://github.com/storytold/effectcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: effectcraft-engine, effectcraft-host (and, through them, EffectCraft's project, render, media and export crates).
@@ -59,7 +59,7 @@ This product includes software from craft-libs (https://github.com/storytold/cra
 or the Apache License 2.0, at your option. FilmCraft, PhotoCraft, EffectCraft and SoundCraft pull in its crates at their own
 revisions. DiscCraft uses directly craft-audio (its AC-3 encoder, which makes the transcoded soundtracks Dolby Digital, and its
 AC-3 decoder, with which a raw AC-3 file is heard in the monitor, and its streaming decoder, which reads AIFF, AAC,
-MPEG audio, AC-3 and FLAC files a block at a time; revision 382efc16c5464ec490f5563e90e3b335c69246e8), craft-video (its H.264 encoder, formerly FilmCraft's
+MPEG audio, AC-3 and FLAC files a block at a time; revision 799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2), craft-video (its H.264 encoder, formerly FilmCraft's
 filmcraft-h264enc, which makes the HD Blu-ray video, and, only in a build with the transcode crate's `hevc` feature,
 its HEVC encoder for Ultra HD video; the same revision; in tests also its MPEG-2 decoder), craft-media
 (its MPEG-2 Systems, Matroska and MP4 readers, which take out video and audio that fit a disc as they are, and its
@@ -84,7 +84,7 @@ craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
 Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (branch
-disccraft, under the same licences), which adds to that revision craft-libs pull requests #1992 and #2017 (H.264
+disccraft, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
 field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding (frame pictures or field pairs, chosen per frame),
 seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660), and one-pass H.264
 VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
