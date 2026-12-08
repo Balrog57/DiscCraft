@@ -91,7 +91,10 @@ impl DiscCraftApp {
             });
         self.pending_reads = waiting;
         for read in done {
+            // M6.697: what waited for its documents is one Edit ▸ Undo, as it would have been at once.
+            self.session.begin_undo_group();
             (read.then)(self);
+            self.session.end_undo_group();
         }
     }
 }
@@ -170,7 +173,7 @@ mod tests {
 
     /// M6.694: File ▸ Import ▸ Menu… with a PSD that takes 6 s to read: the window goes on (no pass waits for the
     /// read), says it is reading the file, and makes the menu once the file is read, once, as the import did before
-    /// (the same steps to undo: the menu, then the title button and First Play when they were not set).
+    /// (M6.697: one step to undo, the menu with the title button and First Play when they were not set).
     #[test]
     fn a_menu_is_imported_while_the_window_goes_on() {
         let dir = disccraft_test_support::TempDir::new("read-import").unwrap();

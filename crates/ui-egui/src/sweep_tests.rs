@@ -734,9 +734,13 @@ impl World {
         CAUGHT.with(|caught| *caught.borrow_mut() = Some(Vec::new()));
         let app = &mut self.app;
         let ctx = &self.ctx;
+        // M6.697: once a pass: egui runs the pass's closure again when the pass asks for it (a sizing pass), and the
+        // action ran twice then (two buttons for Add Button, every file imported twice), as a click in the window
+        // never does (its action is taken from the menu bar once).
+        let mut action = action;
         let ran = catch_unwind(AssertUnwindSafe(|| {
             let output = ctx.run_ui(input, |ui| {
-                if let Some(action) = action {
+                if let Some(action) = action.take() {
                     app.run_action(ui, action);
                 }
                 app.ui(ui);
@@ -1714,6 +1718,38 @@ fn record_pass_time(name: &str, took: Duration, path: &[String]) {
     }
 }
 
+/// M6.697: with `DISCCRAFT_SWEEP_UNDO=<file>`, each action or gesture that left more than one undo step is written to
+/// the end of that file as a line: the steps, the sweep's name, the steps' labels and the gestures that led there
+/// (tab-separated): one thing the user did should be one Edit ▸ Undo.
+fn record_undo_steps(name: &str, world: &World, before: usize, path: &[String]) {
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(file) = std::env::var_os("DISCCRAFT_SWEEP_UNDO") else {
+        return;
+    };
+    let labels = world.app.session.undo_labels();
+    let Some(added) = labels.get(before.min(labels.len())..) else {
+        return;
+    };
+    if added.len() < 2 {
+        return;
+    }
+    let line = format!(
+        "{}\t{name}\t{}\t{}\n",
+        added.len(),
+        added.join(" + "),
+        path.join(" ▸ ")
+    );
+    let _guard = WRITE.lock();
+    if let Ok(mut out) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        use std::io::Write as _;
+        let _ = out.write_all(line.as_bytes());
+    }
+}
+
 /// A pass slower than this is a problem (the window would stop answering for that long):
 /// `DISCCRAFT_SWEEP_SLOW_SECS`, else 10 s (`cargo xtask coverage` allows more, its build is slower).
 fn slow_pass() -> Duration {
@@ -1772,6 +1808,7 @@ impl Sweep {
             action.map_or("(nothing run)".to_owned(), |a| format!("{a:?}")),
         ];
         self.history.clone_from(&path);
+        let steps_before = world.app.session.undo_depth();
         let mut seen = self.pass(
             &mut world,
             Vec::new(),
@@ -1790,6 +1827,7 @@ impl Sweep {
                 true,
             )?;
         }
+        record_undo_steps(&self.name, &world, steps_before, &path);
         // The window's own controls once per selection (all of them in the run with nothing run), the ones an action
         // opened once for that action.
         let root = path[1].clone();
@@ -1890,7 +1928,9 @@ impl Sweep {
                 .iter()
                 .map(|shown| shown.key.clone())
                 .collect();
+            let steps_before = world.app.session.undo_depth();
             seen = self.perform(&mut world, &control, &mut path)?;
+            record_undo_steps(&self.name, &world, steps_before, &path);
             // Back to the window when what is open has nothing left to do (Escape closes it).
             let done = |seen: &Seen, clicked: &HashSet<String>| {
                 let mut open = seen

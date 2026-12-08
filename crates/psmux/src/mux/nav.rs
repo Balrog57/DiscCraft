@@ -5,9 +5,14 @@ use super::{CellInfo, MuxError, MuxInput, VobuRecord, invalid};
 use crate::mux::hli::{Hli, write_hli};
 use crate::sink::{SECTOR, SectorSink};
 
-const SYSTEM_HEADER: &[u8] = &[
-    0x00, 0x00, 0x01, 0xBB, 0x00, 0x12, 0x80, 0xC4, 0xE1, 0x04, 0xE1, 0xFF, 0xB9, 0xE0, 0xE8, 0xB8,
-    0xE0, 0x08, 0xBD, 0xE0, 0x3A, 0xBF, 0xE0, 0x02,
+/// The NAV pack's system header (ITU-T H.222.0 2.5.3.5): rate bound 25,200 × 50 bytes/s, an audio bound and a
+/// video bound of 1, then each stream's P-STD buffer bound: video (0xB9, 232 KiB), all audio streams (0xB8, 4 KiB),
+/// private streams 1 (0xBD, 58 KiB) and 2 (0xBF, 2 KiB). M6.708: for audio streams P-STD_buffer_bound_scale is 0
+/// (the bound in 128-byte units, `C0 20`; it was `E0 08`, scale 1, 8 KiB), and packet_rate_restriction_flag,
+/// undefined without CSPS_flag, is 0 (`7F`, was `FF`), as in Encore's discs. The menus' NAV packs have it too.
+pub(super) const SYSTEM_HEADER: &[u8] = &[
+    0x00, 0x00, 0x01, 0xBB, 0x00, 0x12, 0x80, 0xC4, 0xE1, 0x04, 0xE1, 0x7F, 0xB9, 0xE0, 0xE8, 0xB8,
+    0xC0, 0x20, 0xBD, 0xE0, 0x3A, 0xBF, 0xE0, 0x02,
 ];
 const PCI_HEADER: &[u8] = &[0x00, 0x00, 0x01, 0xBF, 0x03, 0xD4, 0x00];
 const DSI_HEADER: &[u8] = &[0x00, 0x00, 0x01, 0xBF, 0x03, 0xFA, 0x01];
@@ -369,4 +374,43 @@ fn bcd_time(elapsed_90k: u32, ntsc: bool) -> u32 {
 fn bcd2(value: u32) -> u32 {
     let value = value % 100;
     ((value / 10) << 4) | (value % 10)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SYSTEM_HEADER;
+
+    /// M6.708: the NAV pack's system header as ITU-T H.222.0 2.5.3.5 has it: its length, the reserved bits, and each
+    /// stream's P-STD_buffer_bound_scale 0 for audio streams (0xB8 all of them, 0xC0 to 0xDF) and 1 for video (0xB9,
+    /// 0xE0 to 0xEF). Before, the audio streams' bound had scale 1 and packet_rate_restriction_flag was 1.
+    #[test]
+    fn the_system_header_is_as_h222_has_it() {
+        assert_eq!(&SYSTEM_HEADER[..4], &[0, 0, 1, 0xBB]);
+        let length = usize::from(u16::from_be_bytes([SYSTEM_HEADER[4], SYSTEM_HEADER[5]]));
+        assert_eq!(SYSTEM_HEADER.len(), 6 + length);
+        // CSPS_flag 0, so packet_rate_restriction_flag is not used: 0, then seven reserved bits of 1.
+        assert_eq!(SYSTEM_HEADER[9] & 0x01, 0);
+        assert_eq!(SYSTEM_HEADER[11], 0x7F);
+        let mut streams = Vec::new();
+        for &[id, flags, low] in SYSTEM_HEADER[12..].as_chunks::<3>().0 {
+            assert_eq!(flags >> 6, 0b11, "stream {id:#x}");
+            let scale = (flags >> 5) & 1;
+            let bound = usize::from(u16::from_be_bytes([flags & 0x1F, low]));
+            match id {
+                0xB8 | 0xC0..=0xDF => assert_eq!(scale, 0, "audio stream {id:#x}"),
+                0xB9 | 0xE0..=0xEF => assert_eq!(scale, 1, "video stream {id:#x}"),
+                _ => {}
+            }
+            streams.push((id, bound * if scale == 1 { 1024 } else { 128 }));
+        }
+        assert_eq!(
+            streams,
+            [
+                (0xB9, 232 * 1024),
+                (0xB8, 4096),
+                (0xBD, 58 * 1024),
+                (0xBF, 2048)
+            ]
+        );
+    }
 }

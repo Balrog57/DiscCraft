@@ -135,7 +135,10 @@ impl DiscCraftApp {
             self.dialogs.ask(dialog, then);
         }
         for (then, answer) in self.dialogs.take_answers() {
+            // M6.697: what a dialog's answer does is one Edit ▸ Undo (each file of an import was a step).
+            self.session.begin_undo_group();
             self.dialog_answered(ctx, then, answer);
+            self.session.end_undo_group();
         }
     }
 

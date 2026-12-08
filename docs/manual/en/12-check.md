@@ -18,7 +18,7 @@ indicates a good location), use the same icons.
 
 | Category | What is checked |
 |---|---|
-| **Button Links** | Buttons with no destination or unset links, buttons outside the frame, non-existent default buttons |
+| **Button Links** | Buttons with no destination or unset links, buttons outside the frame, non-existent default buttons, buttons the arrow keys cannot reach from the button a menu opens on, menus whose links lead only to other menus |
 | **First play** | Whether First Play is set |
 | **Orphans** | Timelines and menus that cannot be reached from any item (**Orphaned timeline**, **Orphaned menu**) |
 | **End actions** | Items with an unset End Action |
@@ -54,6 +54,8 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **A link goes to an item that no longer exists.** | Link it again to an item that is there |
 | **The button lies outside the frame.** | Move or shrink the button into the picture |
 | **The default button does not exist.** | Choose one of the menu's buttons as its default button |
+| **The arrow keys cannot reach this button from the button the menu opens on.** | Draw a route to it from another button (**View ▸ Show Button Routing**, Ctrl+7), turn **Automatically Route Buttons** back on, or remove the button. A DVD remote's number keys can still pick it, so this is a warning ([17.3](17-advanced.md#173-setting-routing-and-numbers-manually)) |
+| **This menu's links lead only to other menus: nothing goes on to a title, stops, or returns.** | Link one of its buttons, or its end action, to a title, a playlist, **Stop** or **Last menu**. Otherwise the viewer can only move among these menus (each menu of the loop is listed) |
 | **Resume does nothing here: no title's Menu button nor the Title button shows this menu.** | Link the button elsewhere, or make the menu a title's remote menu or the Title button's |
 | **First Play is not set.** | Choose what the disc plays first in the disc's properties |
 | **Orphaned timeline**, **Orphaned menu** | Nothing leads to it: link a button or an end action to it, or delete it |

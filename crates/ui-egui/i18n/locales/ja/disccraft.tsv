@@ -378,6 +378,9 @@
 	Bottom Bar	下部のバー
 	Chapter Grid	チャプターグリッド
 	Left List	左のリスト
+	Marquee	マーキー
+	Chapter Strip	チャプターの帯
+	Language Selection	言語の選択
 	Wide Button	ワイドボタン
 	Small Button	小さいボタン
 	Tile	タイル
@@ -984,6 +987,8 @@
 	Buttons overlap.	ボタンが重なっています。
 	The button lies outside the frame.	ボタンがフレームの外にあります。
 	The default button does not exist.	既定のボタンが存在しません。
+	The arrow keys cannot reach this button from the button the menu opens on.	メニューが開いたときのボタンから、矢印キーでこのボタンへ移れません。
+	This menu's links lead only to other menus: nothing goes on to a title, stops, or returns.	このメニューのリンクはほかのメニューにしか行きません。タイトルへ進むことも、止めることも、戻ることもできません。
 	There are too many buttons.	ボタンの数が多すぎます。
 	The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons.	16:9 のメニューに 18 を超えるボタンがあるため、4:3 のテレビではハイライトがボタンに表示されません。
 	A layer lies outside the frame.	レイヤーがフレームの外にあります。
@@ -1841,6 +1846,8 @@ xmp:tiff	Copyright	著作権
 	Set Auto Activate	自動で決定を設定
 	Set Blu-ray Codec	Blu-ray のコーデックを設定
 	Set Blu-ray Video	Blu-ray のビデオを設定
+	Same as Source Frame Rate	素材と同じフレームレート
+	Blu-ray video set to {profile}	Blu-ray のビデオを {profile} にしました
 	Set Button Audio / Subtitle	ボタンのオーディオ / 字幕を設定
 	Set Button Highlight Group	ボタンのハイライトグループを設定
 	Set Button Kind	ボタンの種類を設定
@@ -1981,3 +1988,21 @@ xmp:tiff	Copyright	著作権
 	The timeline has no video: drag a video from the Project panel onto it.	タイムラインにビデオがありません。プロジェクトパネルからビデオをドラッグしてください。
 	Drag a video from the Project panel onto the timeline	プロジェクトパネルからビデオをタイムラインにドラッグしてください
 	Drop the chapter marker on a button to link it	チャプターマーカーはボタンの上にドロップするとリンクできます
+	Missing file	ファイルがない
+	Cannot be read	読めない
+	Not as the format lays it out	形式どおりでない
+	Cut short	途中で切れている
+	Wrong size	大きさが違う
+	Backup differs	バックアップが違う
+	Broken reference	参照先がない
+	Out of range	範囲の外
+	Wrong place on the disc	ディスクの上の位置が違う
+	Not a disc	ディスクではない
+	Other problem	ほかの問題
+	The built disc has {n} structural errors: the Build panel's Result lists them	ビルドしたディスクの構造にエラーが {n} 件あります。ビルドパネルの「結果」に一覧があります
+	Checking the disc's structure…	ディスクの構造を検査しています…
+	Structure check: no problems	構造の検査: 問題なし
+	Structure check: {errors} errors, {warnings} warnings	構造の検査: エラー {errors} 件、警告 {warnings} 件
+	Copy Report	レポートをコピー
+	Copies the check's report (in English, as disccraft-cli check-disc prints it), with each problem's object and numbers.	検査のレポートをコピーします（disccraft-cli check-disc が出すのと同じ英語の文で、問題ごとの対象と数値も入ります）。
+	Copied the structure check's report	構造の検査のレポートをコピーしました

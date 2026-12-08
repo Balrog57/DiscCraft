@@ -15,7 +15,9 @@
 )]
 
 mod capacity;
+mod menu_exits;
 mod reach;
+mod routing;
 mod streams;
 
 pub use disccraft_dvd::Estimate;
@@ -57,6 +59,8 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
 
     if !base_errors {
         check_navigation(project, &mut problems);
+        // M6.698: buttons the arrow keys never reach.
+        routing::check(project, &mut problems);
         capacity::check(project, &mut problems);
         streams::check(project, &mut problems);
         problems.extend(

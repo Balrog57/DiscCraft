@@ -237,7 +237,7 @@ pub fn load_bdmv_from(files: &DiscFiles) -> Result<BdDisc, VmError> {
 /// The first interactive composition of a clip's IG stream, read from its start.
 /// The interactive graphics of the clip at `path`: its first composition, with the objects and palettes of the
 /// stream. The IG streams of a clip are on PIDs 0x1400 to 0x141F (DiscCraft writes the first).
-fn clip_menu(files: &DiscFiles, name: &str) -> Result<Option<BdMenu>, VmError> {
+pub(crate) fn clip_menu(files: &DiscFiles, name: &str) -> Result<Option<BdMenu>, VmError> {
     let head = files.read_at(name, 0, IG_SCAN_BYTES)?;
     let path = files.describe(name);
     for pid in disccraft_m2tsmux::IG_PID..disccraft_m2tsmux::IG_PID + 0x20 {

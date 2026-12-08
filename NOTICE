@@ -15,7 +15,9 @@ filmcraft-codecs
 filmcraft-project
 filmcraft-format
 
-Pinned revision: 1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339
+Pinned revision: 1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339, taken from the fork https://github.com/mOqOm/filmcraft
+(branch disccraft, commit 911e594d023ac297cfb378e97551467f14f99d5f, under the same licences), which adds to that revision
+FilmCraft pull request #5682 (Matroska PCM blocks placed back to back, not at their millisecond timestamps).
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
 FilmCraft up to a9429d82d2e5b87539eb38926d5fc0f2ddcd7724):

@@ -17,6 +17,8 @@ const MENU_KEYS: [Key; 5] = [Key::Up, Key::Down, Key::Left, Key::Right, Key::Ent
 pub struct Report {
     /// VMGM PGCNs reached as menus.
     pub menus_seen: BTreeSet<u16>,
+    /// M6.715: title set menus reached, as (title set, PGCN in its menus).
+    pub vts_menus_seen: BTreeSet<(u8, u16)>,
     /// Title/chapter pairs reached.
     pub chapters_reached: BTreeSet<(u8, u16)>,
     /// Paths that ended in a non-loop error.
@@ -53,7 +55,19 @@ pub fn explore(model: &DiscModel) -> Report {
         record_location(&mut report, &location);
 
         match location {
-            Location::Menu { .. } => {
+            Location::Menu { .. } | Location::VtsMenu { .. } => {
+                // M6.715: a menu without buttons has no keys to press (another tool's menu PGC that only plays a
+                // picture, as Encore's root menu does before it links on); with no end action either, the viewer
+                // is stuck there.
+                if let Some(menu) = vm.shown_menu().filter(|menu| menu.buttons.is_empty()) {
+                    if menu.post.is_empty() {
+                        let label = if path.is_empty() { "start" } else { &path };
+                        report
+                            .dead_ends
+                            .push(format!("{label}: a menu without buttons or an end action"));
+                    }
+                    continue;
+                }
                 for key in MENU_KEYS {
                     let new_path = append_path(&path, key_label(key));
                     let mut next = vm.clone();
@@ -107,6 +121,9 @@ fn record_location(report: &mut Report, location: &Location) {
     match location {
         Location::Menu { pgcn, .. } => {
             report.menus_seen.insert(*pgcn);
+        }
+        Location::VtsMenu { vts, pgcn, .. } => {
+            report.vts_menus_seen.insert((*vts, *pgcn));
         }
         Location::Title { title, chapter } => {
             report.chapters_reached.insert((*title, *chapter));

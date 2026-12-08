@@ -464,6 +464,8 @@ pub struct DiscCraftApp {
     pub(crate) doc_capture: Option<crate::doc_capture::DocCapture>,
     pub(crate) last_output_kind: Option<OutputKind>,
     pub(crate) simulate: Option<SimulateSummary>,
+    /// The structural check of the built disc (M6.716), from the preview or Simulate.
+    pub(crate) disc_check: Option<crate::disc_check::DiscCheck>,
     pub(crate) usage: Option<Usage>,
     pub(crate) problems: Vec<ProblemView>,
     /// A media file is still being opened on its own thread (a long file takes seconds): the estimate, the check
@@ -754,6 +756,7 @@ impl DiscCraftApp {
             doc_capture: crate::doc_capture::from_env(),
             last_output_kind: None,
             simulate: None,
+            disc_check: None,
             usage: None,
             problems: Vec::new(),
             media_pending: false,
@@ -836,6 +839,10 @@ impl DiscCraftApp {
         // M15.1: the user manual's screenshot script, when one runs.
         self.play_capture(ui);
 
+        // M6.697: what the window does on this pass for what the user did (a click, a key, a drop, a drag let go) is
+        // one Edit ▸ Undo, however many commands it runs (a menu imported with the Title button and First Play set to
+        // it). The control channel's requests and the screenshot script above stay a step each.
+        self.session.begin_undo_group();
         if let Some(result) = self.build_job.poll() {
             self.handle_build_result(result);
         }
@@ -850,6 +857,7 @@ impl DiscCraftApp {
         // M6.688: a close, open or new project that waited for the job it stopped.
         self.resume_after_stop(ui.ctx());
         self.poll_bluray_subtitles(ui.ctx());
+        self.poll_disc_check(ui.ctx());
         // M6.621: every pass, as the other jobs (it was only while the Library's tab was drawn: with another tab of its
         // dock in front, the files copied were not taken in until the tab came back).
         self.poll_library_import(ui.ctx());
@@ -933,6 +941,7 @@ impl DiscCraftApp {
         let _ = crate::pickwhip::draw_tether(ui.ctx());
         // M9.82: the control channel's input this pass carried has run; its replies, and the screenshots', go out.
         self.finish_control(ui.ctx());
+        self.session.end_undo_group();
         // What the status bar said, for the session log (Help ▸ Reveal Log Files…).
         if self.status != self.logged_status {
             crate::help::log(&format!("status: {}", self.status));
@@ -1411,6 +1420,7 @@ impl DiscCraftApp {
         self.last_build = None;
         self.last_output_kind = None;
         self.simulate = None;
+        self.disc_check = None;
         self.usage = None;
         self.problems.clear();
         self.usage_dirty = true;
@@ -1769,6 +1779,7 @@ impl DiscCraftApp {
                 self.last_build = Some(report);
                 self.last_output_kind = self.build_job.output_kind;
                 self.simulate = None;
+                self.disc_check = None;
                 self.transcode_dirty = true;
             }
             Err(error) => {
@@ -1781,6 +1792,7 @@ impl DiscCraftApp {
                     self.build_failure = Some(error);
                 }
                 self.simulate = None;
+                self.disc_check = None;
             }
         }
     }

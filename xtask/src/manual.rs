@@ -18,7 +18,9 @@
 //!
 //! `cargo xtask manual --release <tag>` (M15.17) makes the PDF of every language with the release's version on the
 //! title page, for the GitHub release: `target/release-assets/disccraft-<version>-manual-<lang>.pdf`, refused when it
-//! holds a path of this computer.
+//! holds a path of this computer. With it (M15.31), the picture quality comparison of every language
+//! (docs/picture-quality.md, .ja.md) as `disccraft-<version>-picture-quality-<lang>.pdf`, checked the same way;
+//! `--picture-quality <tag>` makes those alone.
 
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -288,6 +290,15 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     {
         return release(root, tag);
     }
+    if let Some(tag) = args
+        .iter()
+        .position(|arg| arg == "--picture-quality")
+        .and_then(|at| args.get(at + 1))
+    {
+        let version =
+            release_version(tag).ok_or(format!("{tag}: not a release tag (v0.1.0-alpha.15)"))?;
+        return picture_quality(root, version);
+    }
     let lang = args
         .iter()
         .position(|arg| arg == "--lang")
@@ -368,22 +379,158 @@ fn release(root: &Path, tag: &str) -> Result<()> {
         }
         let book = write_book(root, &lang, &root.join("target").join("manual").join(&lang))?;
         pdf(&book, &lang, &book_title(root, &lang), version)?;
-        let printed = book.with_extension("pdf");
-        let bytes =
-            std::fs::read(&printed).map_err(|error| format!("{}: {error}", printed.display()))?;
-        if let Some(found) = private
-            .iter()
-            .find(|path| find(&bytes, path.as_bytes()).is_some())
-        {
-            return Err(format!(
-                "{} holds \"{found}\": not to be published",
-                printed.display()
-            ));
-        }
         let target = assets.join(format!("disccraft-{version}-manual-{lang}.pdf"));
-        std::fs::copy(&printed, &target)
-            .map_err(|error| format!("{}: {error}", target.display()))?;
+        publish(&book.with_extension("pdf"), &private, &target)?;
         println!("manual ({lang}): {}", target.display());
+    }
+    picture_quality(root, version)
+}
+
+/// Copies the PDF `printed` to `target` for a release, unless it holds one of the `private` paths of this computer.
+fn publish(printed: &Path, private: &[String], target: &Path) -> Result<()> {
+    let bytes =
+        std::fs::read(printed).map_err(|error| format!("{}: {error}", printed.display()))?;
+    if let Some(found) = private
+        .iter()
+        .find(|path| find(&bytes, path.as_bytes()).is_some())
+    {
+        return Err(format!(
+            "{} holds \"{found}\": not to be published",
+            printed.display()
+        ));
+    }
+    std::fs::copy(printed, target).map_err(|error| format!("{}: {error}", target.display()))?;
+    Ok(())
+}
+
+/// The picture quality comparison (M15.31): its Markdown in docs/, by language.
+const PICTURE_QUALITY: [(&str, &str); 2] = [
+    ("en", "picture-quality.md"),
+    ("ja", "picture-quality.ja.md"),
+];
+
+/// The picture quality comparison's CSS after the book's: no title page (the title heads the first page, which is
+/// numbered too), its tables in smaller type, the first column of a table of figures wrapped (the task numbers of the
+/// list of changes are not), the figures to the right.
+const PICTURE_QUALITY_CSS: &str = r#"
+@page :first { @bottom-center { content: counter(page); } }
+h1 { margin-top: 0; font-size: 18pt; }
+table { font-size: 8.5pt; line-height: 1.45; }
+th, td { padding: 3pt 5pt; }
+th:first-child { white-space: nowrap; }
+table:has(td[style*="right"]) td:first-child { white-space: normal; }
+td[style*="right"] { white-space: nowrap; }
+"#;
+
+/// Whether a table cell of the picture quality comparison is a figure alone (`−4.5 %`, `**+9.5**`, `—`).
+fn figure_cell(cell: &str) -> bool {
+    let bare = cell.trim().trim_matches('*').trim();
+    !bare.is_empty()
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_digit() || " .,%+-\u{2212}\u{2014}".contains(c))
+}
+
+/// The Markdown `text` with every table's columns that hold figures alone (all but the first, every row) set to the
+/// right.
+fn align_figures(text: &str) -> String {
+    let cells = |line: &str| -> Vec<String> {
+        line.trim()
+            .trim_start_matches('|')
+            .trim_end_matches('|')
+            .split('|')
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        let rows: Vec<&str> = lines
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|row| row.trim_start().starts_with('|'))
+            .copied()
+            .collect();
+        let (Some(header), Some(separator), Some(body)) =
+            (rows.first(), rows.get(1), rows.get(2..))
+        else {
+            out.push((*line).to_owned());
+            at += 1;
+            continue;
+        };
+        let body: Vec<Vec<String>> = body.iter().map(|row| cells(row)).collect();
+        let marks: Vec<&str> = (0..cells(separator).len())
+            .map(|column| {
+                let figures = column > 0
+                    && !body.is_empty()
+                    && body
+                        .iter()
+                        .all(|row| row.get(column).is_some_and(|cell| figure_cell(cell)));
+                if figures { "---:" } else { "---" }
+            })
+            .collect();
+        out.push((*header).to_owned());
+        out.push(format!("|{}|", marks.join("|")));
+        out.extend(rows.iter().skip(2).map(|row| (*row).to_owned()));
+        at += rows.len();
+    }
+    out.join("\n")
+}
+
+/// The HTML page of the picture quality comparison `text` in `lang`: its line of links to the other language left
+/// out, its tables' figures to the right.
+fn picture_quality_html(text: &str, lang: &str) -> String {
+    use pulldown_cmark::{Options, Parser, html};
+    let switch = |line: &str| line.starts_with("English | ") || line.starts_with("[English](");
+    let body: String = text
+        .lines()
+        .enumerate()
+        .filter(|(at, line)| *at > 0 || !switch(line))
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = align_figures(&body);
+    let title = headings(&body)
+        .into_iter()
+        .find(|(level, _)| *level == 1)
+        .map_or_else(|| "DiscCraft".to_owned(), |(_, words)| words);
+    let mut page = String::new();
+    html::push_html(
+        &mut page,
+        join_japanese_lines(Parser::new_ext(&body, Options::ENABLE_TABLES).collect()).into_iter(),
+    );
+    format!(
+        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{PICTURE_QUALITY_CSS}</style></head>\n<body>\n<main>\n{page}\n</main>\n</body></html>\n",
+        title = escape(&title),
+    )
+}
+
+/// `--picture-quality <tag>` and with `--release` (M15.31): the picture quality comparison of every language printed
+/// as `target/release-assets/disccraft-<version>-picture-quality-<lang>.pdf`, refused when it holds a path of this
+/// computer.
+fn picture_quality(root: &Path, version: &str) -> Result<()> {
+    let browser = browser().ok_or(
+        "no browser to print the PDF with: install Edge, Chrome or Chromium, or name one in DISCCRAFT_BROWSER",
+    )?;
+    let assets = root.join("target").join("release-assets");
+    std::fs::create_dir_all(&assets).map_err(|error| format!("{}: {error}", assets.display()))?;
+    let private = private_paths(root);
+    for (lang, name) in PICTURE_QUALITY {
+        let source = root.join("docs").join(name);
+        let text = std::fs::read_to_string(&source)
+            .map_err(|error| format!("{}: {error}", source.display()))?;
+        let out = root.join("target").join("picture-quality").join(lang);
+        std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+        let page = out.join("picture-quality.html");
+        std::fs::write(&page, picture_quality_html(&text, lang))
+            .map_err(|error| format!("{}: {error}", page.display()))?;
+        let printed = page.with_extension("pdf");
+        print_pdf(&browser, &page, &printed)?;
+        let target = assets.join(format!("disccraft-{version}-picture-quality-{lang}.pdf"));
+        publish(&printed, &private, &target)?;
+        println!("picture quality ({lang}): {}", target.display());
     }
     Ok(())
 }
@@ -2074,8 +2221,41 @@ mod tests {
         private_paths, refit, region, release_version, relink, results, section_leads, unarrange,
         with_pages,
     };
+    use super::{align_figures, figure_cell, picture_quality_html};
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
+
+    #[test]
+    fn the_picture_quality_tables_set_their_figures_to_the_right() {
+        assert!(figure_cell("**\u{2212}4.5 %**"));
+        assert!(figure_cell("+9.5"));
+        assert!(figure_cell("\u{2014}"));
+        assert!(!figure_cell("M6.646"));
+        assert!(!figure_cell(""));
+        let text = "# T\n\n| Made | Before | Now |\n|---|---|---|\n| SD \u{2192} DVD (4 Mbps) | \u{2212}10.2 % | **\u{2212}8.2 %** |\n\
+                    | HD | \u{2014} | +1.0 |\n\n| Number | Change |\n|---|---|\n| M6.646 | Trellis |\n";
+        let aligned = align_figures(text);
+        assert!(aligned.contains("| Made | Before | Now |\n|---|---:|---:|\n| SD"));
+        assert!(aligned.contains("| Number | Change |\n|---|---|\n| M6.646"));
+        // The language links go; the title stays; the figures are set to the right in the page.
+        let page = picture_quality_html(
+            &format!("English | [\u{65e5}\u{672c}\u{8a9e}](x.ja.md)\n\n{text}"),
+            "en",
+        );
+        assert!(!page.contains("x.ja.md"));
+        assert!(page.contains("<title>T</title>"));
+        assert!(page.contains("<h1>T</h1>"));
+        assert!(
+            page.contains("<td style=\"text-align: right\"><strong>\u{2212}8.2 %</strong></td>")
+        );
+        assert!(page.contains("<td>M6.646</td>"));
+        let japanese = picture_quality_html(
+            "[English](x.md) | \u{65e5}\u{672c}\u{8a9e}\n\n# \u{753b}\u{8cea}\n",
+            "ja",
+        );
+        assert!(!japanese.contains("x.md"));
+        assert!(japanese.contains("<html lang=\"ja\">"));
+    }
 
     #[test]
     fn figures_are_numbered_in_their_chapter_and_results_marked() {

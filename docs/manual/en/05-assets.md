@@ -193,12 +193,14 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 > **Details**
 >
 > - Supported formats: NTSC (4:1:1), PAL (4:2:0), DVCPRO PAL (4:1:1), DVCPRO50 (4:2:2, 50 Mb/s). Aspect ratios 4:3 and
->   16:9. DVCPRO HD is not supported.
+>   16:9. DVCPRO HD (100 Mb/s) is read too, as 1080/60i, 1080/50i, 720/60p and 720/50p: its horizontally squeezed
+>   picture (1280 × 1080, 1440 × 1080, 960 × 720) is shown 16:9, scaled down for a DVD and kept HD on a Blu-ray.
 > - For discs, conversion preserves the field order, read from the DV frames' own flag (usually bottom-field-first;
 >   a top-field-first or progressive flag is followed).
 > - Audio: Type 2 AVI uses its PCM stream. Audio within DV frames (Type 1 AVI, raw DV files) reads 16-bit (48, 44.1, 32
 >   kHz) and 12-bit / 32 kHz. The second 12-bit audio channel (for dubbing), if recorded, becomes the file's second
->   audio stream. For DVCPRO50, CH3 / CH4 is the second stream.
+>   audio stream. For DVCPRO50, CH3 / CH4 is the second stream. For DVCPRO HD, the pairs CH1 / CH2 to CH7 / CH8 are
+>   the first to fourth streams.
 
 ### Other Files
 
@@ -302,6 +304,22 @@ Properties panel.
 > - The **Blu-ray Transcode** list in the Properties panel shows all options (Blu-ray presets for both codecs, DVD
 >   presets, SD items, **Automatic: <Format>** for each format/codec, and finally **Automatic**). Items not creatable in
 >   the project are grayed out with a reason.
+
+### Matching the Disc's Frame Rate to a Video
+
+On an HD Blu-ray, right-click a video asset in the **Project** panel and choose **Same as Source Frame Rate**: the
+disc's Blu-ray video takes the format at its current size whose frame rate is the video's, and the status bar says
+**Blu-ray video set to ‹format›**. One **Edit ▸ Undo** takes it back.
+
+> **Details**
+>
+> - Only the frame rate changes; the size (1920×1080, 1440×1080 or 1280×720) stays as chosen in the **Disc** panel.
+> - At 1080 lines a 29.97 or 25 frames/s video takes 1080i59.94 or 1080i50: the Blu-ray formats at those rates are
+>   interlaced, and the video's progressive frames go on the disc as two fields each.
+> - A rate no format has at that size (50 or 59.94 at 1080 lines, 30) is refused: choose a format in the Disc panel.
+> - The rate the video declares is used. A video whose pictures are not evenly timed (MPEG-2 with soft pulldown) is
+>   refused; a variable-frame-rate file is taken at the rate it declares, so use a fixed-rate video as the reference.
+> - The clips themselves are imported and transcoded as before.
 
 ### Quality Presets
 

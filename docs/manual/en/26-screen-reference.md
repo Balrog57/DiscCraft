@@ -28,6 +28,7 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 | The chapters under a selected timeline | Columns **Chapter**, **Name**, **Timeline**, **Chapter In** (where it starts) and **Poster** (its poster frame); a click selects the chapter |
 | The delete button | **Delete the selected item. Links to it become not set. An asset that is in use cannot be deleted.** |
 | Files dragged over the window | **Drop to import ‹n› items into the project** |
+| **Same as Source Frame Rate** | In a video asset's right-click menu on an HD Blu-ray: the disc's Blu-ray video takes the video's frame rate at its size ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 
 ## 26.2 Properties Panel
 
@@ -143,7 +144,10 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 
 The **General** set holds these menus: **Plain Dark**, **Plain Light** (buttons Play, **Setup** and Quit), **Bottom
 Bar**, **Chapter Grid**, **Thumbnail Grid**, **Chapter Pages**, **Scene Pages** (with previous and next buttons),
-**Left List**; these buttons: **Wide Button**, **Small Button**, **Tile**, **Video Thumbnail**, **Full-Width Bar**; and
+**Left List**, **Marquee** (Play Movie, **Chapters**, **Extras** and **Setup**), **Chapter Strip** (four chapter
+thumbnails with previous, main menu and next buttons), **Language Selection** (**Audio** and **Subtitles** buttons
+that start with no link: link each to the menu or title that sets that stream, and a main menu button); these
+buttons: **Wide Button**, **Small Button**, **Tile**, **Video Thumbnail**, **Full-Width Bar**; and
 these backgrounds: **Black**, **Charcoal**, **Navy**, **Forest**, **Wine**, **Ivory**. The chapter menus work as chapter
 index templates ([8.3](08-playlists.md#83-chapter-index)).
 
@@ -242,6 +246,7 @@ moves the panel (**Drag the tab to move the panel**).
 | The usage line | **‹size› used. ‹size› free.**; its tip: **‹size› used for multiplexing.** and **‹size› used for DVD-ROM content.** (or **‹size› used for BD-ROM content.**); with a layer break also **Layer 0 (up to the layer break): about ‹n› of ‹limit›. Layer 1: about ‹n›, at most as much as layer 0.** and **Room left: ‹size› on layer 0, ‹size› on layer 1.** |
 | The progress | **Preparing…**, **Transcoding ‹name›** or **Transcoding ‹title›: ‹n›% (‹time›)**, **Writing the disc image**, with **Time left: about ‹time›**; after **Stop** **Cancelling…** (a disc: **Stopping…**). Its tip: **The window can be minimized: the taskbar button shows how far it is.** |
 | The Media panel while it reads | **Reading ‹n› media files** and their names |
+| The structure check (under **Simulate**) | **Checking the disc's structure…**, **Structure check: no problems** or **Structure check: ‹n› errors, ‹n› warnings** and the problems' lines ([14.6](14-build.md#146-about-output)). **Copy Report**: **Copies the check's report (in English, as disccraft-cli check-disc prints it), with each problem's object and numbers.** |
 | The **Layer Break** group (a DVD) | **Used for a dual-layer disc (8.5 GB).** Without a set break: **The build breaks at the first cell boundary past the middle of the image.** A set break takes **A timecode, a frame number (45f) or milliseconds (1501.5ms)** or **Playhead** (**Set the break at the timeline's playhead**): **The build starts a cell (not a chapter) at this frame. Layer 0 must be at least as large as layer 1.** A timeline that is gone shows **(missing)**. After an image build: **Last built image: ‹name›**, **Layer break at sector ‹n› (‹way›): layer 0 ‹n› / layer 1 ‹n› sectors**, then **As set.**, **Not where it was set (frame ‹n›).** or **The break is not at the start of a cell.**; after a folder build: **A folder has no layer break: build an image to check it.** |
 
 ### Writing to a disc

@@ -7,6 +7,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let report = disccraft_vm::explore(&model);
     println!("menus reached: {:?}", report.menus_seen);
     println!(
+        "title set menus reached (vts, pgcn): {:?}",
+        report.vts_menus_seen
+    );
+    println!(
         "chapters reached (title, chapter): {:?}",
         report.chapters_reached
     );

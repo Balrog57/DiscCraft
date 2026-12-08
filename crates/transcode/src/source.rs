@@ -105,6 +105,11 @@ impl Source {
         }
     }
 
+    /// The source has a known uneven video timeline (for example, MPEG soft pulldown).
+    pub(crate) fn has_uneven_video_timing(&self) -> bool {
+        self.timing.is_some()
+    }
+
     /// Return whether the source has the audio stream it reads.
     pub(crate) fn has_audio(&self) -> bool {
         self.media.info().audio_streams.len() > self.stream
@@ -259,7 +264,7 @@ impl Source {
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
-                (picture_length(path, media), None)
+                (picture_length(path, dv_pixel_aspect(path, media)), None)
             };
 
         let source = Self {
@@ -296,7 +301,30 @@ fn picture_length(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSour
     Arc::new(PictureLength { media, info })
 }
 
-/// A media source with its length cut to its picture's ([`picture_length`]); everything else is the source's own.
+/// DV in a QuickTime movie that gives no shape for its pixels but square (M6.712): the media reader takes them for
+/// square, which made DVCPRO HD's 16:9 picture (1 280 or 960 pixels a line) a narrow one; the DV frames' own pixel
+/// aspect ratio instead ([`crate::dv_source::quicktime_pixel_aspect`]). Only a video track whose codec the media
+/// reader does not know is looked at (DV is not one it knows). Anything else is left as it is.
+fn dv_pixel_aspect(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    let Some(video) = media.info().video.as_ref() else {
+        return media;
+    };
+    if video.par != (1, 1) || video.codec != "unknown" {
+        return media;
+    }
+    let Some(par) = crate::dv_source::quicktime_pixel_aspect(path) else {
+        return media;
+    };
+    let mut info = media.info().clone();
+    if let Some(video) = info.video.as_mut() {
+        video.par = par;
+        "DV".clone_into(&mut video.codec);
+    }
+    Arc::new(PictureLength { media, info })
+}
+
+/// A media source with its media info changed: its length cut to its picture's ([`picture_length`]), or DV's pixel
+/// aspect ratio ([`dv_pixel_aspect`]); everything else is the source's own.
 struct PictureLength {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,

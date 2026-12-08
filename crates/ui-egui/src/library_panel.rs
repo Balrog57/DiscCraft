@@ -1725,7 +1725,13 @@ fn kind_label(kind: LibraryKind) -> &'static str {
 
 /// 項目の表示名（表示言語に合わせる）。
 pub(crate) fn item_name(id: &str) -> &'static str {
-    match id {
+    translated_item_name(id).unwrap_or_else(|| library_item(id).map_or("", |item| item.name))
+}
+
+/// The display name of a library item that has one of its own in the catalogues: every item of the built-in
+/// library does (M6.700: a new preset without one would stay English in a translated interface).
+fn translated_item_name(id: &str) -> Option<&'static str> {
+    Some(match id {
         "menu.plain-dark" => tl!("Plain Dark"),
         "menu.plain-light" => tl!("Plain Light"),
         "menu.bottom-bar" => tl!("Bottom Bar"),
@@ -1734,6 +1740,9 @@ pub(crate) fn item_name(id: &str) -> &'static str {
         "menu.chapter-pages" => tl!("Chapter Pages"),
         "menu.scene-pages" => tl!("Scene Pages"),
         "menu.left-list" => tl!("Left List"),
+        "menu.marquee" => tl!("Marquee"),
+        "menu.chapter-strip" => tl!("Chapter Strip"),
+        "menu.language-selection" => tl!("Language Selection"),
         "button.wide" => tl!("Wide Button"),
         "button.small" => tl!("Small Button"),
         "button.tile" => tl!("Tile"),
@@ -1745,8 +1754,8 @@ pub(crate) fn item_name(id: &str) -> &'static str {
         "background.forest" => tl!("Forest"),
         "background.wine" => tl!("Wine"),
         "background.ivory" => tl!("Ivory"),
-        _ => library_item(id).map_or("", |item| item.name),
-    }
+        _ => return None,
+    })
 }
 
 impl DiscCraftApp {
@@ -2012,8 +2021,14 @@ mod tests {
 
     #[test]
     fn every_library_item_has_a_display_name() {
+        // M6.700: each its own catalogue name, not the English fallback (a new preset left out stays English).
         for item in LIBRARY {
             assert!(!item_name(item.id).is_empty(), "{}", item.id);
+            assert!(
+                super::translated_item_name(item.id).is_some(),
+                "{} has no display name",
+                item.id
+            );
         }
         // M6.331: and every layer set and replacement layer, each its own.
         for preset in disccraft_project::LAYER_PRESETS {

@@ -31,8 +31,6 @@ pub struct TreeFile {
 
 /// A node in the image tree.
 struct Node {
-    /// Node name, empty for the root.
-    name: String,
     /// Whether this node is a directory.
     is_dir: bool,
     /// Parent node index.
@@ -62,9 +60,8 @@ struct Node {
 }
 
 impl Node {
-    fn new_dir(name: String, parent: usize) -> Self {
+    fn new_dir(parent: usize) -> Self {
         Self {
-            name,
             is_dir: true,
             parent,
             children: BTreeMap::new(),
@@ -81,9 +78,8 @@ impl Node {
         }
     }
 
-    fn new_file(name: String, parent: usize, source: PathBuf, size: u64) -> Self {
+    fn new_file(parent: usize, source: PathBuf, size: u64) -> Self {
         Self {
-            name,
             is_dir: false,
             parent,
             children: BTreeMap::new(),
@@ -240,7 +236,7 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
     }
 
     let mut tree = Tree {
-        nodes: vec![Node::new_dir(String::new(), 0)],
+        nodes: vec![Node::new_dir(0)],
         next_unique_id: 16,
     };
     let mut seen = HashSet::new();
@@ -275,9 +271,9 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
             } else {
                 let child = tree.nodes.len();
                 let node = if is_last {
-                    Node::new_file((*component).to_string(), parent, file.source.clone(), size)
+                    Node::new_file(parent, file.source.clone(), size)
                 } else {
-                    Node::new_dir((*component).to_string(), parent)
+                    Node::new_dir(parent)
                 };
                 tree.nodes.push(node);
                 let parent_node = tree
@@ -310,8 +306,7 @@ fn add_directories(tree: &mut Tree, dirs: &[String]) -> Result<(), UdfError> {
                 parent = child;
             } else {
                 let child = tree.nodes.len();
-                tree.nodes
-                    .push(Node::new_dir(component.to_string(), parent));
+                tree.nodes.push(Node::new_dir(parent));
                 let parent_node = tree
                     .nodes
                     .get_mut(parent)
@@ -609,23 +604,25 @@ fn write_avdp<W: Write>(w: &mut W, sector: u32) -> Result<(), UdfError> {
     write_sector(w, &buf)
 }
 
+/// One volume descriptor sequence (the main one, or the reserve one that is the same). Its descriptors are numbered
+/// 0 to 4 in order (ECMA-167 3/8.4.3: a descriptor's volume descriptor sequence number; M6.706: both sequences were
+/// numbered 0 and 1 as wholes before, so the reserve sequence's descriptors read as later versions of the main's).
 fn write_main_vds<W: Write>(
     w: &mut W,
     sector: u32,
-    vds_number: u32,
     plan: &Plan,
     label: &str,
     unix_time: i64,
 ) -> Result<u32, UdfError> {
-    let pvd = udf250::pvd(sector, vds_number, label, label, unix_time)?;
+    let pvd = udf250::pvd(sector, 0, label, label, unix_time)?;
     write_sector(w, &pvd)?;
 
-    let iuvd = udf250::iuvd(checked_add_u32(sector, 1)?, vds_number, label)?;
+    let iuvd = udf250::iuvd(checked_add_u32(sector, 1)?, 1, label)?;
     write_sector(w, &iuvd)?;
 
     let pd = udf250::pd(
         checked_add_u32(sector, 2)?,
-        vds_number,
+        2,
         PARTITION_START,
         plan.partition_blocks,
     )?;
@@ -633,7 +630,7 @@ fn write_main_vds<W: Write>(
 
     let lvd = udf250::lvd(&udf250::LvdParams {
         location: checked_add_u32(sector, 3)?,
-        vds_number,
+        vds_number: 3,
         label,
         // The file set descriptor is the first block of the metadata partition.
         fsd_block: 0,
@@ -644,7 +641,7 @@ fn write_main_vds<W: Write>(
     })?;
     write_sector(w, &lvd)?;
 
-    let usd = udf250::usd(checked_add_u32(sector, 4)?, vds_number)?;
+    let usd = udf250::usd(checked_add_u32(sector, 4)?, 4)?;
     write_sector(w, &usd)?;
 
     let td = udf250::td(checked_add_u32(sector, 5)?)?;
@@ -690,10 +687,10 @@ fn write_image<W: Write>(
     sector = write_vrs(w, sector, b"TEA01")?;
 
     sector = write_zero_until(w, sector, MAIN_VDS_SECTOR)?;
-    sector = write_main_vds(w, sector, 0, plan, label, unix_time)?;
+    sector = write_main_vds(w, sector, plan, label, unix_time)?;
 
     sector = write_zero_until(w, sector, RESERVE_VDS_SECTOR)?;
-    sector = write_main_vds(w, sector, 1, plan, label, unix_time)?;
+    sector = write_main_vds(w, sector, plan, label, unix_time)?;
 
     sector = write_zero_until(w, sector, LVID_SECTOR)?;
     sector = write_lvid_sector(w, sector, tree, plan, unix_time)?;
@@ -814,14 +811,6 @@ fn dir_entry_params<'a>(
     tree: &'a Tree,
     unix_time: i64,
 ) -> Result<udf250::EntryParams<'a>, UdfError> {
-    let parent_block = if node.parent == 0 && node.name.is_empty() {
-        node.fe_block
-    } else {
-        tree.nodes
-            .get(node.parent)
-            .ok_or_else(|| invalid("missing parent"))?
-            .fe_block
-    };
     let subdirs = count_subdirs(node, tree)?;
     let link_count =
         u16::try_from(checked_add_u32(subdirs, 1)?).map_err(|_| invalid("too many links"))?;
@@ -830,8 +819,9 @@ fn dir_entry_params<'a>(
         location: node.fe_block,
         file_type: 4,
         icb_flags: 0,
-        parent_partition: 1,
-        parent_block,
+        // M6.706: an entry of strategy type 4 records no parent ICB (UDF 2.50 2.3.5.3); it was the parent folder's.
+        parent_partition: 0,
+        parent_block: 0,
         info_len: u64::from(node.fid_len),
         logical_blocks: u64::from(node.fid_blocks),
         unique_id: node.unique_id,
@@ -841,29 +831,20 @@ fn dir_entry_params<'a>(
     })
 }
 
-fn file_entry_params<'a>(
-    node: &'a Node,
-    tree: &'a Tree,
-    unix_time: i64,
-) -> Result<udf250::EntryParams<'a>, UdfError> {
-    let parent_block = tree
-        .nodes
-        .get(node.parent)
-        .ok_or_else(|| invalid("missing parent"))?
-        .fe_block;
-    Ok(udf250::EntryParams {
+fn file_entry_params(node: &Node, unix_time: i64) -> udf250::EntryParams<'_> {
+    udf250::EntryParams {
         location: node.fe_block,
         file_type: 5,
         icb_flags: 1,
-        parent_partition: 1,
-        parent_block,
+        parent_partition: 0,
+        parent_block: 0,
         info_len: node.size,
         logical_blocks: u64::from(node.data_blocks),
         unique_id: node.unique_id,
         link_count: 1,
         unix_time,
         extents: &node.extents,
-    })
+    }
 }
 
 /// Write one copy of the metadata partition: FSD, TD, every directory (FE + FIDs), every file FE, then zero padding.
@@ -894,7 +875,7 @@ fn write_metadata_content<W: Write>(
             .nodes
             .get(*index)
             .ok_or_else(|| invalid("missing file"))?;
-        let entry = udf250::file_entry(&file_entry_params(node, tree, unix_time)?)?;
+        let entry = udf250::file_entry(&file_entry_params(node, unix_time))?;
         write_entry_sector(w, &entry)?;
         written = checked_add_u32(written, 1)?;
     }
@@ -1042,6 +1023,50 @@ mod tests {
             u16::from_le_bytes([s[2], s[3]]),
             u32::from_le_bytes([s[12], s[13], s[14], s[15]]),
         )
+    }
+
+    /// M6.706: the main and the reserve volume descriptor sequences are the same, each numbering its descriptors 0
+    /// to 4 (before, the main ones were all 0 and the reserve ones all 1); folders' and files' entries (strategy type
+    /// 4) record no parent ICB (before, the parent folder's, in an lb_addr written the wrong way round).
+    #[test]
+    fn descriptors_are_numbered_alike_and_entries_record_no_parent() {
+        let dir = disccraft_test_support::TempDir::new("udf250-vds").unwrap();
+        let source = dir.path().join("data");
+        std::fs::write(&source, vec![1u8; 3000]).unwrap();
+        let files: Vec<TreeFile> = ["BDMV/index.bdmv", "BDMV/STREAM/00001.m2ts"]
+            .into_iter()
+            .map(|path| TreeFile {
+                path: path.to_string(),
+                source: source.clone(),
+            })
+            .collect();
+        let out = dir.path().join("t.iso");
+        write_udf250_iso(&files, "TEST", &out, 0).unwrap();
+        let image = std::fs::read(&out).unwrap();
+        let numbers = |first: usize| -> Vec<(u16, u32)> {
+            (first..first + 5)
+                .map(|n| {
+                    let s = sector(&image, n);
+                    (
+                        tag(&image, n).0,
+                        u32::from_le_bytes([s[16], s[17], s[18], s[19]]),
+                    )
+                })
+                .collect()
+        };
+        let expected = vec![(1, 0), (4, 1), (5, 2), (6, 3), (7, 4)];
+        assert_eq!(numbers(32), expected);
+        assert_eq!(numbers(48), expected);
+        let mut entries = 0;
+        for n in 512..image.len() / 2048 {
+            let s = sector(&image, n);
+            if tag(&image, n).0 == 266 && matches!(s[27], 4 | 5) {
+                assert_eq!(&s[28..34], &[0; 6], "sector {n}");
+                entries += 1;
+            }
+        }
+        // Root, BDMV, STREAM and the two files, in each copy of the metadata.
+        assert_eq!(entries, 10);
     }
 
     #[test]

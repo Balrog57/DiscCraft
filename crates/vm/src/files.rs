@@ -131,6 +131,32 @@ impl DiscFiles {
         }
     }
 
+    /// The size in bytes of the file `name`, when it is there (M6.710).
+    #[must_use]
+    pub fn size(&self, name: &str) -> Option<u64> {
+        match &self.source {
+            Source::Folder(dir) => std::fs::metadata(join(dir, name))
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|metadata| metadata.len()),
+            Source::Image { files, .. } => {
+                Self::image_file(files, &self.full(name)).map(|file| file.size)
+            }
+        }
+    }
+
+    /// The image sector where the file `name`'s data starts (M6.710); `None` in a folder, whose files have no place
+    /// on a disc yet, or when it is not there.
+    #[must_use]
+    pub fn first_sector(&self, name: &str) -> Option<u64> {
+        match &self.source {
+            Source::Folder(_) => None,
+            Source::Image { files, .. } => {
+                Self::image_file(files, &self.full(name)).map(DiscFile::first_sector)
+            }
+        }
+    }
+
     /// Where `name` is, for a message.
     #[must_use]
     pub fn describe(&self, name: &str) -> String {
@@ -190,7 +216,7 @@ impl DiscFiles {
         }
     }
 
-    /// The files right in the folder `folder` (their names).
+    /// The files right in the folder `folder` (their names); with `folder` empty, those right in these files' own.
     #[must_use]
     pub fn names(&self, folder: &str) -> Vec<String> {
         match &self.source {
@@ -204,7 +230,17 @@ impl DiscFiles {
                 })
                 .unwrap_or_default(),
             Source::Image { files, .. } => {
-                let prefix = format!("{}/", self.full(folder));
+                // `folder` empty: the files right in these files' own folder (M6.710).
+                let full = if folder.is_empty() {
+                    self.base.clone()
+                } else {
+                    self.full(folder)
+                };
+                let prefix = if full.is_empty() {
+                    String::new()
+                } else {
+                    format!("{full}/")
+                };
                 files
                     .iter()
                     .filter_map(|file| {
@@ -301,6 +337,12 @@ mod tests {
             let mut names = bdmv.names("PLAYLIST");
             names.sort();
             assert_eq!(names, ["00000.mpls", "00001.mpls"]);
+            let mut own = bdmv.sub("PLAYLIST").names("");
+            own.sort();
+            assert_eq!(own, names, "a folder's own files");
+            assert_eq!(bdmv.names(""), ["index.bdmv"]);
+            assert_eq!(bdmv.size("PLAYLIST/00001.mpls"), Some(200));
+            assert_eq!(bdmv.size("PLAYLIST/00009.mpls"), None);
             assert_eq!(
                 bdmv.read_at("STREAM/00000.m2ts", 1000, 10)?,
                 contents[3].1[1000..1010].to_vec()
@@ -311,6 +353,17 @@ mod tests {
         assert!(
             DiscFiles::open(&iso)?.sub("bdmv").has("INDEX.BDMV"),
             "any case in an image"
+        );
+        // Where a file is on the disc: in an image only, in the order the image has them.
+        let image = DiscFiles::open(&iso)?.sub("BDMV");
+        let (index, stream) = (
+            image.first_sector("index.bdmv").ok_or("no sector")?,
+            image.first_sector("STREAM/00000.m2ts").ok_or("no sector")?,
+        );
+        assert!(index > 0 && stream > index, "{index} {stream}");
+        assert_eq!(
+            DiscFiles::open(&disc)?.first_sector("BDMV/index.bdmv"),
+            None
         );
         std::fs::remove_dir_all(&dir)?;
         Ok(())

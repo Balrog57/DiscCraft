@@ -42,6 +42,20 @@ impl DiscCraftApp {
             _ => None,
         };
         self.transcode_items(ui, asset);
+        let settings = &self.session.project.settings;
+        if settings.kind == disccraft_project::DiscKind::BluRay
+            && !settings.bd_video.is_sd()
+            && let Some(id) = asset.filter(|id| self.is_video_asset(*id))
+            && ui.menu_item(tl!("Same as Source Frame Rate")).clicked()
+            && let Some(result) = self.run_command(
+                "disc.matchSourceFrameRate",
+                serde_json::json!({"asset": id.0}),
+            )
+            && let Some(profile) = result.get("video").and_then(serde_json::Value::as_str)
+        {
+            // M6.701 (GitHub PR #44): the disc's HD format takes the source's exact frame rate at the size it has.
+            self.status = tlf!("Blu-ray video set to {profile}", profile = profile);
+        }
 
         ui.divider();
         // 開く: メニュー、タイムライン、スライドショー、再生リスト（アセットは灰色）。

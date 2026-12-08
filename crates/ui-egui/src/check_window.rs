@@ -113,9 +113,8 @@ impl CheckCategory {
     #[must_use]
     pub(crate) fn of_code(code: &str) -> Self {
         match code {
-            "missingTarget" | "buttonLinkNotSet" | "buttonOutOfFrame" | "badDefaultButton" => {
-                Self::ButtonLinks
-            }
+            "missingTarget" | "buttonLinkNotSet" | "buttonOutOfFrame" | "badDefaultButton"
+            | "buttonUnreachable" | "menuWithoutExit" => Self::ButtonLinks,
             "firstPlayNotSet" => Self::FirstPlay,
             "unreachableMenu" | "unreachableTimeline" => Self::Orphans,
             "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
@@ -424,6 +423,16 @@ fn problem_text(problem: &ProblemView) -> String {
         "buttonsOverlap" => tl!("Buttons overlap.").to_owned(),
         "buttonOutOfFrame" => tl!("The button lies outside the frame.").to_owned(),
         "badDefaultButton" => tl!("The default button does not exist.").to_owned(),
+        // M6.698: a button no starting button leads to by the arrow keys.
+        "buttonUnreachable" => tl!(
+            "The arrow keys cannot reach this button from the button the menu opens on."
+        )
+        .to_owned(),
+        // M6.699: a menu whose links stay among menus for good.
+        "menuWithoutExit" => tl!(
+            "This menu's links lead only to other menus: nothing goes on to a title, stops, or returns."
+        )
+        .to_owned(),
         "tooManyButtons" => tl!("There are too many buttons.").to_owned(),
         "wideMenuButtons" => tl!(
             "The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons."
@@ -716,6 +725,15 @@ mod tests {
             CheckCategory::ButtonLinks
         );
         assert_eq!(
+            CheckCategory::of_code("buttonUnreachable"),
+            CheckCategory::ButtonLinks
+        );
+        // M6.699: a loop of menus is about the links between them (GitHub PR #40 filed it under End Actions).
+        assert_eq!(
+            CheckCategory::of_code("menuWithoutExit"),
+            CheckCategory::ButtonLinks
+        );
+        assert_eq!(
             CheckCategory::of_code("endActionNotSet"),
             CheckCategory::EndActions
         );
@@ -938,6 +956,14 @@ mod tests {
         assert_eq!(
             super::problem_subject("chapter playlist 7 has no entries"),
             Some(("chapter playlist", 7, None))
+        );
+        // M6.698: the arrow-key check's message names the menu and the button (GitHub PR #39 had a colon after the
+        // menu, which filed it under the disc).
+        assert_eq!(
+            super::problem_subject(
+                "menu 3 button 0 cannot be reached with the arrow keys from the button the menu opens on"
+            ),
+            Some(("menu", 3, Some(0)))
         );
         assert_eq!(super::problem_subject("menus mix 4:3 and 16:9"), None);
         assert_eq!(super::problem_subject("timeline x"), None);

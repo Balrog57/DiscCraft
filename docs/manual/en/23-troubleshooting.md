@@ -129,6 +129,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Saved: ‹path›** | The project was saved there |
 | **Opened: ‹path›** | The project was opened |
 | **Exported: ‹path›** | The color set was written to that file |
+| **Blu-ray video set to ‹format›** | **Same as Source Frame Rate** gave the disc that format ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 | **Language: ‹name› (could not save: ‹error›)** | The language changed, but the setting could not be saved: the next start uses the old one ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
 | **The interface's theme changed** (or **The interface's theme changed (it could not be saved: ‹error›)**) | The light or dark look changed (and could not be kept for the next start) |
 | **Build finished: ‹path›** | The build is done; the path is what it made |
@@ -156,6 +157,8 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Transcoding… (‹time›)**, **Transcode finished (‹time›)** | **Transcode Now** runs, and is done |
 | **Cannot transcode: ‹reason›** | The transcode could not start or failed: the reason says why |
 | **Chapters reached: ‹n›** | **Simulate** reached that many chapters of the built disc |
+| **The built disc has ‹n› structural errors: the Build panel's Result lists them** | The disc the preview opened was checked in the background and has errors: the lines under **Simulate** in the Build panel say which file and what ([14.6](14-build.md#146-about-output)). Fix the project and build again |
+| **Copied the structure check's report** | **Copy Report** put the check's report (in English) on the clipboard, to paste into a problem report |
 | **The master timeline of this chapter playlist no longer exists.** | The chapter playlist's timeline was deleted: delete the playlist, or make a new one |
 | **Add images from the options on the right.** | An empty slideshow: add pictures |
 | **Open a menu to see its layers.** | The Layers panel shows the open menu's layers |

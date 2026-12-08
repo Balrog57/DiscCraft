@@ -538,6 +538,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"aspect": "4:3"|"16:9"}`
 - `disc.setBlurayVideo` — Blu-ray のビデオを設定（ディスク）  
   `{"video": "sd"|"1080p23.976"|"1080p24"|"1080i59.94"|"1080i50"|"1440p23.976"|"1440p24"|"1440i59.94"|"1440i50"|"720p59.94"|"720p50"|"720p23.976"|"720p24"}`
+- `disc.matchSourceFrameRate` — 素材と同じフレームレート（ディスク）  
+  `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Blu-ray のコーデックを設定（ディスク）  
   `{"codec": "auto"|"h264"|"mpeg2"}`
 - `disc.setCapacity` — 容量を設定（ディスク）  

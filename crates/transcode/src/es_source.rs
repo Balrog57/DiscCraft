@@ -115,7 +115,10 @@ fn open_mpeg2(
 }
 
 /// The access units of a parsed MPEG-2 stream in decode order, each picture timed by its place in display order (one
-/// frame of the sequence's rate apart); an I picture is a key unit.
+/// frame of the sequence's rate apart); an I picture is a key unit. M6.707: the B pictures right after the first I
+/// picture of a GOP that is not closed and whose broken_link is set cannot be decoded (ITU-T H.262 6.3.8: the
+/// reference before them is not the one they were coded against, as after an edit), so they are left out and the
+/// picture before them shows on, as a player discards them; before, they were decoded from the wrong reference.
 fn mpeg2_units(
     stream: &disccraft_psmux::es::VideoStream,
 ) -> Result<Vec<AccessUnit>, TranscodeError> {
@@ -137,11 +140,13 @@ fn mpeg2_units(
             *slot = i64::try_from(rank).unwrap_or(i64::MAX).saturating_mul(step);
         }
     }
+    let undecodable = undecodable_leading_pictures(&stream.pictures);
     stream
         .pictures
         .iter()
         .zip(shown_at)
         .enumerate()
+        .filter(|(at, _)| !undecodable.get(*at).copied().unwrap_or(false))
         .map(|(at, (picture, pts))| {
             let len = u32::try_from(picture.len)
                 .ok()
@@ -160,6 +165,27 @@ fn mpeg2_units(
                 dts: i64::try_from(at).unwrap_or(i64::MAX).saturating_mul(step),
                 keyframe: picture.kind == disccraft_psmux::es::PictureType::I,
             })
+        })
+        .collect()
+}
+
+/// For each picture (decode order), whether it is a B picture right after the first I picture of a GOP with
+/// broken_link set that is not closed: those before the next I or P picture.
+fn undecodable_leading_pictures(pictures: &[disccraft_psmux::es::Picture]) -> Vec<bool> {
+    use disccraft_psmux::es::PictureType;
+    let mut leading = false;
+    pictures
+        .iter()
+        .map(|picture| match picture.kind {
+            PictureType::I => {
+                leading = picture.gop_start && picture.broken_link && !picture.closed_gop;
+                false
+            }
+            PictureType::P => {
+                leading = false;
+                false
+            }
+            PictureType::B => leading,
         })
         .collect()
 }
@@ -578,7 +604,7 @@ impl MediaSource for EsSource {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{codec_of, rate_of};
+    use super::{codec_of, mpeg2_units, rate_of};
     use craft_media::CodecId;
     use filmcraft_media::reader::SharedReader;
     use std::sync::Arc;
@@ -691,6 +717,72 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.707: the B pictures right after the first I picture of an open GOP with broken_link set are left off the
+    /// timeline (they cannot be decoded); those of an open GOP without it, of a closed GOP, and after a P picture stay.
+    #[test]
+    fn leading_b_pictures_after_a_broken_link_are_left_out() {
+        use disccraft_psmux::es::{Picture, PictureType, SequenceInfo, VideoStream};
+        // (kind, GOP start, closed, broken link, display rank)
+        let list: [(PictureType, bool, bool, bool, i64); 12] = [
+            (PictureType::I, true, true, false, 0),
+            (PictureType::P, false, false, false, 3),
+            (PictureType::B, false, false, false, 1),
+            (PictureType::B, false, false, false, 2),
+            // An open GOP after an edit: its two leading B pictures cannot be decoded.
+            (PictureType::I, true, false, true, 6),
+            (PictureType::B, false, false, false, 4),
+            (PictureType::B, false, false, false, 5),
+            (PictureType::P, false, false, false, 9),
+            (PictureType::B, false, false, false, 7),
+            (PictureType::B, false, false, false, 8),
+            // An open GOP without it: its leading B picture stays.
+            (PictureType::I, true, false, false, 11),
+            (PictureType::B, false, false, false, 10),
+        ];
+        let pictures = list
+            .iter()
+            .enumerate()
+            .map(
+                |(at, &(kind, gop_start, closed_gop, broken_link, rank))| Picture {
+                    offset: at * 100,
+                    len: 100,
+                    kind,
+                    temporal_reference: 0,
+                    gop_start,
+                    closed_gop,
+                    broken_link,
+                    has_sequence_header: gop_start,
+                    top_field_first: true,
+                    repeat_first_field: false,
+                    progressive_frame: true,
+                    duration: 1_080_000,
+                    pts: rank * 1_080_000,
+                    dts: 0,
+                },
+            )
+            .collect();
+        let stream = VideoStream {
+            sequence: SequenceInfo {
+                width: 720,
+                height: 576,
+                aspect_code: 2,
+                frame_rate_code: 3,
+                bit_rate_400: 1000,
+                vbv_buffer_size: 112,
+                progressive_sequence: false,
+                profile_level: 0x48,
+            },
+            pictures,
+            has_sequence_end: false,
+        };
+        let units = mpeg2_units(&stream).unwrap();
+        let offsets: Vec<u64> = units.iter().map(|unit| unit.offset).collect();
+        assert_eq!(offsets, [0, 100, 200, 300, 400, 700, 800, 900, 1000, 1100]);
+        // The others keep their times (25 fps: 3,600 a frame).
+        let times: Vec<i64> = units.iter().map(|unit| unit.pts / 3600).collect();
+        assert_eq!(times, [0, 3, 1, 2, 6, 9, 7, 8, 11, 10]);
     }
 
     #[test]

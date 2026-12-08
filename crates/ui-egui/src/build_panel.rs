@@ -390,9 +390,12 @@ pub(crate) fn problem_label(
 }
 
 /// Runs the DVD VM through the built disc at `path`: its `VIDEO_TS` folder, or (M6.635) a disc image or a DDP image
-/// read in place.
-pub(crate) fn simulate_disc(path: &Path) -> Result<SimulateSummary, String> {
+/// read in place. A Blu-ray has no DVD VM to run (`None`): its structural check is all Simulate does (M6.716).
+pub(crate) fn simulate_disc(path: &Path) -> Result<Option<SimulateSummary>, String> {
     let files = DiscFiles::open(path).map_err(|error| error.to_string())?;
+    if files.has("index.bdmv") || files.has("BDMV/index.bdmv") {
+        return Ok(None);
+    }
     let video_ts = if files.has("VIDEO_TS.IFO") {
         files
     } else {
@@ -400,7 +403,7 @@ pub(crate) fn simulate_disc(path: &Path) -> Result<SimulateSummary, String> {
     };
     let model = load_video_ts_from(&video_ts).map_err(|error| error.to_string())?;
     let report = explore(&model);
-    Ok(SimulateSummary::from_report(&report))
+    Ok(Some(SimulateSummary::from_report(&report)))
 }
 
 impl DiscCraftApp {
@@ -740,6 +743,7 @@ impl DiscCraftApp {
 
         self.status = tl!("Build started").to_string();
         self.simulate = None;
+        self.disc_check = None;
     }
 
     /// Encore's Transcode Now: makes the transcodes a build would make, on a thread of its own, into the build's
@@ -1009,12 +1013,17 @@ impl DiscCraftApp {
             return;
         };
 
+        // M6.716: the disc's structure is checked too, on a thread of its own (its lines come under the summary).
+        self.check_built_disc(&path, false);
         match simulate_disc(&path) {
             Ok(summary) => {
-                self.simulate = Some(summary);
+                self.simulate = summary;
                 self.status = tl!("Simulation finished").to_string();
             }
-            Err(error) => self.status = error,
+            Err(error) => {
+                self.simulate = None;
+                self.status = error;
+            }
         }
     }
 }
@@ -1240,6 +1249,7 @@ mod overlap_tests {
 #[cfg(test)]
 mod simulate_tests {
     use super::simulate_disc;
+    use crate::i18n::{tl, tlf};
     use disccraft_build::{BuildOptions, OutputKind, build};
     use disccraft_project::{Link, Project, Tick};
 
@@ -1281,7 +1291,10 @@ mod simulate_tests {
                     project_cache: None,
                 },
             )?;
-            let summary = simulate_disc(&report.output)?;
+            let summary = simulate_disc(&report.output)?.ok_or("a DVD runs the VM")?;
+            // M6.716: what Simulate also checks.
+            let check = disccraft_vm::verify_disc(&report.output);
+            assert!(check.passed(), "{output:?}: {:?}", check.problems);
             assert!(
                 summary.dead_ends.is_empty(),
                 "{output:?}: {:?}",
@@ -1294,6 +1307,90 @@ mod simulate_tests {
         assert!(
             reached.iter().all(|chapters| chapters == first),
             "{reached:?}"
+        );
+        Ok(())
+    }
+
+    /// M6.716 (GitHub issue #47): a built disc whose title's video file is gone still opens in the preview, but
+    /// Simulate's lines and the status bar after the preview opens it say that its structure is broken, and where.
+    #[test]
+    fn a_broken_disc_is_reported_by_simulate_and_the_preview()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let video = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures/bd_preview.m2v");
+        if !video.is_file() {
+            println!(
+                "skipped: no target/fixtures/bd_preview.m2v (made by the Blu-ray tests with ffmpeg)"
+            );
+            return Ok(());
+        }
+        let mut project = Project::default();
+        let asset = project.add_asset(&video)?;
+        let timeline = project.add_timeline(asset, None)?;
+        project.settings.first_play = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let dir = disccraft_test_support::TempDir::new("simulate-broken")?;
+        let report = build(
+            &project,
+            &BuildOptions {
+                output: OutputKind::Folder,
+                path: dir.join("folder"),
+                cache: None,
+                audio_language: None,
+                project_cache: None,
+            },
+        )?;
+        // A folder build's output is its VIDEO_TS folder.
+        std::fs::remove_file(report.output.join("VTS_01_1.VOB"))?;
+
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        app.last_build = Some(report);
+        let wait = |app: &mut crate::DiscCraftApp| -> Result<disccraft_vm::VerifyReport, String> {
+            let started = std::time::Instant::now();
+            loop {
+                app.poll_disc_check(&ctx);
+                if let Some(report) = app
+                    .disc_check
+                    .as_ref()
+                    .and_then(|check| check.report.clone())
+                {
+                    return Ok(report);
+                }
+                if started.elapsed() > std::time::Duration::from_secs(60) {
+                    return Err("the check did not end".to_owned());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        app.simulate_last_build();
+        let check = wait(&mut app)?;
+        assert!(check.errors() > 0, "{:?}", check.problems);
+        assert!(
+            check
+                .problems
+                .iter()
+                .any(|problem| problem.kind == "missing-file"
+                    && problem.file.ends_with("VTS_01_1.VOB")),
+            "{:?}",
+            check.problems
+        );
+        assert_eq!(app.status, tl!("Simulation finished"));
+
+        app.disc_check = None;
+        app.open_preview();
+        assert!(app.preview.open, "{}", app.status);
+        let check = wait(&mut app)?;
+        assert_eq!(
+            app.status,
+            tlf!(
+                "The built disc has {n} structural errors: the Build panel's Result lists them",
+                n = check.errors()
+            )
         );
         Ok(())
     }

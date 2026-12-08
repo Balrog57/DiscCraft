@@ -868,6 +868,8 @@ impl DiscCraftApp {
             if let Some(summary) = self.simulate.clone() {
                 self.simulate_summary(ui, &summary);
             }
+
+            self.disc_check_result(ui);
         });
     }
 }

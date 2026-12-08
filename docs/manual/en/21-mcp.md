@@ -85,7 +85,7 @@ the window's picture, `disccraft_screenshot`, is added.
 >   a line longer than 1 MiB gets an error and the connection is closed. At most 16 connections are served at once,
 >   one idle for 30 seconds is closed, and a request the window does not answer within 60 seconds gets an error.
 > - Methods: `ping`, `status` (the project's file, whether it has unsaved changes, the status bar's text, the interface
->   language), `command` (`{"command", "params"}`; `engine.execute`, as the other Craft apps call it, works too),
+>   language, whether the timeline viewer plays (`playing`)), `command` (`{"command", "params"}`; `engine.execute`, as the other Craft apps call it, works too),
 >   `inspect`, `screenshot` (`{"png": base64, "width", "height"}`).
 > - Input as a person gives it (as in the other Craft apps): `ui.click` (`{"x", "y"}`, with `button`, `count` and
 >   modifier keys), `ui.move`, `ui.drag`, `ui.wheel`, `ui.key` (`{"key": "Z", "command": true}` is Ctrl+Z, ⌘Z on a

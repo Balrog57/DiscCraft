@@ -82,18 +82,20 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # FilmCraft（MIT OR Apache-2.0）。crates.io 未公開のため git 依存で rev を固定する。
 # 帰属は NOTICE。
-filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-geom = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-bitstream = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-text = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-audio-dsp = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
+# M12.67: storytold/filmcraft の 1c2616fa に、PR #5682（issue #5681: Matroska の PCM のブロックを前のブロックの終わりに
+# つなげて置く）を載せたフォーク mOqOm/filmcraft の disccraft ブランチ。マージされたら本家に戻す。
+filmcraft-time = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-geom = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-color = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-bitstream = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-frame = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-media = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-text = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-audio-dsp = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-codecs = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
 # FilmCraft's project model and file format: DiscCraft reads a project's sequences and markers (chapters).
-filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
-filmcraft-format = { git = "https://github.com/storytold/filmcraft", rev = "1c2616fa0ad0f6f51bdab050b8d59dc0c17ce339" }
+filmcraft-project = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
+filmcraft-format = { git = "https://github.com/mOqOm/filmcraft", rev = "911e594d023ac297cfb378e97551467f14f99d5f" }
 # craft-libs (MIT OR Apache-2.0), at its HEAD (the Craft apps keep it there): the H.264 encoder (feature `h264-encode`,
 # FilmCraft's former filmcraft-h264enc) makes the HD Blu-ray video, and the MPEG-2 decoder (`mpeg2-decode`) checks our
 # encoder in tests. Each crate turns on the feature it needs.
@@ -215,11 +217,14 @@ type_complexity = "allow"
 # update, interlaced H.264 whose two fields differ coded as field pairs (moving 1080i a dB better), other frames whole.
 # M12.63: and the fork's H.264 quality work (two-pass better than one pass, rate-distortion quantisation, intra
 # 8x8 by cost, VBR that holds its rate when pictures repeat); M12.64: the macroblock tree and the middle B-frame as a
-# reference (strict B-pyramid).
+# reference (strict B-pyramid); M12.65: the third to sixth rounds (rate-distortion transform size and P partitions,
+# one-pass lookahead and second-pass landing, B_Skip and joint bi-prediction refinement, implicit bi-prediction
+# weights, adaptive quantisation 0.15); M12.66: PR #5351's second commit, one-pass rate control that splits its bits
+# between P and B pictures as the GOP really codes them (short GOPs).
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "e3aae4d96ea2772f23bd42dee8b2640a4f4cae8f" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "8a87841caba77aab16d853319e38598512027ddd" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "8a87841caba77aab16d853319e38598512027ddd" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "8a87841caba77aab16d853319e38598512027ddd" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one
@@ -266,6 +271,10 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.disccraft-transcode]
+opt-level = 3
+
+# DV の絵のデコード（M6.712 の DVCPRO HD は 1 枚が 25 Mb/s の 4〜6 倍の大きさ）。
+[profile.dev.package.disccraft-dv]
 opt-level = 3
 
 [profile.dev.package.disccraft-psmux]

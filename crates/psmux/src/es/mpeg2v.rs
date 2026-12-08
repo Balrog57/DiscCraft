@@ -56,6 +56,10 @@ pub struct Picture {
     pub gop_start: bool,
     /// Value of closed_gop from the preceding GOP header.
     pub closed_gop: bool,
+    /// Value of broken_link from the preceding GOP header (M6.707, ITU-T H.262 6.3.8): when set in a GOP that is not
+    /// closed, the B pictures right after its first I picture cannot be decoded (the reference before it is not the
+    /// one they were coded against, as after an edit).
+    pub broken_link: bool,
     /// True when a sequence header belongs to this access unit.
     pub has_sequence_header: bool,
     /// top_field_first from the picture coding extension.
@@ -420,7 +424,8 @@ fn parse_picture_coding_extension(data: &[u8], offset: usize) -> Result<CodingEx
     })
 }
 
-fn parse_gop_header(data: &[u8], offset: usize) -> Result<bool, EsError> {
+/// A GOP header's closed_gop and broken_link.
+fn parse_gop_header(data: &[u8], offset: usize) -> Result<(bool, bool), EsError> {
     let mut br = reader_at(data, offset)?;
     // time_code is 25 bits and already includes drop_frame_flag (13818-2 §6.2.2.6).
     let _time_code = br
@@ -430,10 +435,11 @@ fn parse_gop_header(data: &[u8], offset: usize) -> Result<bool, EsError> {
         .read_bits(1)
         .ok_or_else(|| es_err("truncated GOP header"))?
         != 0;
-    let _broken_link = br
+    let broken_link = br
         .read_bits(1)
-        .ok_or_else(|| es_err("truncated GOP header"))?;
-    Ok(closed_gop)
+        .ok_or_else(|| es_err("truncated GOP header"))?
+        != 0;
+    Ok((closed_gop, broken_link))
 }
 
 fn parse_picture_header(data: &[u8], offset: usize) -> Result<(u16, PictureType), EsError> {
@@ -518,7 +524,8 @@ struct VideoParser {
     has_sequence_end: bool,
     pending_start: Option<usize>,
     pending_has_sequence: bool,
-    pending_gop: Option<bool>,
+    /// The GOP header before the next picture: its closed_gop and broken_link.
+    pending_gop: Option<(bool, bool)>,
     current_picture: Option<usize>,
     first_picture: bool,
     /// The first field of a frame coded as two field pictures, waiting for its second (13818-2 6.1.1.4).
@@ -624,11 +631,11 @@ impl VideoParser {
     }
 
     fn handle_gop(&mut self, data: &[u8], sc: usize, at: usize) -> Result<(), EsError> {
-        let closed = parse_gop_header(data, sc)?;
+        let flags = parse_gop_header(data, sc)?;
         if self.pending_start.is_none() {
             self.pending_start = Some(at);
         }
-        self.pending_gop = Some(closed);
+        self.pending_gop = Some(flags);
         self.current_picture = None;
         Ok(())
     }
@@ -663,7 +670,7 @@ impl VideoParser {
             None => at,
         };
         let gop_start = self.pending_gop.is_some();
-        let closed_gop = self.pending_gop.unwrap_or_default();
+        let (closed_gop, broken_link) = self.pending_gop.unwrap_or_default();
         let has_sequence_header = self.pending_has_sequence;
 
         if self.first_picture
@@ -680,6 +687,7 @@ impl VideoParser {
             temporal_reference,
             gop_start,
             closed_gop,
+            broken_link,
             has_sequence_header,
             top_field_first: false,
             repeat_first_field: false,
@@ -972,11 +980,15 @@ mod tests {
     }
 
     fn write_gop(bytes: &mut Vec<u8>, closed: u32) {
+        write_gop_link(bytes, closed, 0);
+    }
+
+    fn write_gop_link(bytes: &mut Vec<u8>, closed: u32, broken_link: u32) {
         append_start_code(bytes, 0xB8);
         let mut bw = BitWriter::new();
         bw.write_bits(0, 25); // time_code incl. drop_frame_flag
         bw.write_bits(closed, 1);
-        bw.write_bits(0, 1);
+        bw.write_bits(broken_link, 1);
         bw.finish();
         bytes.extend_from_slice(&bw.bytes);
     }
@@ -1047,6 +1059,36 @@ mod tests {
         write_slice(&mut data);
 
         data
+    }
+
+    /// M6.707: a GOP header's broken_link is kept on the picture after it (before, it was read past).
+    #[test]
+    fn a_gops_broken_link_is_kept() {
+        let mut data = build_valid_video();
+        write_gop_link(&mut data, 0, 1);
+        write_picture_header(&mut data, 1, 1);
+        write_picture_coding_extension(&mut data, 3, 1, 0);
+        write_slice(&mut data);
+        write_picture_header(&mut data, 0, 3);
+        write_picture_coding_extension(&mut data, 3, 1, 0);
+        write_slice(&mut data);
+        let stream = parse_video(&data, 0).map_err(|err| err.0).unwrap();
+        let links: Vec<(bool, bool, bool)> = stream
+            .pictures
+            .iter()
+            .map(|picture| (picture.gop_start, picture.closed_gop, picture.broken_link))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (true, true, false),
+                (false, false, false),
+                (false, false, false),
+                (false, false, false),
+                (true, false, true),
+                (false, false, false),
+            ]
+        );
     }
 
     #[test]

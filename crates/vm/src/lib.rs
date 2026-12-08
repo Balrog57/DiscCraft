@@ -2,7 +2,8 @@
 //!
 //! This crate loads a VIDEO_TS folder through the project IFO readers and
 //! executes the navigation subset documented in `docs/formats/dvd-video.md`; a BDMV folder ([`load_bdmv`]) runs in
-//! [`BdVm`], the HDMV subset documented in `docs/formats/bdmv.md` (プレビューでの読み戻し).
+//! [`BdVm`], the HDMV subset documented in `docs/formats/bdmv.md` (プレビューでの読み戻し). [`verify_disc`] checks a
+//! built disc's structure (M6.710).
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -22,6 +23,7 @@ mod exec;
 mod explore;
 mod files;
 mod model;
+mod verify;
 
 pub use bd::{
     BdDisc, BdLocation, BdMenu, BdMenuView, BdPlaylist, BdState, BdVm, load_bdmv, load_bdmv_from,
@@ -30,9 +32,10 @@ pub use exec::{Key, Location, Registers, Vm};
 pub use explore::{Report, explore};
 pub use files::DiscFiles;
 pub use model::{
-    ButtonModel, Cmd, DiscModel, MenuPgcModel, ParentalModel, TitleModel, load_video_ts,
-    load_video_ts_from,
+    ButtonModel, CellCommand, Cmd, DiscModel, MenuPgcModel, ParentalModel, TitleModel,
+    TitleSetModel, load_video_ts, load_video_ts_from,
 };
+pub use verify::{DiscFormat, Problem, Severity, VerifyReport, counted, verify_disc, verify_files};
 
 /// Errors returned by the DVD VM simulator.
 #[derive(Debug, Error)]

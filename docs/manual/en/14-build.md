@@ -25,7 +25,7 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Region Code | Only for DVD. **Valid**: All regions / Custom (1–8) and **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Parental Control | Only for Blu-ray. **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Project Check | Check results (the same rows as the Check Project window) |
-| Result | Errors, number of titles / chapters / size, **Simulate** (run a VM through the built DVD folder or image) |
+| Result | Errors, number of titles / chapters / size, **Simulate** (run a VM through the built DVD folder or image, and check the disc's structure; [14.6](#146-about-output)) |
 
 ## 14.2 Destination
 
@@ -141,6 +141,20 @@ until the build finishes (including key operations and file drops).
   on the disc). These are the same files written by Encore CS6 from the same image. The `VIDEO_TS` folder is created
   alongside (`<Name>.files`) and removed once the image is written. DDP images for dual-layer (DVD-9) discs are split into folders per layer: `Layer 1` (layer
   0 part of the image, `CONTROL.DAT`, `DDPID`) and `Layer 2` (the rest of the image and its `DDPID`)
+- To check the structure of a built folder or image before playing or burning it, use `disccraft-cli check-disc` on
+  the command line ([20. Command Line and Scripts](20-command-line.md#20-command-line-and-scripts)). The same check
+  also runs in the background with **Simulate** in the Build panel and when the Monitor opens the preview of the built
+  disc (that the preview opens a disc does not make its structure right: a referenced file may be missing, a chapter
+  may lie outside its play item, and so on)
+  - Under **Result**, **Checking the disc's structure…** while it runs, then **Structure check: no problems** or
+    **Structure check: ‹n› errors, ‹n› warnings**, with a line for each problem giving its file and kind (**Missing
+    file**, **Cannot be read**, **Not as the format lays it out**, **Cut short**, **Wrong size**, **Backup differs**,
+    **Broken reference**, **Out of range**, **Wrong place on the disc**, **Not a disc**, **Other problem**)
+  - **Copy Report** puts the report `check-disc` prints on the clipboard (in English, with each problem's object and
+    numbers), to paste into a problem report
+  - When the preview opens a disc and the check finds an error, the status bar says
+    **The built disc has ‹n› structural errors: the Build panel's Result lists them**
+  - For a Blu-ray, **Simulate** only checks the structure (there is no DVD VM to run)
 
 ## 14.7 Writing to a Disc
 
