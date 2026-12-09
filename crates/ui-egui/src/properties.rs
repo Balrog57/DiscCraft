@@ -212,6 +212,38 @@ impl DiscCraftApp {
         }
     }
 
+    /// These two guards only apply to HD. A project changed to SD can still clear an active guard.
+    fn bluray_guard_rows(&mut self, ui: &mut Ui, settings: &disccraft_project::DiscSettings) {
+        let hd = settings.bd_video.hd().is_some();
+        let mut source = settings.bd_source_video_only;
+        let mut audio = settings.bd_reject_audio_tail;
+        if ui
+            .add_enabled(hd || source, egui::Checkbox::new(&mut source, tl!("Keep source video")))
+            .tip(tl!("Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies."))
+            .changed()
+        {
+            let _ = self.run_command("disc.setBluraySourceVideoOnly", serde_json::json!({ "on": source }));
+        }
+        if ui
+            .add_enabled(
+                hd || audio,
+                egui::Checkbox::new(&mut audio, tl!("Reject audio truncation")),
+            )
+            .tip(tl!(
+                "Stop if the build would drop audio units at or beyond the end of the video."
+            ))
+            .changed()
+        {
+            let _ = self.run_command(
+                "disc.setBlurayRejectAudioTail",
+                serde_json::json!({ "on": audio }),
+            );
+        }
+        if !hd && (source || audio) {
+            ui.label(tl!("Turn off the active HD-only options to build in SD."));
+        }
+    }
+
     /// オーサリングモード、テレビ方式、縦横比、容量。
     fn disc_format_rows(&mut self, ui: &mut Ui) {
         let settings = self.session.project.settings.clone();
@@ -280,6 +312,7 @@ impl DiscCraftApp {
                     serde_json::json!({ "codec": codec.id() }),
                 );
             }
+            self.bluray_guard_rows(ui, &settings);
         }
 
         let capacities: Vec<(Capacity, &str)> =
@@ -4099,6 +4132,64 @@ pub(crate) fn fps_text(fps: f64) -> String {
 mod tests {
     use super::{frame_rate_text, frame_size};
     use disccraft_project::VideoStandard;
+
+    #[test]
+    fn bluray_guards_can_be_saved_undone_and_cleared_on_sd() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tl;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use disccraft_project::BdVideo;
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("disc-guards").unwrap();
+        let path = dir.join("test.dcproj");
+        let mut window = crate::ui_test::Window::new();
+        window.run("file.new", json!({ "kind": "bluRay" }));
+        window.run("disc.setBlurayVideo", json!({ "video": "1080p24" }));
+        // Maximise the Disc panel so the test need not depend on the default dock's scroll offset.
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Disc], 0)),
+            Vec::new(),
+        ));
+        let _ = window.settle();
+
+        let flags = |window: &crate::ui_test::Window| {
+            let s = &window.app.session.project.settings;
+            (s.bd_source_video_only, s.bd_reject_audio_tail)
+        };
+        let undo_depth = window.app.session.undo_depth();
+        assert_eq!(flags(&window), (false, false));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (true, true));
+        assert_eq!(window.app.session.undo_depth(), undo_depth + 2);
+        window.app.undo();
+        assert_eq!(flags(&window), (true, false));
+        let _ = window.settle();
+        let _ = window.click(tl!("Reject audio truncation"));
+        window.run("file.saveAs", json!({ "path": path }));
+        window.app.open_path(&path).unwrap();
+        assert_eq!(flags(&window), (true, true));
+
+        window.app.show_panel(Panel::Disc);
+        let _ = window.settle();
+        let _ = window.click("1920x1080 24p");
+        let _ = window.click(tl!("SD (MPEG-2)"));
+        assert_eq!(window.app.session.project.settings.bd_video, BdVideo::Sd);
+        assert_eq!(flags(&window), (true, true));
+        assert!(window.shows(tl!("Turn off the active HD-only options to build in SD.")));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (false, false));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (false, false));
+        window.run("file.save", json!({}));
+        window.app.open_path(&path).unwrap();
+        assert_eq!(flags(&window), (false, false));
+        assert_eq!(window.app.session.project.settings.bd_video, BdVideo::Sd);
+    }
 
     /// M6.527: "Link Back to Here" goes back to the field's own item: a button's menu with that button, a timeline
     /// from its start, a menu or a list itself; the disc's fields have none.

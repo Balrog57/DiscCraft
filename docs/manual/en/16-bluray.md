@@ -49,6 +49,18 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 - The build process is the same (**File ▸ Build ▸ Folder…** / **Image…**). The folder becomes `BDMV` instead of
   `VIDEO_TS`. Project Preview and Monitor play back the built Blu-ray, including pop-up menus.
 
+### Optional HD Blu-ray safeguards
+
+In the **Disc** panel, below **Blu-ray codec**, enable either option as needed. Both are off by default.
+
+- **Keep source video** stops the build if a title clip cannot be copied directly at its exact source frame rate.
+  An explicitly selected clip transcode preset still applies. This does not cover generated menus or filler.
+- **Reject audio truncation** stops if an authored audio unit starts at or after the video end and would be dropped.
+  It does not add audio format support, prevent re-encoding or verify that the entire source track survived editing.
+
+If you switch from HD to SD with an option still on, turn it off in the Disc panel before building. You cannot turn
+either option on in SD.
+
 ## 16.1 Pop-up Menus
 
 A pop-up menu is a menu that a Blu-ray shows over the playing video without stopping it. The remote's pop-up menu
