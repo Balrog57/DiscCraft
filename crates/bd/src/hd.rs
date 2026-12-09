@@ -581,6 +581,18 @@ pub(crate) fn hd_title(
             let alone = videos.len() == 1 && gap == 0;
             // A Blu-ray preset of its own transcodes it all the same (Encore's preset picked for a compliant asset).
             let forced = asset.bluray_transcode.is_some();
+            // The legacy mux may accept nearby rates. In source-only mode we must not silently retime them.
+            if project.settings.bd_source_video_only && !forced {
+                let (num, den) = disccraft_transcode::source_frame_rate(source)
+                    .map_err(|error| BdError::Prepare(format!("{}: {error}", asset.name)))?;
+                if u64::from(num) * u64::from(fps_den) != u64::from(fps_num) * u64::from(den) {
+                    return Err(BdError::Prepare(format!(
+                        "{}: clip {} has source frame rate {num}/{den}, not the selected {fps_num}/{fps_den}; choose a matching profile or select an explicit transcode preset",
+                        asset.name,
+                        clip.saturating_add(1)
+                    )));
+                }
+            }
             let passthrough = if (options.codec == HdCodec::H264 || alone) && !forced {
                 let label = format!("HD: {}", asset.name);
                 disccraft_dvd::demux_h264_for_bd(source, cache_dir, format, &mut |fraction| {
