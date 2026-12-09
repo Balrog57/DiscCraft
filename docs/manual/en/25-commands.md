@@ -546,6 +546,10 @@ prints, made from DiscCraft's commands.
   `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Set Blu-ray Codec (Disc)  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)
+  `{"on": bool}` (HD Blu-ray only; optional and off by default. Stops a build if the title multiplexer would drop audio units at the end. Does not select passthrough or change authored edits.)
+- `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)
+  `{"on": bool}` (HD Blu-ray only; optional and off by default. Refuses an implicit transcode of a timeline video clip if it cannot be copied. An explicit asset transcode setting still applies. Does not control audio, menus or generated video.)
 - `disc.setCapacity` — Set Capacity (Disc)  
   `{"capacity": "dvd5"|"dvd9"|"bd25"|"bd50"|"bd100"|"bd128"|{"custom":{"bytes":n}}}`
 - `disc.setParentalLevel` — Set Parental Level (Disc)  

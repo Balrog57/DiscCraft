@@ -283,6 +283,16 @@ pub fn build_bdmv_with(
     if project.settings.kind != DiscKind::BluRay {
         return Err(invalid("project is not a Blu-ray project"));
     }
+    if project.settings.bd_reject_audio_tail && project.settings.bd_video.hd().is_none() {
+        return Err(invalid(
+            "rejecting audio truncation needs an HD Blu-ray video profile",
+        ));
+    }
+    if project.settings.bd_source_video_only && project.settings.bd_video.hd().is_none() {
+        return Err(invalid(
+            "keeping source video needs an HD Blu-ray video profile",
+        ));
+    }
     // M6.548: the videos that play in place of parental chapters, as hidden titles (their clips).
     let (expanded, parental_clips) = project
         .with_parental_clips()

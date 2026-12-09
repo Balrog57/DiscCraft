@@ -670,6 +670,13 @@ pub(crate) fn hd_title(
                     disccraft_dvd::Passthrough::Stream { es, index }
                     | disccraft_dvd::Passthrough::Mpeg2 { es, index },
                 ) => (es, index),
+                None if project.settings.bd_source_video_only && !forced => {
+                    return Err(BdError::Prepare(format!(
+                        "{}: clip {} cannot be copied to the selected HD Blu-ray profile as edited; choose a compatible profile or select an explicit transcode preset",
+                        asset.name,
+                        clip.saturating_add(1)
+                    )));
+                }
                 None => cached_paths(
                     cache_dir,
                     source,

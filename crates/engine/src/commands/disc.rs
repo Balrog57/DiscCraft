@@ -162,6 +162,26 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: true,
     },
     CommandSpec {
+        id: "disc.setBlurayRejectAudioTail",
+        label: "Reject Blu-ray Audio Truncation",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{"on": bool}"#,
+        enabled: always_enabled,
+        run: run_set_bluray_reject_audio_tail,
+        journal: true,
+    },
+    CommandSpec {
+        id: "disc.setBluraySourceVideoOnly",
+        label: "Keep Blu-ray Source Video Unless Transcode Is Selected",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{"on": bool}"#,
+        enabled: always_enabled,
+        run: run_set_bluray_source_video_only,
+        journal: true,
+    },
+    CommandSpec {
         id: "disc.setCapacity",
         label: "Set Capacity",
         menu: &["Disc"],
@@ -470,6 +490,34 @@ fn run_set_bluray_codec(session: &mut Session, params: &Value) -> CommandResult 
     let codec = disccraft_project::BdCodec::from_id(&id)
         .ok_or_else(|| "parameter \"codec\" must be auto, h264 or mpeg2".to_string())?;
     session.project.settings.bd_codec = codec;
+    Ok(empty_object())
+}
+
+fn run_set_bluray_reject_audio_tail(session: &mut Session, params: &Value) -> CommandResult {
+    let on = req_value(params, "on")?
+        .as_bool()
+        .ok_or_else(|| "parameter \"on\" must be a boolean".to_string())?;
+    if on
+        && (session.project.settings.kind != DiscKind::BluRay
+            || session.project.settings.bd_video.hd().is_none())
+    {
+        return Err("Select an HD Blu-ray video profile first".to_string());
+    }
+    session.project.settings.bd_reject_audio_tail = on;
+    Ok(empty_object())
+}
+
+fn run_set_bluray_source_video_only(session: &mut Session, params: &Value) -> CommandResult {
+    let on = req_value(params, "on")?
+        .as_bool()
+        .ok_or_else(|| "parameter \"on\" must be a boolean".to_string())?;
+    if on
+        && (session.project.settings.kind != DiscKind::BluRay
+            || session.project.settings.bd_video.hd().is_none())
+    {
+        return Err("Select an HD Blu-ray video profile first".to_string());
+    }
+    session.project.settings.bd_source_video_only = on;
     Ok(empty_object())
 }
 
