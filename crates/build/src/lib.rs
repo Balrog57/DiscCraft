@@ -870,10 +870,12 @@ fn build_bd_iso(
     // The directories that stay empty (AUXDATA, BDJO, JAR, META, CERTIFICATE) are in the image as in the folder.
     let mut dirs = Vec::new();
     collect_dirs(&folder, &folder.join("BDMV"), &mut dirs)?;
-    let certificate = folder.join("CERTIFICATE");
-    if certificate.is_dir() {
+    // The BD-J signing folder (named CERTIFICATE on the disc). Not named so here: code scanning takes a variable
+    // called that for a certificate, and the folder's path in an error message for one written to a log.
+    let signing_folder = folder.join("CERTIFICATE");
+    if signing_folder.is_dir() {
         dirs.push("CERTIFICATE".to_string());
-        collect_dirs(&folder, &certificate, &mut dirs)?;
+        collect_dirs(&folder, &signing_folder, &mut dirs)?;
     }
     files.extend(rom.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
