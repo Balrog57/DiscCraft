@@ -1335,6 +1335,11 @@
 	Whole text	テキスト全体
 	Set the size, colour, font and style of the whole text instead	代わりにテキスト全体のサイズ、色、フォント、スタイルを設定します
 	Blu-ray codec:	Blu-ray コーデック:
+	Keep source video	元の映像を維持
+	Reject audio truncation	音声を途中で切らない
+	Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies.	タイトルのクリップを元のフレームレートのままコピーできない場合は停止します。クリップごとに指定したトランスコード設定は適用されます。
+	Stop if the build would drop audio units at or beyond the end of the video.	映像の終了時刻以降に始まる音声データが出力から除かれる場合は停止します。
+	Turn off the active HD-only options to build in SD.	SD で作成するには、有効になっている HD 専用の設定をオフにしてください。
 	Automatic (MPEG-2 for SD and 1080i)	自動 (SD と 1080i は MPEG-2)
 	H.264 (every format)	H.264 (すべての形式)
 	MPEG-2 (every format)	MPEG-2 (すべての形式)

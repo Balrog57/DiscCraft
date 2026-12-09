@@ -167,6 +167,13 @@ pub struct DiscSettings {
     /// M10.39).
     #[serde(default, skip_serializing_if = "BdCodec::is_auto")]
     pub bd_codec: BdCodec,
+    /// Fail if the Blu-ray HD multiplexer would discard audio units at the end of a title.
+    /// This does not disable transcoding or override an explicit timeline edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_reject_audio_tail: bool,
+    /// For an HD Blu-ray, keep a title clip's video or require an explicit transcode preset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_source_video_only: bool,
     /// The folder whose files go on the disc beside the video, for a computer to read (Encore's Build panel:
     /// DVD-ROM content / BD-ROM content). Its files are in the disc's root, its folders with them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
