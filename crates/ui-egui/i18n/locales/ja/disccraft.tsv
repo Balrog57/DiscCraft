@@ -870,7 +870,7 @@
 	The language of new tracks (a code such as ja or en). Empty uses the disc's audio language.	新しいトラックの言語です (ja や en などのコード)。空欄のときはディスクのオーディオの言語を使います。
 	Not found	見つかりません
 	Remove from List	リストから削除
-	Audio: Dolby Digital (AC-3) 192 kbps stereo (AC-3 and WAV sources are kept)	オーディオ: Dolby Digital (AC-3) 192 kbps ステレオ (AC-3 と WAV のソースはそのまま)
+	Audio: Dolby Digital (AC-3) 192 kbps stereo, 448 kbps 5.1 (AC-3 and WAV sources are kept)	オーディオ: Dolby Digital (AC-3) 192 kbps ステレオ、5.1 は 448 kbps (AC-3 と WAV のソースはそのまま)
 	Audio Track	オーディオトラック
 	Close the preview and go back to where you were	プレビューを閉じて元の場所に戻ります
 	Close the preview and open what it shows	プレビューを閉じて、表示しているものを開きます

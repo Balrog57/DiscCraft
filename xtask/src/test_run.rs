@@ -9,7 +9,8 @@
 //!   50 minutes).
 //! - **Output:** one line per binary as it finishes; the whole output of a failing one.
 //! - **Temporary folder:** each binary gets `target/xtask-test-tmp` as its temporary folder; a passing run that
-//!   leaves something of DiscCraft's there fails (M6.629, [`crate::test_temp`]).
+//!   leaves something of DiscCraft's there fails (M6.629, [`crate::test_temp`]). What the first run of a binary
+//!   that then passed alone left to be looked at again goes beside the logs (M6.726).
 //! - **Settings:** `DISCCRAFT_TEST_JOBS` (binaries at once; default a quarter of the logical CPUs, 2 to 8) and
 //!   `DISCCRAFT_TEST_TIMEOUT` (seconds; default 900).
 
@@ -160,6 +161,15 @@ pub fn run(root: &Path) -> Result<()> {
         let _ = fs::create_dir_all(parent);
     }
     let _ = fs::write(&marker, marker_text(ffmpeg));
+    if !retried.is_empty() {
+        // What the first runs left to be looked at again (their logs name it in the temporary folder).
+        for record in crate::test_temp::keep_records(&temp, &logs) {
+            println!(
+                "  (what their first runs left to look at again is in {})",
+                record.display()
+            );
+        }
+    }
     let (left, others) = crate::test_temp::leftovers(&temp);
     if others > 0 {
         println!(

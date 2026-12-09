@@ -1,6 +1,6 @@
 [package]
 name = "disccraft-ac3enc"
-description = "AC-3 エンコーダ（モノラル / ステレオ。craft-audio の AC-3 エンコーダで WAV を AC-3 に）"
+description = "AC-3 エンコーダ（モノラル / ステレオ / 5.1。craft-audio の AC-3 エンコーダで WAV を AC-3 に）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

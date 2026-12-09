@@ -162,9 +162,12 @@ extension decides.
 ### Audio
 
 WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion. Sound
-not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation). Converted 5.1 or
-7.1 sound becomes stereo with its surrounds mixed into their sides too (the centre and the surrounds at −3 dB; the LFE is
-left out).
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation). Converted sound
+with five to eight channels stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s (5.0 gets a silent LFE; the side and
+back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back centre of 6.1 into both at −3 dB). Other
+converted sound becomes stereo at 192 kbit/s. Menu and slideshow sound stays stereo, with the surrounds mixed into their
+sides too (the centre and the surrounds at −3 dB; the LFE is left out). Sound that an older version converted to stereo
+stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next build convert it again.
 
 > **Details**
 >
@@ -223,7 +226,7 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 
 - The Project panel rows show dimensions, frame rate, length, and whether conversion is needed.
 - Assets that do not match standards are automatically converted during the build. Audio becomes Dolby Digital (AC-3) at
-  192 kbps; video bitrate is determined by capacity (default up to 9.8 Mbps).
+  192 kbps (448 kbps for 5.1); video bitrate is determined by capacity (default up to 9.8 Mbps).
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
 - The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
@@ -336,8 +339,8 @@ remainder.
 | VBR, 2 Pass | First analyzes the entire video, then converts allocating more bits to complex scenes. Takes twice as long. |
 | CBR, 1 Pass | Constant bitrate (maximum equals target). |
 
-DVD audio is **Dolby Digital** (stereo at 192 kbit/s) or **PCM** (stereo at 48 kHz / 16-bit; uses 1.536 Mbit/s, reducing
-the rate available for video in that title).
+DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PCM** (48 kHz / 16-bit; stereo uses
+1.536 Mbit/s and 5.1 uses 4.608 Mbit/s, reducing the rate available for video in that title).
 
 > **Details**
 >

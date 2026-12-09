@@ -76,8 +76,8 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
 
 /// How long the picture of the Matroska file `path` plays, in nanoseconds: from the file's first block of any track
 /// (where the media reader starts it: [`first_block_ns`], 0 when it cannot be read) to the picture's end
-/// ([`video_end_ns`]); `None` for another kind of file, a file without video, or one whose end cannot be found from
-/// its tail.
+/// ([`video_end_ns`]; M6.734: the sound's of a file without video); `None` for another kind of file, a file without
+/// video or sound, or one whose end cannot be found from its tail.
 pub(crate) fn picture_length_ns(path: &Path) -> Option<u64> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut magic = [0u8; 4];
@@ -92,7 +92,10 @@ pub(crate) fn picture_length_ns(path: &Path) -> Option<u64> {
         index_limit: None,
     };
     let mkv = open_with(ReadSeekSource::new(header).ok()?, &options).ok()?;
-    let track = mkv.track_of_kind(TrackKind::Video)?;
+    // M6.734: a file of sound alone, as long as its sound.
+    let track = mkv
+        .track_of_kind(TrackKind::Video)
+        .or_else(|| mkv.track_of_kind(TrackKind::Audio))?;
     let end = video_end_ns(&mut file, &mkv, track)?;
     let start = first_block_ns(&mut file, &mkv, track).unwrap_or(0);
     end.checked_sub(start).filter(|length| *length > 0)
@@ -119,8 +122,11 @@ const MOST_ELEMENTS: usize = 100_000;
 /// Cluster's Timestamp, then SimpleBlocks and BlockGroups whose Block starts with its track number and a signed
 /// 16-bit time relative to the cluster's). The segment's Duration covers every track, so sound that runs on after
 /// the picture made a clip that much longer than its picture (M6.666, a tester's two clips joined with about five
-/// seconds more). `None` when the Cues name no cluster of the track, a cluster has no known size, or the tail is
-/// longer than [`MOST_TAIL`]: the caller keeps the segment's Duration then.
+/// seconds more). A file whose Cues name no cluster of the track, or that is cut short (a copy or a download that
+/// stopped: the Cues written at its end are lost, or name clusters past it), is read from its last clusters instead
+/// ([`from_the_back`], M6.731: it kept the length its header gives, the picture held and the sound silent to it).
+/// `None` when no cluster of the track can be read, a cluster has no known size, or the tail is longer than
+/// [`MOST_TAIL`]: the caller keeps the segment's Duration then.
 pub(crate) fn video_end_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Option<u64> {
     let number = mkv.tracks.get(track)?.number;
     let from = mkv.cues.iter().rev().find_map(|point| {
@@ -129,14 +135,19 @@ pub(crate) fn video_end_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usize
             .iter()
             .find(|position| position.track == number)
             .map(|position| position.cluster_position)
-    })?;
-    let blocks = scan(
-        file,
-        mkv,
-        track,
-        mkv.segment_data_start.checked_add(from)?,
-        false,
-    )?;
+    });
+    let from = match from {
+        Some(from) => Some(mkv.segment_data_start.checked_add(from)?),
+        None => None,
+    };
+    let from_cues = from
+        .and_then(|from| scan(file, mkv, track, from, false))
+        .filter(|blocks| blocks.last.is_some());
+    let blocks = match from_cues {
+        Some(blocks) => blocks,
+        None if from.is_none() || cut_short(file) => from_the_back(file, mkv, track)?,
+        None => return None,
+    };
     blocks
         .end()
         .and_then(|end| end.checked_mul(mkv.info.timestamp_scale.max(1)))
@@ -154,10 +165,10 @@ pub(crate) fn first_block_ns(file: &mut std::fs::File, mkv: &MkvFile, track: usi
         .checked_mul(mkv.info.timestamp_scale.max(1))
 }
 
-/// The blocks of video track `track` in the clusters from offset `from` to the end of the segment, or (`first`) to
-/// the first cluster that has one; `None` when an element cannot be read, a cluster has no known size, is larger
-/// than [`MOST_CLUSTER`] or runs past the end of the file (M6.672: its buffer is not made then), or more than
-/// [`MOST_TAIL`] bytes or [`MOST_ELEMENTS`] elements would be read.
+/// The blocks of video track `track` in the clusters from offset `from` to the end of the segment (or of a file cut
+/// short), or (`first`) to the first cluster that has one; `None` when an element cannot be read, a cluster has no
+/// known size or is larger than [`MOST_CLUSTER`], or more than [`MOST_TAIL`] bytes or [`MOST_ELEMENTS`] elements
+/// would be read.
 fn scan(
     file: &mut std::fs::File,
     mkv: &MkvFile,
@@ -165,38 +176,19 @@ fn scan(
     from: u64,
     first: bool,
 ) -> Option<LastBlocks> {
-    let number = mkv.tracks.get(track)?.number;
-    let scale = mkv.info.timestamp_scale.max(1);
-    let frame = mkv
-        .tracks
-        .get(track)?
-        .default_duration_ns
-        .map(|ns| ns / scale);
+    let (number, frame) = track_blocks(mkv, track)?;
     let file_end = file.metadata().ok()?.len();
     let mut blocks = LastBlocks::default();
     let mut at = from;
     let mut elements = 0_usize;
-    while at < mkv.segment_end {
+    while at < mkv.segment_end.min(file_end) {
         elements += 1;
         if at - from > MOST_TAIL || elements > MOST_ELEMENTS {
             return None;
         }
-        let mut head = [0u8; MOST_HEADER];
-        let read = read_at(file, at, &mut head)?;
-        let head = head.get(..read)?;
-        let (id, id_len) = ebml::read_id(head)?;
-        let (size, size_len) = ebml::read_size(head.get(id_len..)?)?;
-        let size = size.known()?;
-        let body = at.checked_add((id_len + size_len) as u64)?;
+        let (id, body, size) = head_at(file, at)?;
         if id == element_ids::CLUSTER {
-            if size > MOST_CLUSTER || body.checked_add(size)? > file_end {
-                return None;
-            }
-            let mut cluster = vec![0u8; usize::try_from(size).ok()?];
-            if read_at(file, body, &mut cluster)? != cluster.len() {
-                return None;
-            }
-            blocks.read_cluster(&cluster, number, frame)?;
+            read_cluster_at(file, (body, size), file_end, &mut blocks, number, frame)?;
             if first && blocks.last.is_some() {
                 break;
             }
@@ -206,8 +198,115 @@ fn scan(
     Some(blocks)
 }
 
+/// The blocks of video track `track` in the last clusters of the Matroska file `mkv` (M6.731), for a file whose Cues
+/// do not lead to its end: the heads of the top-level elements are walked from the first cluster to the end of the
+/// segment or of the file (at most [`MOST_ELEMENTS`]), then the clusters are read from the last one back until two
+/// that have a block of the track (the last one's frames may all be shown before the last frame of the one before),
+/// at most [`MOST_TAIL`] bytes. `None` as [`scan`] gives it.
+fn from_the_back(file: &mut std::fs::File, mkv: &MkvFile, track: usize) -> Option<LastBlocks> {
+    let (number, frame) = track_blocks(mkv, track)?;
+    let file_end = file.metadata().ok()?.len();
+    let mut clusters = Vec::new();
+    let mut at = mkv.first_cluster?;
+    let mut elements = 0_usize;
+    while at < mkv.segment_end.min(file_end) {
+        elements += 1;
+        if elements > MOST_ELEMENTS {
+            return None;
+        }
+        let (id, body, size) = head_at(file, at)?;
+        if id == element_ids::CLUSTER {
+            clusters.push((body, size));
+        }
+        at = body.checked_add(size)?;
+    }
+    let mut blocks = LastBlocks::default();
+    let (mut read, mut with_track) = (0_u64, 0_usize);
+    for &cluster in clusters.iter().rev() {
+        read = read.saturating_add(cluster.1);
+        if read > MOST_TAIL {
+            return None;
+        }
+        let seen = blocks.seen;
+        read_cluster_at(file, cluster, file_end, &mut blocks, number, frame)?;
+        if blocks.seen > seen {
+            with_track += 1;
+            if with_track == 2 {
+                break;
+            }
+        }
+    }
+    Some(blocks)
+}
+
+/// Whether the Matroska file `file` is shorter than its Segment says (M6.731): the Segment's size, read from its head
+/// after the EBML header (RFC 8794: an ID and a size before each body), runs past the end of the file. A Segment of
+/// unknown size (a file written live) is not taken for cut short, nor a file that does not start as a Matroska file.
+fn cut_short(file: &mut std::fs::File) -> bool {
+    let Some(file_end) = file.metadata().ok().map(|metadata| metadata.len()) else {
+        return false;
+    };
+    let declared = head_at(file, 0)
+        .filter(|(id, _, _)| *id == EBML)
+        .and_then(|(_, body, size)| head_at(file, body.checked_add(size)?))
+        .filter(|(id, _, _)| *id == SEGMENT)
+        .and_then(|(_, body, size)| body.checked_add(size));
+    declared.is_some_and(|end| end > file_end)
+}
+
+/// Whether the file `path` is a Matroska file cut short ([`cut_short`]): a copy or a download that stopped (M6.732:
+/// its pictures are not taken as they are, read one after another to the cut).
+pub(crate) fn is_cut_short(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok_and(|mut file| cut_short(&mut file))
+}
+
+/// The EBML header's ID and the Segment's (RFC 8794, RFC 9559).
+const EBML: u32 = 0x1A45_DFA3;
+const SEGMENT: u32 = 0x1853_8067;
+
+/// The number of the video track `track` and its frame length in the segment's timestamp units, when it has one.
+fn track_blocks(mkv: &MkvFile, track: usize) -> Option<(u64, Option<u64>)> {
+    let track = mkv.tracks.get(track)?;
+    let scale = mkv.info.timestamp_scale.max(1);
+    Some((track.number, track.default_duration_ns.map(|ns| ns / scale)))
+}
+
+/// The head of the element at offset `at`: its ID, where its body starts and its size; `None` when it cannot be read
+/// or its size is unknown.
+fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
+    let mut head = [0u8; MOST_HEADER];
+    let read = read_at(file, at, &mut head)?;
+    let head = head.get(..read)?;
+    let (id, id_len) = ebml::read_id(head)?;
+    let (size, size_len) = ebml::read_size(head.get(id_len..)?)?;
+    let size = size.known()?;
+    Some((id, at.checked_add((id_len + size_len) as u64)?, size))
+}
+
+/// Reads the blocks of the cluster whose body starts at `body` and is `size` bytes into `blocks`; when it runs past
+/// the end of the file (`file_end`, a file cut short, M6.731), the blocks up to there. `None` when the cluster is
+/// larger than [`MOST_CLUSTER`] (M6.672: its buffer is not made then) or cannot be read.
+fn read_cluster_at(
+    file: &mut std::fs::File,
+    (body, size): (u64, u64),
+    file_end: u64,
+    blocks: &mut LastBlocks,
+    number: u64,
+    frame: Option<u64>,
+) -> Option<()> {
+    if size > MOST_CLUSTER {
+        return None;
+    }
+    let held = size.min(file_end.saturating_sub(body));
+    let mut cluster = vec![0u8; usize::try_from(held).ok()?];
+    if read_at(file, body, &mut cluster)? != cluster.len() {
+        return None;
+    }
+    blocks.read_cluster(&cluster, number, frame, held < size)
+}
+
 /// Reads `buffer.len()` bytes (fewer at the end of the file) at `offset`; how many were read.
-fn read_at(file: &mut std::fs::File, offset: u64, buffer: &mut [u8]) -> Option<usize> {
+pub(crate) fn read_at(file: &mut std::fs::File, offset: u64, buffer: &mut [u8]) -> Option<usize> {
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut filled = 0;
@@ -222,21 +321,33 @@ fn read_at(file: &mut std::fs::File, offset: u64, buffer: &mut [u8]) -> Option<u
 }
 
 /// The blocks found so far, in the segment's timestamp units: the earliest start of any track's, and of one track's the
-/// latest start, the one before it and the latest end that a block's own or the track's frame length gives.
+/// latest start, the one before it, the latest end that a block's own or the track's frame length gives and how
+/// many there were.
 #[derive(Default)]
 struct LastBlocks {
     first: Option<i64>,
     last: Option<i64>,
     before: Option<i64>,
     end: Option<i64>,
+    seen: usize,
 }
 
 impl LastBlocks {
-    /// The blocks of track `number` in a cluster's body; `None` when an element in it cannot be read.
-    fn read_cluster(&mut self, cluster: &[u8], number: u64, frame: Option<u64>) -> Option<()> {
+    /// The blocks of track `number` in a cluster's body; `None` when an element in it cannot be read, unless the
+    /// body is `cut` short (the end of a file cut short, M6.731): its blocks are read up to the one the cut runs
+    /// through.
+    fn read_cluster(
+        &mut self,
+        cluster: &[u8],
+        number: u64,
+        frame: Option<u64>,
+        cut: bool,
+    ) -> Option<()> {
         let mut time = 0_i64;
         for (id, body) in Children::of(cluster) {
-            let body = body?;
+            let Some(body) = body else {
+                return cut.then_some(());
+            };
             match id {
                 element_ids::TIMESTAMP => time = i64::try_from(ebml::uint(body)).ok()?,
                 element_ids::SIMPLE_BLOCK => self.note(body, time, number, frame),
@@ -273,6 +384,7 @@ impl LastBlocks {
         if track != number {
             return;
         }
+        self.seen += 1;
         if self.last.is_none_or(|last| start > last) {
             self.before = self.last;
             self.last = Some(start);
@@ -408,27 +520,32 @@ mod tests {
             ],
         );
         let mut blocks = LastBlocks::default();
-        assert_eq!(blocks.read_cluster(&first, 1, Some(33)), Some(()));
+        assert_eq!(blocks.read_cluster(&first, 1, Some(33), false), Some(()));
         assert_eq!(blocks.end(), Some(200));
         assert_eq!(blocks.first, Some(100));
         // A later cluster of sound only changes nothing; a BlockGroup's own duration counts.
         let sound = cluster(200, &[simple(2, 0), simple(2, 50)]);
-        assert_eq!(blocks.read_cluster(&sound, 1, Some(33)), Some(()));
+        assert_eq!(blocks.read_cluster(&sound, 1, Some(33), false), Some(()));
         assert_eq!(blocks.end(), Some(200));
         let grouped = cluster(150, &[group(1, 50, 40)]);
-        assert_eq!(blocks.read_cluster(&grouped, 1, Some(33)), Some(()));
+        assert_eq!(blocks.read_cluster(&grouped, 1, Some(33), false), Some(()));
         assert_eq!(blocks.end(), Some(240));
         // Without any length: the step from the block before.
         let mut stepped = LastBlocks::default();
-        assert_eq!(stepped.read_cluster(&first, 1, None), Some(()));
+        assert_eq!(stepped.read_cluster(&first, 1, None, false), Some(()));
         assert_eq!(stepped.end(), Some(201));
         // An element running past its cluster is not read.
         let mut broken = first.clone();
         broken.truncate(first.len() - 2);
         assert_eq!(
-            LastBlocks::default().read_cluster(&broken, 1, Some(33)),
+            LastBlocks::default().read_cluster(&broken, 1, Some(33), false),
             None
         );
+        // M6.731: unless the cluster is the end of a file cut short: its blocks up to the cut.
+        let mut cut = LastBlocks::default();
+        assert_eq!(cut.read_cluster(&broken, 1, Some(33), true), Some(()));
+        assert_eq!(cut.end(), Some(200));
+        assert_eq!(cut.seen, 3);
     }
 
     /// M6.672: blocks in clusters far apart (a Timestamp near the largest one after a block before 0) give the end
@@ -442,8 +559,8 @@ mod tests {
         ]
         .concat();
         let mut blocks = LastBlocks::default();
-        assert_eq!(blocks.read_cluster(&early, 1, None), Some(()));
-        assert_eq!(blocks.read_cluster(&late, 1, None), Some(()));
+        assert_eq!(blocks.read_cluster(&early, 1, None, false), Some(()));
+        assert_eq!(blocks.read_cluster(&late, 1, None, false), Some(()));
         assert_eq!(blocks.end(), Some(i64::MAX as u64));
         assert_eq!(blocks.first, Some(i64::from(i16::MIN)));
     }
@@ -455,6 +572,53 @@ mod tests {
         let dir = TempDir::new("mkv-probe-usual").unwrap();
         let path = dir.path().join("usual.mkv");
         std::fs::write(&path, test_mkv::usual()).unwrap();
+        assert_eq!(picture_length_ns(&path), Some(200_000_000));
+    }
+
+    /// M6.731: a file cut short (a copy or a download that stopped inside its picture) reads as far as its blocks go,
+    /// not as its header's Duration: whether its Cues are at its front, or were lost with its end. Before, its length
+    /// was left to the Duration (480 ms), the picture held and the sound silent to it.
+    #[test]
+    fn a_file_cut_short_reads_as_far_as_its_blocks_go() {
+        let dir = TempDir::new("mkv-probe-cut").unwrap();
+        let path = dir.path().join("cut.mkv");
+        let whole = test_mkv::usual();
+        // Into the fourth frame's block (track 1 at 120 ms, a keyframe): its ID and 8-byte size come first.
+        let fourth = whole
+            .windows(4)
+            .position(|bytes| bytes == [0x81, 0x00, 0x78, 0x80])
+            .unwrap()
+            - 9;
+        let cut = &whole[..fourth + 12];
+        std::fs::write(&path, cut).unwrap();
+        // Three frames of 40 ms.
+        assert_eq!(picture_length_ns(&path), Some(120_000_000));
+        // Cues that name a cluster past the cut (the Segment's size says the file goes on): read from the back.
+        let position = cut
+            .windows(9)
+            .position(|bytes| bytes == [0xF1, 0x01, 0, 0, 0, 0, 0, 0, 8])
+            .unwrap()
+            + 9;
+        let mut past = cut.to_vec();
+        past[position..position + 8].copy_from_slice(&(cut.len() as u64 * 2).to_be_bytes());
+        std::fs::write(&path, &past).unwrap();
+        assert_eq!(picture_length_ns(&path), Some(120_000_000));
+        // Without Cues (made a Void element of the same size): read from the back.
+        let cues = cut
+            .windows(4)
+            .position(|bytes| bytes == [0x1C, 0x53, 0xBB, 0x6B])
+            .unwrap();
+        let mut voided = cut.to_vec();
+        let body = u64::from(voided[cues + 11]) + 3;
+        voided[cues] = 0xEC;
+        voided[cues + 1] = 0x01;
+        voided[cues + 2..cues + 9].copy_from_slice(&body.to_be_bytes()[1..]);
+        std::fs::write(&path, &voided).unwrap();
+        assert_eq!(picture_length_ns(&path), Some(120_000_000));
+        // The whole file without Cues reads as its picture.
+        let mut whole_voided = whole.clone();
+        whole_voided[..voided.len()].copy_from_slice(&voided);
+        std::fs::write(&path, &whole_voided).unwrap();
         assert_eq!(picture_length_ns(&path), Some(200_000_000));
     }
 

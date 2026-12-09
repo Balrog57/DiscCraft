@@ -395,8 +395,8 @@ An MPEG-2 `.m2v` is also read from the file a picture at a
 time.
 
 A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted (sound
-not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble; converted 5.1 or 7.1 sound becomes stereo with
-its surrounds mixed into their sides). On a DVD
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble; converted sound of five to eight channels stays
+5.1, Dolby Digital at 448 kbps, and other converted sound becomes stereo). On a DVD
 a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it takes 4.6 Mbps, which comes off the video's
 bit rate, and Check Project warns when it and a video used as it is pass the limit together). A 20-bit WAV goes on
 as 24-bit.
@@ -443,7 +443,7 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   Field First** or **Even Field First** (read from the headers of MPEG-2 and H.264 video, H.264 from its first picture's; interlaced H.264 in MP4
   and MKV is shown as odd field first)
 - Media that does not fit the format is converted automatically at build time (audio to Dolby Digital (AC-3)
-  192 kbps; the video bit rate is chosen to fit the disc, up to 9.8 Mbps by default)
+  192 kbps stereo or 448 kbps 5.1; the video bit rate is chosen to fit the disc, up to 9.8 Mbps by default)
 - MPEG-2 video that already fits a DVD is not converted: elementary streams (`.m2v`), program streams with
   video and sound together (`.mpg` / `.vob`; their AC-3 sound as it is), and 704×480, 352×480 and 352×240 video
   (576 / 288 lines for PAL) are all used as they are. An HD Blu-ray runs no conversion for DVD
@@ -529,8 +529,8 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   **VBR, 1 Pass** (the rate averages the bit rate, up to the maximum), **VBR, 2 Pass** (the whole video is gone
   through once to measure it, writing nothing, then converted giving hard scenes more of the bits and easy ones
   fewer; it takes twice as long, and the progress bar runs once over both passes) or **CBR, 1 Pass** (the bit rate
-  is also the maximum); and **Dolby Digital** (192 kbit/s stereo) or **PCM** (the converted 48 kHz 16-bit stereo as
-  it is, 1.536 Mbit/s: it takes more of the disc and leaves that title's video less of the 9.8 Mbit/s; it covers the
+  is also the maximum); and **Dolby Digital** (192 kbit/s stereo, 448 kbit/s 5.1) or **PCM** (the converted 48 kHz 16-bit
+  sound as it is, 1.536 Mbit/s for stereo and 4.608 Mbit/s for 5.1: it takes more of the disc and leaves that title's video less of the 9.8 Mbit/s; it covers the
   video's own sound and an audio track made of it, also moved, trimmed or of several clips; the Properties panel
   shows it). A video that goes on the disc as it is shows **Don't Transcode**; a preset picked for it converts it
   all the same at the preset's settings (as in Encore; a DVD preset on a DVD, a Blu-ray one on a Blu-ray, also for
@@ -1637,7 +1637,7 @@ bit rate is what gives.
 - If the disc is over, the choices are the same three they always were: cut content, lower the rate, or
   use a bigger disc (DVD9, BD50…). DVD-9 adds the layer break, which is best placed at a scene change —
   set it by timeline and timecode under **Layer Break** ([13](#13-building)).
-- Keep the audio honest too. Converted audio is AC-3 192 kbps; AC-3, WAV and DTS go on as they are, so a
+- Keep the audio honest too. Converted audio is AC-3 192 kbps (448 kbps for 5.1); AC-3, WAV and DTS go on as they are, so a
   1.5 Mbps WAV track or a 1.5 Mbps DTS track is 1.5 Mbps taken off the video.
 - A rough figure for a DVD5: about an hour at the top rate, and two hours at a rate most people will not
   complain about. Two hours of busy action on one disc is where the quality starts to suffer.
@@ -1862,7 +1862,7 @@ Other rules:
   converted is cut on the frame
 - A 16:9 menu also uses the same 720×480 frame in SD and is shown stretched sideways (an HD Blu-ray uses a
   1920×1080 frame). The aspect ratio of a DVD's menus is the same for the whole disc
-- Converted audio is Dolby Digital (AC-3) 192 kbps. AC-3 and WAV media are used as they are, and so is DTS
+- Converted audio is Dolby Digital (AC-3) 192 kbps stereo, or 448 kbps 5.1 for sound of five to eight channels. AC-3 and WAV media are used as they are, and so is DTS
   (`.dts`)
 - MPEG-2 video that fits a DVD (720 / 704 / 352 wide) is not converted. The clips of one title must have the same
   width

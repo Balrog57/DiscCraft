@@ -115,6 +115,15 @@ impl Source {
         self.media.info().audio_streams.len() > self.stream
     }
 
+    /// The channels of the sound stream it reads, as the file says (0 without one).
+    pub(crate) fn audio_channels(&self) -> usize {
+        self.media
+            .info()
+            .audio_streams
+            .get(self.stream)
+            .map_or(0, |stream| usize::try_from(stream.channels).unwrap_or(0))
+    }
+
     /// This source reading sound stream `stream` (0: the first) instead.
     pub(crate) fn with_stream(mut self, stream: usize) -> Self {
         self.stream = stream;
@@ -140,8 +149,16 @@ impl Source {
             .media
             .video_frame(FrameRequest::full(time))
             .map_err(|error| TranscodeError::Decode(error.to_string()))?;
-        // Interpret Footage: the pixels are as wide as the project says, not as the file does.
-        Ok(match crate::pixel_aspect::chosen_pixel_aspect(&self.path) {
+        // Interpret Footage: the pixels are as wide as the project says, not as the file does. M6.729: else as the file
+        // says when the picture itself says nothing: a codec with no shape of its own in its pictures (VP8, VP9, AV1,
+        // ProRes, DNxHD, Motion JPEG, PNG, FFV1, uncompressed) is decoded with square pixels, though a MOV's `pasp` or
+        // a Matroska track's display size gives another (as ffmpeg takes it). The thumbnails, the monitor and the
+        // conversion drew a 4:3 SD picture of such a file as if it were 3:2, with black bars above and below.
+        let aspect = crate::pixel_aspect::chosen_pixel_aspect(&self.path).or_else(|| {
+            let file = self.media.info().video.as_ref()?.par;
+            (is_square(frame.par) && !is_square(file)).then_some(file)
+        });
+        Ok(match aspect {
             Some(aspect) if aspect != frame.par => {
                 let mut frame = (*frame).clone();
                 frame.par = aspect;
@@ -330,6 +347,8 @@ impl Source {
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
+                // M6.732: an MP4 / QuickTime file cut short, as long as the samples it holds.
+                let media = crate::cut_short::as_held(path, media);
                 (picture_length(path, dv_pixel_aspect(path, media)), None)
             };
 
@@ -344,13 +363,20 @@ impl Source {
     }
 }
 
+/// Whether a pixel aspect says square pixels, or says nothing (a zero side) (M6.729).
+fn is_square((width, height): (u32, u32)) -> bool {
+    width == 0 || height == 0 || width == height
+}
+
 /// A Matroska file's media as long as its picture (M6.666): the media reader takes the segment's Duration, which
 /// covers every track, so a file whose sound runs on after its picture (or whose header says more) made its clip
 /// that much longer: a tester's two clips joined came out about five seconds longer, the picture held to the end. The
 /// picture's length is read from the file's head and tail ([`crate::mkv_probe::picture_length_ns`]); it only
 /// shortens, to what an MP4's or a transport stream's video gives. Anything else is left as it is.
 fn picture_length(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
-    if media.info().video.is_none() {
+    // M6.734: a file of sound alone only when it is cut short (its Duration is then the whole recording's, the
+    // sound silent from the cut to there); its sound's own end is the Duration otherwise.
+    if media.info().video.is_none() && !crate::mkv_probe::is_cut_short(path) {
         return media;
     }
     let Some(length_ns) = crate::mkv_probe::picture_length_ns(path) else {

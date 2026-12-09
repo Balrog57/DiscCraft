@@ -13,7 +13,7 @@ use disccraft_transcode::slideshow::{
     Motion, SlideFit, SlideInput, SlideTransition, Transition, render_slideshow,
     render_slideshow_audio, render_slideshow_hd,
 };
-use disccraft_transcode::{Standard, TranscodeOptions, probe_seconds, transcode, transcode_audio};
+use disccraft_transcode::{Standard, TranscodeOptions, probe_seconds, transcode};
 
 use crate::DvdError;
 
@@ -24,6 +24,8 @@ pub use hd_budget::{HdBudget, hd_budget, hd_default_kbps};
 pub(crate) const LPCM_STEREO_BITRATE: u32 = 1_536_000;
 /// The bitrate of transcoded audio: AC-3 stereo at 192 kbit/s (Dolby Digital, as Encore transcodes a soundtrack).
 pub(crate) const AC3_STEREO_BITRATE: u32 = disccraft_ac3enc::STEREO_KBPS * 1000;
+/// The bitrate of transcoded 5.1 audio (M6.725): AC-3 3/2 + LFE at 448 kbit/s, a DVD's most.
+pub(crate) const AC3_FIVE_ONE_BITRATE: u32 = disccraft_ac3enc::FIVE_ONE_KBPS * 1000;
 /// The version of the AC-3 soundtracks in the cache (made from the cached WAVs). A new one whenever the encoder
 /// makes other sound, so a project built before is encoded again from its WAVs (quick: the WAVs stay): `ac3-2` is
 /// M9.124's encoder.
@@ -265,7 +267,8 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
     );
     // A program stream the media readers cannot open (a VCD's MPEG-1 system stream, M6.350): its MPEG audio taken
     // out by our own demultiplexer, and that converted.
-    let decoded = transcode_audio(input, &part, None).or_else(|error| {
+    // M6.725: 5.1 stays 5.1.
+    let decoded = transcode_sound(input, &part).or_else(|error| {
         if !is_program_stream_file(input) {
             return Err(error);
         }
@@ -281,7 +284,7 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
             Ok(written)
         })();
         let converted = match taken {
-            Ok(written) if written > 0 => transcode_audio(&mp2, &part, None),
+            Ok(written) if written > 0 => transcode_sound(&mp2, &part),
             _ => Err(error),
         };
         let _ = fs::remove_file(&mp2);
@@ -300,6 +303,18 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
             Ok(None)
         }
     }
+}
+
+/// The whole of the first sound stream of `input` as a title's WAV: 5.1 for a source of five to eight channels, else
+/// stereo (M6.725).
+fn transcode_sound(input: &Path, wav: &Path) -> Result<f64, disccraft_transcode::TranscodeError> {
+    disccraft_transcode::transcode_audio_stream(
+        input,
+        0,
+        wav,
+        None,
+        disccraft_transcode::Fold::FiveOne,
+    )
 }
 
 /// Whether a video asset's video goes on the disc as it is: a raw elementary stream ([`is_passthrough`]), or the
@@ -1540,7 +1555,10 @@ fn scan_passthrough(
                 };
 
                 // Bits already (M6.496: they were added as bytes, eight times over).
-                let bits = ac3_bits_for_seconds(secs)?;
+                let bits = ac3_bits_for_seconds(
+                    secs,
+                    converted_ac3_bitrate(track_converted_channels(project, track)),
+                )?;
                 scan.passthrough_bits = scan
                     .passthrough_bits
                     .checked_add(bits)
@@ -1702,11 +1720,7 @@ fn audio_bitrate_for_title(
 ) -> Result<u32, DvdError> {
     // The video's own soundtrack, transcoded to AC-3 (or kept as PCM, as its asset asks).
     if timeline.audio.is_empty() {
-        return Ok(if wants_pcm(project, timeline.video) {
-            LPCM_STEREO_BITRATE
-        } else {
-            AC3_STEREO_BITRATE
-        });
+        return own_sound_bitrate(project, timeline, seconds);
     }
 
     let mut total = 0u64;
@@ -1722,15 +1736,18 @@ fn audio_bitrate_for_title(
                 && container_ac3(path, project.settings.kind).is_none()
                 && wav_is_fine_lpcm(path, project.settings.kind).is_none());
         // A track of several clips that are not all WAV is joined as Dolby Digital (M6.308): it counts so
-        // (M6.346), not as the LPCM of its first clip's WAV.
+        // (M6.346), not as the LPCM of its first clip's WAV. M6.725: at 448 kbit/s when a clip is 5.1, or at a
+        // Dolby Digital clip's own rate when it is more (clips of one form are joined by their frames).
         let mixed = !track.more.is_empty() && !all_wav(project, track);
         let bitrate = match wav_is_fine_lpcm(path, project.settings.kind)
             .or_else(|| dvd_mp2(path, project))
         {
-            _ if converted && wants_pcm(project, track.asset) => LPCM_STEREO_BITRATE,
-            _ if mixed => AC3_STEREO_BITRATE,
+            _ if converted && wants_pcm(project, track.asset) => {
+                converted_lpcm_bitrate(track_converted_channels(project, track))
+            }
+            _ if mixed => mixed_track_bitrate(project, track),
             Some(bitrate) if track.is_whole() => bitrate,
-            _ => track_audio_bitrate(path, seconds)?,
+            _ => track_audio_bitrate(project, track, path, seconds)?,
         };
         total = total
             .checked_add(u64::from(bitrate))
@@ -1740,8 +1757,99 @@ fn audio_bitrate_for_title(
     u32::try_from(total).map_err(|_| DvdError::Invalid("audio bitrate exceeds u32".to_string()))
 }
 
+/// The bit rate of the Dolby Digital a conversion makes of sound of `channels` channels as
+/// [`disccraft_transcode::converted_channels`] counts them (M6.725): 448 kbit/s for 5.1, else 192.
+fn converted_ac3_bitrate(channels: u16) -> u32 {
+    if channels > 2 {
+        AC3_FIVE_ONE_BITRATE
+    } else {
+        AC3_STEREO_BITRATE
+    }
+}
+
+/// The bit rate of the 48 kHz 16-bit LPCM a conversion of `channels` channels is (M6.725): 1.536 Mbit/s stereo,
+/// 4.608 Mbit/s 5.1.
+fn converted_lpcm_bitrate(channels: u16) -> u32 {
+    LPCM_STEREO_BITRATE / 2 * u32::from(channels.max(2))
+}
+
+/// The channels the conversion of `track`'s sound has: its file's sound stream's ([`disccraft_transcode::
+/// converted_channels`]), or of several clips the most of theirs (the joined sound has the most, M6.725).
+fn track_converted_channels(project: &Project, track: &disccraft_project::AudioTrack) -> u16 {
+    let stream = track.stream as usize;
+    track
+        .clips()
+        .iter()
+        .filter_map(|(_, clip)| asset_path(project, clip.asset).ok())
+        .map(|path| {
+            // A clip's file with fewer streams plays its first (`audio_clip_sequence`): both are counted.
+            let channels = disccraft_transcode::converted_channels(&path, stream);
+            if stream == 0 {
+                channels
+            } else {
+                channels.max(disccraft_transcode::converted_channels(&path, 0))
+            }
+        })
+        .max()
+        .unwrap_or(2)
+}
+
+/// The bit rate of a track of several clips joined as Dolby Digital: the conversion's ([`converted_ac3_bitrate`] of
+/// the most channels of the clips), or a Dolby Digital clip's own rate when it is more (clips of one form are joined
+/// by their frames, `ac3_clip_sequence`).
+fn mixed_track_bitrate(project: &Project, track: &disccraft_project::AudioTrack) -> u32 {
+    let own = track
+        .clips()
+        .iter()
+        .filter_map(|(_, clip)| asset_path(project, clip.asset).ok())
+        .filter(|path| audio_kind(path) == AudioKind::Ac3)
+        .filter_map(|path| {
+            read_head(&path)
+                .and_then(|head| disccraft_psmux::es::ac3::first_frame_bit_rate_kbps(&head))
+                .and_then(|kbps| kbps.checked_mul(1000))
+        })
+        .max()
+        .unwrap_or(0);
+    converted_ac3_bitrate(track_converted_channels(project, track)).max(own)
+}
+
+/// The bit rate of a timeline's own soundtrack (its video's sound, without audio tracks): the conversion's (M6.725:
+/// 448 kbit/s for 5.1, else 192; LPCM as its asset asks), or for a Blu-ray title encoded in HD, which keeps a program or
+/// transport stream's Dolby Digital as it is (`prepare_title_sound`), that one's own rate (its file is not opened to
+/// count its channels: a Blu-ray's clip is read through to be opened).
+fn own_sound_bitrate(
+    project: &Project,
+    timeline: &Timeline,
+    seconds: f64,
+) -> Result<u32, DvdError> {
+    let video = asset_path(project, timeline.video)?;
+    if wants_pcm(project, timeline.video) {
+        return Ok(converted_lpcm_bitrate(
+            disccraft_transcode::converted_channels(&video, 0),
+        ));
+    }
+    if project.settings.bd_encodes_titles()
+        && timeline.more_video.is_empty()
+        && let Some((bytes, _)) = container_ac3(&video, project.settings.kind)
+    {
+        let per_second = bytes as f64 * 8.0 / seconds;
+        if per_second.is_finite() && per_second < f64::from(u32::MAX) {
+            // `as` saturates; inside the range here.
+            return Ok((per_second as u32).max(AC3_STEREO_BITRATE));
+        }
+    }
+    Ok(converted_ac3_bitrate(
+        disccraft_transcode::converted_channels(&video, 0),
+    ))
+}
+
 /// Compute the bitrate contribution of one audio track.
-fn track_audio_bitrate(path: &Path, seconds: f64) -> Result<u32, DvdError> {
+fn track_audio_bitrate(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    path: &Path,
+    seconds: f64,
+) -> Result<u32, DvdError> {
     // A program or transport stream's AC-3 that goes on the disc as it is counts at its own rate.
     let ac3_bytes = match audio_kind(path) {
         AudioKind::Ac3 | AudioKind::Dts => Some(file_size(path)?),
@@ -1762,20 +1870,31 @@ fn track_audio_bitrate(path: &Path, seconds: f64) -> Result<u32, DvdError> {
             u32::try_from(per_second_f64 as u64)
                 .map_err(|_| DvdError::Invalid("audio bitrate exceeds u32".to_string()))
         }
-        (AudioKind::Wav, _) => Ok(LPCM_STEREO_BITRATE),
-        (AudioKind::Ac3 | AudioKind::Dts | AudioKind::Transcode, None) => Ok(AC3_STEREO_BITRATE),
+        // M6.725: a WAV used as it is at its own rate (its channels: it was counted as stereo); one moved or trimmed
+        // is converted, 5.1 for five to eight channels.
+        (AudioKind::Wav, _) if track.is_whole() && track.more.is_empty() => {
+            Ok(wav_bitrate(path, project.settings.kind)
+                .unwrap_or(LPCM_STEREO_BITRATE)
+                .max(LPCM_STEREO_BITRATE))
+        }
+        (AudioKind::Wav, _) => Ok(converted_lpcm_bitrate(track_converted_channels(
+            project, track,
+        ))),
+        (AudioKind::Ac3 | AudioKind::Dts | AudioKind::Transcode, None) => Ok(
+            converted_ac3_bitrate(track_converted_channels(project, track)),
+        ),
     }
 }
 
-/// Estimate the bits of transcoded (AC-3) audio for a duration in seconds.
-fn ac3_bits_for_seconds(seconds: f64) -> Result<u64, DvdError> {
+/// Estimate the bits of transcoded (AC-3) audio at `bitrate` for a duration in seconds.
+fn ac3_bits_for_seconds(seconds: f64, bitrate: u32) -> Result<u64, DvdError> {
     if !seconds.is_finite() || seconds < 0.0 {
         return Err(DvdError::Invalid(
             "audio duration must be finite".to_string(),
         ));
     }
 
-    let bits = f64::from(AC3_STEREO_BITRATE) * seconds;
+    let bits = f64::from(bitrate) * seconds;
     if !bits.is_finite() || bits > u64::MAX as f64 {
         return Err(DvdError::Invalid("audio bitrate overflow".to_string()));
     }
@@ -2430,8 +2549,10 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
     if out.is_file() {
         return Ok(out);
     }
+    // The format of the first part, and of the part with the most channels (the joined sound's).
+    let mut first: Option<[u8; 16]> = None;
     let mut format: Option<[u8; 16]> = None;
-    // Each part's file and how many bytes of samples it holds.
+    // Each part's file, how many sample frames it holds, and its bytes a sample frame.
     let mut inputs = Vec::with_capacity(parts.len());
     for part in parts {
         let unsupported = |what: &str| DvdError::Unsupported(format!("{}: {what}", part.display()));
@@ -2450,10 +2571,19 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
         {
             return Err(unsupported("not a plain WAV file"));
         }
-        if *format.get_or_insert(own) != own {
+        // The same samples (format tag, rate, bits) as the other clips'; the channels may differ (M6.725).
+        let same = |a: &[u8; 16], b: &[u8; 16]| {
+            a.get(0..2) == b.get(0..2)
+                && a.get(4..8) == b.get(4..8)
+                && a.get(14..16) == b.get(14..16)
+        };
+        if !same(first.get_or_insert(own), &own) {
             return Err(unsupported(
                 "its samples are stored another way than the other clips'",
             ));
+        }
+        if format.is_none_or(|format| wav_channels(&format) < wav_channels(&own)) {
+            format = Some(own);
         }
         let block = u64::from(u16::from_le_bytes([own[12], own[13]])).max(1);
         let size = input
@@ -2461,12 +2591,31 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
             .map_err(|err| crate::io_error(part, err))?
             .len()
             .saturating_sub(PLAIN_WAV_HEAD);
-        inputs.push((part, input, size - size % block));
+        inputs.push((part, input, size / block, block, wav_channels(&own)));
     }
     let format =
         format.ok_or_else(|| DvdError::Invalid("an audio track without clips".to_string()))?;
-    let total = inputs.iter().map(|(_, _, size)| *size).max().unwrap_or(0);
-    if total > u64::from(u32::MAX) - 36 {
+    let channels = wav_channels(&format);
+    let block = u64::from(u16::from_le_bytes([format[12], format[13]])).max(1);
+    // M6.725: a stereo clip among 5.1 ones is put on the front left and right, the other channels silent; parts of
+    // other counts are not joined.
+    if let Some((part, ..)) = inputs
+        .iter()
+        .find(|(.., own)| *own != channels && !(*own == 2 && channels == 6))
+    {
+        return Err(DvdError::Unsupported(format!(
+            "{}: its samples are stored another way than the other clips'",
+            part.display()
+        )));
+    }
+    let frames = inputs
+        .iter()
+        .map(|(_, _, frames, ..)| *frames)
+        .max()
+        .unwrap_or(0);
+    let total = frames.saturating_mul(block);
+    // A WAV of 5.1 may pass 4 GiB (`0xFFFFFFFF` in its header: to the end of the file, as the cache's are).
+    if channels <= 2 && total > u64::from(u32::MAX) - 36 {
         return Err(DvdError::Unsupported(
             "the track's sound is longer than a WAV file holds".to_string(),
         ));
@@ -2475,24 +2624,33 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&partial)?);
         writer.write_all(b"RIFF")?;
-        writer.write_all(&(36 + total as u32).to_le_bytes())?;
+        writer.write_all(
+            &u32::try_from(total.saturating_add(36))
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        )?;
         writer.write_all(b"WAVEfmt ")?;
         writer.write_all(&16u32.to_le_bytes())?;
         writer.write_all(&format)?;
         writer.write_all(b"data")?;
-        writer.write_all(&(total as u32).to_le_bytes())?;
+        writer.write_all(&u32::try_from(total).unwrap_or(u32::MAX).to_le_bytes())?;
+        // Sample frames written so far.
         let mut written = 0u64;
-        for (_, input, size) in &mut inputs {
-            if *size <= written {
+        for (_, input, frames, own_block, _) in &mut inputs {
+            if *frames <= written {
                 continue;
             }
-            input.seek(SeekFrom::Start(PLAIN_WAV_HEAD + written))?;
-            let more = *size - written;
-            let copied = std::io::copy(&mut input.take(more), &mut writer)?;
+            input.seek(SeekFrom::Start(PLAIN_WAV_HEAD + written * *own_block))?;
+            let more = (*frames - written) * *own_block;
+            let copied = if *own_block == block {
+                std::io::copy(&mut input.take(more), &mut writer)?
+            } else {
+                widened(&mut input.take(more), &mut writer, *own_block, block)?
+            };
             if copied != more {
                 return Err(std::io::Error::other("the sound ended early"));
             }
-            written = *size;
+            written = *frames;
         }
         writer.flush()
     };
@@ -2502,6 +2660,54 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
     }
     fs::rename(&partial, &out).map_err(|err| crate::io_error(&partial, err))?;
     Ok(out)
+}
+
+/// The channels a WAV's `fmt ` chunk (its first 16 bytes) says.
+fn wav_channels(format: &[u8; 16]) -> u16 {
+    u16::from_le_bytes([format[2], format[3]])
+}
+
+/// Copies the sample frames of `input` (`from` bytes each) to `output` as frames of `to` bytes, the rest of each
+/// silent: stereo put on 5.1's front left and right (M6.725). The bytes read.
+fn widened(
+    input: &mut impl std::io::Read,
+    output: &mut impl std::io::Write,
+    from: u64,
+    to: u64,
+) -> std::io::Result<u64> {
+    let (from, to) = (
+        usize::try_from(from).unwrap_or(usize::MAX),
+        usize::try_from(to).unwrap_or(0),
+    );
+    if from == 0 || to < from {
+        return Err(std::io::Error::other(
+            "the clips' channels cannot be joined",
+        ));
+    }
+    let mut buffer = vec![0u8; from * 4096];
+    let mut wide = Vec::with_capacity(to * 4096);
+    let mut read = 0u64;
+    loop {
+        // Whole frames only: a read that ends inside one is filled up first.
+        let mut filled = 0;
+        while filled < buffer.len() {
+            let got = input.read(buffer.get_mut(filled..).unwrap_or_default())?;
+            if got == 0 {
+                break;
+            }
+            filled += got;
+        }
+        if filled == 0 {
+            return Ok(read);
+        }
+        read += filled as u64;
+        wide.clear();
+        for frame in buffer.get(..filled).unwrap_or_default().chunks(from) {
+            wide.extend_from_slice(frame);
+            wide.resize(wide.len() + (to - frame.len()), 0);
+        }
+        output.write_all(&wide)?;
+    }
 }
 
 /// The 48 kHz samples of `frames` frames of the disc's standard rate, to the nearest sample.
@@ -2733,9 +2939,15 @@ fn reshaped_wav(
     if u16::from_le_bytes([format[0], format[1]]) != 1 || block == 0 {
         return Err(unsupported("not PCM"));
     }
-    // What is really there (a file cut short has less than its header says).
+    // What is really there (a file cut short has less than its header says; `0xFFFFFFFF`, a WAV of 5.1 past 4 GiB,
+    // runs to the end of the file).
     let size = input.metadata().map_err(io)?.len();
-    let data_len = data_len.min(size.saturating_sub(data_start));
+    let rest = size.saturating_sub(data_start);
+    let data_len = if data_len == u64::from(u32::MAX) {
+        rest
+    } else {
+        data_len.min(rest)
+    };
     let data_len = data_len - data_len % block;
     let sample_rate = f64::from(u32::from_le_bytes([
         format[4], format[5], format[6], format[7],
@@ -2757,21 +2969,26 @@ fn reshaped_wav(
     let silence = samples
         .checked_mul(block)
         .ok_or_else(|| unsupported("the clip is too far along"))?;
+    // A WAV of more than two channels (5.1, M6.725) may pass 4 GiB, as the cache's do: `0xFFFFFFFF` in its header.
     let total = silence
         .checked_add(data_len)
-        .filter(|total| *total <= u64::from(u32::MAX) - 36)
+        .filter(|total| wav_channels(&format) > 2 || *total <= u64::from(u32::MAX) - 36)
         .ok_or_else(|| unsupported("the sound with its silence is longer than a WAV file holds"))?;
 
     let part = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_number()));
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
         writer.write_all(b"RIFF")?;
-        writer.write_all(&(36 + total as u32).to_le_bytes())?;
+        writer.write_all(
+            &u32::try_from(total.saturating_add(36))
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        )?;
         writer.write_all(b"WAVEfmt ")?;
         writer.write_all(&16u32.to_le_bytes())?;
         writer.write_all(&format)?;
         writer.write_all(b"data")?;
-        writer.write_all(&(total as u32).to_le_bytes())?;
+        writer.write_all(&u32::try_from(total).unwrap_or(u32::MAX).to_le_bytes())?;
         let zeros = vec![0u8; 1 << 16];
         let mut left = silence;
         while left > 0 {
@@ -3302,8 +3519,8 @@ pub fn timeline_rates(project: &Project) -> Vec<TimelineRate> {
                 timeline
                     .audio
                     .iter()
-                    .filter_map(|track| asset_path(project, track.asset).ok())
-                    .map(|path| match audio_kind(&path) {
+                    .filter_map(|track| Some((track, asset_path(project, track.asset).ok()?)))
+                    .map(|(track, path)| match audio_kind(&path) {
                         AudioKind::Ac3 => read_head(&path)
                             .and_then(|head| {
                                 disccraft_psmux::es::ac3::first_frame_bit_rate_kbps(&head)
@@ -3320,9 +3537,12 @@ pub fn timeline_rates(project: &Project) -> Vec<TimelineRate> {
                         AudioKind::Wav => {
                             wav_bitrate(&path, project.settings.kind).unwrap_or(LPCM_STEREO_BITRATE)
                         }
+                        // M6.725: a conversion of 5.1 is Dolby Digital at 448 kbit/s.
                         AudioKind::Transcode => wav_is_fine_lpcm(&path, project.settings.kind)
                             .or_else(|| dvd_mp2(&path, project))
-                            .unwrap_or(AC3_STEREO_BITRATE),
+                            .unwrap_or_else(|| {
+                                converted_ac3_bitrate(track_converted_channels(project, track))
+                            }),
                     })
                     .fold(0u32, u32::saturating_add)
             };
@@ -4162,7 +4382,13 @@ fn transcode_audio_to_cache(
 
     let part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
 
-    if let Err(err) = disccraft_transcode::transcode_audio_stream(input, stream, &part, None) {
+    if let Err(err) = disccraft_transcode::transcode_audio_stream(
+        input,
+        stream,
+        &part,
+        None,
+        disccraft_transcode::Fold::FiveOne,
+    ) {
         fs::remove_file(&part).unwrap_or(());
         return Err(DvdError::Unsupported(format!(
             "transcode audio {}: {err}",
@@ -5863,9 +6089,11 @@ pub fn revert_transcodes(
     let entries = fs::read_dir(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // M6.725: also the sound of a Blu-ray title's video made apart from its picture (`{key}-soundtrack…`), so a
+        // 5.1 source's soundtrack converted to stereo before is made again, in 5.1.
         let ours = keys.iter().any(|key| {
             name.strip_prefix(key.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with("-soundtrack."))
         });
         if ours && entry.path().is_file() && fs::remove_file(entry.path()).is_ok() {
             removed += 1;
@@ -5952,5 +6180,311 @@ mod clip_tests {
         })();
         let _ = std::fs::remove_file(&path);
         result
+    }
+}
+
+/// M6.725: sound of five to eight channels is converted to 5.1 and made Dolby Digital 3/2 + LFE at 448 kbit/s, and
+/// counted so.
+#[cfg(test)]
+mod five_one {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )]
+
+    use super::{
+        AC3_FIVE_ONE_BITRATE, AC3_STEREO_BITRATE, LPCM_STEREO_BITRATE, MAX_MUX_VIDEO_BITRATE,
+        ac3_soundtrack, audio_bitrate_for_title, budget_with_probe, joined_wav, revert_transcodes,
+        transcode_audio_to_cache,
+    };
+    use disccraft_project::{AudioTrack, Project, TimelineId, TranscodeAudio};
+    use disccraft_test_support::TempDir;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// A RIFF WAVE file of 16-bit PCM: `frames` sample frames of `channels` channels at `rate`, sample `(frame,
+    /// channel)` from `sample`.
+    fn wav(channels: u16, rate: u32, frames: u32, sample: impl Fn(u32, u16) -> i16) -> Vec<u8> {
+        let block = u32::from(channels) * 2;
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36 + frames * block).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * block).to_le_bytes());
+        out.extend_from_slice(&(block as u16).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(frames * block).to_le_bytes());
+        for frame in 0..frames {
+            for channel in 0..channels {
+                out.extend_from_slice(&sample(frame, channel).to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// A project of one timeline of a (fake) video, and the timeline.
+    fn project(dir: &Path) -> (Project, TimelineId) {
+        let video = dir.join("video.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let mut project = Project::default();
+        let asset = project.add_asset(&video).unwrap();
+        let timeline = project.add_timeline(asset, None).unwrap();
+        (project, timeline)
+    }
+
+    fn rate(project: &Project, timeline: TimelineId) -> u32 {
+        audio_bitrate_for_title(project, project.timeline(timeline).unwrap(), 60.0).unwrap()
+    }
+
+    /// A converted sound of 5.1 counts at 448 kbit/s (it counted at 192), as LPCM at six channels' 4.608 Mbit/s
+    /// when its asset asks for PCM (it counted as stereo's 1.536), and so does a 5.1 WAV used as it is; stereo stays
+    /// at 192. The disc's budget leaves the 5.1 its room beside the video.
+    #[test]
+    fn a_five_one_conversion_is_counted_at_448_kbits() {
+        let dir = TempDir::new("five-one-budget").unwrap();
+        let (mut project, timeline) = project(&dir);
+        let silent = |_, _| 0;
+        // 44.1 kHz: converted. 48 kHz: a WAV a DVD carries as it is.
+        let six = dir.join("six.wav");
+        std::fs::write(&six, wav(6, 44_100, 4_410, silent)).unwrap();
+        let stereo = dir.join("stereo.wav");
+        std::fs::write(&stereo, wav(2, 44_100, 4_410, silent)).unwrap();
+        let six_lpcm = dir.join("six48.wav");
+        std::fs::write(&six_lpcm, wav(6, 48_000, 4_800, silent)).unwrap();
+        let six_asset = project.add_asset(&six).unwrap();
+        let stereo_asset = project.add_asset(&stereo).unwrap();
+        let lpcm_asset = project.add_asset(&six_lpcm).unwrap();
+        let set = |project: &mut Project, track: AudioTrack| {
+            project.timeline_mut(timeline).unwrap().audio = vec![track];
+        };
+
+        set(&mut project, AudioTrack::of(six_asset));
+        assert_eq!(rate(&project, timeline), AC3_FIVE_ONE_BITRATE);
+        let budget = budget_with_probe(&project, &|_| Ok(60.0)).unwrap();
+        assert_eq!(budget.audio_bitrate, AC3_FIVE_ONE_BITRATE);
+        assert_eq!(
+            budget.max_bitrate,
+            MAX_MUX_VIDEO_BITRATE - AC3_FIVE_ONE_BITRATE
+        );
+        // Moved along its track: converted all the same.
+        let mut moved = AudioTrack::of(six_asset);
+        moved.start = 30;
+        set(&mut project, moved);
+        assert_eq!(rate(&project, timeline), AC3_FIVE_ONE_BITRATE);
+        // PCM asked for: six channels of LPCM.
+        set(&mut project, AudioTrack::of(six_asset));
+        project.assets.get_mut(&six_asset).unwrap().transcode_audio = TranscodeAudio::Pcm;
+        assert_eq!(rate(&project, timeline), 3 * LPCM_STEREO_BITRATE);
+
+        set(&mut project, AudioTrack::of(stereo_asset));
+        assert_eq!(rate(&project, timeline), AC3_STEREO_BITRATE);
+        set(&mut project, AudioTrack::of(lpcm_asset));
+        assert_eq!(rate(&project, timeline), 3 * LPCM_STEREO_BITRATE);
+    }
+
+    /// A stereo clip joined with 5.1 ones is put on the front left and right (the joining refused clips of other
+    /// forms); clips of other counts are still refused.
+    #[test]
+    fn stereo_and_five_one_clips_join_as_five_one() {
+        let dir = TempDir::new("five-one-join").unwrap();
+        let stereo = dir.join("a.wav");
+        std::fs::write(
+            &stereo,
+            wav(2, 48_000, 4, |frame, channel| {
+                (frame as i16 + 1) * if channel == 0 { 1 } else { -1 }
+            }),
+        )
+        .unwrap();
+        let six = dir.join("b.wav");
+        std::fs::write(
+            &six,
+            wav(6, 48_000, 6, |frame, channel| {
+                100 * (frame as i16 + 1) + channel as i16
+            }),
+        )
+        .unwrap();
+        let joined = joined_wav(&[stereo.clone(), six.clone()], &dir, "joined").unwrap();
+        let bytes = std::fs::read(&joined).unwrap();
+        assert_eq!(&bytes[22..24], &6u16.to_le_bytes());
+        assert_eq!(&bytes[32..34], &12u16.to_le_bytes());
+        assert_eq!(&bytes[40..44], &72u32.to_le_bytes());
+        let samples: Vec<i16> = bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair))
+            .collect();
+        let mut want = Vec::new();
+        for frame in 0..4i16 {
+            want.extend([frame + 1, -(frame + 1), 0, 0, 0, 0]);
+        }
+        for frame in 4..6i16 {
+            want.extend((0..6).map(|channel| 100 * (frame + 1) + channel));
+        }
+        assert_eq!(samples, want);
+        let mono = dir.join("c.wav");
+        std::fs::write(&mono, wav(1, 48_000, 4, |_, _| 1)).unwrap();
+        assert!(joined_wav(&[mono, six], &dir, "refused").is_err());
+    }
+
+    /// Revert to Original takes away the sound of a Blu-ray title's video made apart from its picture too
+    /// (`{key}-soundtrack`, which stayed), so a 5.1 source converted to stereo before is converted again.
+    #[test]
+    fn revert_takes_a_video_titles_own_soundtrack_too() {
+        let dir = TempDir::new("five-one-revert").unwrap();
+        let source = dir.join("sound.wav");
+        std::fs::write(&source, wav(6, 44_100, 441, |_, _| 0)).unwrap();
+        let mut project = Project::default();
+        let asset = project.add_asset(&source).unwrap();
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let key = super::audio_cache_key(&source).unwrap();
+        for name in [
+            format!("{key}.wav"),
+            format!("{key}-soundtrack.wav"),
+            format!("{key}-soundtrack.ac3-2.ac3"),
+            format!("{key}-other.wav"),
+        ] {
+            std::fs::write(cache.join(name), b"x").unwrap();
+        }
+        assert_eq!(revert_transcodes(&project, &cache, asset).unwrap(), 3);
+        assert!(cache.join(format!("{key}-other.wav")).is_file());
+    }
+
+    /// The level of the tone at `freq` Hz in `samples` (48 kHz, full scale 1.0): its amplitude (Goertzel).
+    fn level(samples: &[f32], freq: f64) -> f64 {
+        let w = std::f64::consts::TAU * freq / 48_000.0;
+        let c = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+        for &x in samples {
+            let s0 = f64::from(x) + c * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - c * s1 * s2).sqrt() * 2.0 / samples.len() as f64
+    }
+
+    /// 5.1 sources and a 7.1 one made by ffmpeg (the oracle) go through the conversion and the AC-3 encoder as a
+    /// build makes them: Dolby Digital 3/2 + LFE (acmod 7) at 448 kbit/s that ffprobe reads as six channels, and
+    /// ffmpeg decodes with each channel's tone in that channel (7.1's back and side ones in its surrounds) and in no
+    /// other. They became stereo at 192 kbit/s.
+    #[test]
+    fn a_five_one_source_becomes_five_one_dolby_digital() {
+        let (Some(ffmpeg), Some(ffprobe)) = (
+            disccraft_test_support::ffmpeg(),
+            disccraft_test_support::ffprobe(),
+        ) else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let dir = TempDir::new("five-one-ac3").unwrap();
+        let tones = [300.0, 500.0, 700.0, 60.0, 1100.0, 1300.0, 1700.0, 1900.0];
+        let source = |name: &str, layout: &str, count: usize, codec: &[&str]| {
+            let expression: Vec<String> = tones[..count]
+                .iter()
+                .map(|freq| format!("0.3*sin(2*PI*{freq}*t)"))
+                .collect();
+            let path = dir.join(name);
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "aevalsrc={}:s=48000:d=3:c={layout}",
+                    expression.join("|")
+                ))
+                .args(codec)
+                .arg(&path)
+                .status()
+                .unwrap();
+            made.success().then_some(path)
+        };
+        let five_one: [&[f64]; 6] = [&[300.0], &[500.0], &[700.0], &[60.0], &[1100.0], &[1300.0]];
+        let seven_one: [&[f64]; 6] = [
+            &[300.0],
+            &[500.0],
+            &[700.0],
+            &[60.0],
+            &[1100.0, 1700.0],
+            &[1300.0, 1900.0],
+        ];
+        let cases = [
+            (source("six.flac", "5.1", 6, &["-c:a", "flac"]), 6, five_one),
+            (
+                source("six.m4a", "5.1", 6, &["-c:a", "aac", "-b:a", "384k"]),
+                6,
+                five_one,
+            ),
+            (
+                source("eight.flac", "7.1", 8, &["-c:a", "flac"]),
+                8,
+                seven_one,
+            ),
+        ];
+        for (index, (path, count, wanted)) in cases.into_iter().enumerate() {
+            let Some(path) = path else {
+                eprintln!("skipped case {index}: ffmpeg could not make it");
+                continue;
+            };
+            let name = path.display().to_string();
+            let wav = transcode_audio_to_cache(&path, &dir, (&format!("k{index}"), 0)).unwrap();
+            let ac3 = ac3_soundtrack(&wav).unwrap();
+            let head = std::fs::read(&ac3).unwrap();
+            assert_eq!(
+                disccraft_psmux::es::ac3::first_frame_format(&head),
+                Some((48_000, 448, 7, true)),
+                "{name}"
+            );
+            let probe = Command::new(&ffprobe)
+                .args(["-v", "error", "-show_entries", "stream=channels,bit_rate"])
+                .args(["-of", "csv=p=0", "-f", "ac3"])
+                .arg(&ac3)
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&probe.stdout).trim(),
+                "6,448000",
+                "{name}"
+            );
+            let decoded = Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "ac3", "-i"])
+                .arg(&ac3)
+                .args(["-f", "s16le", "-c:a", "pcm_s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success(), "{name}");
+            let pcm: Vec<f32> = decoded
+                .stdout
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+                .collect();
+            for (channel, has) in wanted.iter().enumerate() {
+                let samples: Vec<f32> = pcm
+                    .iter()
+                    .skip(channel)
+                    .step_by(6)
+                    .skip(48_000)
+                    .take(48_000)
+                    .copied()
+                    .collect();
+                for &freq in &tones[..count] {
+                    let found = level(&samples, freq);
+                    if has.contains(&freq) {
+                        assert!(found > 0.17, "{name} channel {channel} {freq} Hz: {found}");
+                    } else {
+                        assert!(
+                            found < 0.01,
+                            "{name} channel {channel} has {freq} Hz: {found}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

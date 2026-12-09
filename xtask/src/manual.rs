@@ -18,10 +18,10 @@
 //!
 //! `cargo xtask manual --release <tag>` (M15.17) makes the PDF of every language with the release's version on the
 //! title page, for the GitHub release: `target/release-assets/disccraft-<version>-manual-<lang>.pdf`, refused when it
-//! holds a path of this computer. With it, the comparisons of every language, picture quality (M15.31,
-//! docs/picture-quality.md, .ja.md) and sound quality (M15.33, docs/audio-quality.md, .ja.md), as
-//! `disccraft-<version>-<name>-<lang>.pdf`, checked the same way; `--comparisons <tag>` (or `--picture-quality <tag>`)
-//! makes those alone.
+//! holds a path of this computer. With it, the comparisons, picture quality (M15.31, docs/picture-quality.md, .ja.md)
+//! and sound quality (M15.33, docs/audio-quality.md, .ja.md), together in one PDF per language (M15.34), as
+//! `disccraft-<version>-comparisons-<lang>.pdf`, checked the same way; `--comparisons <tag>` (or
+//! `--picture-quality <tag>`) makes those alone.
 
 use crate::Result;
 use std::collections::{BTreeMap, BTreeSet};
@@ -404,17 +404,21 @@ fn publish(printed: &Path, private: &[String], target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The comparisons that go with a release as PDFs: the picture quality comparison (M15.31) and the sound quality
-/// comparison (M15.33). Each is `docs/<name>.md` in English and `docs/<name>.ja.md` in Japanese, with its pictures,
-/// if any, in `docs/<name>/`.
+/// The comparisons that go with a release, in this order in one PDF per language (M15.34): the picture quality
+/// comparison (M15.31) and the sound quality comparison (M15.33). Each is `docs/<name>.md` in English and
+/// `docs/<name>.ja.md` in Japanese, with its pictures, if any, in `docs/<name>/`.
 const COMPARISONS: [&str; 2] = ["picture-quality", "audio-quality"];
 
-/// The languages of a comparison and the file name of each: `<name>.md` is the English one.
-fn comparison_files(name: &str) -> [(&'static str, String); 2] {
-    [
-        ("en", format!("{name}.md")),
-        ("ja", format!("{name}.ja.md")),
-    ]
+/// The languages the comparisons are in.
+const COMPARISON_LANGUAGES: [&str; 2] = ["en", "ja"];
+
+/// The file of the comparison `name` in `lang`: `<name>.md` is the English one, `<name>.<lang>.md` another.
+fn comparison_file(name: &str, lang: &str) -> String {
+    if lang == "en" {
+        format!("{name}.md")
+    } else {
+        format!("{name}.{lang}.md")
+    }
 }
 
 /// A comparison's CSS after the book's: no title page (the title heads the first page, which is numbered too), its
@@ -428,6 +432,7 @@ th, td { padding: 3pt 5pt; }
 th:first-child { white-space: nowrap; }
 table:has(td[style*="right"]) td:first-child { white-space: normal; }
 td[style*="right"] { white-space: nowrap; }
+section.comparison + section.comparison { break-before: page; }
 "#;
 
 /// Whether a table cell of a comparison is a figure alone (`−4.5 %`, `**+9.5**`, `4.52`, `—`).
@@ -487,9 +492,9 @@ fn align_figures(text: &str) -> String {
     out.join("\n")
 }
 
-/// The HTML page of the comparison `text` in `lang`: its line of links to the other language left out, its tables'
-/// figures to the right.
-fn comparison_html(text: &str, lang: &str) -> String {
+/// The HTML of the comparison `text`: its line of links to the other language left out, its tables' figures to the
+/// right, its pictures as figures.
+fn comparison_section(text: &str) -> String {
     use pulldown_cmark::{Options, Parser, html};
     let switch = |line: &str| line.starts_with("English | ") || line.starts_with("[English](");
     let body: String = text
@@ -500,25 +505,35 @@ fn comparison_html(text: &str, lang: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let body = align_figures(&body);
-    let title = headings(&body)
-        .into_iter()
-        .find(|(level, _)| *level == 1)
-        .map_or_else(|| "DiscCraft".to_owned(), |(_, words)| words);
     let mut page = String::new();
     html::push_html(
         &mut page,
         join_japanese_lines(Parser::new_ext(&body, Options::ENABLE_TABLES).collect()).into_iter(),
     );
+    figures(&page)
+}
+
+/// The HTML page of the comparisons `texts` in `lang`, one after the other, each from a new page (M15.34: one PDF for
+/// them all), under `title`.
+fn comparisons_html(texts: &[String], lang: &str, title: &str) -> String {
+    let sections: String = texts
+        .iter()
+        .map(|text| {
+            format!(
+                "<section class=\"comparison\">\n{}\n</section>\n",
+                comparison_section(text)
+            )
+        })
+        .collect();
     format!(
-        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{COMPARISON_CSS}</style></head>\n<body>\n<main>\n{page}\n</main>\n</body></html>\n",
-        title = escape(&title),
-        page = figures(&page),
+        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{COMPARISON_CSS}</style></head>\n<body>\n<main>\n{sections}</main>\n</body></html>\n",
+        title = escape(title),
     )
 }
 
-/// `--comparisons <tag>` (or the older `--picture-quality <tag>`) and with `--release` (M15.31, M15.33): every
-/// comparison of every language printed as `target/release-assets/disccraft-<version>-<name>-<lang>.pdf`, refused
-/// when it holds a path of this computer.
+/// `--comparisons <tag>` (or the older `--picture-quality <tag>`) and with `--release` (M15.31, M15.33, M15.34): the
+/// comparisons of each language printed together as `target/release-assets/disccraft-<version>-comparisons-<lang>.pdf`
+/// (the picture quality, then the sound quality from a new page), refused when it holds a path of this computer.
 fn comparisons(root: &Path, version: &str) -> Result<()> {
     let browser = browser().ok_or(
         "no browser to print the PDF with: install Edge, Chrome or Chromium, or name one in DISCCRAFT_BROWSER",
@@ -526,27 +541,34 @@ fn comparisons(root: &Path, version: &str) -> Result<()> {
     let assets = root.join("target").join("release-assets");
     std::fs::create_dir_all(&assets).map_err(|error| format!("{}: {error}", assets.display()))?;
     let private = private_paths(root);
-    for name in COMPARISONS {
-        for (lang, file) in comparison_files(name) {
+    for lang in COMPARISON_LANGUAGES {
+        let out = root.join("target").join("comparisons").join(lang);
+        std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+        let mut texts = Vec::with_capacity(COMPARISONS.len());
+        for name in COMPARISONS {
+            let file = comparison_file(name, lang);
             let source = root.join("docs").join(&file);
-            let text = std::fs::read_to_string(&source)
-                .map_err(|error| format!("{}: {error}", source.display()))?;
-            let out = root.join("target").join(name).join(lang);
-            std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+            texts.push(
+                std::fs::read_to_string(&source)
+                    .map_err(|error| format!("{}: {error}", source.display()))?,
+            );
             // The pictures the page shows (docs/<name>/), beside the page as the Markdown links them.
             let pictures = root.join("docs").join(name);
             if pictures.is_dir() {
                 copy_tree(&pictures, &out.join(name))?;
             }
-            let page = out.join(format!("{name}.html"));
-            std::fs::write(&page, comparison_html(&text, lang))
-                .map_err(|error| format!("{}: {error}", page.display()))?;
-            let printed = page.with_extension("pdf");
-            print_pdf(&browser, &page, &printed)?;
-            let target = assets.join(format!("disccraft-{version}-{name}-{lang}.pdf"));
-            publish(&printed, &private, &target)?;
-            println!("{name} ({lang}): {}", target.display());
         }
+        let page = out.join("comparisons.html");
+        std::fs::write(
+            &page,
+            comparisons_html(&texts, lang, book_words(lang).comparisons),
+        )
+        .map_err(|error| format!("{}: {error}", page.display()))?;
+        let printed = page.with_extension("pdf");
+        print_pdf(&browser, &page, &printed)?;
+        let target = assets.join(format!("disccraft-{version}-comparisons-{lang}.pdf"));
+        publish(&printed, &private, &target)?;
+        println!("comparisons ({lang}): {}", target.display());
     }
     Ok(())
 }
@@ -781,6 +803,7 @@ fn book_words(lang: &str) -> BookWords {
             subtitle: "DVD と Blu-ray のディスクを作る",
             figure: "図",
             result: "結果",
+            comparisons: "DiscCraft の画質と音質の比べ",
         },
         _ => BookWords {
             contents: "Contents",
@@ -788,18 +811,21 @@ fn book_words(lang: &str) -> BookWords {
             subtitle: "Making DVD and Blu-ray discs",
             figure: "Figure",
             result: "Result",
+            comparisons: "DiscCraft picture and sound quality",
         },
     }
 }
 
 /// The words of the book's own pages: the contents' heading, the word before the version, the title page's subtitle,
-/// the word before a figure's number, and the word a step's result starts with (in bold).
+/// the word before a figure's number, the word a step's result starts with (in bold), and the title of the
+/// comparisons' PDF.
 struct BookWords {
     contents: &'static str,
     version: &'static str,
     subtitle: &'static str,
     figure: &'static str,
     result: &'static str,
+    comparisons: &'static str,
 }
 
 /// Every figure of `html` named by its number in its chapter (`fig-3-2`; the chapter's number from its heading,
@@ -2230,7 +2256,10 @@ fn pdf(book: &Path, lang: &str, title: &str, version: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::arrange;
-    use super::{COMPARISONS, align_figures, comparison_files, comparison_html, figure_cell};
+    use super::{
+        COMPARISON_LANGUAGES, COMPARISONS, align_figures, comparison_file, comparisons_html,
+        figure_cell,
+    };
     use super::{
         END, Fit, Layout, Place, Shrink, TEXT_BOTTOM, TEXT_TOP, anchor, book_heading, callouts,
         chapter_sections, depth, destinations, figures, glossary, index, is_chapter,
@@ -2253,28 +2282,58 @@ mod tests {
         let aligned = align_figures(text);
         assert!(aligned.contains("| Made | Before | Now |\n|---|---:|---:|\n| SD"));
         assert!(aligned.contains("| Number | Change |\n|---|---|\n| M6.646"));
-        // The language links go; the title stays; the figures are set to the right in the page.
-        let page = comparison_html(
-            &format!("English | [\u{65e5}\u{672c}\u{8a9e}](x.ja.md)\n\n{text}"),
+        // The language links go; the heading stays; the figures are set to the right in the page.
+        let page = comparisons_html(
+            &[format!(
+                "English | [\u{65e5}\u{672c}\u{8a9e}](x.ja.md)\n\n{text}"
+            )],
             "en",
+            "Both",
         );
         assert!(!page.contains("x.ja.md"));
-        assert!(page.contains("<title>T</title>"));
+        assert!(page.contains("<title>Both</title>"));
         assert!(page.contains("<h1>T</h1>"));
         assert!(
             page.contains("<td style=\"text-align: right\"><strong>\u{2212}8.2 %</strong></td>")
         );
         assert!(page.contains("<td>M6.646</td>"));
-        let japanese = comparison_html(
-            "[English](x.md) | \u{65e5}\u{672c}\u{8a9e}\n\n# \u{753b}\u{8cea}\n",
+        let japanese = comparisons_html(
+            &["[English](x.md) | \u{65e5}\u{672c}\u{8a9e}\n\n# \u{753b}\u{8cea}\n".to_owned()],
             "ja",
+            "\u{753b}\u{8cea}",
         );
         assert!(!japanese.contains("x.md"));
         assert!(japanese.contains("<html lang=\"ja\">"));
         // A picture alone in its paragraph is a figure with its words as the caption.
-        let pictured = comparison_html("# T\n\n![A waterfall](picture-quality/a.png)\n", "en");
+        let pictured = comparisons_html(
+            &["# T\n\n![A waterfall](picture-quality/a.png)\n".to_owned()],
+            "en",
+            "T",
+        );
         assert!(pictured.contains("<figure><img src=\"picture-quality/a.png\""));
         assert!(pictured.contains("<figcaption>A waterfall</figcaption></figure>"));
+    }
+
+    /// M15.34: the comparisons go into one page, in order, each its own section starting a page.
+    #[test]
+    fn the_comparisons_are_one_page() {
+        let page = comparisons_html(
+            &[
+                "English | [\u{65e5}\u{672c}\u{8a9e}](a.ja.md)\n\n# Picture\n\nOne.\n".to_owned(),
+                "English | [\u{65e5}\u{672c}\u{8a9e}](b.ja.md)\n\n# Sound\n\nTwo.\n".to_owned(),
+            ],
+            "en",
+            "DiscCraft picture and sound quality",
+        );
+        assert_eq!(page.matches("<section class=\"comparison\">").count(), 2);
+        let (picture, sound) = (page.find("<h1>Picture</h1>"), page.find("<h1>Sound</h1>"));
+        assert!(
+            picture.is_some() && sound.is_some() && picture < sound,
+            "{page}"
+        );
+        assert!(page.contains("section.comparison + section.comparison { break-before: page; }"));
+        assert!(page.contains("<title>DiscCraft picture and sound quality</title>"));
+        assert!(!page.contains(".ja.md"));
     }
 
     /// Every comparison that goes with a release is there in both languages, each with the line of links to the
@@ -2284,8 +2343,9 @@ mod tests {
         let docs = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("docs");
+        assert_eq!(COMPARISON_LANGUAGES, ["en", "ja"]);
         for name in COMPARISONS {
-            let [(_, english), (_, japanese)] = comparison_files(name);
+            let (english, japanese) = (comparison_file(name, "en"), comparison_file(name, "ja"));
             let read = |file: &str| {
                 std::fs::read_to_string(docs.join(file))
                     .unwrap_or_else(|error| panic!("docs/{file}: {error}"))

@@ -411,3 +411,112 @@ fn an_interlaced_source_keeps_its_fields_on_a_dvd() {
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+/// M6.725: a video whose sound is 5.1 (AAC in an MP4, made by ffmpeg) becomes a DVD whose title's sound is 5.1 Dolby
+/// Digital at 448 kbit/s: the IFO says AC-3 of six channels, ffprobe reads six channels at 448 kbit/s in the VOB, the
+/// DVD's navigation decodes it without errors, and the surround left channel carries its tone. It became stereo at
+/// 192 kbit/s.
+#[test]
+fn a_five_one_source_becomes_a_five_one_dvd() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("five-one-dvd").unwrap();
+    let video = dir.join("five.mp4");
+    // Front left 300 Hz, front right 500, centre 700, LFE 60, surround left 1100, surround right 1300.
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=30000/1001")
+        .args(["-f", "lavfi", "-i"])
+        .arg(
+            "aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*500*t)|0.3*sin(2*PI*700*t)|0.3*sin(2*PI*60*t)|\
+             0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1300*t):s=48000:c=5.1",
+        )
+        .args(["-t", "3", "-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "384k"])
+        .arg(&video)
+        .status();
+    if !made.is_ok_and(|status| status.success()) {
+        eprintln!("ffmpeg cannot make H.264 with 5.1 AAC; skipping");
+        return;
+    }
+    let mut project = Project::default();
+    let v = project.add_asset(&video).unwrap();
+    let t = project.add_timeline(v, Some("Five".to_string())).unwrap();
+    project.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    let out = dir.join("out");
+    let _ = build_video_ts_with(&project, &out, &dir.join("cache"), &mut |_, _| {}).unwrap();
+
+    let video_ts = out.join("VIDEO_TS");
+    let vtsi =
+        disccraft_ifo::read_vtsi(&std::fs::read(video_ts.join("VTS_01_0.IFO")).unwrap()).unwrap();
+    assert_eq!(vtsi.audio.len(), 1);
+    assert_eq!(vtsi.audio[0].coding, disccraft_ifo::AudioCoding::Ac3);
+    assert_eq!(vtsi.audio[0].channels, 6);
+
+    let vob = video_ts.join("VTS_01_1.VOB");
+    let probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name,channels,bit_rate"])
+        .args(["-of", "csv=p=0"])
+        .arg(&vob)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim(),
+        "ac3,6,448000"
+    );
+
+    // Through the DVD's navigation: no errors, and the surround left (the fifth channel) has its 1100 Hz alone.
+    let decoded = Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
+        .arg(&out)
+        .args(["-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", "-"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&decoded.stderr);
+    let real_errors: Vec<&str> = stderr
+        .lines()
+        .filter(|l| {
+            !l.contains("libdvdcss")
+                && !l.contains("for reading")
+                && !l.contains("CSS auth")
+                && !l.contains("device")
+                && !l.contains("findDirFile")
+        })
+        .collect();
+    assert!(
+        decoded.status.success() && real_errors.is_empty(),
+        "{real_errors:?}"
+    );
+    let surround: Vec<f64> = decoded
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .skip(4)
+        .step_by(6)
+        .skip(48_000)
+        .take(48_000)
+        .map(|pair| f64::from(i16::from_le_bytes(*pair)) / 32768.0)
+        .collect();
+    let level = |freq: f64| {
+        let (sin, cos) = surround
+            .iter()
+            .enumerate()
+            .fold((0.0, 0.0), |(s, c), (n, x)| {
+                let phase = std::f64::consts::TAU * freq * n as f64 / 48_000.0;
+                (s + x * phase.sin(), c + x * phase.cos())
+            });
+        (sin * sin + cos * cos).sqrt() * 2.0 / surround.len().max(1) as f64
+    };
+    assert!(level(1100.0) > 0.15, "surround left: {}", level(1100.0));
+    for other in [300.0, 500.0, 700.0, 1300.0] {
+        assert!(
+            level(other) < 0.01,
+            "{other} Hz in the surround left: {}",
+            level(other)
+        );
+    }
+}

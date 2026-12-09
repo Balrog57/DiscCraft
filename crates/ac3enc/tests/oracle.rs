@@ -27,6 +27,105 @@ fn wav(channels: u16, samples: &[i16]) -> Vec<u8> {
     out
 }
 
+/// The level of the tone at `freq` Hz in `samples` (48 kHz, full scale 1.0): its amplitude (Goertzel).
+fn level(samples: &[f32], freq: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq / 48_000.0;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+    for &x in samples {
+        let s0 = f64::from(x) + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - c * s1 * s2).sqrt() * 2.0 / samples.len() as f64
+}
+
+/// M6.725: a WAV of 5.1 (WAV's order: front left, front right, centre, LFE, surround left, surround right) becomes
+/// 3/2 + LFE AC-3 at 448 kbit/s whose every channel ffmpeg (the oracle) decodes with its own tone: each channel's
+/// tone is in that channel and in no other. This is how the order of the encoder's input planes was found (not from
+/// its source).
+#[test]
+fn five_one_channels_land_where_they_belong() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), disccraft_test_support::ffprobe()) else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("ac3-five-one").unwrap();
+    // Front left 300 Hz, front right 500, centre 700, LFE 60, surround left 1100, surround right 1300.
+    let tones = [300.0, 500.0, 700.0, 60.0, 1100.0, 1300.0];
+    let samples: Vec<i16> = (0..48_000 * 2)
+        .flat_map(|n| {
+            let t = f64::from(n) / 48_000.0;
+            tones.map(|freq| ((std::f64::consts::TAU * freq * t).sin() * 0.3 * 32768.0) as i16)
+        })
+        .collect();
+    let input = dir.join("six.wav");
+    let ac3 = dir.join("six.ac3");
+    let decoded = dir.join("six.raw");
+    std::fs::write(&input, wav(6, &samples)).unwrap();
+    let encoded = disccraft_ac3enc::encode_wav(&input, &ac3).unwrap();
+    assert_eq!((encoded.channels, encoded.kbps), (6, 448));
+
+    let probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-show_entries", "stream=channels,bit_rate"])
+        .args(["-of", "csv=p=0", "-f", "ac3"])
+        .arg(&ac3)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    assert_eq!(said, "6,448000");
+
+    // As ffmpeg lays 3/2 + LFE out: front left, front right, centre, LFE, then the two surrounds.
+    let status = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "ac3", "-i"])
+        .arg(&ac3)
+        .args(["-f", "s16le", "-c:a", "pcm_s16le"])
+        .arg(&decoded)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let raw = std::fs::read(&decoded).unwrap();
+    let pcm: Vec<f32> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+        .collect();
+    let channels: Vec<Vec<f32>> = (0..6)
+        .map(|c| {
+            pcm.iter()
+                .skip(c)
+                .step_by(6)
+                .skip(24_000)
+                .take(48_000)
+                .copied()
+                .collect()
+        })
+        .collect();
+    let found: Vec<Vec<f64>> = channels
+        .iter()
+        .map(|samples| {
+            tones
+                .iter()
+                .copied()
+                .filter(|&freq| level(samples, freq) > 0.05)
+                .collect()
+        })
+        .collect();
+    for (index, (samples, &freq)) in channels.iter().zip(&tones).enumerate() {
+        assert!(
+            level(samples, freq) > 0.2,
+            "channel {index} lacks its {freq} Hz: the tones came out as {found:?}"
+        );
+        for &other in tones.iter().filter(|&&other| other != freq) {
+            assert!(
+                level(samples, other) < 0.01,
+                "channel {index} has {other} Hz: the tones came out as {found:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_click_is_heard_when_it_was_made() {
     let Some(ffmpeg) = ffmpeg() else {
