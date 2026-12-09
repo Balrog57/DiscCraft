@@ -42,7 +42,7 @@ DiscCraft writes VIDEO_TS / BDMV folders and ISO images, and on Windows also wri
 | Needs a decision | Using an ffmpeg the user has installed, optionally, for what DiscCraft's own decoders cannot read (DiscCraft does not use ffmpeg today) |
 | Needs hardware | HRD / SEI details that some hardware Blu-ray players may need |
 | On hold | 4K (Ultra HD Blu-ray) discs: the video's constraints (HEVC Main 10, 2160p, HDR10) are in a public paper, but the numbers of the disc's structure (the versions of the playlists and clip information, the codes for HEVC and 2160p, the HDR fields) are in no public document, and there is no Ultra HD standard for recordable discs. Converting to HEVC Main 10 (up to 3840 x 2160, BT.709) works (about one frame a second on the processor, about 30 on a Windows GPU), but only in a build made with the `hevc` feature: the published programs leave DiscCraft's own HEVC encoding out until its patents are checked. HDR10 and BT.2020 need the picture path (8 bits and BT.709 today) changed first |
-| Out of scope | DTS-HD and Dolby TrueHD as they are (there is no DTS-HD material to check it with; on a Blu-ray, TrueHD needs AC-3 beside it, which needs a decoder and a published specification) |
+| Out of scope | DTS-HD and Dolby TrueHD as they are (there is no DTS-HD material to check it with; on a Blu-ray, TrueHD needs AC-3 beside it in the same stream, which needs a decoder and values of the Blu-ray format that are not public). Importing a Blu-ray takes out a DTS-HD stream's DTS core and, since 0.1.0-alpha.28, the Dolby Digital (AC-3) a TrueHD stream carries |
 
 ## 3. DVD
 

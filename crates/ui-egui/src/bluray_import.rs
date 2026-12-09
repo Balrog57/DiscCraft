@@ -30,7 +30,8 @@ struct Row {
     seconds: f64,
     chapters: u64,
     clips: usize,
-    /// The sound streams: "jpn LPCM", with the ones DiscCraft does not read marked.
+    /// The sound streams: "jpn LPCM", with the ones DiscCraft does not read marked (M6.736: and the part of one that
+    /// is read, when not all of it is: a Dolby TrueHD stream's Dolby Digital).
     audio: String,
     /// Why it cannot be imported (unreadable, clip files missing).
     problem: Option<String>,
@@ -120,6 +121,17 @@ fn job_name(job: &Value) -> String {
         .to_owned()
 }
 
+/// How the status bar names a stream that was not taken out (`name`, as its job names it): M6.736: with the reason
+/// when it is a Dolby TrueHD stream without Dolby Digital in it.
+fn not_taken(name: String, outcome: &Result<(), String>) -> String {
+    match outcome {
+        Err(reason) if reason == disccraft_engine::NO_DOLBY_DIGITAL => {
+            tlf!("{stream} (no Dolby Digital in it)", stream = name)
+        }
+        _ => name,
+    }
+}
+
 /// `seconds` as `H:MM:SS`.
 fn length_text(seconds: f64) -> String {
     // `as` saturates; a playlist is hours long at most.
@@ -162,10 +174,13 @@ fn rows(found: &Value) -> Vec<Row> {
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
                                     let name = format!("{} {}", text("language"), text("format"));
-                                    if readable {
+                                    let part = text("part");
+                                    if !readable {
+                                        tlf!("{stream} (not read)", stream = name)
+                                    } else if part.is_empty() {
                                         name
                                     } else {
-                                        tlf!("{stream} (not read)", stream = name)
+                                        tlf!("{stream} (its {part})", stream = name, part = part)
                                     }
                                 })
                                 .collect::<Vec<_>>()
@@ -473,7 +488,7 @@ impl DiscCraftApp {
         let mut failed = Vec::new();
         for (job, outcome) in finished {
             let name = job_name(&job);
-            let laid = match outcome {
+            let laid = match &outcome {
                 Ok(()) => self.run_command("timeline.addBluraySubtitle", json!({ "job": job })),
                 Err(_) => None,
             };
@@ -482,7 +497,7 @@ impl DiscCraftApp {
                     self.place_new_item(asset);
                     added += 1;
                 }
-                None => failed.push(name),
+                None => failed.push(not_taken(name, &outcome)),
             }
         }
         let Some(taking) = self.bluray_subtitles.as_mut() else {
@@ -529,8 +544,8 @@ impl DiscCraftApp {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
-    use super::{length_text, rows};
-    use crate::i18n::tl;
+    use super::{length_text, not_taken, rows};
+    use crate::i18n::{tl, tlf};
     use serde_json::json;
 
     #[test]
@@ -547,9 +562,12 @@ mod tests {
                 {"playlist": 3, "error": "truncated at byte 12"},
                 {"playlist": 4, "seconds": 60.0, "chapters": 1, "clips": ["00004"], "audio": [], "missing": false,
                  "hevc": true},
+                {"playlist": 5, "seconds": 600.0, "chapters": 1, "clips": ["00005"],
+                 "audio": [{"language": "eng", "format": "Dolby TrueHD", "readable": true, "part": "Dolby Digital"}],
+                 "missing": false},
             ]
         }));
-        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.len(), 5);
         assert_eq!(listed[0].clips, 2);
         assert!(listed[0].audio.starts_with("jpn LPCM, jpn DTS-HD MA"));
         assert!(listed[0].problem.is_none());
@@ -560,6 +578,34 @@ mod tests {
             listed[3].problem.as_deref(),
             Some(tl!("HEVC video (Ultra HD Blu-ray) is not imported"))
         );
+        // M6.736: a Dolby TrueHD stream is read for its Dolby Digital.
+        assert_eq!(
+            listed[4].audio,
+            tlf!(
+                "{stream} (its {part})",
+                stream = "eng Dolby TrueHD",
+                part = "Dolby Digital"
+            )
+        );
+        assert!(listed[4].problem.is_none());
+    }
+
+    /// M6.736: a Dolby TrueHD stream without Dolby Digital in it is named with that reason when it is not taken out;
+    /// another stream by its name alone.
+    #[test]
+    fn a_truehd_stream_without_dolby_digital_says_why() {
+        let name = || "jpn Dolby TrueHD".to_owned();
+        let none = Err(disccraft_engine::NO_DOLBY_DIGITAL.to_owned());
+        assert_eq!(
+            not_taken(name(), &none),
+            tlf!(
+                "{stream} (no Dolby Digital in it)",
+                stream = "jpn Dolby TrueHD"
+            )
+        );
+        assert_ne!(not_taken(name(), &none), name());
+        assert_eq!(not_taken(name(), &Err("unreadable".to_owned())), name());
+        assert_eq!(not_taken(name(), &Ok(())), name());
     }
 
     /// The texts painted in a frame and where.

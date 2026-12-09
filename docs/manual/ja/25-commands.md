@@ -177,7 +177,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.removeAudioTrack` — オーディオトラックを削除（タイムライン）  
   `{"timeline": id, "track": index}`
 - `timeline.importBluray` — Blu-ray から読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
+  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
 - `timeline.addBluraySubtitle` — Blu-ray の字幕を字幕トラックに（タイムライン）  
   `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track", "kind": "subtitle" | "audio"}`
 
@@ -299,7 +299,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.11 メニュー (`menu`)
 
 - `menu.importBluray` — Blu-ray のメニューを読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
+  `{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
 - `menu.setAspect` — メニューの縦横比を設定（メニュー）  
   `{"menu": id, "aspect": "4:3" | "16:9"}`
 - `menu.setRichHighlights` — リッチカラーのハイライトを変更（メニュー）  
@@ -542,6 +542,10 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Blu-ray のコーデックを設定（ディスク）  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayRejectAudioTail` — Blu-ray の音声を途中で切らない（ディスク）  
+  `{"on": bool}`
+- `disc.setBluraySourceVideoOnly` — トランスコードを選ばない限り Blu-ray の元の映像を維持（ディスク）  
+  `{"on": bool}`
 - `disc.setCapacity` — 容量を設定（ディスク）  
   `{"capacity": "dvd5"|"dvd9"|"bd25"|"bd50"|"bd100"|"bd128"|{"custom":{"bytes":n}}}`
 - `disc.setParentalLevel` — ペアレンタルレベルを設定（ディスク）  

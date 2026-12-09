@@ -105,51 +105,66 @@ ffmpeg (its defaults and its best settings, given time). Same material and bit r
 Not only figures: the pictures themselves, side by side. The same place (320 x 180 pixels) of the same frame (frame
 101 of 144) is cut out and enlarged twice, pixel for pixel (8 December 2026, as of M9.122).
 
-- Order: top left the source, top right DiscCraft, bottom left ffmpeg defaults, bottom right ffmpeg best.
+- How to read them: four pictures for each way of making the disc. Top left is the source; the other three are the
+  disc made by DiscCraft, by ffmpeg with its defaults and by ffmpeg at its best. The figure above each is the VMAF
+  drop over all 144 frames of that material, in bold for the best of the three (the DVD measured fairly, as the rows
+  marked * above).
 - Material: the waterfall and the smithy from the test footage the Swedish public broadcaster SVT publishes under
   CC BY 4.0 (SVT Open Content Video Test Suite 2022 – Natural Complexity). The first 144 frames of the 4K 50p
   footage are scaled to 1920 x 1080 and taken as 23.976-frame video. This is other material than in the tables above.
 - The settings are the tables' (DVD at 4 Mbps 2-pass, 16:9, film; Blu-ray H.264 at 8 Mbps 2-pass). The DVD is scaled
   up to 1920 x 1080 (Lanczos), as a player shows it, before the cut.
-- The figures in the tables are the VMAF drop over all 144 frames of that material (the DVD measured fairly, as the
-  rows marked * above).
+
+Footage: SVT Open Content Video Test Suite 2022 – Natural Complexity (© Sveriges Television AB,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/).
+The pictures here are scaled, encoded, cut out and enlarged, and are under the same CC BY 4.0
+(`docs/picture-quality/LICENSE.txt`).
 
 ### Waterfall (very hard to compress)
-
-![Waterfall: HD video → DVD (4 Mbps, 2-pass)](picture-quality/waterfall-dvd.png)
-
-![Waterfall: HD → Blu-ray H.264 (8 Mbps, 2-pass)](picture-quality/waterfall-bluray.png)
-
-| How the disc is made | DiscCraft | ffmpeg defaults | ffmpeg best |
-|---|---|---|---|
-| HD video → DVD (4 Mbps, 2-pass) * | −48.1 % | −51.8 % | **−47.6 %** |
-| HD → Blu-ray H.264 (8 Mbps, 2-pass) | −28.0 % | −28.6 % | **−27.0 %** |
 
 - Falling water and leaves in the wind break up badly in every way of making the disc. The DVD loses −14.7 % from the
   change of size alone.
 - On Blu-ray, x264 keeps more of the spray's fine detail and DiscCraft's picture is smoother (SSIM: DiscCraft 0.815,
   x264 defaults 0.846).
 
+#### HD video → DVD (4 Mbps, 2-pass) *
+
+| Source | DiscCraft −48.1 % |
+|---|---|
+| ![Source](picture-quality/waterfall-source.png) | ![DiscCraft](picture-quality/waterfall-dvd-disccraft.png) |
+| ffmpeg defaults −51.8 % | ffmpeg best **−47.6 %** |
+| ![ffmpeg defaults](picture-quality/waterfall-dvd-ffmpeg.png) | ![ffmpeg best](picture-quality/waterfall-dvd-ffmpeg-best.png) |
+
+#### HD → Blu-ray H.264 (8 Mbps, 2-pass)
+
+| Source | DiscCraft −28.0 % |
+|---|---|
+| ![Source](picture-quality/waterfall-source.png) | ![DiscCraft](picture-quality/waterfall-bluray-disccraft.png) |
+| ffmpeg defaults −28.6 % | ffmpeg best **−27.0 %** |
+| ![ffmpeg defaults](picture-quality/waterfall-bluray-ffmpeg.png) | ![ffmpeg best](picture-quality/waterfall-bluray-ffmpeg-best.png) |
+
 ### Smithy (easy to compress)
-
-![Smithy: HD video → DVD (4 Mbps, 2-pass)](picture-quality/smithy-dvd.png)
-
-![Smithy: HD → Blu-ray H.264 (8 Mbps, 2-pass)](picture-quality/smithy-bluray.png)
-
-| How the disc is made | DiscCraft | ffmpeg defaults | ffmpeg best |
-|---|---|---|---|
-| HD video → DVD (4 Mbps, 2-pass) * | **−34.0 %** | −40.4 % | −36.7 % |
-| HD → Blu-ray H.264 (8 Mbps, 2-pass) | **−9.9 %** | −11.0 % | −11.2 % |
 
 - At DVD size the sign cannot be read in any of them.
 - On Blu-ray, x264's defaults keep a little more of the fine grain of the wood and the letters, and DiscCraft's
   picture is smoother. DiscCraft is ahead by VMAF and PSNR (34.78 dB against 33.90 dB), x264's defaults by SSIM (0.963
   against 0.956).
 
-Footage: SVT Open Content Video Test Suite 2022 – Natural Complexity (© Sveriges Television AB,
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/).
-The pictures here are scaled, encoded, cut out and enlarged, and are under the same CC BY 4.0
-(`docs/picture-quality/LICENSE.txt`).
+#### HD video → DVD (4 Mbps, 2-pass) *
+
+| Source | DiscCraft **−34.0 %** |
+|---|---|
+| ![Source](picture-quality/smithy-source.png) | ![DiscCraft](picture-quality/smithy-dvd-disccraft.png) |
+| ffmpeg defaults −40.4 % | ffmpeg best −36.7 % |
+| ![ffmpeg defaults](picture-quality/smithy-dvd-ffmpeg.png) | ![ffmpeg best](picture-quality/smithy-dvd-ffmpeg-best.png) |
+
+#### HD → Blu-ray H.264 (8 Mbps, 2-pass)
+
+| Source | DiscCraft **−9.9 %** |
+|---|---|
+| ![Source](picture-quality/smithy-source.png) | ![DiscCraft](picture-quality/smithy-bluray-disccraft.png) |
+| ffmpeg defaults −11.0 % | ffmpeg best −11.2 % |
+| ![ffmpeg defaults](picture-quality/smithy-bluray-ffmpeg.png) | ![ffmpeg best](picture-quality/smithy-bluray-ffmpeg-best.png) |
 
 ## PAL (25 / 50)
 

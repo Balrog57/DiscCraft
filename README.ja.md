@@ -144,7 +144,7 @@ disccraft-cli build project.dcproj --iso disc.iso
 素材のライセンス、マニュアルのリンクと画像を順に検査する。ffmpeg があれば、DiscCraft の出力を ffmpeg と比べるテストも動く
 （なければその比較だけを飛ばす）。
 
-使い方は [ユーザーマニュアル](docs/manual/ja/README.md) にある。まだできないことは [残りの課題と予定](docs/open-issues.ja.md) にまとめた。版ごとの変更は [変更履歴](CHANGELOG.ja.md) にある。変換した映像の画質（変換前との差と、ほかの方法との比べ）は [画質の比べ](docs/picture-quality.ja.md) に、変換した音（AC-3）の音質は [音質の比べ](docs/audio-quality.ja.md) にある。
+使い方は [ユーザーマニュアル](docs/manual/ja/README.md) にある。まだできないことは [残りの課題と予定](docs/open-issues.ja.md) にまとめた。版ごとの変更は [変更履歴](CHANGELOG.ja.md) にある。変換した映像の画質（変換前との差と、ほかの方法との比べ）は [画質の比べ](docs/picture-quality.ja.md) に、変換した音（AC-3 と LPCM）の音質は [音質の比べ](docs/audio-quality.ja.md) にある。
 
 ## AI エージェントから使う（MCP）
 

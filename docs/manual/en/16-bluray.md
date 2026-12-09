@@ -49,17 +49,22 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 - The build process is the same (**File ▸ Build ▸ Folder…** / **Image…**). The folder becomes `BDMV` instead of
   `VIDEO_TS`. Project Preview and Monitor play back the built Blu-ray, including pop-up menus.
 
-### Optional HD Blu-ray safeguards
+### HD Blu-ray safeguards
 
-In the **Disc** panel, below **Blu-ray codec**, enable either option as needed. Both are off by default.
+Two check boxes below **Blu-ray codec** in the **Disc** panel. Both are off at first, and they can be turned on only
+for an HD Blu-ray.
 
-- **Keep source video** stops the build if a title clip cannot be copied directly at its exact source frame rate.
-  An explicitly selected clip transcode preset still applies. This does not cover generated menus or filler.
-- **Reject audio truncation** stops if an authored audio unit starts at or after the video end and would be dropped.
-  It does not add audio format support, prevent re-encoding or verify that the entire source track survived editing.
+- **Keep source video**: stops the build when a title's clip cannot go on as it is at its exact source frame rate,
+  instead of converting it. Its tip: **Stop if a title clip cannot be copied at its exact source frame rate. A clip's
+  own transcode preset still applies.** A transcode setting chosen for the asset is still used. Menus and the video
+  that fills gaps between clips are not covered
+- **Reject audio truncation**: stops the build when sound that starts at or after the end of a title's video would be
+  left off (when it is off, a title is as long as its video, and that sound does not go on). Its tip: **Stop if the
+  build would drop audio units at or beyond the end of the video.** It does not add sound formats, prevent
+  re-encoding, or check that all of the source's sound survived editing
 
-If you switch from HD to SD with an option still on, turn it off in the Disc panel before building. You cannot turn
-either option on in SD.
+A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
+its check box before building (in SD neither can be turned on).
 
 ## 16.1 Pop-up Menus
 

@@ -181,7 +181,7 @@ prints, made from DiscCraft's commands.
 - `timeline.removeAudioTrack` — Delete Audio Track (Timeline)  
   `{"timeline": id, "track": index}`
 - `timeline.importBluray` — Import from Blu-ray (File ▸ Import)  
-  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
+  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
 - `timeline.addBluraySubtitle` — Blu-ray Subtitles to Subtitle Tracks (Timeline)  
   `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track", "kind": "subtitle" | "audio"}`
 
@@ -303,7 +303,7 @@ prints, made from DiscCraft's commands.
 ## 25.11 Menus (`menu`)
 
 - `menu.importBluray` — Import Blu-ray Menu (File ▸ Import)  
-  `{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
+  `{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
 - `menu.setAspect` — Set Menu Aspect Ratio (Menu)  
   `{"menu": id, "aspect": "4:3" | "16:9"}`
 - `menu.setRichHighlights` — Change Rich Color Highlights (Menu)  
@@ -546,10 +546,10 @@ prints, made from DiscCraft's commands.
   `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Set Blu-ray Codec (Disc)  
   `{"codec": "auto"|"h264"|"mpeg2"}`
-- `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)
-  `{"on": bool}` (HD Blu-ray only; optional and off by default. Stops a build if the title multiplexer would drop audio units at the end. Does not select passthrough or change authored edits.)
-- `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)
-  `{"on": bool}` (HD Blu-ray only; optional and off by default. Refuses an implicit transcode of a timeline video clip if it cannot be copied. An explicit asset transcode setting still applies. Does not control audio, menus or generated video.)
+- `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)  
+  `{"on": bool}`
+- `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)  
+  `{"on": bool}`
 - `disc.setCapacity` — Set Capacity (Disc)  
   `{"capacity": "dvd5"|"dvd9"|"bd25"|"bd50"|"bd100"|"bd128"|{"custom":{"bytes":n}}}`
 - `disc.setParentalLevel` — Set Parental Level (Disc)  

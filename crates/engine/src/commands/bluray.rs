@@ -6,7 +6,9 @@
 //! presentation start of its clip information file). Each primary audio stream DiscCraft decodes (LPCM, AC-3)
 //! becomes an audio track of the clips' sound in that stream, in the language the playlist gives it. A DTS stream
 //! (and the core of a DTS-HD one) is taken out as a `.dts` of its core frames and becomes an audio track of that file
-//! (M6.591; a disc carries the frames as they are). The others (Dolby TrueHD, DTS-HD LBR) are listed as left out. Each presentation graphics subtitle stream becomes a subtitle track
+//! (M6.591; a disc carries the frames as they are); a Dolby TrueHD stream, as a `.ac3` of the Dolby Digital frames it
+//! carries beside its own (M6.736; left out when it has none). The others (DTS-HD LBR, E-AC-3) are listed as left
+//! out. Each presentation graphics subtitle stream becomes a subtitle track
 //! (M6.491: a `.sup` taken out of the clips, at once or by the caller later; M6.590: in a DVD project too, whose build
 //! draws it as a DVD's subpictures, M6.541). What the
 //! playlist and the clip information say of each clip (its
@@ -57,7 +59,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import from Blu-ray",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}"#,
+        params: r#"{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}"#,
         enabled: always_enabled,
         run: run_import,
         journal: true,
@@ -222,6 +224,16 @@ fn dts_core(coding: u8) -> bool {
     matches!(coding, 0x82 | 0x85 | 0x86)
 }
 
+/// Whether an audio stream of this coding type carries Dolby Digital (AC-3) frames beside its own, taken out as they
+/// are (M6.736): Dolby TrueHD. Whether a stream really has them is known only once its clips are read.
+fn dolby_digital_in(coding: u8) -> bool {
+    coding == 0x83
+}
+
+/// What a Dolby TrueHD stream's job fails with when the stream carries no Dolby Digital frames (M6.736): it is left
+/// out for that reason, which the window names.
+pub const NO_DOLBY_DIGITAL: &str = "no Dolby Digital in it";
+
 /// M6.721 (GitHub PR #46): the stream coding type of HEVC video, the stream type ITU-T H.222.0 gives HEVC
 /// (Table 2-34), as a playlist names MPEG-2 (0x02) and H.264 (0x1B) video by theirs. Only an Ultra HD Blu-ray carries
 /// it, and its playlists are not read (their extensions have no public specification): such a playlist is refused
@@ -251,16 +263,25 @@ fn audio_format(coding: u8) -> &'static str {
     }
 }
 
-/// A play item's audio streams for the list: language, format, and whether it is read.
+/// A play item's audio streams for the list: language, format, and whether it is read (M6.736: and the part of it
+/// that is, when it is not all of it: a Dolby TrueHD stream's Dolby Digital).
 fn audio_list(streams: &[OutlineStream]) -> Vec<Value> {
     streams
         .iter()
         .map(|stream| {
-            serde_json::json!({
+            let mut listed = serde_json::json!({
                 "language": stream.language_code(),
                 "format": audio_format(stream.coding),
-                "readable": readable(stream.coding) || dts_core(stream.coding),
-            })
+                "readable": readable(stream.coding)
+                    || dts_core(stream.coding)
+                    || dolby_digital_in(stream.coding),
+            });
+            if dolby_digital_in(stream.coding)
+                && let Some(listed) = listed.as_object_mut()
+            {
+                let _ = listed.insert("part".to_owned(), Value::from("Dolby Digital"));
+            }
+            listed
         })
         .collect()
 }
@@ -497,8 +518,8 @@ pub(crate) struct Imported {
     pub(crate) chapters: usize,
     pub(crate) tracks: usize,
     pub(crate) left_out: Vec<String>,
-    /// M6.491: the streams to take out of the disc (each a subtitle track then, M6.591: or a DTS audio track), and
-    /// the subtitles left out.
+    /// M6.491: the streams to take out of the disc (each a subtitle track then, M6.591: or a DTS audio track, M6.736:
+    /// or a Dolby Digital one of a Dolby TrueHD stream), and the subtitles left out.
     pub(crate) subtitle_jobs: Vec<SubtitleJob>,
     pub(crate) subtitles_left_out: Vec<String>,
     pub(crate) assets: Vec<u64>,
@@ -571,11 +592,11 @@ pub(crate) fn import_playlist(
         .unwrap_or_default();
     let mut tracks: Vec<(usize, String)> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
-    // M6.591: DTS streams are taken out of the clips (each a job).
-    let mut dts: Vec<OutlineStream> = Vec::new();
+    // M6.591: DTS streams are taken out of the clips (each a job); M6.736: the Dolby Digital of TrueHD ones too.
+    let mut taken_out: Vec<OutlineStream> = Vec::new();
     for stream in &listed {
-        if dts_core(stream.coding) && stream.pid.is_some() {
-            dts.push(*stream);
+        if (dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some() {
+            taken_out.push(*stream);
         } else if readable(stream.coding) && tracks.len() < MAX_AUDIO_TRACKS {
             let language = disccraft_bdmv::iso639_1(&stream.language_code())
                 .unwrap_or_default()
@@ -655,10 +676,15 @@ pub(crate) fn import_playlist(
     session.project.adopt_first_play(timeline);
     let (mut jobs, subtitles_left_out) =
         subtitle_jobs(session, timeline, disc, &outline, (&layout, rate));
-    let (dts_jobs, dts_left_out) =
-        dts_jobs(session, timeline, (disc, &outline), (&layout, rate), &dts);
-    left_out.extend(dts_left_out);
-    jobs.splice(0..0, dts_jobs);
+    let (sound_jobs, sound_left_out) = sound_jobs(
+        session,
+        timeline,
+        (disc, &outline),
+        (&layout, rate),
+        &taken_out,
+    );
+    left_out.extend(sound_left_out);
+    jobs.splice(0..0, sound_jobs);
     Ok(Imported {
         timeline,
         clips: clips.len(),
@@ -687,6 +713,19 @@ enum JobKind {
     Subtitle,
     /// A DTS stream's core frames, into a `.dts` laid as an audio track (M6.591).
     Dts,
+    /// The Dolby Digital frames a Dolby TrueHD stream carries, into a `.ac3` laid as an audio track (M6.736).
+    Ac3,
+}
+
+impl JobKind {
+    /// The name of the kind in a job.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Subtitle => "subtitle",
+            Self::Dts => "dts",
+            Self::Ac3 => "ac3",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,12 +759,8 @@ impl SubtitleJob {
                 ])
             })
             .collect();
-        let kind = match self.kind {
-            JobKind::Subtitle => "subtitle",
-            JobKind::Dts => "dts",
-        };
         object(&[
-            ("kind", Value::from(kind)),
+            ("kind", Value::from(self.kind.name())),
             ("timeline", Value::from(self.timeline.0)),
             ("pid", Value::from(self.pid)),
             ("language", Value::from(self.language.clone())),
@@ -778,9 +813,11 @@ impl SubtitleJob {
             .map_err(|_| "the subtitle job's stream is not a PID".to_string())?;
         // A job from before M6.591 has no kind: a subtitle's.
         let kind = match job.get("kind").and_then(Value::as_str) {
-            None | Some("subtitle") => JobKind::Subtitle,
-            Some("dts") => JobKind::Dts,
-            Some(other) => return Err(format!("a job of an unknown kind: {other}")),
+            None => JobKind::Subtitle,
+            Some(name) => [JobKind::Subtitle, JobKind::Dts, JobKind::Ac3]
+                .into_iter()
+                .find(|kind| kind.name() == name)
+                .ok_or_else(|| format!("a job of an unknown kind: {name}"))?,
         };
         Ok(Self {
             kind,
@@ -807,8 +844,18 @@ impl SubtitleJob {
                 disccraft_transcode::extract_bd_dts(&self.parts, self.pid, &self.file, go_on)
                     .map(|_| ())
             }
+            JobKind::Ac3 => {
+                disccraft_transcode::extract_bd_ac3(&self.parts, self.pid, &self.file, go_on)
+                    .map(|_| ())
+            }
         }
-        .map_err(|error| error.to_string())
+        .map_err(|error| match (self.kind, error) {
+            // M6.736: a TrueHD stream without Dolby Digital frames is left out for that reason.
+            (JobKind::Ac3, disccraft_transcode::TranscodeError::Unsupported(_)) => {
+                NO_DOLBY_DIGITAL.to_owned()
+            }
+            (_, error) => error.to_string(),
+        })
     }
 }
 
@@ -937,8 +984,9 @@ fn job_file(folder: &Path, base: &str, extension: &str, jobs: &[SubtitleJob]) ->
 
 /// M6.591: the playlist's DTS streams (`streams`, as its first play item lists them) as jobs to take each one's core
 /// frames out of the play items' clips into a `.dts` beside the project (in the subtitles' folder), for an audio track
-/// in the disc's language; those the timeline has no room for are left out. Gives the jobs and the streams left out.
-fn dts_jobs(
+/// in the disc's language; M6.736: and its Dolby TrueHD streams, each one's Dolby Digital frames into a `.ac3`. Those
+/// the timeline has no room for are left out. Gives the jobs and the streams left out.
+fn sound_jobs(
     session: &Session,
     timeline: TimelineId,
     (disc, outline): (&Disc, &Outline),
@@ -972,9 +1020,19 @@ fn dts_jobs(
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .collect();
-        let file = job_file(&folder, &format!("{stem}.{pid:04x}.{safe}"), "dts", &jobs);
+        let kind = if dolby_digital_in(stream.coding) {
+            JobKind::Ac3
+        } else {
+            JobKind::Dts
+        };
+        let file = job_file(
+            &folder,
+            &format!("{stem}.{pid:04x}.{safe}"),
+            kind.name(),
+            &jobs,
+        );
         jobs.push(SubtitleJob {
-            kind: JobKind::Dts,
+            kind,
             timeline,
             pid,
             language: disccraft_bdmv::iso639_1(&language)
@@ -992,8 +1050,8 @@ fn dts_jobs(
 fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize), String> {
     let missing = || format!("timeline {} does not exist", job.timeline.0);
     let found = session.project.timeline(job.timeline).ok_or_else(missing)?;
-    // M6.591: a DTS stream's `.dts`, as an audio track from the timeline's start.
-    if job.kind == JobKind::Dts {
+    // M6.591: a DTS stream's `.dts` (M6.736: a TrueHD stream's `.ac3`), as an audio track from the timeline's start.
+    if job.kind != JobKind::Subtitle {
         if found.audio.len() >= MAX_AUDIO_TRACKS {
             return Err("the timeline has as many audio tracks as a disc takes".to_string());
         }
@@ -1030,8 +1088,8 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
     Ok((asset, found.subtitles.len().saturating_sub(1)))
 }
 
-/// What taking an import's jobs out gave: the subtitle tracks and the (DTS) audio tracks laid, and the streams of
-/// each that could not be.
+/// What taking an import's jobs out gave: the subtitle tracks and the (DTS, Dolby Digital) audio tracks laid, and the
+/// streams of each that could not be.
 #[derive(Default)]
 pub(crate) struct Taken {
     pub(crate) subtitles: usize,
@@ -1048,16 +1106,21 @@ fn take_now(session: &mut Session, jobs: &[SubtitleJob]) -> Taken {
         match (job.kind, laid) {
             (JobKind::Subtitle, Ok(_)) => taken.subtitles += 1,
             (JobKind::Subtitle, Err(_)) => taken.subtitles_failed.push(job.name.clone()),
-            (JobKind::Dts, Ok(_)) => taken.audio += 1,
-            (JobKind::Dts, Err(_)) => taken.audio_failed.push(job.name.clone()),
+            (_, Ok(_)) => taken.audio += 1,
+            // M6.736: a TrueHD stream without Dolby Digital, named with that reason.
+            (_, Err(reason)) if reason == NO_DOLBY_DIGITAL => taken
+                .audio_failed
+                .push(format!("{} ({NO_DOLBY_DIGITAL})", job.name)),
+            (_, Err(_)) => taken.audio_failed.push(job.name.clone()),
         }
     }
     taken
 }
 
 /// The jobs of an import, as a command answers them: taken out now (subtitle tracks and, M6.591, DTS audio tracks
-/// added), or, with `"subtitlesLater": true`, as `subtitleJobs` for the caller to take out. Gives (subtitle tracks,
-/// subtitles left out, jobs, what was taken now: its audio tracks and the audio streams that could not be).
+/// added; M6.736: Dolby Digital ones of TrueHD), or, with `"subtitlesLater": true`, as `subtitleJobs` for the caller
+/// to take out. Gives (subtitle tracks, subtitles left out, jobs, what was taken now: its audio tracks and the audio
+/// streams that could not be).
 pub(crate) fn answer_subtitles(
     session: &mut Session,
     later: bool,
@@ -1084,7 +1147,7 @@ pub(crate) fn answer_subtitles(
 }
 
 /// `timeline.addBluraySubtitle`: lays the `.sup` of a subtitle job, once taken out, as a subtitle track (M6.591: the
-/// `.dts` of a DTS job as an audio track).
+/// `.dts` of a DTS job as an audio track; M6.736: the `.ac3` of a Dolby TrueHD stream's job too).
 fn run_add_subtitle(session: &mut Session, params: &Value) -> CommandResult {
     let job = SubtitleJob::from_json(
         params
@@ -1094,7 +1157,7 @@ fn run_add_subtitle(session: &mut Session, params: &Value) -> CommandResult {
     let (asset, track) = add_taken(session, &job)?;
     let kind = match job.kind {
         JobKind::Subtitle => "subtitle",
-        JobKind::Dts => "audio",
+        JobKind::Dts | JobKind::Ac3 => "audio",
     };
     Ok(object(&[
         ("asset", Value::from(asset.0)),

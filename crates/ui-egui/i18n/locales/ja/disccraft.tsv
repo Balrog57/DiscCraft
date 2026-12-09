@@ -1701,6 +1701,7 @@ xmp:tiff	Copyright	著作権
 	Blu-ray playlist	Blu-ray のプレイリスト
 	Clips	クリップ
 	{stream} (not read)	{stream} (読み込まない)
+	{stream} (its {part})	{stream} (その中の {part})
 	Clip files are missing	クリップのファイルが見つかりません
 	HEVC video (Ultra HD Blu-ray) is not imported	HEVC の映像（Ultra HD Blu-ray）は読み込みません
 	Show playlists shorter than a minute	1 分未満のプレイリストを表示
@@ -1711,6 +1712,7 @@ xmp:tiff	Copyright	著作権
 	{before} Taking the subtitles and sound out of the Blu-ray: {done} of {total}	{before} Blu-ray から字幕と音声を取り出し中: {done} / {total}
 	{before} Tracks added from the Blu-ray: {count}	{before} Blu-ray からトラックを追加しました: {count} 本
 	{before} Tracks added from the Blu-ray: {count} (not taken out: {streams})	{before} Blu-ray からトラックを追加しました: {count} 本 (取り出さなかったもの: {streams})
+	{stream} (no Dolby Digital in it)	{stream} (Dolby Digital が入っていない)
 	the rest	残り
 	The drive does not tell where the dual-layer disc's first layer ends, so the layer break (sector {wanted}) cannot be placed.	ドライブが 2 層ディスクの 1 層目の終わりを教えないので、レイヤーブレーク (セクター {wanted}) を置けません。
 	The disc's first layer is fixed at {disc} sectors, but the image's layer break is at sector {wanted}. Use a blank DVD+R DL.	ディスクの 1 層目は {disc} セクターで決まっていますが、イメージのレイヤーブレークはセクター {wanted} です。空の DVD+R DL を使ってください。
@@ -1851,6 +1853,8 @@ xmp:tiff	Copyright	著作権
 	Set Audio Track Stream	オーディオトラックのストリームを設定
 	Set Auto Activate	自動で決定を設定
 	Set Blu-ray Codec	Blu-ray のコーデックを設定
+	Reject Blu-ray Audio Truncation	Blu-ray の音声を途中で切らない
+	Keep Blu-ray Source Video Unless Transcode Is Selected	トランスコードを選ばない限り Blu-ray の元の映像を維持
 	Set Blu-ray Video	Blu-ray のビデオを設定
 	Same as Source Frame Rate	素材と同じフレームレート
 	Blu-ray video set to {profile}	Blu-ray のビデオを {profile} にしました
