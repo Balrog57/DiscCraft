@@ -379,8 +379,7 @@ impl crate::DiscCraftApp {
         };
         let name = source.file_name()?;
         let same = folder.join(name);
-        let size = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.len());
-        if same.is_file() && size(&same) == size(&source) {
+        if same.is_file() && same_file_contents(&same, &source).unwrap_or(false) {
             return Some(same);
         }
         let stem = source.file_stem()?.to_string_lossy().into_owned();
@@ -729,8 +728,113 @@ fn preview_texture(
     )
 }
 
+/// Compare a previous project copy without reading the whole image into memory.
+fn same_file_contents(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::fs::File;
+    use std::io::{BufRead, BufReader};
+
+    let left = File::open(left)?;
+    let right = File::open(right)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = BufReader::new(left);
+    let mut right = BufReader::new(right);
+    loop {
+        let a = left.fill_buf()?;
+        let b = right.fill_buf()?;
+        let n = a.len().min(b.len());
+        if n == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a.get(..n) != b.get(..n) {
+            return Ok(false);
+        }
+        left.consume(n);
+        right.consume(n);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn library_place_distinguishes_same_size_pictures() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::user_library::FileItem;
+        use disccraft_project::{GraphicKind, MenuId};
+        use serde_json::json;
+
+        // Uncompressed 2 x 2, 24-bit BMPs with different BGR pixels.
+        let bmp = |bgr: [u8; 3]| {
+            let mut bytes = [0_u8; 70];
+            bytes[..2].copy_from_slice(b"BM");
+            for (at, value) in [
+                (2, 70),
+                (10, 54),
+                (14, 40),
+                (18, 2),
+                (22, 2),
+                (26, 1),
+                (28, 24),
+                (34, 16),
+            ] {
+                bytes[at] = value;
+            }
+            for at in [54, 57, 62, 65] {
+                bytes[at..at + 3].copy_from_slice(&bgr);
+            }
+            bytes
+        };
+
+        let dir = disccraft_test_support::TempDir::new("library-copy").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.path = Some(dir.join("Project.dcproj"));
+        let project_folder = window.app.craft_folder().unwrap();
+        let made = window.run("menu.create", json!({ "name": "Target" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+
+        let file = FileItem {
+            file: format!(
+                "items/{}/Photo.bmp",
+                dir.file_name().unwrap().to_string_lossy()
+            ),
+            kind: FileKind::Image,
+        };
+        let source = file.path().unwrap();
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let old = project_folder.join("Photo.bmp");
+        let red = bmp([0, 0, 255]);
+        let blue = bmp([255, 0, 0]);
+        std::fs::write(&old, red).unwrap();
+        let last_image = |window: &crate::ui_test::Window| {
+            let project = &window.app.session.project;
+            let layer = project.menu(menu).unwrap().graphics.last().unwrap();
+            let GraphicKind::Image { asset } = &layer.kind else {
+                unreachable!("placing a picture must add an image layer");
+            };
+            std::path::PathBuf::from(&project.assets[asset].path)
+        };
+
+        std::fs::write(&source, red).unwrap();
+        window.app.place_library_file(menu, &file, Some((10, 10)));
+        assert_eq!(
+            last_image(&window),
+            old,
+            "an identical file should be reused"
+        );
+
+        std::fs::write(&source, blue).unwrap();
+        window.app.place_library_file(menu, &file, Some((100, 100)));
+        let placed = last_image(&window);
+        assert_ne!(
+            placed, old,
+            "the menu should use the blue image, not the existing red one"
+        );
+        assert_eq!(std::fs::read(placed).unwrap(), blue);
+        assert_eq!(std::fs::read(old).unwrap(), red);
+    }
+
     use super::{folder_sets, take_files};
     use crate::user_library::FileKind;
     use std::sync::atomic::AtomicUsize;
