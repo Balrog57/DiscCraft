@@ -217,23 +217,30 @@ impl DiscCraftApp {
         let hd = settings.bd_video.hd().is_some();
         let mut source = settings.bd_source_video_only;
         let mut audio = settings.bd_reject_audio_tail;
-        if ui
-            .add_enabled(hd || source, egui::Checkbox::new(&mut source, tl!("Keep source video")))
-            .tip(tl!("Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies."))
-            .changed()
-        {
-            let _ = self.run_command("disc.setBluraySourceVideoOnly", serde_json::json!({ "on": source }));
+        // M6.738: craft-ui's check box (the design system's), greyed where it cannot be turned on.
+        let source_changed = ui
+            .add_enabled_ui(hd || source, |ui| {
+                ui.check(&mut source, tl!("Keep source video")).tip(tl!(
+                    "Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies."
+                ))
+            })
+            .inner
+            .changed();
+        if source_changed {
+            let _ = self.run_command(
+                "disc.setBluraySourceVideoOnly",
+                serde_json::json!({ "on": source }),
+            );
         }
-        if ui
-            .add_enabled(
-                hd || audio,
-                egui::Checkbox::new(&mut audio, tl!("Reject audio truncation")),
-            )
-            .tip(tl!(
-                "Stop if the build would drop audio units at or beyond the end of the video."
-            ))
-            .changed()
-        {
+        let audio_changed = ui
+            .add_enabled_ui(hd || audio, |ui| {
+                ui.check(&mut audio, tl!("Reject audio truncation")).tip(tl!(
+                    "Stop if the build would drop audio units at or beyond the end of the video."
+                ))
+            })
+            .inner
+            .changed();
+        if audio_changed {
             let _ = self.run_command(
                 "disc.setBlurayRejectAudioTail",
                 serde_json::json!({ "on": audio }),

@@ -421,11 +421,11 @@ fn comparison_file(name: &str, lang: &str) -> String {
     }
 }
 
-/// A comparison's CSS after the book's: no title page (the title heads the first page, which is numbered too), its
-/// tables in smaller type, the first column of a table of figures wrapped (the task numbers of the list of changes
-/// are not), the figures to the right.
+/// A comparison's CSS after the book's (M15.35): a front page with the title, the version and the contents (no page
+/// number on it, as the book's title page); each heading's part kept on one page where it fits, else started on the
+/// next (one with parts of its own runs on, its parts kept); its tables in smaller type, the first column of a table of figures wrapped (the task numbers of the list of
+/// changes are not), the figures to the right; the pictures two by two, each under its name and figure.
 const COMPARISON_CSS: &str = r#"
-@page :first { @bottom-center { content: counter(page); } }
 h1 { margin-top: 0; font-size: 18pt; }
 table { font-size: 8.5pt; line-height: 1.45; }
 th, td { padding: 3pt 5pt; }
@@ -433,6 +433,25 @@ th:first-child { white-space: nowrap; }
 table:has(td[style*="right"]) td:first-child { white-space: normal; }
 td[style*="right"] { white-space: nowrap; }
 section.comparison + section.comparison { break-before: page; }
+section.part, section.sub { break-inside: avoid; }
+section.part:has(> section.sub) { break-inside: auto; }
+section.part > h2 { margin-top: 18pt; }
+section.sub > h3 { font-size: 13pt; }
+h4 { font-size: 10pt; line-height: 1.4; color: #1a3d73; margin: 10pt 0 4pt; break-after: avoid; }
+.pictures { display: grid; grid-template-columns: 70mm 70mm; gap: 3mm 5mm; justify-content: center;
+  margin: 0 0 8pt; break-inside: avoid; }
+figure.picture { margin: 0; text-align: left; break-inside: avoid; }
+figure.picture figcaption { display: flex; justify-content: space-between; font-size: 9pt; color: #333;
+  margin: 0 0 1.2mm; }
+figure.picture.best .figure { font-weight: bold; color: #1f5fbf; }
+figure.picture img { width: 70mm; max-height: none; margin: 0; }
+.front { break-after: page; }
+.front .title { font-size: 24pt; font-weight: bold; line-height: 1.4; margin: 30mm 0 4pt; }
+.front .version { font-size: 12pt; color: #555; margin: 0 0 20mm; }
+.front nav.toc .columns { column-count: 1; }
+.front nav.toc a.chapter { font-size: 11pt; margin-top: 8pt; }
+.front nav.toc a.section { font-size: 10pt; }
+.front nav.toc a.sub { font-size: 9pt; padding-left: 26pt; color: #555; }
 "#;
 
 /// Whether a table cell of a comparison is a figure alone (`−4.5 %`, `**+9.5**`, `4.52`, `—`).
@@ -447,14 +466,7 @@ fn figure_cell(cell: &str) -> bool {
 /// The Markdown `text` with every table's columns that hold figures alone (all but the first, every row) set to the
 /// right.
 fn align_figures(text: &str) -> String {
-    let cells = |line: &str| -> Vec<String> {
-        line.trim()
-            .trim_start_matches('|')
-            .trim_end_matches('|')
-            .split('|')
-            .map(|cell| cell.trim().to_owned())
-            .collect()
-    };
+    let cells = table_cells;
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     let mut at = 0;
@@ -492,8 +504,117 @@ fn align_figures(text: &str) -> String {
     out.join("\n")
 }
 
-/// The HTML of the comparison `text`: its line of links to the other language left out, its tables' figures to the
-/// right, its pictures as figures.
+/// The cells of a Markdown table's row (`| a | b |` → `a`, `b`).
+fn table_cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_owned())
+        .collect()
+}
+
+/// A table cell that is a picture alone (`![words](file)`): its words and its file.
+fn picture_cell(cell: &str) -> Option<(&str, &str)> {
+    let inner = cell.trim().strip_prefix("![")?.strip_suffix(')')?;
+    let (words, file) = inner.split_once("](")?;
+    let plain = !words.contains(']') && !file.is_empty() && !file.contains(['(', ')', ' ']);
+    plain.then_some((words, file))
+}
+
+/// A picture's label split into its name and the figure it ends with, if any, and whether that figure is in bold
+/// (`ffmpeg best **−47.6 %**` → `ffmpeg best`, `−47.6 %`, bold).
+fn picture_label(label: &str) -> (String, Option<(String, bool)>) {
+    let label = label.trim();
+    let starts = std::iter::once(0).chain(
+        label
+            .char_indices()
+            .filter(|(_, c)| *c == ' ')
+            .map(|(at, _)| at + 1),
+    );
+    for at in starts {
+        let (Some(name), Some(tail)) = (label.get(..at), label.get(at..)) else {
+            continue;
+        };
+        if figure_cell(tail) {
+            let figure = tail.trim().trim_matches('*').trim().to_owned();
+            return (
+                name.trim().to_owned(),
+                Some((figure, tail.trim().starts_with("**"))),
+            );
+        }
+    }
+    (label.to_owned(), None)
+}
+
+/// The HTML grid of a table of pictures (M15.35), if `rows` are one: a row of labels, then a row of pictures alone,
+/// then labels and pictures again (`| Source | DiscCraft −48.1 % |`, `|---|---|`, `| ![Source](a.png) | ![DiscCraft]
+/// (b.png) |`, …). Each picture is a figure under its name and its figure, the one in bold marked as the best.
+fn picture_grid(rows: &[&str]) -> Option<String> {
+    let (header, separator, body) = (rows.first()?, rows.get(1)?, rows.get(2..)?);
+    let rule = |cell: &String| !cell.is_empty() && cell.chars().all(|c| matches!(c, '-' | ':'));
+    if !table_cells(separator).iter().all(rule) || body.len() % 2 == 0 {
+        return None;
+    }
+    // The labels' rows (the header, then every other row) and the pictures' rows between them.
+    let labels = std::iter::once(*header).chain(body.iter().skip(1).step_by(2).copied());
+    let pictures = body.iter().step_by(2);
+    let mut grid = String::from("<div class=\"pictures\">");
+    for (labels, pictures) in labels.zip(pictures) {
+        let (labels, pictures) = (table_cells(labels), table_cells(pictures));
+        if labels.len() != pictures.len() {
+            return None;
+        }
+        for (label, picture) in labels.iter().zip(&pictures) {
+            let (words, file) = picture_cell(picture)?;
+            let (name, figure) = picture_label(label);
+            let best = figure.as_ref().is_some_and(|(_, bold)| *bold);
+            let figure = figure
+                .map(|(figure, _)| format!("<span class=\"figure\">{}</span>", escape(&figure)))
+                .unwrap_or_default();
+            grid.push_str(&format!(
+                "<figure class=\"picture{best}\"><figcaption><span class=\"name\">{name}</span>{figure}</figcaption><img src=\"{file}\" alt=\"{words}\" /></figure>",
+                best = if best { " best" } else { "" },
+                name = escape(&name),
+                file = escape(file),
+                words = escape(words),
+            ));
+        }
+    }
+    grid.push_str("</div>");
+    Some(grid)
+}
+
+/// The Markdown `text` with every table of pictures made a grid of them in HTML (`picture_grid`; GitHub shows such a
+/// table as it is), every other table left as it is.
+fn picture_tables(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        let rows: Vec<&str> = lines
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|row| row.trim_start().starts_with('|'))
+            .copied()
+            .collect();
+        if rows.is_empty() {
+            out.push((*line).to_owned());
+            at += 1;
+            continue;
+        }
+        match picture_grid(&rows) {
+            Some(grid) => out.push(grid),
+            None => out.extend(rows.iter().map(|row| (*row).to_owned())),
+        }
+        at += rows.len();
+    }
+    out.join("\n")
+}
+
+/// The HTML of the comparison `text`: its line of links to the other language left out, its tables of pictures as
+/// grids, its tables' figures to the right, its pictures as figures, each heading's part a section (`parts`).
 fn comparison_section(text: &str) -> String {
     use pulldown_cmark::{Options, Parser, html};
     let switch = |line: &str| line.starts_with("English | ") || line.starts_with("[English](");
@@ -504,18 +625,134 @@ fn comparison_section(text: &str) -> String {
         .map(|(_, line)| line)
         .collect::<Vec<_>>()
         .join("\n");
-    let body = align_figures(&body);
+    let body = align_figures(&picture_tables(&body));
     let mut page = String::new();
     html::push_html(
         &mut page,
         join_japanese_lines(Parser::new_ext(&body, Options::ENABLE_TABLES).collect()).into_iter(),
     );
-    figures(&page)
+    parts(&figures(&page))
+}
+
+/// The HTML of one comparison with each heading's part made a section that is kept on one page where it fits
+/// (M15.35): the title with what leads to the first `h2`, each `h2` with what follows it, and in those each `h3` with
+/// what follows it.
+fn parts(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 256);
+    out.push_str("<section class=\"part\">");
+    let mut sub = false;
+    let mut rest = html;
+    loop {
+        let next = [rest.find("<h2"), rest.find("<h3")]
+            .into_iter()
+            .flatten()
+            .min();
+        let (Some(before), Some(heading)) = (
+            next.and_then(|at| rest.get(..at)),
+            next.and_then(|at| rest.get(at..)),
+        ) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(before);
+        if sub {
+            out.push_str("</section>");
+            sub = false;
+        }
+        if heading.starts_with("<h2") {
+            out.push_str("</section><section class=\"part\">");
+        } else {
+            out.push_str("<section class=\"sub\">");
+            sub = true;
+        }
+        out.push_str(heading.get(..3).unwrap_or_default());
+        rest = heading.get(3..).unwrap_or_default();
+    }
+    if sub {
+        out.push_str("</section>");
+    }
+    out.push_str("</section>");
+    out
+}
+
+/// The headings `h1` to `h3` of `html` given ids in order (`c1`, `c2`, …), and each one's level, id and words, for
+/// the contents.
+fn number_headings(html: &str) -> (String, Vec<(u32, String, String)>) {
+    let mut out = String::with_capacity(html.len() + 128);
+    let mut found = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("<h") {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let after = rest.get(at + 2..).unwrap_or_default();
+        let level = after
+            .chars()
+            .next()
+            .and_then(|c| c.to_digit(10))
+            .filter(|level| (1..=3).contains(level));
+        match level {
+            Some(level) if after.get(1..2) == Some(">") => {
+                let id = format!("c{}", found.len() + 1);
+                let inside = after.get(2..).unwrap_or_default();
+                let end = inside.find(&format!("</h{level}>")).unwrap_or(inside.len());
+                found.push((
+                    level,
+                    id.clone(),
+                    plain_text(inside.get(..end).unwrap_or_default()),
+                ));
+                out.push_str(&format!("<h{level} id=\"{id}\">"));
+                rest = inside;
+            }
+            _ => {
+                out.push_str("<h");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    (out, found)
+}
+
+/// The comparisons' front page (M15.35): their title, the version, and the contents, each heading with the page it
+/// landed on (`pages`, by id; none on the first printing).
+fn comparisons_front(
+    words: &BookWords,
+    version: &str,
+    headings: &[(u32, String, String)],
+    pages: &BTreeMap<String, u32>,
+) -> String {
+    let entries: String = headings
+        .iter()
+        .map(|(level, id, heading)| {
+            let class = match level {
+                1 => "chapter",
+                2 => "section",
+                _ => "sub",
+            };
+            let page = pages.get(id).map(u32::to_string).unwrap_or_default();
+            format!(
+                "<a class=\"{class}\" href=\"#{id}\"><span class=\"words\">{heading}</span><span class=\"dots\"></span><span class=\"page\">{page}</span></a>",
+                heading = escape(heading),
+            )
+        })
+        .collect();
+    format!(
+        "<section class=\"front\"><p class=\"title\">{title}</p><p class=\"version\">{version_word} {version}</p><nav class=\"toc\"><h1>{contents}</h1><div class=\"columns\">{entries}</div></nav></section>\n",
+        title = escape(words.comparisons),
+        version_word = escape(words.version),
+        version = escape(version),
+        contents = escape(words.contents),
+    )
 }
 
 /// The HTML page of the comparisons `texts` in `lang`, one after the other, each from a new page (M15.34: one PDF for
-/// them all), under `title`.
-fn comparisons_html(texts: &[String], lang: &str, title: &str) -> String {
+/// them all), after a front page with the version and the contents (M15.35; `pages`, where the headings landed).
+fn comparisons_html(
+    texts: &[String],
+    lang: &str,
+    version: &str,
+    pages: &BTreeMap<String, u32>,
+) -> String {
+    let words = book_words(lang);
     let sections: String = texts
         .iter()
         .map(|text| {
@@ -525,15 +762,19 @@ fn comparisons_html(texts: &[String], lang: &str, title: &str) -> String {
             )
         })
         .collect();
+    let (sections, headings) = number_headings(&sections);
+    let front = comparisons_front(&words, version, &headings, pages);
     format!(
-        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{COMPARISON_CSS}</style></head>\n<body>\n<main>\n{sections}</main>\n</body></html>\n",
-        title = escape(title),
+        "<!doctype html>\n<html lang=\"{lang}\"><head><meta charset=\"utf-8\"><title>{title}</title><style>{BOOK_CSS}{COMPARISON_CSS}</style></head>\n<body>\n<main>\n{front}{sections}</main>\n</body></html>\n",
+        title = escape(words.comparisons),
     )
 }
 
 /// `--comparisons <tag>` (or the older `--picture-quality <tag>`) and with `--release` (M15.31, M15.33, M15.34): the
 /// comparisons of each language printed together as `target/release-assets/disccraft-<version>-comparisons-<lang>.pdf`
-/// (the picture quality, then the sound quality from a new page), refused when it holds a path of this computer.
+/// (the picture quality, then the sound quality from a new page), refused when it holds a path of this computer. The
+/// page is printed again with the pages the headings landed on in its contents until they hold (M15.35; a browser
+/// cannot number them itself; four printings at most).
 fn comparisons(root: &Path, version: &str) -> Result<()> {
     let browser = browser().ok_or(
         "no browser to print the PDF with: install Edge, Chrome or Chromium, or name one in DISCCRAFT_BROWSER",
@@ -559,13 +800,24 @@ fn comparisons(root: &Path, version: &str) -> Result<()> {
             }
         }
         let page = out.join("comparisons.html");
-        std::fs::write(
-            &page,
-            comparisons_html(&texts, lang, book_words(lang).comparisons),
-        )
-        .map_err(|error| format!("{}: {error}", page.display()))?;
         let printed = page.with_extension("pdf");
-        print_pdf(&browser, &page, &printed)?;
+        let mut pages = BTreeMap::new();
+        for _ in 0..4 {
+            std::fs::write(&page, comparisons_html(&texts, lang, version, &pages))
+                .map_err(|error| format!("{}: {error}", page.display()))?;
+            print_pdf(&browser, &page, &printed)?;
+            let pdf = std::fs::read(&printed)
+                .map_err(|error| format!("{}: {error}", printed.display()))?;
+            let found: BTreeMap<String, u32> = destinations(&pdf)
+                .into_iter()
+                .filter(|(name, _)| name.starts_with('c'))
+                .map(|(name, place)| (name, place.page))
+                .collect();
+            if found == pages {
+                break;
+            }
+            pages = found;
+        }
         let target = assets.join(format!("disccraft-{version}-comparisons-{lang}.pdf"));
         publish(&printed, &private, &target)?;
         println!("comparisons ({lang}): {}", target.display());
@@ -2258,7 +2510,7 @@ mod tests {
     use super::arrange;
     use super::{
         COMPARISON_LANGUAGES, COMPARISONS, align_figures, comparison_file, comparisons_html,
-        figure_cell,
+        figure_cell, number_headings, parts, picture_label, picture_tables,
     };
     use super::{
         END, Fit, Layout, Place, Shrink, TEXT_BOTTOM, TEXT_TOP, anchor, book_heading, callouts,
@@ -2288,11 +2540,12 @@ mod tests {
                 "English | [\u{65e5}\u{672c}\u{8a9e}](x.ja.md)\n\n{text}"
             )],
             "en",
-            "Both",
+            "0.1.0",
+            &BTreeMap::new(),
         );
         assert!(!page.contains("x.ja.md"));
-        assert!(page.contains("<title>Both</title>"));
-        assert!(page.contains("<h1>T</h1>"));
+        assert!(page.contains("<title>DiscCraft picture and sound quality</title>"));
+        assert!(page.contains("<h1 id=\"c1\">T</h1>"));
         assert!(
             page.contains("<td style=\"text-align: right\"><strong>\u{2212}8.2 %</strong></td>")
         );
@@ -2300,7 +2553,8 @@ mod tests {
         let japanese = comparisons_html(
             &["[English](x.md) | \u{65e5}\u{672c}\u{8a9e}\n\n# \u{753b}\u{8cea}\n".to_owned()],
             "ja",
-            "\u{753b}\u{8cea}",
+            "0.1.0",
+            &BTreeMap::new(),
         );
         assert!(!japanese.contains("x.md"));
         assert!(japanese.contains("<html lang=\"ja\">"));
@@ -2308,7 +2562,8 @@ mod tests {
         let pictured = comparisons_html(
             &["# T\n\n![A waterfall](picture-quality/a.png)\n".to_owned()],
             "en",
-            "T",
+            "0.1.0",
+            &BTreeMap::new(),
         );
         assert!(pictured.contains("<figure><img src=\"picture-quality/a.png\""));
         assert!(pictured.contains("<figcaption>A waterfall</figcaption></figure>"));
@@ -2323,10 +2578,14 @@ mod tests {
                 "English | [\u{65e5}\u{672c}\u{8a9e}](b.ja.md)\n\n# Sound\n\nTwo.\n".to_owned(),
             ],
             "en",
-            "DiscCraft picture and sound quality",
+            "0.1.0",
+            &BTreeMap::new(),
         );
         assert_eq!(page.matches("<section class=\"comparison\">").count(), 2);
-        let (picture, sound) = (page.find("<h1>Picture</h1>"), page.find("<h1>Sound</h1>"));
+        let (picture, sound) = (
+            page.find("<h1 id=\"c1\">Picture</h1>"),
+            page.find("<h1 id=\"c2\">Sound</h1>"),
+        );
         assert!(
             picture.is_some() && sound.is_some() && picture < sound,
             "{page}"
@@ -2334,6 +2593,93 @@ mod tests {
         assert!(page.contains("section.comparison + section.comparison { break-before: page; }"));
         assert!(page.contains("<title>DiscCraft picture and sound quality</title>"));
         assert!(!page.contains(".ja.md"));
+    }
+
+    /// M15.35: a table of pictures (rows of labels, each followed by a row of pictures alone) is a grid of figures,
+    /// each under its name and its figure, the one in bold marked as the best; other tables stay tables.
+    #[test]
+    fn a_table_of_pictures_is_a_grid_of_labelled_pictures() {
+        assert_eq!(
+            picture_label("ffmpeg best **\u{2212}47.6 %**"),
+            (
+                "ffmpeg best".to_owned(),
+                Some(("\u{2212}47.6 %".to_owned(), true))
+            )
+        );
+        assert_eq!(
+            picture_label("DiscCraft \u{2212}48.1 %"),
+            (
+                "DiscCraft".to_owned(),
+                Some(("\u{2212}48.1 %".to_owned(), false))
+            )
+        );
+        assert_eq!(picture_label("Source"), ("Source".to_owned(), None));
+        let text = "#### DVD\n\n| Source | DiscCraft \u{2212}48.1 % |\n|---|---|\n\
+                    | ![Source](p/s.png) | ![DiscCraft](p/d.png) |\n| ffmpeg \u{2212}51.8 % | best **\u{2212}47.6 %** |\n\
+                    | ![ffmpeg](p/f.png) | ![best](p/b.png) |\n\n| Made | Now |\n|---|---|\n| DVD | ![x](p/x.png) |\n";
+        let made = picture_tables(text);
+        assert!(made.contains(
+            "<div class=\"pictures\"><figure class=\"picture\"><figcaption><span class=\"name\">Source</span></figcaption>\
+             <img src=\"p/s.png\" alt=\"Source\" /></figure>"
+        ), "{made}");
+        assert!(made.contains(
+            "<figure class=\"picture\"><figcaption><span class=\"name\">DiscCraft</span><span class=\"figure\">\u{2212}48.1 %</span></figcaption>"
+        ));
+        assert!(made.contains(
+            "<figure class=\"picture best\"><figcaption><span class=\"name\">best</span><span class=\"figure\">\u{2212}47.6 %</span></figcaption><img src=\"p/b.png\" alt=\"best\" /></figure></div>"
+        ));
+        assert_eq!(made.matches("<figure").count(), 4);
+        // A table whose rows are not labels and pictures by turns stays as it is.
+        assert!(made.contains("| Made | Now |\n|---|---|\n| DVD | ![x](p/x.png) |"));
+        // In the page the grid is not taken for a paragraph.
+        let page = comparisons_html(&[format!("# T\n\n{text}")], "en", "0.1.0", &BTreeMap::new());
+        assert!(
+            page.contains("<h4>DVD</h4>\n<div class=\"pictures\">"),
+            "{page}"
+        );
+        assert!(!page.contains("<p><div"));
+    }
+
+    /// M15.35: each heading's part is a section kept on a page, the headings are numbered for the contents, and the
+    /// front page lists them with the pages they landed on.
+    #[test]
+    fn the_comparisons_have_a_front_page_with_their_contents() {
+        let made =
+            parts("<h1>T</h1><p>a</p><h2>B</h2><p>b</p><h3>C</h3><p>c</p><h3>D</h3><h2>E</h2>");
+        assert_eq!(
+            made,
+            "<section class=\"part\"><h1>T</h1><p>a</p></section><section class=\"part\"><h2>B</h2><p>b</p>\
+             <section class=\"sub\"><h3>C</h3><p>c</p></section><section class=\"sub\"><h3>D</h3></section></section>\
+             <section class=\"part\"><h2>E</h2></section>"
+        );
+        let (numbered, headings) =
+            number_headings("<h1>T &amp; U</h1><hr /><h2>B</h2><h4>X</h4><h3>C</h3>");
+        assert_eq!(
+            numbered,
+            "<h1 id=\"c1\">T &amp; U</h1><hr /><h2 id=\"c2\">B</h2><h4>X</h4><h3 id=\"c3\">C</h3>"
+        );
+        assert_eq!(
+            headings,
+            vec![
+                (1, "c1".to_owned(), "T & U".to_owned()),
+                (2, "c2".to_owned(), "B".to_owned()),
+                (3, "c3".to_owned(), "C".to_owned()),
+            ]
+        );
+        let pages = BTreeMap::from([("c1".to_owned(), 2), ("c2".to_owned(), 3)]);
+        let page = comparisons_html(
+            &["# Picture\n\nOne.\n\n## Tables\n\nTwo.\n\n### Waterfall\n\nThree.\n".to_owned()],
+            "ja",
+            "0.1.0-alpha.28",
+            &pages,
+        );
+        assert!(page.contains("<section class=\"front\"><p class=\"title\">DiscCraft \u{306e}\u{753b}\u{8cea}\u{3068}\u{97f3}\u{8cea}\u{306e}\u{6bd4}\u{3079}</p><p class=\"version\">\u{7248} 0.1.0-alpha.28</p>"), "{page}");
+        assert!(page.contains("<a class=\"chapter\" href=\"#c1\"><span class=\"words\">Picture</span><span class=\"dots\"></span><span class=\"page\">2</span></a>"));
+        assert!(page.contains("<a class=\"section\" href=\"#c2\"><span class=\"words\">Tables</span><span class=\"dots\"></span><span class=\"page\">3</span></a>"));
+        assert!(page.contains("<a class=\"sub\" href=\"#c3\"><span class=\"words\">Waterfall</span><span class=\"dots\"></span><span class=\"page\"></span></a>"));
+        // The contents' own heading is not in them.
+        assert_eq!(page.matches("href=\"#c").count(), 3);
+        assert!(page.contains("<section class=\"part\"><h2 id=\"c2\">Tables</h2>"));
     }
 
     /// Every comparison that goes with a release is there in both languages, each with the line of links to the

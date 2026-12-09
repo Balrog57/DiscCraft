@@ -24,6 +24,7 @@ mod prepare;
 mod preview;
 mod sup;
 mod vobsub;
+pub use demux::same_rate as same_bd_rate;
 pub use demux::{
     BdMismatch, BdVideoFormat, Passthrough, TsUnits, bd_mismatch, demux_h264_for_bd,
     demux_mpeg2_for_bd, demux_video_for_bd, h264_fits_bd, mpeg2_fits_bd, narrow_mpeg2_width,

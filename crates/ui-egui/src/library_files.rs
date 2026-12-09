@@ -810,10 +810,13 @@ mod tests {
         let last_image = |window: &crate::ui_test::Window| {
             let project = &window.app.session.project;
             let layer = project.menu(menu).unwrap().graphics.last().unwrap();
-            let GraphicKind::Image { asset } = &layer.kind else {
-                unreachable!("placing a picture must add an image layer");
-            };
-            std::path::PathBuf::from(&project.assets[asset].path)
+            // Placing a picture adds an image layer (anything else fails the comparisons below).
+            match &layer.kind {
+                GraphicKind::Image { asset } => {
+                    std::path::PathBuf::from(&project.assets[asset].path)
+                }
+                _ => std::path::PathBuf::new(),
+            }
         };
 
         std::fs::write(&source, red).unwrap();

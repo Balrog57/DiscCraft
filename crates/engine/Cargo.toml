@@ -33,6 +33,8 @@ disccraft-test-support.workspace = true
 filmcraft-project.workspace = true
 filmcraft-format.workspace = true
 disccraft-spu.workspace = true
+# Real AC-3 frames for the test of a Blu-ray's Dolby TrueHD sound (M6.736).
+disccraft-ac3enc.workspace = true
 
 [lints]
 workspace = true

@@ -103,47 +103,62 @@ Encore 自身の変換、Premiere Pro で事前に書き出したもの（Encore
 数字だけでなく、絵そのものも並べました。同じコマ（144 コマのうちの 101 コマ目）の同じ場所（320 × 180 画素）を
 切り抜き、画素をそのまま 2 倍に拡大しています（2026 年 12 月 8 日、M9.122 の時点）。
 
-- 並び: 左上が元の映像、右上が DiscCraft、左下が ffmpeg 標準、右下が ffmpeg 最良です。
+- 見方: 1 つの作り方ごとに 4 枚を並べています。左上が元の映像で、ほかの 3 枚は DiscCraft、ffmpeg 標準、ffmpeg 最良で
+  作ったディスクの絵です。絵の上の数字は、その素材の 144 コマ全体の VMAF の下がった分で、太字が 3 つのうちで一番よいもの
+  です（DVD は上の※と同じ公平な測り方）。
 - 素材: スウェーデンの公共放送 SVT が CC BY 4.0 で公開しているテスト映像（SVT Open Content Video Test Suite 2022 –
   Natural Complexity）の滝（waterfall）と鍛冶小屋（smithy）。4K 50p の最初の 144 コマを 1920×1080 に縮め、23.976 コマの
   映像として使いました。上の表とは別の素材です。
 - 設定は上の表と同じです（DVD は 4 Mbps 2 パス・16:9・フィルム、ブルーレイは H.264 8 Mbps 2 パス）。DVD は、再生機が
   画面に出すときと同じように 1920×1080 に広げて（Lanczos）から切り抜いています。
-- 表の数字は、その素材の 144 コマ全体の VMAF の下がった分です（DVD は上の※と同じ公平な測り方）。
+
+映像の素材: SVT Open Content Video Test Suite 2022 – Natural Complexity（© Sveriges Television AB、
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)、ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/）。
+ここの絵は、縮小・圧縮・切り抜き・拡大をしたもので、同じ CC BY 4.0 です（`docs/picture-quality/LICENSE.txt`）。
 
 ### 滝（とても圧縮しにくい映像）
-
-![滝: HD の映像 → DVD（4 Mbps、2 パス）](picture-quality/waterfall-dvd.png)
-
-![滝: HD → ブルーレイ H.264（8 Mbps、2 パス）](picture-quality/waterfall-bluray.png)
-
-| ディスクの作り方 | DiscCraft | ffmpeg 標準 | ffmpeg 最良 |
-|---|---|---|---|
-| HD の映像 → DVD（4 Mbps、2 パス）※ | −48.1 % | −51.8 % | **−47.6 %** |
-| HD → ブルーレイ H.264（8 Mbps、2 パス） | −28.0 % | −28.6 % | **−27.0 %** |
 
 - 落ちる水と風に揺れる葉で、どの方法でも大きく崩れます。DVD は大きさを変えるだけで −14.7 % 下がります。
 - ブルーレイでは、x264 のほうが水しぶきの細かさを残し、DiscCraft はなめらかになります（SSIM は DiscCraft 0.815、
   x264 標準 0.846）。
 
+#### HD の映像 → DVD（4 Mbps、2 パス）※
+
+| 元の映像 | DiscCraft −48.1 % |
+|---|---|
+| ![元の映像](picture-quality/waterfall-source.png) | ![DiscCraft](picture-quality/waterfall-dvd-disccraft.png) |
+| ffmpeg 標準 −51.8 % | ffmpeg 最良 **−47.6 %** |
+| ![ffmpeg 標準](picture-quality/waterfall-dvd-ffmpeg.png) | ![ffmpeg 最良](picture-quality/waterfall-dvd-ffmpeg-best.png) |
+
+#### HD → ブルーレイ H.264（8 Mbps、2 パス）
+
+| 元の映像 | DiscCraft −28.0 % |
+|---|---|
+| ![元の映像](picture-quality/waterfall-source.png) | ![DiscCraft](picture-quality/waterfall-bluray-disccraft.png) |
+| ffmpeg 標準 −28.6 % | ffmpeg 最良 **−27.0 %** |
+| ![ffmpeg 標準](picture-quality/waterfall-bluray-ffmpeg.png) | ![ffmpeg 最良](picture-quality/waterfall-bluray-ffmpeg-best.png) |
+
 ### 鍛冶小屋（圧縮しやすい映像）
-
-![鍛冶小屋: HD の映像 → DVD（4 Mbps、2 パス）](picture-quality/smithy-dvd.png)
-
-![鍛冶小屋: HD → ブルーレイ H.264（8 Mbps、2 パス）](picture-quality/smithy-bluray.png)
-
-| ディスクの作り方 | DiscCraft | ffmpeg 標準 | ffmpeg 最良 |
-|---|---|---|---|
-| HD の映像 → DVD（4 Mbps、2 パス）※ | **−34.0 %** | −40.4 % | −36.7 % |
-| HD → ブルーレイ H.264（8 Mbps、2 パス） | **−9.9 %** | −11.0 % | −11.2 % |
 
 - DVD の大きさでは、どの方法でも看板の文字は読めません。
 - ブルーレイでは、x264 標準のほうが木目や文字の細かいざらつきを少し残し、DiscCraft はなめらかです。VMAF と PSNR
   （34.78 dB と 33.90 dB）では DiscCraft が上、SSIM（0.956 と 0.963）では x264 標準が上です。
 
-映像の素材: SVT Open Content Video Test Suite 2022 – Natural Complexity（© Sveriges Television AB、
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)、ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/）。
-ここの絵は、縮小・圧縮・切り抜き・拡大をしたもので、同じ CC BY 4.0 です（`docs/picture-quality/LICENSE.txt`）。
+#### HD の映像 → DVD（4 Mbps、2 パス）※
+
+| 元の映像 | DiscCraft **−34.0 %** |
+|---|---|
+| ![元の映像](picture-quality/smithy-source.png) | ![DiscCraft](picture-quality/smithy-dvd-disccraft.png) |
+| ffmpeg 標準 −40.4 % | ffmpeg 最良 −36.7 % |
+| ![ffmpeg 標準](picture-quality/smithy-dvd-ffmpeg.png) | ![ffmpeg 最良](picture-quality/smithy-dvd-ffmpeg-best.png) |
+
+#### HD → ブルーレイ H.264（8 Mbps、2 パス）
+
+| 元の映像 | DiscCraft **−9.9 %** |
+|---|---|
+| ![元の映像](picture-quality/smithy-source.png) | ![DiscCraft](picture-quality/smithy-bluray-disccraft.png) |
+| ffmpeg 標準 −11.0 % | ffmpeg 最良 −11.2 % |
+| ![ffmpeg 標準](picture-quality/smithy-bluray-ffmpeg.png) | ![ffmpeg 最良](picture-quality/smithy-bluray-ffmpeg-best.png) |
 
 ## PAL（25 / 50）
 

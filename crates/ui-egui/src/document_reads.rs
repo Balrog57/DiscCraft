@@ -152,23 +152,26 @@ mod tests {
         disccraft_photo::write_layered_psd(path, width, height, &layers).unwrap();
     }
 
-    /// The window's passes while something is read, each timed: the longest, and how many passes ran.
+    /// The window's passes while `path` is read, until `done`: how many passes ran, and how many of them ended before
+    /// the file was read (a pass that waited for the read ends after it: M9.139, counted, not timed, as a busy machine
+    /// makes a pass slow without its waiting).
     fn passes_until(
         window: &mut crate::ui_test::Window,
+        path: &std::path::Path,
         done: impl Fn(&crate::ui_test::Window) -> bool,
-    ) -> (Duration, usize) {
+    ) -> (usize, usize) {
         let started = Instant::now();
-        let mut longest = Duration::ZERO;
-        let mut passes = 0;
+        let (mut passes, mut before_read) = (0, 0);
         while !done(window) {
             assert!(started.elapsed().as_secs() < 60, "{}", window.app.status);
-            let pass = Instant::now();
             let _ = window.pass(Vec::new());
-            longest = longest.max(pass.elapsed());
             passes += 1;
+            if !disccraft_photo::is_read(path) {
+                before_read += 1;
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        (longest, passes)
+        (passes, before_read)
     }
 
     /// M6.694: File ▸ Import ▸ Menu… with a PSD that takes 6 s to read: the window goes on (no pass waits for the
@@ -197,7 +200,7 @@ mod tests {
             window.app.status
         );
         assert!(window.app.session.project.menus.is_empty(), "not yet");
-        let (longest, passes) = passes_until(&mut window, |window| {
+        let (passes, before_read) = passes_until(&mut window, &path, |window| {
             !window.app.session.project.menus.is_empty()
         });
         disccraft_photo::slow_reads_for_tests("Slow menu.psd", Duration::ZERO);
@@ -209,11 +212,12 @@ mod tests {
             passes > 3,
             "the window went on while the file was read: {passes} passes"
         );
-        // A pass that waited for the read would take its 6 s (the pass that imports and draws the menu takes some
-        // hundreds of milliseconds in a debug build).
+        // No pass waited for the read: passes ended while the file (6 s to read) was still being read. A pass that
+        // waited would have ended after the read, and so would every pass after it (M9.139: not timed, as a pass of a
+        // busy test binary took 9.7 s without waiting).
         assert!(
-            longest < Duration::from_secs(4),
-            "no pass waited for the read: {longest:?}"
+            before_read >= 2,
+            "no pass waited for the read: {before_read} of {passes} passes ended before it"
         );
         assert_eq!(window.app.session.project.menus.len(), 1);
         assert!(
@@ -257,15 +261,14 @@ mod tests {
         write_menu_psd(&path, 120);
         disccraft_photo::slow_reads_for_tests("Edited menu.psd", Duration::from_secs(6));
         let status = window.app.status.clone();
-        let drawn = Instant::now();
         {
             let _pass = disccraft_photo::NoWait::begin(true);
             window.app.render_menu_texture(&ctx, &menu, hash);
         }
-        let took = drawn.elapsed();
+        // The pass did not wait: it ended before the file (6 s to read) was read (M9.139: seen, not timed).
         assert!(
-            took < Duration::from_secs(3),
-            "the pass did not wait: {took:?}"
+            !disccraft_photo::is_read(&path),
+            "the pass did not wait for the read"
         );
         assert!(window.app.menu_texture_reading, "drawn again later");
         assert!(

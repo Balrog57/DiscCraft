@@ -240,11 +240,8 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     if !sps_fits(config.sps.as_ref()?, format) {
         return None;
     }
-    // The frame rate, from the track's frame duration.
-    let duration = info.default_duration_ns?;
-    let (num, den) = format.rate;
-    let expected = 1e9 * f64::from(den) / f64::from(num.max(1));
-    if (duration as f64 - expected).abs() > expected * 0.005 {
+    // The frame rate, from the track's frame duration (M6.737: 24 is not 23.976).
+    if !duration_is_rate(info.default_duration_ns?, format.rate) {
         return None;
     }
     // No faster than a Blu-ray's video on average, the whole file counted as video.
@@ -258,6 +255,13 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
         config,
         bytes,
     })
+}
+
+/// Whether a track's frame duration `duration_ns` is a frame of `rate` (a fraction), within
+/// [`crate::demux::BD_RATE_TOLERANCE`].
+fn duration_is_rate(duration_ns: u64, rate: (u32, u32)) -> bool {
+    let expected = 1e9 * f64::from(rate.1) / f64::from(rate.0.max(1));
+    (duration_ns as f64 - expected).abs() <= expected * crate::demux::BD_RATE_TOLERANCE
 }
 
 /// Whether `path` is a Matroska file whose H.264 a Blu-ray title of `format` carries as it is (from its header:
@@ -604,6 +608,19 @@ pub(crate) fn demux_pictures(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M6.737: a track of 24 frames a second (41,666,667 ns a frame) is not a 23.976 format's (41,708,333 ns), nor
+    /// the reverse; each is its own.
+    #[test]
+    fn a_frame_duration_a_tenth_of_a_percent_off_is_another_rate() {
+        assert!(!duration_is_rate(41_666_667, (24000, 1001)));
+        assert!(!duration_is_rate(41_708_333, (24, 1)));
+        assert!(!duration_is_rate(33_333_333, (30000, 1001)));
+        assert!(duration_is_rate(41_708_333, (24000, 1001)));
+        assert!(duration_is_rate(41_666_667, (24, 1)));
+        assert!(duration_is_rate(33_366_667, (30000, 1001)));
+        assert!(duration_is_rate(40_000_000, (25, 1)));
+    }
 
     #[test]
     fn decode_times_follow_the_display_order_less_the_reorder_delay() {

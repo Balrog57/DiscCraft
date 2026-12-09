@@ -7,5 +7,6 @@ ftp://svtopencontent.svt.se/pub/svt_videotestsuite_natural_complexity/REC709/
 
 Changes: the first 144 frames scaled from 3840x2160 (50 frames a second) to 1920x1080 and taken as 23.976 frames a
 second; encoded by DiscCraft and by ffmpeg (DVD MPEG-2 at 4 Mbit/s, Blu-ray H.264 at 8 Mbit/s) and decoded; frame 101
-(the DVD scaled back to 1920x1080) cropped to 320x180 and enlarged twice, the source and three encodes side by side.
+(the DVD scaled back to 1920x1080) cropped to 320x180 and enlarged twice, each picture in a file of its own (the
+source once for each sequence, and the three encodes of each disc).
 These pictures are licensed under the same licence (CC BY 4.0).

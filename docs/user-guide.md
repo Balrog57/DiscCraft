@@ -287,7 +287,9 @@ switches as well.
   The playlist's clips are laid out in order, trimmed as it plays them, with its chapter points and an audio track
   for each sound stream DiscCraft reads (LPCM, AC-3) in the disc's language. DTS sound (of DTS-HD, its core) is
   taken out of the disc with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (it
-  does not play in the monitor); Dolby TrueHD and DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
+  does not play in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the Dolby Digital (AC-3)
+  it carries beside its own, and becomes an ordinary Dolby Digital audio track (a TrueHD stream without Dolby Digital
+  in it is named as left out, with that reason); DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
   they are taken out of the disc after the timeline is made, while you go on working (the status bar shows how far;
   the first time, reading a disc in a drive through takes some minutes). In a DVD project the build turns them into
   DVD subtitles (four-color pictures). Encrypted discs cannot be read, nor the HEVC playlists of an Ultra HD Blu-ray

@@ -23,7 +23,10 @@
   > - Clips are cut to the played range and arranged in order, with chapter points and audio tracks for each audio
   >   format (LPCM, AC-3). Languages match those on the disc. DTS sound (of DTS-HD, its core) is taken out of the disc
   >   with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (DiscCraft does not play
-  >   it in the monitor). Dolby TrueHD and DTS-HD LBR are not imported; their names appear in the status bar.
+  >   it in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the Dolby Digital (AC-3) it
+  >   carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD stream without Dolby Digital
+  >   in it is not imported, and the status bar says so. DTS-HD LBR is not imported; its name appears in the status
+  >   bar.
   > - Subtitles (PG) are imported as subtitle tracks. They are extracted in the background after the timeline is
   >   created and while you continue working (this can take a few minutes for discs in a drive). In a DVD project the
   >   build turns them into DVD subtitles (four-color pictures).
@@ -106,7 +109,8 @@ all the following conditions (preserving picture quality and speeding up builds)
 
 - Matches the Blu-ray video settings in the disc properties for size, frame rate, and scanning (1080i 59.94 / 50
   requires interlaced 1920×1080 at 29.97 / 25 fps; 1080p 23.976 / 24 and 720p require progressive). For 1080-line
-  formats, camcorder (HDV / AVCHD) 1440×1080 also matches.
+  formats, camcorder (HDV / AVCHD) 1440×1080 also matches. The frame rate must be exactly the same (24 fps does not
+  match 23.976, 30 fps not 29.97, 60 fps not 59.94: it would play 0.1 % fast, so it is converted).
 - High or Main profile, up to Level 4.1, 4:2:0 chroma subsampling at 8 bits, and an average bitrate of 40 Mbps or less
 - The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
   for the entire file.

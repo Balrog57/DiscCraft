@@ -50,6 +50,8 @@ hevc = ["craft-video/hevc-encode", "craft-video/hevc-decode"]
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true
+# Real AC-3 frames for the tests of a Blu-ray TrueHD stream's Dolby Digital (M6.736).
+disccraft-ac3enc.workspace = true
 
 [lints]
 workspace = true

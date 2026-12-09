@@ -96,12 +96,7 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     let origin = info.samples.iter().map(|sample| sample.pts).min()?;
     let end = info.samples.iter().map(|sample| sample.pts).max()?;
     let span = i128::from(end).checked_sub(i128::from(origin))?;
-    // span / timescale seconds are count - 1 frames of den / num seconds.
-    let shown = span.checked_mul(i128::from(num))?;
-    let expected = (count - 1)
-        .checked_mul(i128::from(den))?
-        .checked_mul(timescale)?;
-    if (shown - expected).abs() > expected / 200 {
+    if !span_is_rate(span, count, timescale, (num, den))? {
         return None;
     }
     // The track plays from its first picture: no edit that cuts into it or holds it back by more than a frame.
@@ -133,6 +128,22 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
         origin,
         next: 0,
     })
+}
+
+/// Whether `count` pictures shown over `span` ticks of `timescale` a second are one a frame of `rate` (a
+/// fraction): within [`crate::demux::BD_RATE_TOLERANCE`] (M6.737: 24 is not 23.976), and the tick each end of the
+/// span may be rounded to. `None` when the numbers overflow.
+fn span_is_rate(span: i128, count: i128, timescale: i128, rate: (u32, u32)) -> Option<bool> {
+    let (num, den) = rate;
+    // span / timescale seconds are count - 1 frames of den / num seconds.
+    let shown = span.checked_mul(i128::from(num))?;
+    let expected = count
+        .checked_sub(1)?
+        .checked_mul(i128::from(den))?
+        .checked_mul(timescale)?;
+    // 0.05 % (1 / 2000) of the span, and a tick of it.
+    let allowed = (expected / 2000).checked_add(i128::from(num))?;
+    Some(shown.checked_sub(expected)?.abs() <= allowed)
 }
 
 /// Whether `path` is an MP4 / QuickTime file whose H.264 a Blu-ray title of `format` carries as it is (from its
@@ -263,6 +274,27 @@ pub(crate) fn demux_h264(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M6.737: 240 pictures one a 1/24 second (a 24,000 timescale: 1,000 ticks each) are not a 23.976 format's
+    /// (1,001 ticks each), nor the reverse; in a millisecond timescale, 23.976's 41.708 ms frames rounded to 41 or
+    /// 42 ms still are.
+    #[test]
+    fn pictures_a_tenth_of_a_percent_apart_are_another_rate() {
+        assert_eq!(
+            span_is_rate(239 * 1000, 240, 24000, (24000, 1001)),
+            Some(false)
+        );
+        assert_eq!(span_is_rate(239 * 1001, 240, 24000, (24, 1)), Some(false));
+        assert_eq!(
+            span_is_rate(239 * 1001, 240, 24000, (24000, 1001)),
+            Some(true)
+        );
+        assert_eq!(span_is_rate(239 * 1000, 240, 24000, (24, 1)), Some(true));
+        // 239 frames of 41.708 ms are 9,968.3 ms: written 9,968 ms.
+        assert_eq!(span_is_rate(9968, 240, 1000, (24000, 1001)), Some(true));
+        assert_eq!(span_is_rate(9968, 240, 1000, (24, 1)), Some(false));
+        assert_eq!(span_is_rate(0, 0, 1000, (24, 1)), Some(false));
+    }
 
     #[test]
     fn finds_a_recovery_point_among_the_messages() {

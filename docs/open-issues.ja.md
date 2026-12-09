@@ -42,7 +42,7 @@ DiscCraft は VIDEO_TS / BDMV のフォルダーと ISO イメージを書き出
 | 判断待ち | DiscCraft のデコーダーが読めないものに、利用者が入れた ffmpeg を任意で使う（今の DiscCraft は ffmpeg を使っていない） |
 | 実機 | 実機の Blu-ray プレーヤーが求めることのある HRD / SEI の細部 |
 | 保留 | 4K（Ultra HD Blu-ray）のディスク: 映像の制約（HEVC Main 10、2160p、HDR10）は公開の論文にあるが、ディスクの構造の数値（プレイリストとクリップ情報の版、HEVC と 2160p の符号、HDR の欄）は公開資料になく、書き込み型のディスク向けの UHD の規格もない。HEVC Main 10 への変換（3840 x 2160 まで、BT.709）はできる（プロセッサーで毎秒約 1 フレーム、Windows の GPU で毎秒約 30 フレーム）が、`hevc` の機能を付けてビルドしたときだけ。公開するプログラムでは、特許を確かめるまで DiscCraft 自身の HEVC の符号化を外している。HDR10 と BT.2020 は、絵づくり（今は 8 ビット、BT.709）から変える必要がある |
-| 対象外 | DTS-HD、Dolby TrueHD のそのままの収録（DTS-HD は確かめる素材がなく、TrueHD は Blu-ray では AC-3 を一緒に入れる必要があり、そのためのデコードと公開された仕様がない） |
+| 対象外 | DTS-HD、Dolby TrueHD のそのままの収録（DTS-HD は確かめる素材がなく、TrueHD は Blu-ray では同じストリームに AC-3 を一緒に入れる必要があり、そのためのデコードと、公開されていない Blu-ray の値が要る）。Blu-ray の読み込みでは、DTS-HD のストリームの DTS のコアと、0.1.0-alpha.28 から TrueHD のストリームが持つ Dolby Digital（AC-3）を取り出す |
 
 ## 3. DVD
 

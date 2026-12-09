@@ -585,7 +585,10 @@ pub(crate) fn hd_title(
             if project.settings.bd_source_video_only && !forced {
                 let (num, den) = disccraft_transcode::source_frame_rate(source)
                     .map_err(|error| BdError::Prepare(format!("{}: {error}", asset.name)))?;
-                if u64::from(num) * u64::from(fps_den) != u64::from(fps_num) * u64::from(den) {
+                // M6.738: as near as a clip that goes on as it is must be (M6.737: 24 is not 23.976), so a rate
+                // a file gives only rounded is not refused.
+                let fps = f64::from(num) / f64::from(den.max(1));
+                if !disccraft_dvd::same_bd_rate(fps, (fps_num, fps_den)) {
                     return Err(BdError::Prepare(format!(
                         "{}: clip {} has source frame rate {num}/{den}, not the selected {fps_num}/{fps_den}; choose a matching profile or select an explicit transcode preset",
                         asset.name,
