@@ -1460,6 +1460,91 @@ fn a_dts_file_goes_on_a_blu_ray_as_it_is() {
     }
 }
 
+/// M6.725: a 5.1 FLAC (converted) goes on a Blu-ray as 5.1 Dolby Digital: the clip and the playlist list an AC-3
+/// stream of several channels (it was stereo), and ffmpeg (a black box) reads it as six channels of 48 kHz and
+/// decodes it without errors.
+#[test]
+fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("skipping: ffmpeg/ffprobe not found");
+        return;
+    };
+    let video = short_video(&ffmpeg);
+    let dir = disccraft_test_support::TempDir::new("bd-five-one").unwrap();
+    let flac = dir.join("five_one.flac");
+    let ok = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(
+            "aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*500*t)|0.3*sin(2*PI*700*t)|0.3*sin(2*PI*60*t)|\
+             0.3*sin(2*PI*1100*t)|0.3*sin(2*PI*1300*t):s=48000:d=3:c=5.1",
+        )
+        .args(["-c:a", "flac"])
+        .arg(&flac)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg could not create the FLAC file");
+    let mut p = Project::default();
+    p.settings.kind = DiscKind::BluRay;
+    let v = p.add_asset(&video).unwrap();
+    let a = p.add_asset(&flac).unwrap();
+    let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
+    let mut track = AudioTrack::of(a);
+    track.language = "en".to_string();
+    p.timeline_mut(t).unwrap().audio.push(track);
+    p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    let out = dir.join("out");
+    build_bdmv(&p, &out).unwrap();
+
+    let bdmv = out.join("BDMV");
+    let info =
+        disccraft_bdmv::clpi::read_clpi(&std::fs::read(bdmv.join("CLIPINF/00001.clpi")).unwrap())
+            .unwrap();
+    let ac3_stream = disccraft_bdmv::StreamCoding::Ac3 {
+        audio_format: 6,
+        sample_rate: 1,
+        language: *b"eng",
+    };
+    assert!(
+        info.streams
+            .iter()
+            .any(|stream| stream.coding == ac3_stream),
+        "{info:?}"
+    );
+    let playlist =
+        disccraft_bdmv::mpls::read_mpls(&std::fs::read(bdmv.join("PLAYLIST/00001.mpls")).unwrap())
+            .unwrap();
+    let audio = &playlist.items.first().unwrap().streams.audio;
+    assert_eq!(audio.len(), 1);
+    assert_eq!(audio[0].coding, ac3_stream);
+
+    let clip = bdmv.join("STREAM/00001.m2ts");
+    let probe = Command::new(&ffprobe)
+        .args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,channels"])
+        .args(["-of", "compact=p=0:nk=1"])
+        .arg(&clip)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&probe.stdout);
+    assert_eq!(
+        text.lines().next().map(str::trim),
+        Some("ac3|48000|6"),
+        "{text}"
+    );
+    let decode = Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&clip)
+        .args(["-map", "0:a:0", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&decode.stderr);
+    assert!(
+        decode.status.success() && stderr.trim().is_empty(),
+        "{stderr}"
+    );
+}
+
 /// M6.368: HD titles are made side by side; two that play the same clip encode it once (the second waits for the
 /// first's file), and both titles carry it.
 #[test]

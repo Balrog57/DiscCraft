@@ -438,14 +438,16 @@ fn draw_advanced_group(ui: &mut Ui, form: &mut NewProjectForm) {
 /// They follow the actual pipeline: SD MPEG-2 progressive frames (`mpeg2venc`) in the bitrate budget that fills the
 /// disc with video up to 9.8 Mbps (`dvd::prepare`); HD H.264 or 1080i MPEG-2 at the format's usual rates, lower when
 /// the titles do not fit (`dvd::hd_budget`, through `disccraft_build::hd_default_kbps`), and a file whose video already fits the format kept as it is; AC-3
-/// 192 kbps stereo for transcoded audio.
+/// 192 kbps stereo for transcoded audio, 448 kbps 5.1 for a source of five to eight channels (M6.725).
 pub(crate) fn transcode_summary(
     kind: DiscKind,
     standard: VideoStandard,
     (bd_video, codec): (BdVideo, BdCodec),
 ) -> Vec<String> {
-    let audio = tl!("Audio: Dolby Digital (AC-3) 192 kbps stereo (AC-3 and WAV sources are kept)")
-        .to_owned();
+    let audio = tl!(
+        "Audio: Dolby Digital (AC-3) 192 kbps stereo, 448 kbps 5.1 (AC-3 and WAV sources are kept)"
+    )
+    .to_owned();
     if let (DiscKind::BluRay, Some((_, height, num, den)), Some(width)) =
         (kind, bd_video.hd(), bd_video.video_width())
     {
@@ -709,6 +711,12 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Language::Ja);
 
         assert!(ntsc.first().is_some_and(|line| line.contains("720 x 480")));
+        // M6.725: converted 5.1 stays 5.1, at 448 kbps.
+        assert!(
+            ntsc.get(1)
+                .is_some_and(|line| line.contains("192 kbps stereo, 448 kbps 5.1")),
+            "{ntsc:?}"
+        );
         assert!(pal.first().is_some_and(|line| line.contains("720 x 576")));
         assert_eq!(ntsc.len(), 3);
         assert_eq!(pal.len(), 4);

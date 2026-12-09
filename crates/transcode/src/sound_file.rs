@@ -107,6 +107,11 @@ impl SoundFile {
         if !decoder.length_known() {
             // No length in the headers (an MP3 without a Xing frame): counted by decoding the file once.
             sound = open_decoder(path, ext)?.probe().map_err(decode_error)?;
+        } else if sound.container == Container::Flac && !reaches_its_end(path, ext, &sound) {
+            // M6.734: a FLAC file cut short, whose header gives the whole recording's length.
+            if let Some(frames) = decoded_length(path, ext, sound.frames) {
+                sound.frames = frames;
+            }
         }
         let channels = usize::from(sound.channels);
         if sound.sample_rate == 0 || channels == 0 || channels > MAX_CHANNELS {
@@ -306,6 +311,58 @@ impl MediaSource for SoundFile {
     ) -> Result<AudioBuffer, MediaError> {
         self.read(start, frames, sample_rate)
     }
+}
+
+/// Whether the sound of the file `path` decodes to within a tenth of a second of the length its header gives (M6.734),
+/// from a second before it: a FLAC file cut short (a copy or a download that stopped) keeps its STREAMINFO's count of
+/// the whole recording, and was silent from where it was cut to there. A file that cannot be read there counts as cut.
+fn reaches_its_end(path: &Path, ext: Option<&str>, sound: &craft_audio::AudioInfo) -> bool {
+    let Ok(mut decoder) = open_decoder(path, ext) else {
+        return false;
+    };
+    let rate = u64::from(sound.sample_rate);
+    let wanted = sound.frames.saturating_sub(rate / 10);
+    let Ok(mut at) = decoder.seek(sound.frames.saturating_sub(rate)) else {
+        return false;
+    };
+    while at < wanted {
+        match decoder.next_block() {
+            Ok(Some(block)) if block.frames() > 0 => at = at.saturating_add(block.frames() as u64),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// How many of the first `frames` frames of the file `path` decode (M6.734, a file cut short): the last start that
+/// decodes is found by halves to a block (a seek past the cut gives nothing), then decoded from to the end of what
+/// does. `None` when the file cannot be read.
+fn decoded_length(path: &Path, ext: Option<&str>, frames: u64) -> Option<u64> {
+    let mut decoder = open_decoder(path, ext).ok()?;
+    let mut decodes_from = |at: u64| {
+        decoder.seek(at).is_ok()
+            && matches!(decoder.next_block(), Ok(Some(block)) if block.frames() > 0)
+    };
+    let (mut good, mut bad) = (0_u64, frames);
+    if !decodes_from(0) {
+        return Some(0);
+    }
+    while bad - good > 4096 {
+        let middle = good + (bad - good) / 2;
+        if decodes_from(middle) {
+            good = middle;
+        } else {
+            bad = middle;
+        }
+    }
+    let mut at = decoder.seek(good).ok()?;
+    while let Ok(Some(block)) = decoder.next_block() {
+        if block.frames() == 0 {
+            break;
+        }
+        at = at.saturating_add(block.frames() as u64);
+    }
+    Some(at.min(frames))
 }
 
 fn open_decoder(path: &Path, ext: Option<&str>) -> Result<Decoder<'static>, MediaError> {

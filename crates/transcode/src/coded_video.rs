@@ -147,6 +147,10 @@ impl CodedVideo {
     /// The first video track of `path` when it is H.264 or HEVC in an MP4 / QuickTime or Matroska file (no media is
     /// read yet).
     pub(crate) fn open(path: &Path) -> Option<Self> {
+        // M6.732: a file cut short is decoded by the media reader, which ends it at the cut.
+        if crate::cut_short::is_cut_short(path) {
+            return None;
+        }
         Self::open_mp4(path)
             .or_else(|| Self::open_mkv(path))
             .or_else(|| Self::open_ts(path))

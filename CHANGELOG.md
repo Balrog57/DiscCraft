@@ -4,6 +4,53 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.27 (2026-12-09)
+
+### Sound
+
+- Converted sound of five to eight channels (5.0, 5.1, 6.1, 7.1) now stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s, on DVDs and Blu-rays. 5.0 gets a silent LFE; 7.1's back and side surrounds, and 6.1's back centre, go into the surrounds at −3 dB. A DVD title set to PCM gets six channels of LPCM (4.608 Mbit/s). Menu and slideshow sound stays stereo
+- To turn 5.1 sound that an earlier version converted to stereo into 5.1, use **Revert to Original** on its source
+- Vorbis sound in Matroska (`.mkv`) and WebM was shifted a little from packet to packet (0, 16 or 32 samples at 48 kHz), a rough tone. Fixed: it now matches ffmpeg's decode (FilmCraft's fork; upstream pull request #5717)
+
+### Reading video
+
+- H.264 in 4:2:2 and in 10 bits (High 4:2:2 and High 10, as some cameras record 10-bit 4:2:2) now shows its picture (8 to 10 bits, 4:2:0 and 4:2:2, interlaced too; MP4, MOV, MKV, TS). Before, it was imported but showed no picture. DVDs and Blu-rays get it converted to 8-bit 4:2:0 (forks of craft-libs and FilmCraft; upstream pull request craft-libs #7041)
+- VP8, VP9, AV1, ProRes, Motion JPEG, PNG, FFV1, uncompressed and DNxHD video whose file gives its pixel shape (aspect) was treated as having square pixels, which put black bands above and below a 4:3 SD picture. Fixed (preview, conversion and motion menu backgrounds)
+
+### Files cut short
+
+- A Matroska file cut short (a copy or a download that stopped) opened at the length its header gives, the picture frozen and the sound silent after its content ended. It now opens as long as its content
+- Converting an MP4 or MOV file cut short (a download that stopped, or a fragmented MP4 whose recorder stopped) failed with an error at the cut. It now opens as long as its content and converts up to the cut (the picture can stop a little before it: FilmCraft #5711)
+- Converting an AVI whose recording stopped, or that is cut short (uncompressed video), failed with an error at its last, cut frame. It now opens as long as the frames the file holds whole
+- A FLAC file cut short, and a Matroska file of sound alone cut short, opened at the whole recording's length from their headers, silent after the cut. They now open as long as their content
+
+### Picture quality
+
+- 1080i H.264 converted on the processor is now coded with MBAFF too: a frame whose fields move apart over much of the picture stays a field pair, and every other frame codes each pair of macroblocks as a frame or as fields, whichever costs less. About 0.5 dB better on a still background with a moving part, 0.02 to 0.07 dB where the camera moves. Those frames take 1.4 to 2 times as long to encode (craft-video's fork; upstream issue #7058 and draft pull request #7059)
+
+### Documentation
+
+- The picture-quality and sound-quality comparisons come with the release as one PDF per language (the sound after the picture, from a new page)
+- Known issues: added what was reported to FilmCraft (reading VCD MPEG-1 #5699, AVI pixel shape #5708, the colours of SD ProRes that gives no colour matrix #5709, the last pictures of a cut MP4 / MOV #5711) and the upstream pull requests of the fork fixes above
+
+### Dependencies
+
+- craft-libs from a fork with H.264 4:2:2 and 10-bit decoding (#7041) and MBAFF for 1080i H.264 (#7059) added
+- FilmCraft from a fork with H.264 4:2:2 and 10-bit, and the Matroska / WebM Vorbis sound placement fix (#5717), added
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. The playlists of an Ultra HD Blu-ray (HEVC) are not imported. Dolby TrueHD and DTS-HD LBR sound are not imported
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- Open GOPs on DVD and the B-pyramid in Blu-ray H.264 have been checked with ffmpeg and software players, and MBAFF in 1080i H.264 with ffmpeg and NVIDIA's hardware decoder; not yet with hardware players
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either)
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus of shapes not measured, automatic routing can still go elsewhere than Encore's (the finer choices in circles and scattered layouts, for example)
+- Reading a PSD can take a few seconds on a busy machine (on PhotoCraft's side; reported). The window keeps going meanwhile
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+
 ## 0.1.0-alpha.26 (2026-12-09)
 
 ### Sound

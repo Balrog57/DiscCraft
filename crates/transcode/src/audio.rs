@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use filmcraft_frame::AudioBuffer;
 
 use crate::source::Source;
-use crate::wav::{MAX_DATA_BYTES, WavWriter};
+use crate::wav::{MAX_DATA_BYTES, MAX_FRAMES, WavWriter};
 use crate::{Standard, TranscodeError};
 
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
@@ -12,13 +12,35 @@ const CENTER_WEIGHT: f32 = 0.707;
 /// A surround channel's part of its side of the stereo: −3 dB, as the centre (ITU-R BS.775's Lo / Ro downmix).
 const SURROUND_WEIGHT: f32 = 0.707;
 
-/// Extract and downmix source audio to a 48 kHz stereo WAV file, as long as `frames` pictures of `standard` (film's
-/// 23.976 a second with `film`).
+/// The channels of a converted sound's WAV (M6.725).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fold {
+    /// Stereo: every source folded to two channels, a mono one on both (a DVD menu's sound, a slideshow's).
+    #[default]
+    Stereo,
+    /// 5.1 (six channels in WAV's order: front left, front right, centre, LFE, surround left, surround right) for a
+    /// source of five to eight channels, stereo for any other: a title's sound, made Dolby Digital 3/2 + LFE. 5.0 gets
+    /// a silent LFE; 6.1's back centre goes into both surrounds at −3 dB; 7.1's back and side surrounds of a side go
+    /// into its surround, each at −3 dB (as they share one surround's part of the stereo, M6.724).
+    FiveOne,
+}
+
+/// The channels of the WAV a source of `source_channels` channels is converted to.
+pub(crate) fn wav_channels(source_channels: usize, fold: Fold) -> u16 {
+    match fold {
+        Fold::FiveOne if (5..=8).contains(&source_channels) => 6,
+        _ => 2,
+    }
+}
+
+/// Extract and downmix source audio to a 48 kHz WAV file (stereo, or 5.1 as `fold` says), as long as `frames`
+/// pictures of `standard` (film's 23.976 a second with `film`).
 pub(crate) fn extract_audio(
     source: &Source,
     frames: u64,
     (standard, film): (Standard, bool),
     output_path: &Path,
+    fold: Fold,
 ) -> Result<Option<PathBuf>, TranscodeError> {
     if !source.has_audio() {
         return Ok(None);
@@ -31,15 +53,16 @@ pub(crate) fn extract_audio(
         return Ok(None);
     }
 
-    write_audio_samples(source, target_samples, output_path)?;
+    write_audio_samples(source, target_samples, output_path, fold)?;
     Ok(Some(output_path.to_path_buf()))
 }
 
-/// Extract and downmix exactly `sample_frames` audio frames to a WAV file.
+/// Extract and downmix exactly `sample_frames` audio frames to a WAV file (stereo, or 5.1 as `fold` says).
 pub(crate) fn extract_audio_samples(
     source: &Source,
     sample_frames: u64,
     output_path: &Path,
+    fold: Fold,
 ) -> Result<u64, TranscodeError> {
     if !source.has_audio() {
         return Err(TranscodeError::Unsupported(
@@ -47,7 +70,7 @@ pub(crate) fn extract_audio_samples(
         ));
     }
 
-    write_audio_samples(source, sample_frames, output_path)
+    write_audio_samples(source, sample_frames, output_path, fold)
 }
 
 /// Convert a duration in seconds to 48 kHz sample frames, rounding up.
@@ -101,18 +124,17 @@ fn write_audio_samples(
     source: &Source,
     sample_frames: u64,
     output_path: &Path,
+    fold: Fold,
 ) -> Result<u64, TranscodeError> {
-    let data_bytes = sample_frames
-        .checked_mul(4)
-        .ok_or_else(|| TranscodeError::Unsupported("audio size overflow".to_string()))?;
-
-    if data_bytes > MAX_DATA_BYTES {
+    // As long as a stereo WAV holds (one of 5.1 that long passes 4 GiB: see `crate::wav`).
+    if sample_frames > MAX_FRAMES {
         return Err(TranscodeError::Unsupported(
             "audio output exceeds 4 GiB".to_string(),
         ));
     }
 
-    let mut writer = WavWriter::new(output_path)?;
+    let channels = wav_channels(source.audio_channels(), fold);
+    let mut writer = WavWriter::new(output_path, channels)?;
     let mut produced: u64 = 0;
 
     while produced < sample_frames {
@@ -127,10 +149,10 @@ fn write_audio_samples(
             .map_err(|_| TranscodeError::Unsupported("audio start too large".to_string()))?;
 
         let buffer = source.audio(start, request, SAMPLE_RATE)?;
-        let written = write_audio_buffer(&mut writer, &buffer, remaining)?;
+        let written = write_audio_buffer(&mut writer, &buffer, remaining, channels)?;
 
         if written == 0 {
-            write_silence(&mut writer, remaining)?;
+            write_silence(&mut writer, remaining, channels)?;
             produced = sample_frames;
             break;
         }
@@ -145,7 +167,8 @@ fn write_audio_samples(
 }
 
 /// Writes exactly `sample_frames` frames made of `sources` played one after another (a slideshow's audio clips);
-/// with `looped` the sequence starts over until the length is filled, otherwise silence pads the rest.
+/// with `looped` the sequence starts over until the length is filled, otherwise silence pads the rest. Stereo,
+/// whatever the clips are (M6.725: a slideshow's sound stays stereo).
 pub(crate) fn write_audio_sequence(
     sources: &[Source],
     sample_frames: u64,
@@ -160,7 +183,7 @@ pub(crate) fn write_audio_sequence(
             "audio output exceeds 4 GiB".to_string(),
         ));
     }
-    let mut writer = WavWriter::new(output_path)?;
+    let mut writer = WavWriter::new(output_path, 2)?;
     let mut produced: u64 = 0;
     let clips: Vec<&Source> = sources.iter().filter(|source| source.has_audio()).collect();
 
@@ -182,7 +205,7 @@ pub(crate) fn write_audio_sequence(
                     TranscodeError::Unsupported("audio start too large".to_string())
                 })?;
                 let buffer = source.audio(start, request, SAMPLE_RATE)?;
-                let written = write_audio_buffer(&mut writer, &buffer, remaining)?;
+                let written = write_audio_buffer(&mut writer, &buffer, remaining, 2)?;
                 if written == 0 {
                     // The end of this clip.
                     break;
@@ -197,7 +220,7 @@ pub(crate) fn write_audio_sequence(
         }
     }
     if produced < sample_frames {
-        write_silence(&mut writer, sample_frames.saturating_sub(produced))?;
+        write_silence(&mut writer, sample_frames.saturating_sub(produced), 2)?;
         produced = sample_frames;
     }
     writer.finish()?;
@@ -222,10 +245,12 @@ fn target_sample_frames(frames: u64, standard: Standard, film: bool) -> Option<u
     }
 }
 
+/// Writes up to `limit` frames of `buffer` as `channels` channels (2, or 6: [`five_one_at`]); the frames written.
 fn write_audio_buffer(
     writer: &mut WavWriter,
     buffer: &AudioBuffer,
     limit: u64,
+    channels: u16,
 ) -> Result<u64, TranscodeError> {
     let available = u64::try_from(buffer.frames())
         .map_err(|_| TranscodeError::Unsupported("audio frame count too large".to_string()))?;
@@ -238,27 +263,29 @@ fn write_audio_buffer(
     let count_usize = usize::try_from(count)
         .map_err(|_| TranscodeError::Unsupported("audio chunk too large".to_string()))?;
     let capacity = count_usize
-        .checked_mul(2)
+        .checked_mul(usize::from(channels))
         .ok_or_else(|| TranscodeError::Unsupported("audio sample count overflow".to_string()))?;
 
     let mut samples = Vec::with_capacity(capacity);
     for frame in 0..count_usize {
-        let [left, right] = stereo_at(buffer, frame);
-        samples.push(sample_to_i16(left));
-        samples.push(sample_to_i16(right));
+        if channels == 6 {
+            samples.extend(five_one_at(buffer, frame).map(sample_to_i16));
+        } else {
+            samples.extend(stereo_at(buffer, frame).map(sample_to_i16));
+        }
     }
 
     writer.write_samples(&samples)?;
     Ok(count)
 }
 
-fn write_silence(writer: &mut WavWriter, frames: u64) -> Result<(), TranscodeError> {
+fn write_silence(writer: &mut WavWriter, frames: u64, channels: u16) -> Result<(), TranscodeError> {
     let mut remaining = frames;
 
     while remaining > 0 {
         let chunk = usize::try_from(remaining.min(CHUNK_FRAMES as u64))
             .map_err(|_| TranscodeError::Unsupported("silence chunk too large".to_string()))?;
-        let sample_count = chunk.checked_mul(2).ok_or_else(|| {
+        let sample_count = chunk.checked_mul(usize::from(channels)).ok_or_else(|| {
             TranscodeError::Unsupported("silence sample count overflow".to_string())
         })?;
 
@@ -348,6 +375,40 @@ fn surrounds(count: usize) -> (&'static [(usize, usize)], Option<usize>) {
     }
 }
 
+/// M6.725: frame `frame` of a source of five to eight channels as 5.1, in WAV's order (front left, front right,
+/// centre, LFE, surround left, surround right). The fronts, the centre and the LFE stay as they are (5.0 has no LFE: it
+/// is silent); the surrounds are [`surrounds`]' pairs, two of them (7.1's back and side) each at −3 dB, and 6.1's back
+/// centre goes into both at −3 dB, as in the stereo fold ([`stereo_at`]). Nothing is scaled down for the rare moment
+/// two full-scale surrounds add up past full scale: the sample is clamped then ([`sample_to_i16`]). A buffer of
+/// another count (its stream said otherwise) puts its stereo on the fronts.
+fn five_one_at(buffer: &AudioBuffer, frame: usize) -> [f32; 6] {
+    let at = |index: usize| channel(buffer, index, frame);
+    let count = buffer.channels.len();
+    if !(5..=8).contains(&count) {
+        let [left, right] = stereo_at(buffer, frame);
+        return [left, right, 0.0, 0.0, 0.0, 0.0];
+    }
+    let (pairs, back_centre) = surrounds(count);
+    let share = if pairs.len() > 1 {
+        std::f32::consts::FRAC_1_SQRT_2
+    } else {
+        1.0
+    };
+    let (mut left, mut right) = (0.0_f32, 0.0_f32);
+    for &(on_left, on_right) in pairs {
+        left += share * at(on_left);
+        right += share * at(on_right);
+    }
+    if let Some(index) = back_centre {
+        let value = std::f32::consts::FRAC_1_SQRT_2 * at(index);
+        left += value;
+        right += value;
+    }
+    // 5.0's fourth channel is a surround, not the LFE.
+    let lfe = if count >= 6 { at(3) } else { 0.0 };
+    [at(0), at(1), at(2), lfe, left, right]
+}
+
 fn channel(buffer: &AudioBuffer, index: usize, frame: usize) -> f32 {
     buffer
         .channels
@@ -371,7 +432,9 @@ pub(crate) fn sample_to_i16(value: f32) -> i16 {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    use super::{sample_frames_from_ticks, sample_to_i16, stereo_at};
+    use super::{
+        Fold, five_one_at, sample_frames_from_ticks, sample_to_i16, stereo_at, wav_channels,
+    };
     use filmcraft_frame::AudioBuffer;
 
     /// Sound longer than 25 minutes was refused ("audio duration out of range"): ticks times the sample rate
@@ -607,6 +670,197 @@ mod tests {
             0,
         );
         assert!(left > 0.1 && (left - right).abs() < 1e-6, "{left} {right}");
+    }
+
+    /// M6.725: 5.0, 5.1, 6.1 and 7.1 as 5.1 (WAV's order): the fronts, the centre and the LFE as they are (5.0's LFE
+    /// silent), 6.1's back centre in both surrounds at −3 dB, 7.1's back and side of a side each at −3 dB in its
+    /// surround; another count's stereo on the fronts. Only 5 to 8 channels are kept 5.1.
+    #[test]
+    fn five_to_eight_channels_fold_to_five_one() {
+        let one = |count: usize, index: usize| {
+            let mut channels = vec![vec![0.0_f32]; count];
+            channels[index] = vec![0.5];
+            five_one_at(
+                &AudioBuffer {
+                    sample_rate: 48_000,
+                    channels,
+                },
+                0,
+            )
+        };
+        let h = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+        let near =
+            |got: [f32; 6], want: [f32; 6]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+        // 5.0: front left, front right, centre, back left, back right.
+        for (index, want) in [
+            (0, [0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            (2, [0.0, 0.0, 0.5, 0.0, 0.0, 0.0]),
+            (3, [0.0, 0.0, 0.0, 0.0, 0.5, 0.0]),
+            (4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.5]),
+        ] {
+            assert!(
+                near(one(5, index), want),
+                "5.0 {index}: {:?}",
+                one(5, index)
+            );
+        }
+        // 5.1 as it is.
+        for index in 0..6 {
+            let mut want = [0.0; 6];
+            want[index] = 0.5;
+            assert!(
+                near(one(6, index), want),
+                "5.1 {index}: {:?}",
+                one(6, index)
+            );
+        }
+        // 6.1: front left, front right, centre, LFE, back centre, side left, side right.
+        assert!(near(one(7, 3), [0.0, 0.0, 0.0, 0.5, 0.0, 0.0]));
+        assert!(
+            near(one(7, 4), [0.0, 0.0, 0.0, 0.0, h, h]),
+            "{:?}",
+            one(7, 4)
+        );
+        assert!(near(one(7, 5), [0.0, 0.0, 0.0, 0.0, 0.5, 0.0]));
+        assert!(near(one(7, 6), [0.0, 0.0, 0.0, 0.0, 0.0, 0.5]));
+        // 7.1: …, back left, back right, side left, side right.
+        assert!(
+            near(one(8, 4), [0.0, 0.0, 0.0, 0.0, h, 0.0]),
+            "{:?}",
+            one(8, 4)
+        );
+        assert!(near(one(8, 5), [0.0, 0.0, 0.0, 0.0, 0.0, h]));
+        assert!(near(one(8, 6), [0.0, 0.0, 0.0, 0.0, h, 0.0]));
+        assert!(near(one(8, 7), [0.0, 0.0, 0.0, 0.0, 0.0, h]));
+        // Stereo in a buffer of another count: on the fronts.
+        assert!(near(one(2, 1), [0.0, 0.5, 0.0, 0.0, 0.0, 0.0]));
+        for count in [1, 2, 3, 4, 9, 12] {
+            assert_eq!(wav_channels(count, Fold::FiveOne), 2, "{count}");
+            assert_eq!(wav_channels(count, Fold::Stereo), 2, "{count}");
+        }
+        for count in 5..=8 {
+            assert_eq!(wav_channels(count, Fold::FiveOne), 6, "{count}");
+            assert_eq!(wav_channels(count, Fold::Stereo), 2, "{count}");
+        }
+    }
+
+    /// M6.725: 5.0, 5.1 and 7.1 sources made by ffmpeg (the oracle; FLAC, whose decoder gives WAV's order) are
+    /// converted to WAVs of 5.1 whose every channel has its own tones and no other's; the same sources folded for a
+    /// menu stay stereo.
+    #[test]
+    fn surround_sources_become_five_one_wavs() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("skipped: no ffmpeg");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("five-one-wav").unwrap();
+        let level = |samples: &[f32], freq: f64| {
+            let w = std::f64::consts::TAU * freq / 48_000.0;
+            let c = 2.0 * w.cos();
+            let (mut s1, mut s2) = (0.0_f64, 0.0_f64);
+            for &x in samples {
+                let s0 = f64::from(x) + c * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - c * s1 * s2).sqrt() * 2.0 / samples.len() as f64
+        };
+        let all = [300.0, 500.0, 700.0, 60.0, 1100.0, 1300.0, 1700.0, 1900.0];
+        // Each source's layout, its tones (one a channel, in WAV's order) and the tones each 5.1 channel has.
+        let cases: [(&str, usize, [&[f64]; 6]); 3] = [
+            (
+                "5.0",
+                5,
+                [&[300.0], &[500.0], &[700.0], &[], &[60.0], &[1100.0]],
+            ),
+            (
+                "5.1",
+                6,
+                [&[300.0], &[500.0], &[700.0], &[60.0], &[1100.0], &[1300.0]],
+            ),
+            (
+                "7.1",
+                8,
+                [
+                    &[300.0],
+                    &[500.0],
+                    &[700.0],
+                    &[60.0],
+                    &[1100.0, 1700.0],
+                    &[1300.0, 1900.0],
+                ],
+            ),
+        ];
+        for (layout, count, wanted) in cases {
+            let expression: Vec<String> = all[..count]
+                .iter()
+                .map(|freq| format!("0.3*sin(2*PI*{freq}*t)"))
+                .collect();
+            let source = dir.join(format!("{layout}.flac"));
+            let made = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!(
+                    "aevalsrc={}:s=48000:d=2:c={layout}",
+                    expression.join("|")
+                ))
+                .args(["-c:a", "flac", "-sample_fmt", "s16"])
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(made.success(), "{layout}");
+            assert_eq!(crate::converted_channels(&source, 0), 6, "{layout}");
+            let wav = dir.join(format!("{layout}.wav"));
+            crate::transcode_audio_stream(&source, 0, &wav, Some(1.5), Fold::FiveOne).unwrap();
+            let bytes = std::fs::read(&wav).unwrap();
+            assert_eq!(&bytes[22..24], &6u16.to_le_bytes(), "{layout}");
+            let data = bytes.windows(4).position(|tag| tag == b"data").unwrap() + 8;
+            let frames: Vec<[f32; 6]> = bytes[data..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .skip(24_000)
+                .take(24_000)
+                .map(|frame| {
+                    let (samples, _) = frame.as_chunks::<2>();
+                    std::array::from_fn(|c| f32::from(i16::from_le_bytes(samples[c])) / 32768.0)
+                })
+                .collect();
+            for (index, has) in wanted.iter().enumerate() {
+                let channel: Vec<f32> = frames.iter().map(|frame| frame[index]).collect();
+                for &freq in &all[..count] {
+                    let found = level(&channel, freq);
+                    if has.contains(&freq) {
+                        // 0.3, or 0.3 at −3 dB for 7.1's surrounds.
+                        assert!(found > 0.19, "{layout} channel {index} {freq} Hz: {found}");
+                    } else {
+                        assert!(
+                            found < 0.01,
+                            "{layout} channel {index} has {freq} Hz: {found}"
+                        );
+                    }
+                }
+            }
+            // For a menu: stereo.
+            let stereo = dir.join(format!("{layout}-menu.wav"));
+            crate::transcode_audio(&source, &stereo, Some(0.5)).unwrap();
+            assert_eq!(
+                &std::fs::read(&stereo).unwrap()[22..24],
+                &2u16.to_le_bytes()
+            );
+        }
+        // A stereo source stays stereo.
+        let source = dir.join("stereo.flac");
+        let made = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*500*t):s=48000:d=1:c=stereo")
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        assert_eq!(crate::converted_channels(&source, 0), 2);
+        let wav = dir.join("stereo.wav");
+        crate::transcode_audio_stream(&source, 0, &wav, None, Fold::FiveOne).unwrap();
+        assert_eq!(&std::fs::read(&wav).unwrap()[22..24], &2u16.to_le_bytes());
     }
 
     #[test]

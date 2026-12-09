@@ -461,6 +461,10 @@ pub fn h264_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
 }
 
 fn h264_fits_bd_now(path: &Path, format: BdVideoFormat) -> bool {
+    // M6.732: a file cut short is converted, as long as it holds.
+    if disccraft_transcode::is_cut_short(path) {
+        return false;
+    }
     if crate::demux_mkv::is_matroska(path) {
         return crate::demux_mkv::fits(path, format);
     }
@@ -1073,6 +1077,9 @@ pub fn demux_h264_for_bd(
     format: BdVideoFormat,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Passthrough>, DvdError> {
+    if disccraft_transcode::is_cut_short(path) {
+        return Ok(None);
+    }
     if crate::demux_mkv::is_matroska(path) {
         let samples = crate::demux_mkv::demux_h264(path, cache_dir, format, progress)?;
         return Ok(samples.map(Passthrough::Samples));

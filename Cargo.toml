@@ -85,18 +85,21 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # M12.67: storytold/filmcraft の 1c2616fa に、PR #5682（issue #5681: Matroska の PCM のブロックを前のブロックの終わりに
 # つなげて置く）を載せたフォーク mOqOm/filmcraft の disccraft ブランチ。M9.122: 本家の main d459bb3f に #5682 と
 # PR #5685（issue #5684: FLAC のフレームも同じくつなげて置く）を載せたもの（67f88f5d）。マージされたら本家に戻す。
-filmcraft-time = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-geom = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-color = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-bitstream = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-frame = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-media = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-text = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-audio-dsp = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-codecs = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
+# M9.131: その上に、craft-video の H.264 の絵の API（craft-libs PR #7041）で High 4:2:2 と High 10 を読む 2 コミット
+# （disccraft-h264-422 ブランチ、5f81a4a6）。上流への PR は #7041 がマージされてから。M9.132: その上に、Matroska / WebM の
+# Vorbis のパケットをつなげて置く 1 コミット（PR #5717、issue #5704。disccraft-vorbis ブランチ、b4f91cd9）。
+filmcraft-time = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-geom = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-color = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-bitstream = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-frame = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-media = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-text = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-audio-dsp = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-codecs = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
 # FilmCraft's project model and file format: DiscCraft reads a project's sequences and markers (chapters).
-filmcraft-project = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
-filmcraft-format = { git = "https://github.com/mOqOm/filmcraft", rev = "67f88f5d251299c3323d3f802228fdf80656c828" }
+filmcraft-project = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
+filmcraft-format = { git = "https://github.com/mOqOm/filmcraft", rev = "b4f91cd98b3436381d7ab0414fb0d58e2af095de" }
 # craft-libs (MIT OR Apache-2.0), at its HEAD (the Craft apps keep it there): the H.264 encoder (feature `h264-encode`,
 # FilmCraft's former filmcraft-h264enc) makes the HD Blu-ray video, and the MPEG-2 decoder (`mpeg2-decode`) checks our
 # encoder in tests. Each crate turns on the feature it needs.
@@ -226,10 +229,15 @@ type_complexity = "allow"
 # of these three crates, so the fork stays on 382efc16. M9.124: and the fork's AC-3 encoder quality work (ed25213b, seven
 # commits on craft-audio: short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas, the band
 # widened at higher rates, the whole band in short blocks; ViSQOL at 192 kbit/s stereo 3.63 → 4.71, ffmpeg's 4.66).
+# M9.130: and the fork's H.264 MBAFF (branch h264-mbaff, 92473019, five commits on craft-video): interlaced frames whose
+# fields move apart over much of the picture stay field pairs, the others are MBAFF frames (each macroblock pair as a
+# frame or as fields by cost); bit-exact in ffmpeg and NVIDIA's decoder. M9.131: and the fork's H.264 4:2:2 and High 10
+# decoding (branch h264-422, 06ba7425, one commit on h264-mbaff; craft-libs#1566): 8 to 10 bits, 4:2:0 and 4:2:2,
+# interlaced too; bit-exact with ffmpeg on 68 streams.
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "ed25213b1a75796e09bd41c40a83ed62309ac155" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one

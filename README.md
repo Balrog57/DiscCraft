@@ -81,7 +81,7 @@ What works today:
   LPCM / AC-3 / DTS sound and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
   a DVD; `bd-chapters` on the command line prints a Blu-ray's chapters
 - Writing to disc (Windows): the Build panel's "DVD Disc / Blu-ray Disc" output writes to a recorder, with the write speed and the number of copies (erasing rewritable discs too); also `recorders` and `burn` on the command line
-- Transcode: automatic transcoding (audio to Dolby Digital (AC-3) at 192 kbps), bitrate allocation to fit the capacity, caching,
+- Transcode: automatic transcoding (audio to Dolby Digital (AC-3) at 192 kbps stereo, or 448 kbps 5.1 for sound of five to eight channels), bitrate allocation to fit the capacity, caching,
   several sources converted in parallel (the MPEG-2 encoder is multithreaded over macroblock rows, AC-3 is encoded in segments
   on every core). Transcode Now in the Project panel's right-click menu converts media in the background ahead of the build.
   Encore's quality presets (VBR 1-pass / 2-pass, CBR) and presets of your own, transcode settings per asset and Revert to
