@@ -688,7 +688,7 @@ pub(crate) struct Text<'a> {
     width: Option<f32>,
     limit: Option<usize>,
     hint: Option<String>,
-    salt: Option<egui::IdSalt>,
+    id_source: Option<egui::IdSalt>,
     focus: Option<craft_ui::runtime::focus::FocusRequest>,
     select_on_focus: bool,
     enabled: bool,
@@ -755,7 +755,7 @@ impl<'a> Text<'a> {
             width: None,
             limit: None,
             hint: None,
-            salt: None,
+            id_source: None,
             focus: None,
             select_on_focus: false,
             enabled: true,
@@ -800,9 +800,9 @@ impl<'a> Text<'a> {
         self
     }
 
-    /// Salts the field's id (fields of one shape in a list).
-    pub(crate) fn id_salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
-        self.salt = Some(egui::IdSalt::new(salt));
+    /// Adds `id_source` to the field's id (fields of one shape in a list).
+    pub(crate) fn id_source(mut self, id_source: impl std::hash::Hash + std::fmt::Debug) -> Self {
+        self.id_source = Some(egui::IdSalt::new(id_source));
         self
     }
 
@@ -868,8 +868,8 @@ impl<'a> Text<'a> {
         if let Some(hint) = self.hint {
             field = field.placeholder(hint);
         }
-        if let Some(salt) = self.salt {
-            field = field.id_salt(salt);
+        if let Some(id_source) = self.id_source {
+            field = field.id_salt(id_source);
         }
         if let Some(focus) = self.focus {
             field = field.request_focus(focus);

@@ -2967,7 +2967,7 @@ fn step_arrows(
     ui: &mut Ui,
     painter: &egui::Painter,
     row: Rect,
-    salt: (u64, u8, usize),
+    id_source: (u64, u8, usize),
     can: (bool, bool),
 ) -> Option<bool> {
     let mut clicked = None;
@@ -2982,7 +2982,7 @@ fn step_arrows(
         let response = ui
             .interact(
                 hit,
-                Id::unique(("clip_step", forward)).with(salt),
+                Id::unique(("clip_step", forward)).with(id_source),
                 if enabled {
                     egui::Sense::click()
                 } else {
@@ -3135,7 +3135,7 @@ fn language_list(
     track: &TrackRow,
     fallback: &str,
 ) -> Option<String> {
-    let salt = (id.0, track.subtitle, track.index);
+    let id_source = (id.0, track.subtitle, track.index);
     // Without a language of its own the track shows the one it gets (`fallback`), or "--".
     let shown = match (track.language.is_empty(), fallback.is_empty()) {
         (false, _) => track.language.clone(),
@@ -3147,7 +3147,7 @@ fn language_list(
     let own = (!track.language.is_empty() && !LANGUAGES.contains(&track.language.as_str()))
         .then_some(track.language.as_str());
     crate::select::Choice::new(tl!("Language:"), track.language.clone())
-        .salt(("track_language", salt))
+        .id_source(("track_language", id_source))
         .options(
             own.into_iter()
                 .chain(LANGUAGES.iter().copied())

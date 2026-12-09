@@ -853,7 +853,7 @@ impl DiscCraftApp {
                         let response = crate::widgets::Text::singleline(text)
                             .label(tl!("Name:"))
                             .desired_width(160.0)
-                            .id_salt(("folder_rename", folder))
+                            .id_source(("folder_rename", folder))
                             .focus_when_none()
                             .show(ui);
                         if response.lost_focus() || response.escaped() {

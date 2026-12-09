@@ -203,11 +203,11 @@ pub(crate) fn capacity_list(kind: DiscKind, current: Capacity) -> Vec<Capacity> 
 /// bytes when it was changed (on release, not while dragged).
 pub(crate) fn custom_capacity_box(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     kind: DiscKind,
     bytes: u64,
 ) -> Option<u64> {
-    let id = ui.make_persistent_id(salt);
+    let id = ui.make_persistent_id(id_source);
     let range = Capacity::custom_range(kind);
     // In GiB, as every size is shown (M6.494).
     const GIB: f64 = 1_073_741_824.0;

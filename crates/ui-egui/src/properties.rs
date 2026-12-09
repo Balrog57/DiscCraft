@@ -807,7 +807,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Name:"));
             let response = crate::widgets::Text::singleline(&mut self.chapter_name_value)
                 .label(tl!("Name:"))
-                .id_salt(name_id)
+                .id_source(name_id)
                 .edit_target((id.0, index))
                 .desired_width(200.0)
                 .show(ui);
@@ -834,7 +834,7 @@ impl DiscCraftApp {
                 prop_label(ui, tl!("In:"));
                 let response = crate::widgets::Text::singleline(&mut self.chapter_in_value)
                     .label(tl!("In:"))
-                    .id_salt(in_id)
+                    .id_source(in_id)
                     .edit_target((id.0, index))
                     .desired_width(FIELD_WIDTH)
                     .show(ui);
@@ -862,7 +862,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Poster Frame:"));
             let response = crate::widgets::Text::singleline(&mut self.chapter_poster_value)
                 .label(tl!("Poster Frame:"))
-                .id_salt(poster_id)
+                .id_source(poster_id)
                 .edit_target((id.0, index))
                 .desired_width(FIELD_WIDTH)
                 .hint_text(in_point.as_str())
@@ -3309,7 +3309,7 @@ impl DiscCraftApp {
     fn title_parental_level_row(
         &mut self,
         ui: &mut Ui,
-        salt: &str,
+        id_source: &str,
         current: Option<u8>,
     ) -> Option<Option<u8>> {
         let disc = self.session.project.settings.parental_level;
@@ -3324,7 +3324,7 @@ impl DiscCraftApp {
             .horizontal(|ui| {
                 prop_label(ui, tl!("Parental level:"));
                 let width = field_width(ui, 0.0);
-                if let Some(choice) = crate::select::Choice::new(tl!("Parental level:"), current).salt(salt)
+                if let Some(choice) = crate::select::Choice::new(tl!("Parental level:"), current).id_source(id_source)
                     .options(
                         [None, Some(0)]
                             .into_iter()
@@ -3388,7 +3388,7 @@ impl DiscCraftApp {
             self.pick_whip(ui, port);
             // The targets under a heading for each kind; a long list has the list's filter field (M6.519).
             let mut choice = crate::select::Choice::new(label, current.clone())
-                .salt(("link_row", format!("{port:?}")))
+                .id_source(("link_row", format!("{port:?}")))
                 .unlisted(current_label.clone())
                 .width(field_width(ui, LINK_BUTTON));
             if targets.len() > LINK_FILTER_FROM {
@@ -3684,17 +3684,17 @@ pub(crate) fn link_kept(name: &str, filter: &str) -> bool {
 /// その文字を返す。フォーカスがないときは `current` を映す。
 pub(crate) fn committed_text(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     current: &str,
     multiline: bool,
 ) -> (egui::Response, Option<String>) {
-    committed_text_focused(ui, salt, current, multiline, false)
+    committed_text_focused(ui, id_source, current, multiline, false)
 }
 
 /// [`committed_text`] that takes the keyboard in this pass when `focus` (Edit ▸ Rename… brings a person there).
 pub(crate) fn committed_text_focused(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     current: &str,
     multiline: bool,
     focus: bool,
@@ -3711,7 +3711,7 @@ pub(crate) fn committed_text_focused(
     // Encore と同じく、パネルの右端まで広げる。
     let width = (ui.available_width() - 8.0).max(FIELD_WIDTH);
     let shown = edit
-        .id_salt(salt)
+        .id_source(id_source)
         .desired_width(width)
         .request_focus(focus)
         .show(ui);
@@ -3968,7 +3968,7 @@ fn asset_choice(
         prop_label(ui, label);
         let width = field_width(ui, 0.0);
         chosen = crate::select::Choice::new(label, current)
-            .salt(id)
+            .id_source(id)
             .options(
                 assets
                     .iter()
@@ -4094,7 +4094,7 @@ fn choice_row<T: Copy + PartialEq>(
         prop_label(ui, label);
         let width = field_width(ui, 0.0);
         selected = crate::select::Choice::new(label, at)
-            .salt(id)
+            .id_source(id)
             .options(
                 choices
                     .iter()
