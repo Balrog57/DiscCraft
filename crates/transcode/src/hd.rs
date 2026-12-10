@@ -654,11 +654,28 @@ impl HdEncoder {
                 if let Some(top_first) = fields {
                     encoder.set_interlaced(top_first);
                 }
-                if let HdPass::Second(HdStats::Mpeg2(first)) = &pass {
-                    encoder.plan_second_pass(first);
+                match &pass {
+                    HdPass::Second(HdStats::Mpeg2(first)) => encoder.plan_second_pass(first),
+                    // M6.740: the first pass measures with Test Model 5's rate control, as before.
+                    HdPass::First => encoder.set_first_pass(),
+                    HdPass::Single | HdPass::Second(_) => {}
                 }
                 Ok(Self::Mpeg2(Box::new(encoder), Vec::new()))
             }
+        }
+    }
+
+    /// Says how many frames the video has (M6.740): MPEG-2's one-pass VBR then ends on its target.
+    fn set_frame_count(&mut self, frames: u64) {
+        if let Self::Mpeg2(encoder, _) = self {
+            encoder.set_frame_count(frames);
+        }
+    }
+
+    /// Gives MPEG-2's one-pass VBR what every frame costs (M6.741, [`scan_range`]).
+    fn set_scan(&mut self, scan: disccraft_mpeg2venc::encoder::Scan) {
+        if let Self::Mpeg2(encoder, _) = self {
+            encoder.set_scan(scan);
         }
     }
 
@@ -1220,11 +1237,37 @@ pub fn transcode_h264_range(
     } else {
         HdPass::Single
     };
-    let (from, span) = if two_pass { (0.5, 0.5) } else { (0.0, 1.0) };
+    // M6.741: MPEG-2's one-pass VBR sees what every frame costs before it codes them (a target at the peak is a
+    // constant rate).
+    let scanned = !two_pass
+        && options.codec == HdCodec::Mpeg2
+        && options.mode == crate::RateMode::Vbr
+        && frames > 1
+        && mpeg2_config(options).is_ok_and(|(config, _)| config.bitrate < config.max_bitrate);
+    let scan = if scanned {
+        Some(scan_range(
+            (&source, range_start, frames),
+            (options, fields),
+            &mut |fraction| progress(fraction * crate::picture::SCAN_SHARE),
+        )?)
+    } else {
+        None
+    };
+    let (from, span) = if two_pass {
+        (0.5, 0.5)
+    } else if scanned {
+        (crate::picture::SCAN_SHARE, 1.0 - crate::picture::SCAN_SHARE)
+    } else {
+        (0.0, 1.0)
+    };
 
     let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
     let mut writer = BufWriter::new(file);
     let mut encoder = HdEncoder::with_pass(options, pass, kept)?;
+    encoder.set_frame_count(frames);
+    if let Some(scan) = scan {
+        encoder.set_scan(scan);
+    }
     let mut packets = PacketWriter::new(&mut writer, es_out);
     encode_range(
         (&source, range_start, frames),
@@ -1658,13 +1701,64 @@ fn encode_range<W: Write>(
     packets: &mut PacketWriter<'_, W>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
+    // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
+    let packing = encoder.packing(options);
+    each_planes(
+        (source, range_start, frames),
+        (options, fields),
+        packing,
+        &mut |frame_index, planes, packed| {
+            encode_planes(
+                encoder,
+                (&planes, packed.as_deref()),
+                frame_index,
+                options,
+                packets,
+            )?;
+            report_progress(progress, frame_index, frames);
+            crate::check_stop()
+        },
+    )?;
+    finish_encoder(encoder, options, packets)
+}
+
+/// M6.741: MPEG-2's one-pass VBR scan ([`disccraft_mpeg2venc::encoder::Scan`]): the pictures [`encode_range`] will
+/// code, made the same way, measured on the encoder's small copies before it codes them.
+fn scan_range(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, bool),
+    progress: &mut dyn FnMut(f32),
+) -> Result<disccraft_mpeg2venc::encoder::Scan, TranscodeError> {
+    let (config, _) = mpeg2_config(options)?;
+    let coded = config.format.coded_size(config.standard);
+    let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
+    each_planes(
+        (source, range_start, frames),
+        (options, fields),
+        None,
+        &mut |frame_index, planes, _| {
+            scan.push(&mpeg2_frame(&planes, coded)?);
+            report_progress(progress, frame_index, frames);
+            crate::check_stop()
+        },
+    )?;
+    Ok(scan)
+}
+
+/// `frames` pictures of `source` from `range_start` to `picture`, in display order with their numbers: each decoded,
+/// scaled and converted on a thread of its own, a few ahead of `picture`, and packed as `packing` asks (the hardware
+/// encoder's NV12).
+fn each_planes(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, bool),
+    packing: Option<(usize, usize)>,
+    picture: &mut dyn FnMut(u64, YuvPlanes, Option<Vec<u8>>) -> Result<(), TranscodeError>,
+) -> Result<(), TranscodeError> {
     // The pictures are decoded, scaled and converted on a thread of their own, a few ahead of the encoder, so the
     // two overlap.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
         Result<(YuvPlanes, Option<Vec<u8>>), TranscodeError>,
     >(PIPELINE_DEPTH);
-    // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
-    let packing = encoder.packing(options);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         let _ = scope.spawn(move || {
             // M6.655: an interlaced source whose fields do not stay apart: each picture one field's moment. M6.662: one
@@ -1696,20 +1790,10 @@ fn encode_range<W: Write>(
             let (planes, packed) = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            encode_planes(
-                encoder,
-                (&planes, packed.as_deref()),
-                frame_index,
-                options,
-                packets,
-            )?;
-            report_progress(progress, frame_index, frames);
-            crate::check_stop()?;
+            picture(frame_index, planes, packed)?;
         }
         Ok(())
-    })?;
-
-    finish_encoder(encoder, options, packets)
+    })
 }
 
 /// The stream's picture at `time` of `source`: made from the decoded frame's own planes when it is not mixed with
@@ -4539,8 +4623,11 @@ mod tests {
             let rgb = vec![90_u8; options.width as usize * options.height as usize * 3];
             let data = super::encode_h264_still(&rgb, &options).unwrap();
             assert_eq!(data[7] & 0x0F, code, "{options:?}");
-            // The sequence extension: progressive_sequence.
-            assert_eq!(data[17] & 0x08, 0x08, "{options:?}");
+            // The sequence extension (after the sequence header and, since M6.739, its non-intra matrix):
+            // progressive_sequence.
+            let extension = data.windows(4).position(|w| w == [0, 0, 1, 0xB5]).unwrap();
+            assert_eq!(extension, 76, "{options:?}");
+            assert_eq!(data[extension + 5] & 0x08, 0x08, "{options:?}");
         }
         for options in [
             HdOptions {

@@ -4,6 +4,65 @@ English | [日本語](CHANGELOG.ja.md)
 
 What changed in each version of DiscCraft. The files for each system are on [GitHub's releases](https://github.com/mOqOm/DiscCraft/releases).
 
+## 0.1.0-alpha.28 (2026-12-10)
+
+### Picture quality
+
+- MPEG-2 quality (DVD and Blu-ray MPEG-2) raised: the difference from the predicted picture is quantized more coarsely the finer the detail (the matrix travels in the disc's video). At the same bit rate the loss against the source is about 0.9 points smaller on average
+- One-pass VBR MPEG-2 (DVD and Blu-ray MPEG-2; the default rate mode) shares the bits as two-pass does: a hard scene takes more of them than an easy one, and the video ends within about 1 % of its target size (it had ended up to 6 % under it). At the same size the loss against the source is about 0.9 points smaller on average (up to 2 points), half the gap to two-pass. Two-pass and CBR are unchanged ([#79](https://github.com/mOqOm/DiscCraft/issues/79))
+- One-pass VBR MPEG-2 (DVD and Blu-ray MPEG-2) first looks quickly over the whole clip, so it knows how hard the pictures still to come are and keeps bits for a hard scene before it arrives. At the same size the loss against the source is about 0.8 points smaller again on average (up to 1.7 points), about 0.1 point from two-pass. The conversion takes about 1.5 times as long as before (HD video made into a DVD about twice as long, nearly as long as two-pass). Two-pass and CBR are unchanged ([#79](https://github.com/mOqOm/DiscCraft/issues/79))
+- Blu-ray H.264 on the processor: in one pass an I picture is quantized by what its content costs the P pictures that copy it, and still detail can be quantized finer. Calm, detailed footage loses up to about 1 point less against the source in one pass (about 0.5 in two passes); busy footage is unchanged ([#71](https://github.com/mOqOm/DiscCraft/issues/71))
+
+### Blu-ray
+
+- H.264 at 24 fps no longer goes onto a 1080p23.976 Blu-ray as it is, 0.1 % faster than the format (nor 30 fps onto 29.97, 60 fps onto 59.94). Only H.264 of exactly the format's frame rate goes on as it is; the rest is converted (from pull request #52 on GitHub)
+- The **Disc** panel of an HD Blu-ray has **Keep source video** (stop the build instead of converting a clip that cannot go on as it is) and **Reject audio truncation** (stop the build when sound after the end of the video would be left off). Both are off at first (pull request #52 on GitHub, by Balrog57)
+- Importing from Blu-ray brings a Dolby TrueHD sound track in as an audio track of the Dolby Digital (AC-3) it carries (it was left out). A TrueHD track without Dolby Digital in it is left out, with that reason
+
+### Menus
+
+- Placing a library picture in a menu no longer uses another picture of the same name and size already in the project (pull request #51 on GitHub, by Balrog57)
+
+### Sound
+
+- 96 kHz Vorbis in Matroska / WebM from tools that stamp the first two packets alike no longer starts 128 samples (about 1.3 ms) late (since 0.1.0-alpha.27)
+
+### Conversion
+
+- Converting with the graphics card's H.264 encoder (NVIDIA, through Windows Media Foundation) could, now and then, end DiscCraft with an access violation just after a clip was finished: the encoder was released while one of its own work items was still queued. It is now released only after that item has run (0.2 s per clip)
+
+### Reading video
+
+- A 4:3 or 16:9 SD AVI (Motion JPEG, uncompressed or DV) opens with the pixel shape its OpenDML header gives, instead of square pixels, so it no longer needs **Interpret Footage…** ([#83](https://github.com/mOqOm/DiscCraft/issues/83))
+- SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) now has BT.601 colors, as its file description says; green had come out darker and red and magenta pinker ([#84](https://github.com/mOqOm/DiscCraft/issues/84))
+- An MP4 or MOV cut short plays to the last picture it holds, including the pictures the decoder was holding back, and a fragmented one cut inside a fragment (PCM sound too) now opens, as long as what it holds ([#85](https://github.com/mOqOm/DiscCraft/issues/85))
+
+### Documentation
+
+- The picture and sound quality comparisons are one document (docs/quality.md; 日本語 docs/quality.ja.md)
+- The picture quality comparison's MPEG-2 figures and DVD pictures are measured again with this version's conversion. Every row is better, and every DVD and Blu-ray MPEG-2 row beats ffmpeg's best settings
+- The picture and sound quality PDF has a front page with its contents. The pictures in "Looking at the pictures" are shown one by one, each under what it is (the source, DiscCraft, ffmpeg defaults, ffmpeg best) and its figure, and each heading's part starts on the next page when it does not fit, so tables are not split
+- The sound quality comparison has a table of the sound formats of DVD and Blu-ray with what DiscCraft makes, puts in as it is and cannot do for each, and a comparison of LPCM when PCM is chosen (−0.3 % for 44.1 kHz sound, 0 % for 24-bit sound, 48 kHz 16-bit sound the same as the source)
+- The open issues and planned work moved to GitHub [Issues](https://github.com/mOqOm/DiscCraft/issues), one per item (in English and Japanese, with status and area labels; what is not planned is a closed issue marked "not planned"); docs/open-issues.md and .ja.md are gone
+
+### Dependencies
+
+- FilmCraft is FilmCraft itself again, not a fork: every fix the fork carried is merged upstream (Matroska PCM, FLAC and Vorbis placement #5682 / #5685 / #5717, H.264 4:2:2 and 10-bit #5761, AVI pixel shape #5816, SD ProRes colors #5817, MP4 / MOV cut short #5818 / #5827)
+- craft-libs from its fork with two more media reader fixes sent upstream: VCD MPEG-1 program streams (#7300) and fragmented MP4 cut short (#7302)
+
+### Known limitations
+
+- Importing from Blu-ray reads only discs without encryption. The playlists of an Ultra HD Blu-ray (HEVC) are not imported. DTS-HD LBR sound is not imported; of Dolby TrueHD, the Dolby Digital it carries is
+- Writing to discs is Windows only. DVD-R and DVD+R DL (dual layer) have been written in a real drive; DVD+R, DVD-RW, DVD+RW, BD-R and BD-RE not yet
+- Open GOPs on DVD and the B-pyramid in Blu-ray H.264 have been checked with ffmpeg and software players, and MBAFF in 1080i H.264 with ffmpeg and NVIDIA's hardware decoder; not yet with hardware players
+- A disc label is printed from DesignCraft. DiscCraft does not yet place it where a printer's disc tray prints it: with a printer that prints the tray from an A4 page, place the label on that page in DesignCraft
+- DV time code (subcode) is not read (Encore does not read it either)
+- DivX / Xvid (MPEG-4 Part 2) video cannot be read yet
+- In menus of shapes not measured, automatic routing can still go elsewhere than Encore's (the finer choices in circles and scattered layouts, for example)
+- Reading a PSD can take a few seconds on a busy machine (on PhotoCraft's side; reported). The window keeps going meanwhile
+- Not signed with a developer certificate. On Windows SmartScreen asks the first time the installer runs, on macOS Gatekeeper the first time (right-click ▸ Open, or remove it with `xattr -d com.apple.quarantine`). For the same reason, an update from inside the app goes as far as the download on Windows (the app does not replace itself)
+- The menus in macOS's own menu bar have not been tried on a Mac yet
+
 ## 0.1.0-alpha.27 (2026-12-09)
 
 ### Sound

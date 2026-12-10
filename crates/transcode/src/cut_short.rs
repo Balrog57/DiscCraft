@@ -40,9 +40,11 @@ const MOST_FRAMES_BACK: i64 = 120;
 /// The step of [`MOST_FRAMES_BACK`].
 const STEP_BACK: i64 = 15;
 
-/// Where an MP4 / QuickTime file cut short ends, as the media times of the first samples of its video tracks and of
-/// its sound tracks that the file does not hold (the earliest shown: a picture coded before it may come after it);
-/// `None` for a kind the file holds whole.
+/// Where an MP4 / QuickTime file cut short ends: the media times where the samples it holds of its video tracks and of
+/// its sound tracks stop being shown (M9.149: the latest end of a held sample, as the media reader and ffmpeg end it;
+/// a picture coded before the cut can be shown after pictures the cut lost, B pictures, whose gaps the picture before
+/// them fills; it had been the first time the file does not hold, which left out those last pictures); `None` for a
+/// kind the file holds whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) video: Option<Tick>,
@@ -72,18 +74,23 @@ fn mp4_held(path: &Path) -> Option<Held> {
                 _ => false,
             })
             .filter_map(|track| {
-                let first = track
+                let held = |sample: &&isobmff::Sample| {
+                    sample
+                        .offset
+                        .checked_add(u64::from(sample.size))
+                        .is_some_and(|end| end <= length)
+                };
+                if track.samples.iter().all(|sample| held(&sample)) {
+                    return None;
+                }
+                let last = track
                     .samples
                     .iter()
-                    .filter(|sample| {
-                        sample
-                            .offset
-                            .checked_add(u64::from(sample.size))
-                            .is_none_or(|end| end > length)
-                    })
-                    .map(|sample| sample.pts)
-                    .min()?;
-                let time = i128::from(first).checked_add(i128::from(track.edit_offset))?;
+                    .filter(held)
+                    .map(|sample| i128::from(sample.pts) + i128::from(sample.duration))
+                    .max()
+                    .unwrap_or(0);
+                let time = last.checked_add(i128::from(track.edit_offset))?;
                 let ticks = time.checked_mul(i128::from(TICKS_PER_SECOND))?
                     / i128::from(track.timescale).max(1);
                 Some(Tick(i64::try_from(ticks.max(0)).ok()?))
@@ -185,11 +192,24 @@ fn runs_past_its_end(file: &mut std::fs::File, length: u64) -> Option<bool> {
     Some(false)
 }
 
-/// Whether the file `path` is an MP4, QuickTime, AVI or Matroska file cut short ([`held`],
+/// Whether the file `path` is an MP4, QuickTime, AVI or Matroska file cut short ([`held`], [`mp4_runs_past_its_end`],
 /// [`crate::mkv_probe::is_cut_short`]): its coded pictures are not taken as they are (to a Blu-ray, or to the graphics
 /// card's decoder), read one after another to the cut where the reading fails; it is converted as long as it holds.
 pub(crate) fn is_cut_short(path: &Path) -> bool {
-    held(path).is_some() || crate::mkv_probe::is_cut_short(path)
+    held(path).is_some() || mp4_runs_past_its_end(path) || crate::mkv_probe::is_cut_short(path)
+}
+
+/// Whether `path` is an MP4 or QuickTime file whose top-level boxes run past its end. M9.145: craft-media leaves out
+/// the samples a fragmented file cut short no longer holds (its last `moof`, and its runs past the cut), so [`held`]
+/// finds none past the end and the media reader gives the file as long as it holds; the file is still cut short.
+fn mp4_runs_past_its_end(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    runs_past_its_end(&mut file, metadata.len()) == Some(true)
 }
 
 /// `media`, opened from `path`, as long as the samples it holds when it is an MP4 / QuickTime / AVI file cut short (the

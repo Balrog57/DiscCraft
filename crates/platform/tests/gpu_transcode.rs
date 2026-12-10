@@ -7,8 +7,10 @@
 //! show, frame by frame, the pictures the CPU's path shows (ffmpeg decodes both); M12.57: so do MP4s turned by their
 //! matrix (a phone held upright) a quarter either way and a half, turned on the card; a mirrored one goes the other
 //! way. M12.58: so do HLG and PQ (HDR) at 10 bits and BT.2020 at 8, their colours converted on the card by a table of
-//! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`). It runs only on a
-//! computer with an NVIDIA card; elsewhere it says why and passes (as without ffmpeg).
+//! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`). The system's
+//! hardware H.264 encoder dropped on several threads at once leaves the process standing (NVIDIA's encoder still had a
+//! work item queued when it was released, 0xc0000005). It runs only on a computer with an NVIDIA card; elsewhere it
+//! says why and passes (as without ffmpeg).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -717,4 +719,82 @@ fn interlaced_sources_keep_their_fields_on_the_card() {
             "{name}: {text}"
         );
     }
+}
+
+/// The system's hardware H.264 encoder (Media Foundation's; NVIDIA's on an NVIDIA card) opened, fed a few small
+/// pictures, finished and dropped over and over on four threads at once. NVIDIA's encoder can still have a work item
+/// of its own queued when it is shut down: released at once, the item ran on the freed encoder (0xc0000005, the whole
+/// test process gone, seen in the shapes test's mirrored source under the gate's load). Without the wait before the
+/// release this test crashed in 1 to 17 seconds (6 runs of 6); the crash ends the process, so it fails by the
+/// binary's exit code.
+#[test]
+fn encoders_dropped_on_several_threads_at_once_do_not_crash() {
+    use disccraft_platform::{HwCodec, HwVideoConfig, HwVideoEncoder};
+
+    const THREADS: usize = 4;
+    const FRAMES: usize = 4;
+    const RUNNING: std::time::Duration = std::time::Duration::from_secs(20);
+
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let config = HwVideoConfig {
+        codec: HwCodec::H264,
+        width: 640,
+        height: 360,
+        fps_num: 24_000,
+        fps_den: 1001,
+        bitrate: 15_000_000,
+        max_bitrate: 40_000_000,
+        buffer_bits: 40_000_000,
+        gop: 24,
+        b_frames: 0,
+        slices: 4,
+        sar: (1, 1),
+        cbr: false,
+        fields: None,
+    };
+    if disccraft_platform::hardware_h264_encoders().is_empty() {
+        eprintln!("no hardware H.264 encoder; skipping");
+        return;
+    }
+    if let Err(error) = HwVideoEncoder::open(&config) {
+        eprintln!("the hardware H.264 encoder refuses 640 x 360 ({error}); skipping");
+        return;
+    }
+    let (width, height) = (640usize, 360usize);
+    let round = |config: &HwVideoConfig| {
+        let mut encoder = HwVideoEncoder::open(config).unwrap();
+        let mut picture = vec![128u8; width * height * 3 / 2];
+        let mut packets = 0;
+        for frame in 0..FRAMES {
+            for (index, byte) in picture.iter_mut().take(width * height).enumerate() {
+                *byte = u8::try_from((index + frame * 7) % 200 + 16).unwrap();
+            }
+            let pts = i64::try_from(frame).unwrap() * 417_083;
+            packets += encoder.encode(&picture, pts, frame == 0).unwrap().len();
+        }
+        packets += encoder.finish().unwrap().len();
+        assert_eq!(packets, FRAMES);
+    };
+    let started = std::time::Instant::now();
+    let rounds = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                while started.elapsed() < RUNNING {
+                    // Each encoder on a thread of its own, which ends after it.
+                    std::thread::scope(|inner| {
+                        inner.spawn(|| round(&config));
+                    });
+                    rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    eprintln!(
+        "{} encoders opened and dropped in {:?}",
+        rounds.into_inner(),
+        started.elapsed()
+    );
 }

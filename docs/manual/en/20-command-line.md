@@ -61,7 +61,7 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
   >   the file, the same as its copy under `BACKUP`), First Playback, Top Menu and each title to a movie object, the
   >   commands' movie objects, titles, playlists and marks, each play item's clip information and stream file and its
   >   IN and OUT inside the clip, each chapter mark inside its play item, each stream file as long as its clip says,
-  >   and the menus' buttons (default buttons, neighbours, pictures and commands).
+  >   and the menus' buttons (default buttons, neighbors, pictures and commands).
   > - Each problem is an error or a warning, with a kind (`missing-file`, `truncated`, `parse`, `backup`,
   >   `reference`, `range`, `size`, `layout`) and the numbers that failed, for example
   >   `error   [range] BDMV/PLAYLIST/00000.mpls, mark 2: at 135000 (45 kHz), outside play item 1's IN 0 to OUT 90000`.

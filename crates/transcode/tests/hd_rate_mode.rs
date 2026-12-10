@@ -1,7 +1,8 @@
 //! How an HD Blu-ray encode keeps its rate (M6.328), checked with ffmpeg as the oracle (skipped without it): VBR 2
 //! pass goes over the video twice (the progress runs once from 0 to 1, half way after the first pass) and makes
 //! the same pictures; CBR keeps the peak at the target. Both codecs (MPEG-2 as 1080i and, M10.39, as 720p), each
-//! stream decoding without an error.
+//! stream decoding without an error. M6.741: MPEG-2's one pass measures the video before it codes it, its progress
+//! still running once from 0 to 1.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -93,7 +94,16 @@ fn a_blu_ray_encode_keeps_its_rate_its_own_way() {
                 read_h264_index(&index).unwrap(),
             )
         };
-        let (one_frames, one, _) = encode(RateMode::Vbr, &format!("{name}-vbr"), &mut |_| {});
+        let mut seen_one = Vec::new();
+        let (one_frames, one, _) = encode(RateMode::Vbr, &format!("{name}-vbr"), &mut |fraction| {
+            seen_one.push(fraction);
+        });
+        // M6.741: MPEG-2's one pass goes over the video first to measure it; its progress still runs once from 0 to 1.
+        assert!(
+            seen_one.windows(2).all(|pair| pair[0] <= pair[1]),
+            "{name} {seen_one:?}"
+        );
+        assert_eq!(seen_one.last().copied(), Some(1.0), "{name}");
         let mut seen = Vec::new();
         let (two_frames, two, two_units) = encode(
             RateMode::Vbr2Pass,

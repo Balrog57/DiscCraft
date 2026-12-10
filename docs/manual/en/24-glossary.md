@@ -840,7 +840,8 @@ scenes. This is used, for example, to prevent skipping warning videos.
 
 Methods for setting the bitrate. VBR (Variable Bitrate) adjusts the data amount based on scene complexity, while CBR
 (Constant Bitrate) keeps the data amount constant. Two-pass VBR analyzes the entire video once before conversion; it
-takes twice as long but allocates more data to complex scenes.
+takes twice as long but allocates more data to complex scenes. One-pass VBR of MPEG-2 also looks quickly over the whole
+clip first (about 1.5 times as long as without that look).
 
 → [5.3 About Assets](05-assets.md#53-about-assets) · Related: [Bitrate](#bitrate), [Transcode](#transcode)
 

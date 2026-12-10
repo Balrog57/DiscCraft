@@ -4,8 +4,10 @@
 //! fragmented MP4 (as a recorder writes one to survive a crash), a Matroska file and an uncompressed AVI, and four
 //! seconds of a tone as FLAC, Matroska, M4A, WAV, MP3 and Opus; each is cut at 60 % of its bytes.
 //!
-//! The clip's length has to be the frames ffprobe decodes from the cut file (within 3), every frame of it has to
-//! convert, the picture has to move up to its last second (30 frames: the media reader takes the cut for an error,
+//! The clip has to end where the last picture ffprobe decodes from the cut file stops being shown (within 3 frames;
+//! M9.149: in the file's time, which for a fragmented file without an edit list starts at its reordering delay, and
+//! counting the gaps a cut leaves where it drops B pictures, which the picture before them fills), every frame of it
+//! has to convert, the picture has to move up to its last second (30 frames: the media reader takes the cut for an error,
 //! not for the end of the file, so the pictures its decoder reads ahead for, to put B pictures in order and to keep
 //! its threads busy, are not given, and the picture stops there; how far it gets varies with the threads, 7 to 15
 //! frames here; ffmpeg gives them), and the sound has to convert. Before, the MP4s opened at the header's four
@@ -49,19 +51,38 @@ fn whole(ffmpeg: &Path, name: &str, options: &[&str]) -> PathBuf {
     path
 }
 
-/// The frames ffprobe decodes from the video of `path`.
-fn decoded_frames(ffprobe: &Path, path: &Path) -> u64 {
+/// The pictures ffprobe decodes from the video of `path`, and where the last of them stops being shown (seconds).
+fn decoded_pictures(ffprobe: &Path, path: &Path) -> (u64, f64) {
     let output = Command::new(ffprobe)
-        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
-        .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "frame=best_effort_timestamp_time,duration_time",
+        ])
+        .args(["-of", "compact=p=0"])
         .arg(path)
         .output()
         .unwrap();
-    String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .trim_end_matches(',')
-        .parse()
-        .unwrap()
+    let mut pictures = 0;
+    let mut end = 0.0_f64;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let field = |key: &str| {
+            line.split('|')
+                .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+        };
+        let Some(at) = field("best_effort_timestamp_time") else {
+            continue;
+        };
+        pictures += 1;
+        end = end.max(at + field("duration_time").unwrap_or(1001.0 / 30_000.0));
+    }
+    assert!(
+        pictures > 0,
+        "ffprobe decoded no picture from {}",
+        path.display()
+    );
+    (pictures, end)
 }
 
 /// Cuts the file `name` (made with `options`) at 60 % and checks it converts as long as it holds.
@@ -78,14 +99,15 @@ fn check(name: &str, options: &[&str]) {
     std::fs::write(&cut, &bytes[..bytes.len() * 6 / 10]).unwrap();
     assert!(disccraft_transcode::is_cut_short(&cut));
 
-    let expected = decoded_frames(&ffprobe, &cut);
+    let (decoded, end) = decoded_pictures(&ffprobe, &cut);
+    let expected = (end * 30_000.0 / 1001.0).round() as u64;
     let seconds = disccraft_transcode::FrameReader::open(&cut)
         .unwrap()
         .duration_seconds();
     let frames = (seconds * 30_000.0 / 1001.0).round() as u64;
     assert!(
         frames.abs_diff(expected) <= 3,
-        "{name}: {seconds:.3} s ({frames} frames) for the {expected} frames ffprobe decodes"
+        "{name}: {seconds:.3} s ({frames} frames) for ffprobe's last picture ending at {end:.3} s ({expected} frames)"
     );
 
     let mut pictures = Vec::new();
@@ -112,7 +134,7 @@ fn check(name: &str, options: &[&str]) {
     );
 
     eprintln!(
-        "{name}: {frames} frames ({expected} by ffprobe), the picture moving to frame {}",
+        "{name}: {frames} frames (ffprobe: {decoded} pictures, the last ending at frame {expected}), the picture moving to frame {}",
         moved.unwrap_or(0) + 1
     );
     let wav = dir.path().join("sound.wav");

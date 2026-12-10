@@ -168,9 +168,9 @@ extension decides.
 WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion. Sound
 not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation). Converted sound
 with five to eight channels stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s (5.0 gets a silent LFE; the side and
-back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back centre of 6.1 into both at −3 dB). Other
+back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back center of 6.1 into both at −3 dB). Other
 converted sound becomes stereo at 192 kbit/s. Menu and slideshow sound stays stereo, with the surrounds mixed into their
-sides too (the centre and the surrounds at −3 dB; the LFE is left out). Sound that an older version converted to stereo
+sides too (the center and the surrounds at −3 dB; the LFE is left out). Sound that an older version converted to stereo
 stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next build convert it again.
 
 > **Details**
@@ -223,6 +223,11 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
   different compositions for each asset.
 - DTS files (`.dts`) go directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps). They
   do not play in the monitor or preview.
+- SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) is read as BT.601, as its file
+  description says.
+- A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
+  Matroska file (sound alone too), an MP4 or MOV (to the last picture it holds; a fragmented one too, even when it is
+  cut inside a fragment), an AVI (up to its last whole frame) and a FLAC file.
 
 ## 5.3 About Assets
 
@@ -258,8 +263,9 @@ Conversion runs in the background, allowing you to continue editing. When finish
 
 > **Details**
 >
-> - Conversions are placed in the output location specified in the Build panel. They cannot be selected for assets that
->   do not need conversion or those with undecodable pictures.
+> - Conversions are kept in `<Project Name>.cache` beside a saved project, or in the output location specified in the
+>   Build panel for a project not saved yet ([14.6](14-build.md#146-about-output)). Transcode Now cannot be selected for
+>   assets that do not need conversion or those with undecodable pictures.
 > - **Revert to Original**: Discards completed conversions and returns status to **Untranscoded** (recreated by the next
 >   build or Transcode Now).
 > - **File ▸ Transcode ▸ Transcode All**: Pre-completes all conversions required for the project's build.
@@ -339,7 +345,7 @@ remainder.
 
 | Rate Control | Description |
 |---|---|
-| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. |
+| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). |
 | VBR, 2 Pass | First analyzes the entire video, then converts allocating more bits to complex scenes. Takes twice as long. |
 | CBR, 1 Pass | Constant bitrate (maximum equals target). |
 
@@ -374,7 +380,8 @@ horizontally.
 
 > **Details**
 >
-> - **Use the asset's pixel aspect ratio** (default) follows the file's report. **Specify pixel aspect ratio** offers: Square
+> - **Use the asset's pixel aspect ratio** (default) follows the file's report (a 4:3 or 16:9 SD AVI, Motion JPEG,
+>   uncompressed or DV, gives it in its OpenDML header). **Specify pixel aspect ratio** offers: Square
 >   Pixels (1.0), D1/DV NTSC (0.9091), D1/DV NTSC Widescreen 16:9 (1.2121), D1/DV PAL (1.0940), D1/DV PAL Widescreen
 >   16:9 (1.4587), Anamorphic 2:1 (2.0), HD Anamorphic 1080 (1.333), DVCPRO HD (1.5).
 > - Thumbnails, monitor, and conversions all follow the selected shape; completed conversions are recreated. New

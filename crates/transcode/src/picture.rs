@@ -76,6 +76,8 @@ pub(crate) fn encode_video(
             Encoder::new(config.clone()).map_err(|e| TranscodeError::Encode(e.to_string()))?;
         encoder.set_quality(options.quality);
         encoder.set_b_frames(B_FRAMES);
+        // M6.740: the first pass measures with Test Model 5's rate control, as before.
+        encoder.set_first_pass();
         encoder.set_open_gops(true);
         if let Some(top_first) = fields {
             encoder.set_interlaced(top_first);
@@ -97,11 +99,30 @@ pub(crate) fn encode_video(
         None
     };
 
+    // M6.741: one-pass VBR sees what every frame costs before it codes them (a target at the peak is a constant rate).
+    let scanned =
+        options.mode == crate::RateMode::Vbr && frames > 1 && config.bitrate < config.max_bitrate;
+    let scan = if scanned {
+        Some(scan_pass(
+            (source, fields),
+            options,
+            frames,
+            &mut |fraction| progress(fraction * SCAN_SHARE),
+        )?)
+    } else {
+        None
+    };
+
     let file = File::create(output_path).map_err(|error| io_error(output_path, error))?;
     let mut writer = BufWriter::new(file);
     let mut encoder = Encoder::new(config).map_err(|e| TranscodeError::Encode(e.to_string()))?;
     encoder.set_quality(options.quality);
     encoder.set_b_frames(B_FRAMES);
+    // M6.740: one-pass VBR pays back what it spent beyond the target by the title's last picture.
+    encoder.set_frame_count(frames);
+    if let Some(scan) = scan {
+        encoder.set_scan(scan);
+    }
     // M6.658: the regular GOPs open (their leading B pictures predicted from the GOP before too); the GOPs a cell
     // starts on (`gop_starts`: chapters, a layer break) closed.
     encoder.set_open_gops(true);
@@ -113,7 +134,13 @@ pub(crate) fn encode_video(
     if let Some(first) = &first {
         encoder.plan_second_pass(first);
     }
-    let (from, span) = if two_pass { (0.5, 0.5) } else { (0.0, 1.0) };
+    let (from, span) = if two_pass {
+        (0.5, 0.5)
+    } else if scanned {
+        (SCAN_SHARE, 1.0 - SCAN_SHARE)
+    } else {
+        (0.0, 1.0)
+    };
     encode_pass(
         (source, fields),
         options,
@@ -166,6 +193,9 @@ fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Opti
 /// film under 3:2 pulldown too (M12.34).
 pub(crate) const B_FRAMES: u8 = 2;
 
+/// M6.741: the share of one-pass VBR's progress its scan ([`scan_pass`]) takes.
+pub(crate) const SCAN_SHARE: f32 = 0.2;
+
 /// One pass over the output frames: each is decoded, scaled and converted on a thread of its own, a few ahead of
 /// `encoder` (which runs here, its slices on threads of their own), and each coded picture goes to `sink` in
 /// decoding order.
@@ -177,6 +207,63 @@ fn encode_pass(
     encoder: &mut Encoder,
     sink: &mut dyn FnMut(&disccraft_mpeg2venc::encoder::CodedPicture) -> Result<(), TranscodeError>,
     progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let standard = options.standard;
+    let film = options.film && standard == Standard::Ntsc;
+    let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
+    let most = if film {
+        disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
+    } else {
+        disccraft_mpeg2venc::encoder::max_gop_frames(standard)
+    };
+    // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
+    // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
+    let stretch = most.saturating_sub(u64::from(B_FRAMES));
+    let mut gops = GopPlanner::new(gop_size, stretch, &options.gop_starts);
+    each_picture((source, fields), options, frames, &mut |index, frame420| {
+        let pictures = encoder
+            .push(&frame420, gops.starts(index))
+            .map_err(|error| TranscodeError::Encode(error.to_string()))?;
+        for picture in &pictures {
+            sink(picture)?;
+        }
+        report_progress(progress, index, frames);
+        crate::check_stop()
+    })?;
+    // The frames still waiting for a reference picture after them.
+    for picture in &encoder
+        .flush()
+        .map_err(|error| TranscodeError::Encode(error.to_string()))?
+    {
+        sink(picture)?;
+    }
+    Ok(())
+}
+
+/// M6.741: one-pass VBR's scan ([`disccraft_mpeg2venc::encoder::Scan`]): the frames [`encode_pass`] will code, made
+/// the same way, measured on the encoder's small copies before it codes them.
+fn scan_pass(
+    (source, fields): (&Source, Option<bool>),
+    options: &crate::TranscodeOptions,
+    frames: u64,
+    progress: &mut dyn FnMut(f32),
+) -> Result<disccraft_mpeg2venc::encoder::Scan, TranscodeError> {
+    let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
+    each_picture((source, fields), options, frames, &mut |index, frame420| {
+        scan.push(&frame420);
+        report_progress(progress, index, frames);
+        crate::check_stop()
+    })?;
+    Ok(scan)
+}
+
+/// The output frames of a pass, in display order, to `picture` with their numbers: each decoded, scaled and
+/// converted on a thread of its own, a few ahead of `picture`.
+fn each_picture(
+    (source, fields): (&Source, Option<bool>),
+    options: &crate::TranscodeOptions,
+    frames: u64,
+    picture: &mut dyn FnMut(u64, disccraft_mpeg2venc::Frame420) -> Result<(), TranscodeError>,
 ) -> Result<(), TranscodeError> {
     let standard = options.standard;
     let target = if options.wide {
@@ -195,7 +282,6 @@ fn encode_pass(
         .map_err(|_| TranscodeError::Unsupported("output width too large".to_string()))?;
     let out_height = u16::try_from(output_height)
         .map_err(|_| TranscodeError::Unsupported("output height too large".to_string()))?;
-    let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
 
     let (decoded_sender, decoded) = std::sync::mpsc::sync_channel::<Stage>(PIPELINE_DEPTH);
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
@@ -299,34 +385,11 @@ fn encode_pass(
         // Owned by this closure, so an early return (an encode or write error) drops it: a decoding thread blocked
         // on a full channel then sees it closed and stops, instead of `scope` waiting for it forever.
         let receiver = receiver;
-        let most = if film {
-            disccraft_mpeg2venc::encoder::MAX_FILM_GOP_FRAMES
-        } else {
-            disccraft_mpeg2venc::encoder::max_gop_frames(standard)
-        };
-        // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
-        // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
-        let stretch = most.saturating_sub(u64::from(B_FRAMES));
-        let mut gops = GopPlanner::new(gop_size, stretch, &options.gop_starts);
         for index in 0..frames {
             let frame420 = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            let pictures = encoder
-                .push(&frame420, gops.starts(index))
-                .map_err(|error| TranscodeError::Encode(error.to_string()))?;
-            for picture in &pictures {
-                sink(picture)?;
-            }
-            report_progress(progress, index, frames);
-            crate::check_stop()?;
-        }
-        // The frames still waiting for a reference picture after them.
-        for picture in &encoder
-            .flush()
-            .map_err(|error| TranscodeError::Encode(error.to_string()))?
-        {
-            sink(picture)?;
+            picture(index, frame420)?;
         }
         Ok(())
     })
