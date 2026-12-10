@@ -1,0 +1,44 @@
+name: Qualify Blu-ray FLAC LPCM
+on:
+  push:
+    branches: [codex/qualify-flac-lpcm]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install test tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ffmpeg -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows CLI
+        shell: pwsh
+        run: cargo +1.96.0 build --locked -p disccraft-cli --config 'profile.dev.package."*".opt-level=0'
+      - name: Check PCM against the original FLAC
+        shell: pwsh
+        run: cargo +1.96.0 test --locked -p disccraft-transcode --test flac_pcm --config 'profile.dev.package."*".opt-level=0' -- --nocapture
+      - name: Author and read a Blu-ray folder, then verify DVD fallback
+        shell: pwsh
+        run: python qa_flac_lpcm.py (Join-Path $env:GITHUB_WORKSPACE 'target/debug/disccraft-cli.exe')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: windows-flac-lpcm-evidence
+          path: |
+            target/debug/disccraft-cli.exe
+            *.log
+          if-no-files-found: warn
+
