@@ -65,22 +65,25 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
   ユーザー操作（UO マスク）。映像は SD（720×480 / 720×576）の MPEG-2 か、HD（1080p 23.976 / 24、
   720p 59.94 / 50 / 23.976 / 24 は H.264、1080i 59.94 / 50 は MPEG-2 か、ディスクのコーデックの設定でインターレースの H.264。タイトル、字幕、メニューとポップアップも HD の大きさ。
   29.97 / 25 fps の素材は 1080i 59.94 / 50 でそのままの速さの HD になる。`.m2ts` / `.mkv` / `.mp4` / `.mov` の Blu-ray に合った H.264 は、
-  インターレースの 1080i も含めて、変換せずにそのまま収録する。mkv / mp4 / mov は元のファイルから直接ディスクへ書くので、
-  映像の分の作業用の空きは要らない）。音声は LPCM（7.1・192 kHz・24 ビットまで）、AC-3、DTS をそのまま収録する
+  インターレースの 1080i も含めて、フレームレートがディスクとちょうど同じなら変換せずにそのまま収録する（23.976 のディスクの
+  24 fps は変換する）。mkv / mp4 / mov は元のファイルから直接ディスクへ書くので、映像の分の作業用の空きは要らない。HD の
+  Blu-ray のディスクパネルで、そのまま入れられないクリップを変換する代わりに、また映像の終わりより後の音声を入れずに済ませる
+  代わりに、ビルドを止めるようにもできる）。音声は LPCM（7.1・192 kHz・24 ビットまで）、AC-3、DTS をそのまま収録する
 - メニュー: 静止メニュー、ボタンとハイライト、モーションメニュー、タイムアウト（デュレーションとエンドアクション）、
   自動アクティベート、PSD 読み込みとレイヤー名によるボタン認識、編集できる文字のレイヤー付きの PSD の書き出し、
   チャプターインデックス
 - 素材: 映像（MP4 / MOV / MKV / m2v / DV など）、音声（WAV / AC-3 / MP3 / FLAC など）、画像（PNG / JPEG / PSD / TIFF）、
   ベクター画像（SVG。表示する大きさで描くのでぼけない）、字幕（SRT / WebVTT / タイムコード付きテキスト。UTF-8 / UTF-16 / Shift_JIS）
 - ナビゲーション: ファーストプレイ、タイトルボタン、リモートメニュー、リンク、フローチャート、プレイリスト、スライドショー
-- Blu-ray から DVD へ: ファイル ▸ 読み込み ▸ Blu-ray… で、暗号化されていない Blu-ray のプレイリストをタイムラインに（クリップ、チャプター、LPCM / AC-3 / DTS の音声、字幕）、メニューは同じボタンが同じチャプターにリンクしたモーションメニューに。そのまま DVD にビルドできる。コマンドラインの `bd-chapters` で Blu-ray のチャプターを出せる
+- Blu-ray から DVD へ: ファイル ▸ 読み込み ▸ Blu-ray… で、暗号化されていない Blu-ray のプレイリストをタイムラインに（クリップ、チャプター、LPCM / AC-3 / DTS の音声と Dolby TrueHD の中の Dolby Digital、字幕）、メニューは同じボタンが同じチャプターにリンクしたモーションメニューに。そのまま DVD にビルドできる。コマンドラインの `bd-chapters` で Blu-ray のチャプターを出せる
 - ディスクへの書き込み（Windows）: ビルドパネルの出力「DVD ディスク / Blu-ray ディスク」で、レコーダー・書き込み速度・コピー数を選んで書き込む（書き換え可能ディスクの消去も）。コマンドラインの `recorders` と `burn` も
 - トランスコード: 自動トランスコード（音声は Dolby Digital（AC-3）のステレオ 192 kbps。5〜8 チャンネルの音は 5.1 の 448 kbps）、容量に合わせたビットレート配分、キャッシュ、
   複数の素材の変換を並列に（MPEG-2 エンコーダはマクロブロックの行でマルチスレッド、AC-3 は区間に分けて全コアで）。
   プロジェクトパネルの右クリックの「今すぐトランスコード」で、素材の変換をビルドの前に裏で済ませられる。Encore の品質プリセット
   （VBR 1 パス / 2 パス、CBR）と自分のプリセット、アセットごとのトランスコード設定とオリジナルに戻す、23.976 の素材の 3:2 プルダウン、
   Windows では HD の H.264 をハードウェアエンコーダーで（環境設定）。MPEG-2 エンコーダはトレリス量子化、絵の動きで選ぶ B ピクチャーの数、
-  DVD の開いた GOP、インターレースのフレームとフィールドの選び分け。「最高レンダリング画質」（Lanczos での拡大縮小と、
+  DVD の開いた GOP、インターレースのフレームとフィールドの選び分け。1 パスの VBR でも先にクリップ全体を見て、2 パスと
+  同じ考え方でビットを配る。「最高レンダリング画質」（Lanczos での拡大縮小と、
   前後のコマを見るインターレースの解除）は既定でオン
 - 出力: DVD-5 / DVD-9、BD-25 / BD-50、BDXL（100 GB の 3 層、128 GB の片面 4 層）、容量メーター、DVD-ROM / BD-ROM コンテンツ（パソコン用のファイルを映像と一緒に入れる）
 - 検証: プロジェクトチェック（結果は項目ごとにまとめ、Encore と同じ文言を出す）、VM シミュレータとプレビュー、読み戻し検証
@@ -144,7 +147,7 @@ disccraft-cli build project.dcproj --iso disc.iso
 素材のライセンス、マニュアルのリンクと画像を順に検査する。ffmpeg があれば、DiscCraft の出力を ffmpeg と比べるテストも動く
 （なければその比較だけを飛ばす）。
 
-使い方は [ユーザーマニュアル](docs/manual/ja/README.md) にある。まだできないことは [残りの課題と予定](docs/open-issues.ja.md) にまとめた。版ごとの変更は [変更履歴](CHANGELOG.ja.md) にある。変換した映像の画質（変換前との差と、ほかの方法との比べ）は [画質の比べ](docs/picture-quality.ja.md) に、変換した音（AC-3 と LPCM）の音質は [音質の比べ](docs/audio-quality.ja.md) にある。
+使い方は [ユーザーマニュアル](docs/manual/ja/README.md) にある。まだできないことは [残りの課題と予定](https://github.com/mOqOm/DiscCraft/issues)（GitHub の Issues）にまとめた。版ごとの変更は [変更履歴](CHANGELOG.ja.md) にある。変換した映像の画質（変換前との差と、ほかの方法との比べ）と、変換した音（AC-3 と LPCM）の音質は [画質と音質の比べ](docs/quality.ja.md) にある。
 
 ## AI エージェントから使う（MCP）
 
@@ -195,7 +198,7 @@ DiscCraft/
 
 ## FilmCraft の再利用
 
-FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) の crate を git 依存（rev 固定）で使う。再利用した crate は NOTICE に記載する。
+FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) の crate を、FilmCraft 自身のリポジトリから git 依存（rev 固定）で使う。再利用した crate は NOTICE に記載する。
 
 | crate | 使い道 |
 |---|---|
@@ -210,7 +213,7 @@ FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) の crate 
 | filmcraft-audio-dsp | ラウドネス測定と正規化 |
 | filmcraft-project、filmcraft-format | FilmCraft のプロジェクト（`.fcproj`）の読み込み: シーケンスのマーカーをチャプターポイントにする |
 
-FilmCraft の crate は craft-libs（https://github.com/storytold/craft-libs、MIT OR Apache-2.0）の crate（映像・音声のデコードなど）を使う。DiscCraft は craft-libs の craft-audio（AC-3 エンコーダ。変換した音声を Dolby Digital にする。AIFF、AAC、MPEG オーディオ、AC-3、FLAC のファイルを少しずつ読むデコーダー）、craft-video（Blu-ray の映像の H.264 エンコーダ。以前は FilmCraft の filmcraft-h264enc。テストでは MPEG-2 デコーダで MPEG-2 エンコーダの出力も検証する）、craft-media（MPEG-2 のプログラム / トランスポートストリーム、Matroska、MP4、MXF（その DV のフレーム）の読み取り。規格に合った映像と音声を変換せずに取り出す）、craft-ui（パネルとワークスペースのドッキング）、craft-captions（ASS / SSA、SCC、MCC、EBU STL、TTML / DFXP、SAMI の字幕ファイル）、craft-mcp-server（`disccraft-cli mcp` の MCP サーバー）、craft-mcp（そのツールが読み書きしてよいフォルダー）、craft-theme-store（ほかの Craft アプリと共有する画面のテーマ）、craft-sniff（読み込んだファイルの種類を先頭のバイトから見分ける）、craft-settings（設定ファイルの `config.toml`）、craft-dialogs（フレームを止めないネイティブのファイルダイアログ）、craft-update（ヘルプ ▸ 更新を確認… での新しいリリースの確認・ダウンロード・インストール）、craft-color-ui（ほかの Craft アプリと同じ色の見本と色ピッカー）、craft-automation（ほかの Craft アプリと同じ `disccraft --control` の操作の口。`disccraft-cli mcp --bridge`、スクリプト、テストがクリックやキーも含めて窓を操作する）、craft-ipc（2 つ目の起動が、動いている DiscCraft にプロジェクトを渡す）、craft-platform（自動保存と保存していない作業の復元、ログのファイルと異常終了の記録）、craft-gpu-yuv（グラフィックスカードでの絵の拡大縮小と色の変換）、craft-fonts-build（ビルドで craft-fonts の書体を埋め込む。craft-ui の書体の組が Encore の書体の下に置く）を使い、テストで craft-psd（テスト用の PSD の書き出し）と craft-media-testkit（ffmpeg と比べるテストで ffmpeg と ffprobe を探す）も、ビルドの道具で craft-design-lint（ほかの Craft アプリと同じデザインシステムの検査。`cargo xtask design`）も使う。リリースのビルドは、画面の書体に無い文字（アラビア文字、タイ文字、ヘブライ文字、記号など）のために craft-fonts（https://github.com/storytold/craft-fonts、OFL-1.1）の書体を埋め込む。書体とそのライセンスは NOTICE に載せる。
+FilmCraft の crate は craft-libs（https://github.com/storytold/craft-libs、MIT OR Apache-2.0）の crate（映像・音声のデコードなど）を使う。DiscCraft は craft-libs の craft-audio（AC-3 エンコーダ。変換した音声を Dolby Digital にする。AIFF、AAC、MPEG オーディオ、AC-3、FLAC のファイルを少しずつ読むデコーダー）、craft-video（Blu-ray の映像の H.264 エンコーダ。以前は FilmCraft の filmcraft-h264enc。テストでは MPEG-2 デコーダで MPEG-2 エンコーダの出力も検証する）、craft-media（MPEG-2 のプログラム / トランスポートストリーム、Matroska、MP4、MXF（その DV のフレーム）の読み取り。規格に合った映像と音声を変換せずに取り出す）、craft-ui（パネルとワークスペースのドッキング）、craft-captions（ASS / SSA、SCC、MCC、EBU STL、TTML / DFXP、SAMI の字幕ファイル）、craft-mcp-server（`disccraft-cli mcp` の MCP サーバー）、craft-mcp（そのツールが読み書きしてよいフォルダー）、craft-theme-store（ほかの Craft アプリと共有する画面のテーマ）、craft-sniff（読み込んだファイルの種類を先頭のバイトから見分ける）、craft-settings（設定ファイルの `config.toml`）、craft-dialogs（フレームを止めないネイティブのファイルダイアログ）、craft-update（ヘルプ ▸ 更新を確認… での新しいリリースの確認・ダウンロード・インストール）、craft-color-ui（ほかの Craft アプリと同じ色の見本と色ピッカー）、craft-automation（ほかの Craft アプリと同じ `disccraft --control` の操作の口。`disccraft-cli mcp --bridge`、スクリプト、テストがクリックやキーも含めて窓を操作する）、craft-ipc（2 つ目の起動が、動いている DiscCraft にプロジェクトを渡す）、craft-platform（自動保存と保存していない作業の復元、ログのファイルと異常終了の記録）、craft-gpu-yuv（グラフィックスカードでの絵の拡大縮小と色の変換）、craft-fonts-build（ビルドで craft-fonts の書体を埋め込む。craft-ui の書体の組が Encore の書体の下に置く）を使い、テストで craft-psd（テスト用の PSD の書き出し）と craft-media-testkit（ffmpeg と比べるテストで ffmpeg と ffprobe を探す）も、ビルドの道具で craft-design-lint（ほかの Craft アプリと同じデザインシステムの検査。`cargo xtask design`）も使う。リリースのビルドは、画面の書体に無い文字（アラビア文字、タイ文字、ヘブライ文字、記号など）のために craft-fonts（https://github.com/storytold/craft-fonts、OFL-1.1）の書体を埋め込む。書体とそのライセンスは NOTICE に載せる。craft-video、craft-media、craft-audio は、DiscCraft の craft-libs のフォーク（https://github.com/mOqOm/craft-libs、rev 固定）から使う。craft-libs にまだ取り込まれていない作業（多くはプルリクエストとして出してある）を足したもの: インターレース・4:2:2・10 ビットの H.264、H.264 と AC-3 の画質と音質、メディアの読み取りの直し。
 
 ## 商標
 

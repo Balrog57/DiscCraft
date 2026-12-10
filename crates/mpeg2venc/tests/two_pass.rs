@@ -85,6 +85,8 @@ fn a_second_pass_gives_the_hard_scene_more_bits() -> Result<(), String> {
     let bitrate = 2_500_000;
 
     let mut one = Encoder::new(config(bitrate)).map_err(|error| error.to_string())?;
+    // M6.740: as a first pass measures (Test Model 5's rate control, one pass's before).
+    one.set_first_pass();
     let first = encode(&mut one, &frames)?;
 
     let mut two = Encoder::new(config(bitrate)).map_err(|error| error.to_string())?;
@@ -158,6 +160,8 @@ fn a_second_pass_keeps_the_types_steps() -> Result<(), String> {
     let frames: Vec<Frame420> = (0..total).map(|t| picture(t, total, 12)).collect();
     let bitrate = 3_000_000;
     let mut one = Encoder::new(config(bitrate)).map_err(|error| error.to_string())?;
+    // M6.740: as a first pass measures (Test Model 5's rate control, one pass's before).
+    one.set_first_pass();
     one.set_b_frames(2);
     let first = encode_with_b(&mut one, &frames)?;
     let mut two = Encoder::new(config(bitrate)).map_err(|error| error.to_string())?;

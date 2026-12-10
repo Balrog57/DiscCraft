@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use crate::quant::{DEFAULT_INTRA_MATRIX, DEFAULT_NON_INTRA, ZIGZAG};
+use crate::quant::{DEFAULT_INTRA_MATRIX, NON_INTRA_MATRIX, ZIGZAG};
 use crate::vlc::{self, DctTable};
 
 /// `lambda` is this times the quantiser scale squared (distortion per bit). Measured on natural pictures (M6.646): a
@@ -114,7 +114,7 @@ fn choice(coef: &[f64; 64], scan: usize, intra: bool, qs: u16) -> Option<Choice>
     let weight = if intra {
         DEFAULT_INTRA_MATRIX.get(pos).copied()?
     } else {
-        DEFAULT_NON_INTRA.get(pos).copied()?
+        NON_INTRA_MATRIX.get(pos).copied()?
     };
     let (weight, qs) = (i64::from(weight), i64::from(qs));
     let magnitude = value.abs();
@@ -334,7 +334,7 @@ pub(crate) fn block_cost(coef: &[f64; 64], levels: &[i16; 64], qs: u16, intra: b
         let weight = if intra {
             DEFAULT_INTRA_MATRIX.get(pos).copied().unwrap_or(16)
         } else {
-            DEFAULT_NON_INTRA.get(pos).copied().unwrap_or(16)
+            NON_INTRA_MATRIX.get(pos).copied().unwrap_or(16)
         };
         let magnitude = i32::from(level.unsigned_abs().min(2047));
         let rebuilt = reconstruction(intra, magnitude, i64::from(weight), i64::from(qs));
@@ -428,8 +428,10 @@ mod tests {
     fn a_lone_small_coefficient_far_down_the_scan_is_dropped() {
         let mut coef = [0.0f64; 64];
         coef[0] = 1024.0;
-        // One coefficient just above a step at the last zig-zag position: a long run and an escape-sized code.
-        coef[63] = 14.0;
+        // One coefficient just above a step at the last zig-zag position: a long run and an escape-sized code (the
+        // step is the matrix's weight there times the scale over 16: M6.739).
+        let step = f64::from(quant::NON_INTRA_MATRIX[63]) * 12.0 / 16.0;
+        coef[63] = step * 1.02;
         let levels = quant::quantise_non_intra(&coef, 12);
         assert_ne!(levels[63], 0);
         assert_eq!(quantise_non_intra(&coef, 12)[63], 0);

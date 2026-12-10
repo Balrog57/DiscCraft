@@ -101,9 +101,14 @@ fn run(format: Format, rate: FrameRate, (profile_level, code): (u8, u8), gop: us
     // Sequence header: the frame rate. Sequence extension: the profile and level, progressive_sequence 1, 4:2:0.
     assert_eq!(&es[..4], &[0, 0, 1, 0xB3]);
     assert_eq!(es[7] & 0x0F, code, "frame_rate_code");
-    assert_eq!(&es[12..16], &[0, 0, 1, 0xB5]);
-    assert_eq!(es[16], 0x10 | (profile_level >> 4));
-    assert_eq!(es[17], ((profile_level & 0x0F) << 4) | 0x08 | 0x02);
+    // M6.739: load_non_intra_quantiser_matrix (the header's last bit), then the matrix in zig-zag order: 16 + row +
+    // column, so 16, 17, 17, 18 ... 30.
+    assert_eq!(es[11] & 1, 1);
+    assert_eq!(&es[12..16], &[16, 17, 17, 18]);
+    assert_eq!(es[75], 30);
+    assert_eq!(&es[76..80], &[0, 0, 1, 0xB5]);
+    assert_eq!(es[80], 0x10 | (profile_level >> 4));
+    assert_eq!(es[81], ((profile_level & 0x0F) << 4) | 0x08 | 0x02);
 
     // Every picture: top_field_first 0, frame_pred_frame_dct 1, repeat_first_field 0, progressive_frame 1.
     for picture in &pictures {

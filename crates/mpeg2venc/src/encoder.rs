@@ -337,15 +337,77 @@ pub struct Encoder {
     /// A progressive sequence at this rate ([`Encoder::set_progressive`]); `None`: the standard's 29.97 or 25 frames
     /// a second, a sequence that may be interlaced.
     progressive: Option<FrameRate>,
+    /// M6.740: how many frames the sequence has ([`Encoder::set_frame_count`]), when known.
+    frame_count: Option<u64>,
+    /// M6.740: the first pass of two ([`Encoder::set_first_pass`]).
+    first_pass: bool,
+    /// M6.741: each frame's costs on the small copies, by display number ([`Encoder::set_scan`]); empty without a
+    /// scan.
+    scan: Vec<(f32, f32)>,
 }
 
-/// M6.647: the small copies [`lookahead::b_pictures`] decides on.
+/// M6.741: the most frames a [`Scan`] keeps (ten hours at 60 frames a second, 8 bytes a frame): a longer sequence is
+/// coded without it.
+const MAX_SCAN_FRAMES: usize = 10 * 60 * 60 * 60;
+
+/// M6.741: what each frame of a sequence costs on the look-ahead's small copies, gathered over the whole sequence
+/// before it is coded, so one-pass VBR foretells the pictures ahead by what they are ([`Encoder::set_scan`]) instead of
+/// by the pictures coded so far: each frame's cost coded on its own and predicted from the frame before it.
+#[derive(Debug, Clone, Default)]
+pub struct Scan {
+    costs: Vec<(f32, f32)>,
+    previous: Option<lookahead::Small>,
+    /// More frames than [`MAX_SCAN_FRAMES`] were given: the scan is not used.
+    too_long: bool,
+}
+
+impl Scan {
+    /// An empty scan.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Measures the next frame, in display order: the frames the encoder is to be given, one by one.
+    pub fn push(&mut self, frame: &Frame420) {
+        if self.too_long {
+            return;
+        }
+        if self.costs.len() >= MAX_SCAN_FRAMES {
+            *self = Self {
+                too_long: true,
+                ..Self::default()
+            };
+            return;
+        }
+        let small = lookahead::Small::of(frame);
+        let intra = small.intra_cost();
+        let inter = self
+            .previous
+            .as_ref()
+            .map_or(intra, |previous| small.inter_cost(previous));
+        // `as` keeps a cost's first digits, all the forecast needs.
+        self.costs.push((intra as f32, inter as f32));
+        self.previous = Some(small);
+    }
+
+    /// How many frames were measured (none once there were too many).
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.costs.len()
+    }
+}
+
+/// M6.647: the small copies [`lookahead::plan`] decides on.
 #[derive(Debug, Clone, Default)]
 struct Lookahead {
     /// The last reference picture's (in display order).
     reference: Option<lookahead::Small>,
     /// The frames' that wait, as [`Encoder::pending`].
     pending: Vec<lookahead::Small>,
+    /// M6.740: what the frames about to be coded cost on the small copies, as the pictures they are coded as (their
+    /// display numbers): how much harder or easier a picture is than the last ones of its type, before it is coded.
+    costs: Vec<(u64, f64)>,
 }
 
 /// The largest f_code: main profile's vertical vectors (13818-2 table 8-8).
@@ -643,18 +705,98 @@ impl TwoPassPlan {
     }
 }
 
-/// Picture-level rate control in the manner of MPEG-2 Test Model 5: each picture type has a complexity
-/// (bits × quantiser scale, so a picture coded at scale `q` is expected to take `complexity / q` bits); a nominal
-/// GOP's bits are shared between its I picture and its P pictures in proportion to their complexities; and the bits
-/// spent beyond the average so far are paid back over the next two GOPs, so the average converges on the target.
+/// Picture-level rate control. Each picture type has a complexity (bits × quantiser scale, so a picture coded at scale
+/// `q` is expected to take `complexity / q` bits). At a constant bit rate (CBR), in the manner of MPEG-2 Test Model 5:
+/// a nominal GOP's bits are shared between its I, P and B pictures in proportion to their complexities, and the bits
+/// spent beyond the average so far are paid back over the next two GOPs. In one-pass VBR (M6.740), as a second pass
+/// shares them ([`RateControl::shared_code`]).
 #[derive(Debug, Clone, Default)]
 struct RateControl {
     complexity_i: Option<f64>,
     complexity_p: Option<f64>,
     complexity_b: Option<f64>,
-    /// Bits spent beyond the average budget so far (negative when under it).
+    /// Bits spent beyond the average budget so far (negative when under it), savings kept for two GOPs: CBR's.
     debt: f64,
+    /// M6.740: the pictures coded so far of each type (I, P, B, as [`picture_kind`]): how many, the sum of their
+    /// complexities, and the sum of their complexities to the power [`PLAN_COMPRESSION`] (their bits at one
+    /// quantiser of the shared ones).
+    coded: [f64; 3],
+    complexities: [f64; 3],
+    powered: [f64; 3],
+    /// M6.740: bits spent beyond the average budget so far, all of them (one-pass VBR's).
+    owed: f64,
+    /// M6.740: what the last pictures of each type cost on the look-ahead's small copies, averaged as the
+    /// complexities are: a picture that costs more than them is foretold that much more complex.
+    estimates: [Option<f64>; 3],
+    /// M6.741: the scan's sums ([`Encoder::set_scan`]), when there is one.
+    scan: Option<ScanTotals>,
 }
+
+/// M6.741: a [`Scan`]'s costs summed for the rate control, each as [`ScanTotals::powered`] has it (as the
+/// complexities are summed in [`RateControl::powered`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct ScanTotals {
+    /// The frames not coded yet: how many, the sum of their costs on their own and the sum of their costs from the
+    /// frame before.
+    left: [f64; 3],
+    /// The pictures coded so far of each type (I, P, B): the sum of their costs, an I picture's on its own and a P or
+    /// B picture's from the frame before.
+    coded: [f64; 3],
+}
+
+impl ScanTotals {
+    fn of(costs: &[(f32, f32)]) -> Self {
+        let mut left = [0.0; 3];
+        for &(intra, inter) in costs {
+            let (intra, inter) = Self::powered((intra, inter));
+            left[0] += 1.0;
+            left[1] += intra;
+            left[2] += inter;
+        }
+        Self {
+            left,
+            coded: [0.0; 3],
+        }
+    }
+
+    /// A frame's two costs (at least [`SCAN_FLOOR`]) to the power [`SCAN_POWER`] × [`PLAN_COMPRESSION`]: as a
+    /// complexity to the power [`PLAN_COMPRESSION`].
+    fn powered((intra, inter): (f32, f32)) -> (f64, f64) {
+        let power = |cost: f32| {
+            f64::from(cost)
+                .max(SCAN_FLOOR)
+                .powf(SCAN_POWER * PLAN_COMPRESSION)
+        };
+        (power(intra), power(inter))
+    }
+
+    /// Notes that a picture of type `kind` was coded, whose frame cost `costs`.
+    fn coded(&mut self, kind: usize, costs: (f32, f32)) {
+        let (intra, inter) = Self::powered(costs);
+        for (left, cost) in self.left.iter_mut().zip([1.0, intra, inter]) {
+            *left = (*left - cost).max(0.0);
+        }
+        if let Some(coded) = self.coded.get_mut(kind) {
+            *coded += if kind == 0 { intra } else { inter };
+        }
+    }
+}
+
+/// M6.741: a picture's complexity goes as its frame's scan cost to about this power (fitted for each picture type over
+/// 23 encodes, 5,760 pictures: 1.0 to 1.3; the I pictures of a clip joined from six scenes 1.5). As a forecast of the
+/// pictures left, the error (|log| on average) was 0.43 as the pictures so far, and 0.13, 0.11, 0.09 and 0.08 with 1.0,
+/// 1.1, 1.2 and 1.3 (on the joined clip 0.50, and 0.15, 0.17, 0.19 and 0.23). In the encodes 1.2 measured 0.05 VMAF
+/// better than 1.1 over 20 clips; 1.3 0.03 better still, but 0.05 to 0.08 worse on the joined clip.
+const SCAN_POWER: f64 = 1.2;
+/// M6.741: the least a frame's scan cost counts as (about one for each 8 x 8 block of the small copies): a still or
+/// black frame costs nothing on them, but its pictures still take their headers and macroblocks' bits.
+const SCAN_FLOOR: f64 = 1000.0;
+/// M6.741: how far (a ratio either way) the scan may move one-pass VBR's forecast of the pictures ahead from the one
+/// without it ([`Budget::near`]): a scan that misjudges does not take the sequence far from its target. Still pictures
+/// are all overhead, which their scan (nothing to code) does not show: with the costs to the power 1.3 and no bound, a
+/// synthetic still scene and then a hard one ended at 0.12 of the target. The 20 clips measured stay within 2; a
+/// bound of 2 lowered the clip joined from six scenes by 0.03 to 0.04 VMAF, 3 left it within 0.01 of unbounded.
+const SCAN_RANGE: f64 = 3.0;
 
 /// The quantiser_scale_code of the first picture, before any complexity is known (scale 12; M6.643: the first I
 /// picture is coded again at its share when this misses it by far).
@@ -682,11 +824,203 @@ const MIN_TARGET_SHARE: f64 = 0.25;
 const MAX_TARGET_SHARE: f64 = 2.0;
 /// The VBV buffer a picture's target leaves free, as a share of the buffer.
 const VBV_MARGIN: f64 = 0.1;
+/// M6.740: over how many seconds of pictures one-pass VBR pays back the bits it spent beyond the average (or saved),
+/// at most: the pictures left when the encoder knows how many there are ([`Encoder::set_frame_count`]) and they are
+/// fewer, so the sequence ends on its target.
+const ONE_PASS_HORIZON_SECONDS: f64 = 30.0;
+/// M6.740: how long a scene is taken to last, seconds: the pictures ahead within about this are foretold like the scene
+/// now, the ones after them like the pictures so far on average.
+const SCENE_SECONDS: f64 = 5.0;
+/// M6.740: the most of its average bits one-pass VBR aims a picture at while it spends what it saved.
+const ONE_PASS_MOST_SHARE: f64 = 4.0;
+/// M6.740: how far a picture's look-ahead cost may move its foretold complexity from its type's last ones.
+const ESTIMATE_RANGE: (f64, f64) = (0.25, 4.0);
+/// M6.740: the finest a P or B picture is quantised in one-pass VBR, as a ratio to the last I picture's scale.
+const ONE_PASS_FLOOR_TO_I: f64 = 0.8;
+/// M6.740: how many pictures before the one being coded the look-ahead's costs are kept for.
+const COSTS_KEPT: u64 = 64;
+
+/// A picture type's index, as [`picture_kind`].
+fn kind_of(picture_type: PictureType) -> usize {
+    match picture_type {
+        PictureType::I => 0,
+        PictureType::P => 1,
+        PictureType::B => 2,
+    }
+}
 
 impl RateControl {
-    /// The quantiser_scale_code (1–31) for the next picture of `picture_type`, aiming at its share of the budget
-    /// and leaving the VBV margin free of the `available` bits. `codes` are the last I, P and B pictures' codes.
+    /// The quantiser_scale_code (1–31) for the next picture of `picture_type`, leaving the VBV margin free of the
+    /// `available` bits. `codes` are the last I, P and B pictures' codes. At a constant bit rate Test Model 5's
+    /// ([`RateControl::nominal_code`]); else one-pass VBR's ([`RateControl::shared_code`]).
     fn code(
+        &self,
+        picture_type: PictureType,
+        budget: Budget,
+        available: u64,
+        (codes, estimate): ((u8, u8, u8), Option<f64>),
+    ) -> u8 {
+        if budget.constant {
+            self.nominal_code(picture_type, budget, available, codes)
+        } else {
+            self.shared_code(picture_type, budget, available, (codes, estimate))
+        }
+    }
+
+    /// M6.740: one-pass VBR's quantiser, as a second pass's plan ([`TwoPassPlan`]) has it but with what is known so
+    /// far: each picture's quantiser scale is its type's step ([`PLAN_STEPS`]) times its complexity over the mean
+    /// complexity of its type so far to the power 1 − [`PLAN_COMPRESSION`], times one factor for the sequence. The
+    /// factor makes the pictures ahead take the bits a picture has on average, less what was spent beyond it so far
+    /// over [`Budget::horizon`] pictures; the pictures ahead are foretold as the scene now for the [`Budget::near`]
+    /// share of them and as the pictures so far (with one nominal GOP of the complexities first measured, so that
+    /// the first GOP's few pictures do not decide it alone) for the rest. A picture's complexity is its type's last
+    /// ones' times how much more its look-ahead cost is than theirs ([`ESTIMATE_RANGE`]). A hard scene takes more
+    /// bits than an easy one, as in a second pass, instead of every GOP taking its nominal bits (Test Model 5's way,
+    /// which one pass had used). M6.741: with a scan of the sequence ([`Encoder::set_scan`]), the pictures ahead are
+    /// foretold by it instead ([`RateControl::scanned_ahead`]), within [`SCAN_RANGE`] of that forecast.
+    fn shared_code(
+        &self,
+        picture_type: PictureType,
+        budget: Budget,
+        available: u64,
+        (codes, estimate): ((u8, u8, u8), Option<f64>),
+    ) -> u8 {
+        let Some(complexity_i) = self.complexity_i else {
+            return FIRST_CODE;
+        };
+        let newest = [
+            complexity_i,
+            self.complexity_p
+                .unwrap_or(complexity_i * P_TO_I_COMPLEXITY),
+            self.complexity_b
+                .unwrap_or(complexity_i * B_TO_I_COMPLEXITY),
+        ];
+        let mean = |kind: usize| -> f64 {
+            let count = self.coded.get(kind).copied().unwrap_or(0.0);
+            let value = if count > 0.0 {
+                self.complexities.get(kind).copied().unwrap_or(0.0) / count
+            } else {
+                newest.get(kind).copied().unwrap_or(1.0)
+            };
+            value.max(1.0)
+        };
+        let step = |kind: usize| PLAN_STEPS.get(kind).copied().unwrap_or(1.0);
+        let spread = 1.0 - PLAN_COMPRESSION;
+        // A picture's bits at a factor of 1: its complexity^0.6 × its type's mean^0.4 / its type's step.
+        let at_one = |kind: usize, complexity: f64| {
+            complexity.max(1.0).powf(PLAN_COMPRESSION) * mean(kind).powf(spread) / step(kind)
+        };
+        let (count_p, count_b) = budget.inter_counts();
+        let gop = budget.gop_frames.max(1.0);
+        let nominal =
+            (at_one(0, mean(0)) + count_p * at_one(1, mean(1)) + count_b * at_one(2, mean(2)))
+                / gop;
+        let coded: f64 = (0..3)
+            .map(|kind| {
+                self.powered.get(kind).copied().unwrap_or(0.0) * mean(kind).powf(spread)
+                    / step(kind)
+            })
+            .sum();
+        let pictures: f64 = self.coded.iter().sum();
+        let long = (coded + gop * nominal) / (pictures + gop);
+        // The scene now: each type's newest complexity in a nominal GOP's mix.
+        let recent = (at_one(0, newest[0])
+            + count_p * at_one(1, newest[1])
+            + count_b * at_one(2, newest[2]))
+            / gop;
+        let weight = |kind: usize| mean(kind).powf(spread) / step(kind);
+        let foretold = budget.near * recent + (1.0 - budget.near) * long;
+        // M6.741: with a scan, the pictures ahead as the scan foretells them, within SCAN_RANGE of the above.
+        let per_picture = match self.scanned_ahead(&weight, &newest, budget) {
+            Some(ahead) => ahead.clamp(foretold / SCAN_RANGE, foretold * SCAN_RANGE),
+            None => foretold,
+        };
+        let frame_bits = budget.frame_bits.max(1.0);
+        let aimed = (frame_bits - self.owed / budget.horizon.max(1.0)).clamp(
+            MIN_TARGET_SHARE * frame_bits,
+            ONE_PASS_MOST_SHARE * frame_bits,
+        );
+        let factor = per_picture / aimed;
+        let kind = kind_of(picture_type);
+        let complexity = newest.get(kind).copied().unwrap_or(1.0).max(1.0);
+        // The look-ahead's measure of this picture against the last ones of its type (M6.740).
+        let complexity = match (estimate, self.estimates.get(kind).copied().flatten()) {
+            (Some(estimate), Some(before)) => {
+                complexity
+                    * (estimate.max(1.0) / before.max(1.0))
+                        .clamp(ESTIMATE_RANGE.0, ESTIMATE_RANGE.1)
+            }
+            _ => complexity,
+        };
+        let scale = factor * step(kind) * (complexity / mean(kind)).powf(spread);
+        let available = available as f64;
+        let room = (available - VBV_MARGIN * budget.vbv_bits)
+            .max(available / 2.0)
+            .max(1.0);
+        let last = match picture_type {
+            PictureType::I => codes.0,
+            PictureType::P => codes.1,
+            PictureType::B => codes.2,
+        };
+        // A P or B picture no finer than the I picture its GOP is predicted from: the finer steps would code its
+        // quantising error over again.
+        let floor = match picture_type {
+            PictureType::I => SCALE_RANGE.0,
+            PictureType::P | PictureType::B => f64::from(scale_of(codes.0)) * ONE_PASS_FLOOR_TO_I,
+        };
+        let scale = scale
+            .max(complexity / room)
+            .max(f64::from(scale_of(last)) * MAX_SCALE_FALL)
+            .max(floor);
+        code_of_scale(scale)
+    }
+
+    /// M6.741: with a scan ([`Encoder::set_scan`]), the bits at a factor of 1 of the pictures not coded yet, on
+    /// average, in a nominal GOP's mix: each type's from the frames' costs ([`ScanTotals::powered`]), an I picture's on
+    /// its own and a P or B picture's from the frame before, times what its type's pictures so far took for theirs
+    /// (the sum of their complexities to the power [`PLAN_COMPRESSION`] over the sum of their costs); a type none of
+    /// whose pictures has been coded yet, its newest complexity ([`P_TO_I_COMPLEXITY`], [`B_TO_I_COMPLEXITY`]) times
+    /// how much more the frames ahead cost on their own than the I pictures so far. `None` without a scan, before the
+    /// first I picture or when no frame is left.
+    fn scanned_ahead(
+        &self,
+        weight: &dyn Fn(usize) -> f64,
+        newest: &[f64; 3],
+        budget: Budget,
+    ) -> Option<f64> {
+        let scan = self.scan?;
+        let [left, left_intra, left_inter] = scan.left;
+        let count_i = self.coded.first().copied().unwrap_or(0.0);
+        let scanned_i = scan.coded.first().copied().unwrap_or(0.0);
+        if left < 1.0 || count_i <= 0.0 || scanned_i <= 0.0 {
+            return None;
+        }
+        let ahead = [left_intra / left, left_inter / left, left_inter / left];
+        let harder = ahead[0] / (scanned_i / count_i);
+        let (count_p, count_b) = budget.inter_counts();
+        let mut sum = 0.0;
+        for (kind, share) in [(0, 1.0), (1, count_p), (2, count_b)] {
+            if share <= 0.0 {
+                continue;
+            }
+            let powered = self.powered.get(kind).copied().unwrap_or(0.0);
+            let scanned = scan.coded.get(kind).copied().unwrap_or(0.0);
+            let cost = ahead.get(kind).copied().unwrap_or(0.0);
+            let powered = if powered > 0.0 && scanned > 0.0 {
+                powered / scanned * cost
+            } else {
+                let newest = newest.get(kind).copied().unwrap_or(1.0);
+                newest.max(1.0).powf(PLAN_COMPRESSION) * harder
+            };
+            sum += share * powered * weight(kind);
+        }
+        let per_picture = sum / budget.gop_frames.max(1.0);
+        (per_picture.is_finite() && per_picture > 0.0).then_some(per_picture)
+    }
+
+    /// Test Model 5's quantiser (CBR's): the next picture of `picture_type` aims at its share of a nominal GOP's
+    /// bits, less its share of the debt.
+    fn nominal_code(
         &self,
         picture_type: PictureType,
         budget: Budget,
@@ -737,8 +1071,15 @@ impl RateControl {
         code_of_scale(scale)
     }
 
-    /// Learns from a picture of `picture_type` coded in `bits` at `code`.
-    fn update(&mut self, picture_type: PictureType, bits: u64, code: u8, budget: Budget) {
+    /// Learns from a picture of `picture_type` coded in `bits` at `code`, whose cost on the look-ahead's small copies
+    /// was `estimate` and, M6.741, whose frame's costs in the scan were `scanned`.
+    fn update(
+        &mut self,
+        picture_type: PictureType,
+        (bits, code): (u64, u8),
+        (estimate, scanned): (Option<f64>, Option<(f32, f32)>),
+        budget: Budget,
+    ) {
         let measured = bits as f64 * f64::from(scale_of(code));
         let slot = match picture_type {
             PictureType::I => &mut self.complexity_i,
@@ -749,6 +1090,23 @@ impl RateControl {
         // Savings are kept for at most two GOPs, so a long still does not buy one burst much later.
         let gop_bits = budget.frame_bits * budget.gop_frames;
         self.debt = (self.debt + bits as f64 - budget.frame_bits).max(-2.0 * gop_bits);
+        let kind = kind_of(picture_type);
+        if let (Some(coded), Some(complexities), Some(powered)) = (
+            self.coded.get_mut(kind),
+            self.complexities.get_mut(kind),
+            self.powered.get_mut(kind),
+        ) {
+            *coded += 1.0;
+            *complexities += measured;
+            *powered += measured.max(1.0).powf(PLAN_COMPRESSION);
+        }
+        self.owed += bits as f64 - budget.frame_bits;
+        if let (Some(estimate), Some(slot)) = (estimate, self.estimates.get_mut(kind)) {
+            *slot = Some(slot.map_or(estimate, |previous| (previous + estimate) / 2.0));
+        }
+        if let (Some(scan), Some(costs)) = (self.scan.as_mut(), scanned) {
+            scan.coded(kind, costs);
+        }
     }
 }
 
@@ -761,6 +1119,14 @@ struct Budget {
     vbv_bits: f64,
     /// B pictures between reference pictures.
     b_frames: u8,
+    /// M6.740: a constant bit rate (the target is the peak) or a first pass of two: Test Model 5's rate control.
+    constant: bool,
+    /// M6.740: over how many pictures one-pass VBR pays back what it spent beyond the average
+    /// ([`ONE_PASS_HORIZON_SECONDS`]).
+    horizon: f64,
+    /// M6.740: the share of the pictures left (when the encoder knows how many) that are near enough to be like the
+    /// scene now ([`SCENE_SECONDS`]): the rest are foretold like the pictures so far on average.
+    near: f64,
 }
 
 impl Budget {
@@ -836,7 +1202,39 @@ impl Encoder {
             coding_display: 0,
             coded_display: None,
             progressive: None,
+            frame_count: None,
+            first_pass: false,
+            scan: Vec::new(),
         })
+    }
+
+    /// Gives one-pass VBR what every frame of the sequence costs (M6.741), measured before the encode over the same
+    /// frames ([`Scan`]): the pictures ahead are then foretold by their costs, at what the pictures coded so far took
+    /// for theirs, instead of as the pictures so far, so an easy part leaves bits for a harder one after it and a hard
+    /// part takes the bits an easier one after it will not need, as in a second pass. A scan of too many frames is
+    /// not used; frames past it end the forecast by it. It changes nothing at a constant bit rate, in a first pass
+    /// or in a second pass's planned pictures.
+    pub fn set_scan(&mut self, scan: Scan) {
+        if scan.too_long || scan.costs.is_empty() {
+            return;
+        }
+        self.rate.scan = Some(ScanTotals::of(&scan.costs));
+        self.scan = scan.costs;
+    }
+
+    /// Says how many frames the sequence will have (M6.740): one-pass VBR then pays back what it spent beyond its
+    /// average (or saved) by the last picture, so the sequence ends on its target. Without it, over half a minute of
+    /// pictures at most.
+    pub fn set_frame_count(&mut self, frames: u64) {
+        self.frame_count = Some(frames);
+    }
+
+    /// Makes this the first pass of two (M6.740): its quantisers come from Test Model 5's rate control (CBR's), as
+    /// one-pass VBR's had before, which the second pass's plan ([`Encoder::plan_second_pass`]) is made for. A
+    /// first pass with one-pass VBR's own rate control made the second pass 0.4 to 0.5 VMAF worse on a clip joined
+    /// from six scenes.
+    pub fn set_first_pass(&mut self) {
+        self.first_pass = true;
     }
 
     /// Makes the sequence progressive at `rate` (M12.35: a Blu-ray's 1080p, 1440 x 1080p and 720p): progressive_sequence
@@ -1082,10 +1480,15 @@ impl Encoder {
             self.gop_first = display;
             self.frames_in_gop = 0;
             self.gop_header = (true, display);
+            let small = self.lookahead.as_mut().map(|lookahead| {
+                let small = lookahead::Small::of(frame);
+                lookahead.costs.push((display, small.intra_cost()));
+                small
+            });
             let data = self.code_picture(frame, PictureType::I, true, 0, display)?;
             out.push(self.coded(data, display, PictureType::I, true));
             if let Some(lookahead) = &mut self.lookahead {
-                lookahead.reference = Some(lookahead::Small::of(frame));
+                lookahead.reference = small;
                 lookahead.pending.clear();
             }
             return Ok(out);
@@ -1114,6 +1517,22 @@ impl Encoder {
         self.gop_first = first;
         self.frames_in_gop = 0;
         self.gop_header = (false, first);
+        // M6.740: the I picture's cost on its own, and its leading B pictures' between the reference before them and
+        // it.
+        let small = self.lookahead.as_mut().map(|lookahead| {
+            let small = lookahead::Small::of(frame);
+            lookahead.costs.push((display, small.intra_cost()));
+            if let Some(past) = &lookahead.reference
+                && lookahead.pending.len() == leading.len()
+            {
+                let between: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
+                let costs = lookahead::b_costs(past, &small, &between);
+                lookahead
+                    .costs
+                    .extend(leading.iter().map(|(_, shown)| *shown).zip(costs));
+            }
+            small
+        });
         // At most `max_gop_frames` after the GOP's first picture, so it fits the 10-bit field.
         let temporal = |shown: u64| u32::try_from(shown.saturating_sub(first)).unwrap_or(0);
         let mut out = Vec::with_capacity(leading.len().saturating_add(1));
@@ -1127,7 +1546,7 @@ impl Encoder {
             out.push(self.coded(data, shown, PictureType::B, false));
         }
         if let Some(lookahead) = &mut self.lookahead {
-            lookahead.reference = Some(lookahead::Small::of(frame));
+            lookahead.reference = small;
             lookahead.pending.clear();
         }
         Ok(out)
@@ -1144,10 +1563,11 @@ impl Encoder {
     }
 
     /// How many of the frames that wait to code now (M6.647): a P picture after as many B pictures as
-    /// [`lookahead::b_pictures`] finds cheapest, or all of them.
-    fn group_frames(&self) -> usize {
+    /// [`lookahead::plan`] finds cheapest, or all of them. M6.740: notes what those pictures cost on the small copies,
+    /// for the rate control.
+    fn group_frames(&mut self) -> usize {
         let all = self.pending.len();
-        let Some(lookahead) = &self.lookahead else {
+        let Some(lookahead) = &mut self.lookahead else {
             return all;
         };
         let Some(reference) = &lookahead.reference else {
@@ -1157,7 +1577,12 @@ impl Encoder {
             return all;
         }
         let waiting: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
-        lookahead::b_pictures(reference, &waiting) + 1
+        let (count, costs) = lookahead::plan(reference, &waiting);
+        // M6.740: what the group's pictures cost as they are coded, by their display numbers.
+        lookahead
+            .costs
+            .extend(self.pending.iter().map(|(_, shown)| *shown).zip(costs));
+        count + 1
     }
 
     /// Codes the frames that wait for a reference picture ([`Encoder::push_frame`]): the last of them as a P
@@ -1254,13 +1679,28 @@ impl Encoder {
         let budget = self.budget();
         let codes = (self.quant_i, self.quant_p, self.quant_b);
         let index = usize::try_from(self.frames_encoded).unwrap_or(usize::MAX);
+        // M6.740: what the picture costs on the small copies, when the look-ahead measured it. Costs of pictures long
+        // shown are not kept (none should be left; a picture's leading B pictures are shown a few before it).
+        let estimate = self.lookahead.as_mut().and_then(|lookahead| {
+            lookahead
+                .costs
+                .retain(|(shown, _)| shown.saturating_add(COSTS_KEPT) >= display);
+            let at = lookahead
+                .costs
+                .iter()
+                .position(|(shown, _)| *shown == display)?;
+            let (_, cost) = lookahead.costs.swap_remove(at);
+            cost.is_finite().then_some(cost)
+        });
         let mut code = match self
             .plan
             .as_ref()
             .and_then(|plan| plan.code(index, budget, fullness))
         {
             Some(code) => code,
-            None => self.rate.code(picture_type, budget, fullness, codes),
+            None => self
+                .rate
+                .code(picture_type, budget, fullness, (codes, estimate)),
         };
         let mut attempts = 0u32;
         let mut bits;
@@ -1287,7 +1727,7 @@ impl Encoder {
                         ..RateControl::default()
                     };
                     // The fall limit is the last picture's; this first one has none.
-                    let better = measured.code(picture_type, budget, fullness, (1, 1, 1));
+                    let better = measured.code(picture_type, budget, fullness, ((1, 1, 1), None));
                     let ratio = f64::from(scale_of(better)) / f64::from(scale_of(code));
                     if !(FIRST_KEPT.0..=FIRST_KEPT.1).contains(&ratio) {
                         attempts += 1;
@@ -1311,7 +1751,17 @@ impl Encoder {
 
         self.vbv_fullness = fullness.saturating_sub(bits);
 
-        self.rate.update(picture_type, bits, code, budget);
+        // M6.741: the frame's costs in the scan. A picture past it ends the forecast by the scan (the frames left by it
+        // are no longer the ones ahead).
+        let scanned = usize::try_from(display)
+            .ok()
+            .and_then(|at| self.scan.get(at))
+            .copied();
+        if scanned.is_none() {
+            self.rate.scan = None;
+        }
+        self.rate
+            .update(picture_type, (bits, code), (estimate, scanned), budget);
         if let Some(plan) = self.plan.as_mut() {
             plan.spent(index, bits, code);
         }
@@ -1428,11 +1878,22 @@ impl Encoder {
     }
 
     fn budget(&self) -> Budget {
+        let most = (ONE_PASS_HORIZON_SECONDS / self.frame_seconds()).round();
+        // `as` is exact for any count of pictures a disc holds.
+        let left = self
+            .frame_count
+            .map(|count| count.saturating_sub(self.frames_encoded) as f64);
         Budget {
             frame_bits: f64::from(self.config.bitrate) * self.frame_seconds(),
             gop_frames: f64::from(self.config.gop_size.max(1)),
             vbv_bits: self.params.vbv_bits as f64,
             b_frames: self.b_frames,
+            constant: self.config.bitrate >= self.config.max_bitrate || self.first_pass,
+            horizon: left.map_or(most, |left| left.min(most)).max(1.0),
+            near: left.map_or(0.0, |left| {
+                let scene = (SCENE_SECONDS / self.frame_seconds()).max(1.0);
+                (scene * (1.0 - (-left / scene).exp()) / left.max(1.0)).clamp(0.0, 1.0)
+            }),
         }
     }
 
@@ -2080,9 +2541,13 @@ fn write_sequence_header(
     writer.write_bits(1, 1);
     // vbv_buffer_size_value, units of 16,384 bits: 112 (MP@ML) or 597 (MP@HL).
     writer.write_bits(u32::try_from(params.vbv_bits / 16_384).unwrap_or(112), 10);
-    writer.write_bits(0, 1);
-    writer.write_bits(0, 1);
-    writer.write_bits(0, 1);
+    writer.write_bits(0, 1); // constrained_parameters_flag
+    writer.write_bits(0, 1); // load_intra_quantiser_matrix: the default
+    // M6.739: load_non_intra_quantiser_matrix, and the matrix the pictures are quantised with.
+    writer.write_bits(1, 1);
+    for value in crate::quant::non_intra_matrix_zigzag() {
+        writer.write_bits(u32::from(value), 8);
+    }
 }
 
 /// The sequence extension (13818-2 6.2.2.3), 48 bits after its start code: a progressive sequence (only

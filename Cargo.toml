@@ -82,28 +82,21 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 
 # FilmCraft（MIT OR Apache-2.0）。crates.io 未公開のため git 依存で rev を固定する。
 # 帰属は NOTICE。
-# M12.67: storytold/filmcraft の 1c2616fa に、PR #5682（issue #5681: Matroska の PCM のブロックを前のブロックの終わりに
-# つなげて置く）を載せたフォーク mOqOm/filmcraft の disccraft ブランチ。M9.122: 本家の main d459bb3f に #5682 と
-# PR #5685（issue #5684: FLAC のフレームも同じくつなげて置く）を載せたもの（67f88f5d）。マージされたら本家に戻す。
-# M9.131: その上に、craft-video の H.264 の絵の API（craft-libs PR #7041）で High 4:2:2 と High 10 を読む 2 コミット
-# （disccraft-h264-422 ブランチ、5f81a4a6）。上流への PR は #7041 がマージされてから。M9.132: その上に、Matroska / WebM の
-# Vorbis のパケットをつなげて置く 1 コミット（PR #5717、issue #5704。disccraft-vorbis ブランチ、b4f91cd9）。
-# M9.137: その上に、最初の 2 つのパケットに同じ時刻を付けた 96 kHz の Vorbis が 128 サンプル遅れていたのを直す 1 コミット
-# （PR #5717 の c556e78a0 を取り込んだもの。disccraft-vorbis ブランチ、bfe444eb）。
-# M9.138: その上に、開始の遅れ（CodecDelay）があって時刻の刻み（TimestampScale）が粗いファイルで最初の 128 サンプルが
-# 落ちていたのを直す 1 コミット（PR #5717 の e7cc07530 を取り込んだもの。disccraft-vorbis ブランチ、a2ab340c）。
-filmcraft-time = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-geom = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-color = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-bitstream = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-frame = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-media = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-text = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-audio-dsp = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-codecs = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
+# M9.151: 本家 storytold/filmcraft の main c0c43930 に戻した。それまでのフォーク mOqOm/filmcraft（M12.67〜M9.149）に載せていた
+# 直しは全部マージされた: Matroska の PCM / FLAC / Vorbis のつなげ方（PR #5682、#5685、#5717）、H.264 の High 4:2:2 と High 10
+# （#5761）、AVI の OpenDML の画素の形（#5816）、SD の ProRes の色（#5817）、途中で切れた MP4 / MOV（#5818、#5827）。
+filmcraft-time = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-geom = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-color = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-bitstream = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-text = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-audio-dsp = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
 # FilmCraft's project model and file format: DiscCraft reads a project's sequences and markers (chapters).
-filmcraft-project = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
-filmcraft-format = { git = "https://github.com/mOqOm/filmcraft", rev = "a2ab340cb199805e36c582e62727ab7affd8f6ca" }
+filmcraft-project = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
+filmcraft-format = { git = "https://github.com/storytold/filmcraft", rev = "c0c4393039035ed32e6958f80c0b468806ae6c95" }
 # craft-libs (MIT OR Apache-2.0), at its HEAD (the Craft apps keep it there): the H.264 encoder (feature `h264-encode`,
 # FilmCraft's former filmcraft-h264enc) makes the HD Blu-ray video, and the MPEG-2 decoder (`mpeg2-decode`) checks our
 # encoder in tests. Each crate turns on the feature it needs.
@@ -237,11 +230,21 @@ type_complexity = "allow"
 # fields move apart over much of the picture stay field pairs, the others are MBAFF frames (each macroblock pair as a
 # frame or as fields by cost); bit-exact in ffmpeg and NVIDIA's decoder. M9.131: and the fork's H.264 4:2:2 and High 10
 # decoding (branch h264-422, 06ba7425, one commit on h264-mbaff; craft-libs#1566): 8 to 10 bits, 4:2:0 and 4:2:2,
-# interlaced too; bit-exact with ffmpeg on 68 streams.
+# interlaced too; bit-exact with ffmpeg on 68 streams. M12.68: and the fork's H.264 one-pass quality (branch h264-quality8,
+# 15435139, two commits on h264-422): with the macroblock tree, one-pass VBR and CBR plan an I picture by what it costs
+# the P picture after it (it had been planned by its intra cost, 1.5-6.5 QP coarser than the P pictures copying it), and
+# the tree's lowest quantiser offset goes from -6 to -9 (still detail).
+# M9.145: and two craft-media fixes on top (branch disccraft-media-1210, 5009e0d6): the program-stream unit reader skips
+# the zero bytes ffmpeg's VCD writer leaves between packets (filmcraft#5699), and a fragmented MP4 cut short inside a
+# moof, its last mdat or a long box header opens with the samples it holds. Pull requests craft-libs #7300 and #7302.
+# M9.147: with #7302's review fixes (a cut file lasts as long as what it holds; a cut last fragment of default-size
+# samples opens), 2e766088. M9.149: with the maintainer's review fixes (a cut track lasts until its held samples stop
+# being shown, as B pictures need; a file ending right after a cut last moof is marked cut), 01e47f4a. M9.150: a whole
+# file ending with QuickTime's four-zero-byte terminator is not taken for a cut (#7302's review), b70bdba1.
 [patch."https://github.com/storytold/craft-libs"]
-craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
-craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
-craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "06ba74254087409c7535ad64307516c80750d454" }
+craft-video = { git = "https://github.com/mOqOm/craft-libs", rev = "b70bdba1ab8e5c493c73954c850e7c0bfbd46479" }
+craft-media = { git = "https://github.com/mOqOm/craft-libs", rev = "b70bdba1ab8e5c493c73954c850e7c0bfbd46479" }
+craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "b70bdba1ab8e5c493c73954c850e7c0bfbd46479" }
 
 # craft-pdf (pulled in by PhotoCraft and EffectCraft) uses craft-libs' vendored Hayro trees (and the vello and
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one

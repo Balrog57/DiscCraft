@@ -15,10 +15,7 @@ filmcraft-codecs
 filmcraft-project
 filmcraft-format
 
-Pinned revision: d459bb3f9ac6831c398013631f2c91872a001459, taken from the fork https://github.com/mOqOm/filmcraft
-(branch disccraft, commit 67f88f5d251299c3323d3f802228fdf80656c828, under the same licences), which adds to that revision
-FilmCraft pull requests #5682 and #5685 (Matroska PCM blocks and FLAC frames placed back to back, not at their
-millisecond timestamps).
+Pinned revision: c0c4393039035ed32e6958f80c0b468806ae6c95
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
 FilmCraft up to a9429d82d2e5b87539eb38926d5fc0f2ddcd7724):
@@ -83,15 +80,19 @@ craft-fonts-build (embeds the craft-fonts faces a build is given, see below; the
 craft-gpu-yuv with craft-gpu (RGBA scaled and converted to 4:2:0 on the graphics card; the same revision), and in tests
 only craft-psd (PSD writer, the same revision) and craft-media-testkit with craft-testkit (where ffmpeg and ffprobe
 are for the tests that compare with them; the same revision), and in the build tools only craft-design-lint (the
-Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (branch
-disccraft, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
+Crafting Apps' design-system lint, `cargo xtask design`; the same revision). craft-video, craft-media and craft-audio are taken from the fork https://github.com/mOqOm/craft-libs (revision
+b70bdba1ab8e5c493c73954c850e7c0bfbd46479, under the same licences), which adds to revision 382efc16c5464ec490f5563e90e3b335c69246e8 craft-libs pull requests #1992 and #2017 (H.264
 field pictures and MBAFF) by their authors, stores that keep Matroska and MPEG-2 transport stream indexes between runs, interlaced (1080i) H.264 encoding (frame pictures or field pairs, chosen per frame),
 seeks in Ogg Vorbis and Ogg Opus that land where they say (craft-libs pull requests #4662 and #4660), and one-pass H.264
 VBR that gives the first pictures and the ones after each IDR their share (craft-libs pull request #5351), and H.264 encoder
 quality work: two-pass VBR, rate-distortion quantisation, intra block size by cost, VBR that holds its rate when pictures
 repeat, the macroblock tree and a strict B-pyramid (craft-libs pull request #5470), and AC-3 encoder quality work:
 short transforms only at onsets, stereo rematrixing, dither for zero-bit mantissas and a wider coded band at the
-higher bit rates (branch ac3-quality). Its vendored Hayro crates (with the vello and
+higher bit rates (branch ac3-quality), interlaced H.264 frames coded as MBAFF frames where their fields do not move apart
+(craft-libs pull request #7059), H.264 decoding of High 4:2:2 and High 10 (craft-libs pull request #7041, since merged
+upstream), one-pass H.264 that codes I frames as finely as the P frames after them and lowers the quantiser of still blocks
+further (branch h264-quality8), and two fixes to its media readers: program streams with bytes between their packets
+(craft-libs pull request #7300) and fragmented MP4 files cut short (craft-libs pull request #7302). Its vendored Hayro crates (with the vello and
 linesweeper crates they draw with) are patched to revision f8b06067d2eaad5253971e5210f02a0081750147 (the one PhotoCraft uses) in Cargo.toml.
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia

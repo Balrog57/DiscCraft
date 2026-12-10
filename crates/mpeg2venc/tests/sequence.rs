@@ -244,12 +244,17 @@ fn run_hd(standard: Standard, frame_rate_code: u8) {
     assert_eq!(es[7], 0x30 | frame_rate_code);
     let vbv = (u16::from(es[10] & 0x1F) << 5) | u16::from(es[11] >> 3);
     assert_eq!(vbv, 597);
+    // M6.739: load_non_intra_quantiser_matrix (the header's last bit), then the matrix in zig-zag order: 16 + row +
+    // column, so 16, 17, 17, 18 ... 30.
+    assert_eq!(es[11] & 1, 1);
+    assert_eq!(&es[12..16], &[16, 17, 17, 18]);
+    assert_eq!(es[75], 30);
     // Sequence extension: MP@HL, not a progressive sequence, 4:2:0, the marker bit; then the display extension
     // with BT.709.
-    assert_eq!(&es[12..16], &[0, 0, 1, 0xB5]);
-    assert_eq!(&es[16..22], &[0x14, 0x42, 0x00, 0x01, 0x00, 0x00]);
-    assert_eq!(&es[22..26], &[0, 0, 1, 0xB5]);
-    assert_eq!(&es[26..30], &[0x21, 0x01, 0x01, 0x01]);
+    assert_eq!(&es[76..80], &[0, 0, 1, 0xB5]);
+    assert_eq!(&es[80..86], &[0x14, 0x42, 0x00, 0x01, 0x00, 0x00]);
+    assert_eq!(&es[86..90], &[0, 0, 1, 0xB5]);
+    assert_eq!(&es[90..94], &[0x21, 0x01, 0x01, 0x01]);
 
     let mut dec = Decoder::new();
     let mut pics = Vec::new();
@@ -299,8 +304,8 @@ fn hd_1440_sequence_decodes() {
     assert_eq!(es[7], 0x30 | 4);
     let vbv = (u16::from(es[10] & 0x1F) << 5) | u16::from(es[11] >> 3);
     assert_eq!(vbv, 448);
-    assert_eq!(&es[16..18], &[0x14, 0x62]);
-    assert_eq!(&es[22..26], &[0, 0, 1, 0xB5]);
+    assert_eq!(&es[80..82], &[0x14, 0x62]);
+    assert_eq!(&es[86..90], &[0, 0, 1, 0xB5]);
     let mut dec = Decoder::new();
     let mut pics = Vec::new();
     for (i, range) in craft_video::mpeg2::access_units(&es)
@@ -344,10 +349,10 @@ fn sd_sequence_extension_is_well_formed() {
     })
     .unwrap();
     let es = enc.encode_frame(&synthetic(720, 480, 0)).unwrap();
-    assert_eq!(&es[12..16], &[0, 0, 1, 0xB5]);
-    assert_eq!(&es[16..22], &[0x14, 0x82, 0x00, 0x01, 0x00, 0x00]);
+    assert_eq!(&es[76..80], &[0, 0, 1, 0xB5]);
+    assert_eq!(&es[80..86], &[0x14, 0x82, 0x00, 0x01, 0x00, 0x00]);
     // The GOP header follows at once.
-    assert_eq!(&es[22..26], &[0, 0, 1, 0xB8]);
+    assert_eq!(&es[86..90], &[0, 0, 1, 0xB8]);
 }
 
 /// An HD still: one I picture of a sequence, ended by a sequence end code, that fits the VBV buffer.

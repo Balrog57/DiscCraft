@@ -2,10 +2,9 @@
 
 DVD / Blu-ray の変換した音声（48 kHz・16 ビットの WAV、モノラル、ステレオか 5.1）を AC-3（Dolby Digital）の生のストリームにする。
 
-- 符号化: craft-libs の `craft-audio`（MIT OR Apache-2.0。M9.124 から mOqOm のフォークの revision
-  ed25213b1a75796e09bd41c40a83ed62309ac155: craft-libs 382efc16c5464ec490f5563e90e3b335c69246e8 に、フォークの AC-3 の
-  エンコーダーの音質の改善を載せたもの。feature
-  `ac3-encode`）。ETSI TS 102 366 V1.4.1 から書かれたエンコーダを公開 API（`ac3::encoder::{Encoder, Config}`）からだけ
+- 符号化: craft-libs の `craft-audio`（MIT OR Apache-2.0。feature `ac3-encode`。M9.124 から mOqOm のフォークのもので、
+  craft-libs 382efc16 にフォークの AC-3 のエンコーダーの音質の改善（ed25213b）を載せた枝。今の revision はワークスペースの
+  Cargo.toml の `[patch."https://github.com/storytold/craft-libs"]`）。ETSI TS 102 366 V1.4.1 から書かれたエンコーダを公開 API（`ac3::encoder::{Encoder, Config}`）からだけ
   使い、その実装は読まない（AGENTS.md ルール 3）。
 - このクレートが受け持つこと: WAV（RIFF）の読み取り（ファイルより長いと書かれたデータは、ファイルの終わりまで）、
   ビットレートの選択（ステレオ 192 kbps、モノラル 96 kbps、M6.725 から 5.1 は 3/2 + LFE の 448 kbps）、エンコーダの前置き（解析窓による 256 サンプル）の分を

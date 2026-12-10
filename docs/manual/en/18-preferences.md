@@ -83,7 +83,8 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 >   next launch.
 > - Selecting a folder containing a Library opens that Library; selecting an empty folder writes current items there.
 > - The cache uses the new folder from the moment it is selected, leaving the previous folder intact.
-> - After **Clear**, files are re-read when needed next (build conversions are in the build output and are not deleted).
+> - After **Clean**, files are re-read when needed next (build conversions, in `<Project Name>.cache` beside a saved
+>   project or in the build output for a project not saved yet, are not deleted).
 > - Nothing is written inside or next to asset files.
 
 ![Preferences (Media)](../images/en/preferences/prefs-media.png)

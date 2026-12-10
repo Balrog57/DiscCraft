@@ -20,7 +20,7 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 
   > **Details**
   >
-  > - If you set the disc's **Blu-ray Codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames,
+  > - If you set the disc's **Blu-ray codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames,
   >   with the top field first. The bitrate follows H.264 standards).
   > - For SD, you can use MPEG-2 like DVD, or if you choose **H.264 (every format)**, it uses 720×480 / 720×576 H.264
   >   (as interlaced frames. Pixel shape matches the title's 4:3 / 16:9 aspect ratio. The bitrate is determined
@@ -37,8 +37,9 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   > - If titles are too long to fit on the disc, the bitrate is automatically lowered until it fits (down to 3 Mbps for
   >   H.264 and 8 Mbps for MPEG-2. If it still does not fit, the build fails).
   > - The capacity meter and the project check also estimate based on this bitrate.
-  > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray are recorded
-  >   without conversion (see [5.1](05-assets.md#51-how-to-import)).
+  > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray, at exactly the
+  >   disc's frame rate, are recorded without conversion (see [5.1](05-assets.md#51-how-to-import)). 24 fps on a 23.976
+  >   disc is converted.
 - Blu-ray supports only HDMV (no BD-J), and menu creation is the same as for DVD.
 - **Pop-up Menu** is a Blu-ray menu shown over the video while it plays ([16.1](#161-pop-up-menus)).
 - HD (1080p, 720p) uses H.264, and clips are connected by IDR frames, so they appear exactly at the trimmed position

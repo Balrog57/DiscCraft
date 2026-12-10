@@ -8,11 +8,10 @@
 //! AV1, ProRes, Motion JPEG, PNG, FFV1, uncompressed) until M6.729. Skipped without ffmpeg.
 //!
 //! Not here yet:
-//! - AVI's pixel shape (its `vprp` header): the media reader takes the pixels of an AVI for square
-//!   (storytold/filmcraft#5708).
-//! - ProRes in standard definition: its decoder converts it as BT.709 when the frame header leaves the matrix unsaid,
-//!   where the file's description and the rest of DiscCraft take BT.601 (storytold/filmcraft#5709).
 //! - MPEG-4 Part 2: no decoder.
+//!
+//! M9.145: Motion JPEG in AVI (its pixel shape from the OpenDML `vprp` header, storytold/filmcraft#5708) and ProRes in
+//! standard definition with its matrix unsaid (BT.601, storytold/filmcraft#5709), through the FilmCraft fork's fixes.
 //!
 //! M9.131: H.264 in 4:2:2 and in 10 bits (High 4:2:2 and High 10, storytold/craft-libs#1566) through the forks'
 //! picture API (craft-libs PR #7041).
@@ -182,6 +181,8 @@ oracle! {
     png_mov: "png.mov", ["-c:v", "png"], 40.0;
     uyvy_mov: "uyvy.mov", ["-c:v", "rawvideo", "-pix_fmt", "uyvy422"], 40.0;
     mjpeg_mov: "mjpeg.mov", ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj422p"], 28.0;
+    mjpeg_avi: "mjpeg.avi", ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj422p"], 28.0;
+    prores_mov: "prores.mov", ["-c:v", "prores_ks", "-profile:v", "2"], 28.0;
     dnxhd_mov: "dnxhd.mov", ["-vf", "scale=1280:720", "-c:v", "dnxhd", "-b:v", "90M", "-pix_fmt", "yuv422p"], 28.0;
     dv: "dv.dv", ["-c:v", "dvvideo", "-pix_fmt", "yuv411p", "-f", "dv"], 26.0;
     dv_avi: "dv.avi", ["-c:v", "dvvideo", "-pix_fmt", "yuv411p"], 26.0;

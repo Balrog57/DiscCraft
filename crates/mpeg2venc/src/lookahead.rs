@@ -326,7 +326,16 @@ fn pairs(count: usize, pictures: usize) -> Vec<(usize, usize)> {
 /// How many of `waiting` (in display order, after the reference `reference`) to code as B pictures before the next
 /// P picture: the choice of 0 to `waiting.len() - 1` whose pictures, each choice's P picture and then the rest as P
 /// pictures, cost the least. Ties go to more B pictures.
+#[cfg(test)]
 pub(crate) fn b_pictures(reference: &Small, waiting: &[&Small]) -> usize {
+    plan(reference, waiting).0
+}
+
+/// How many of `waiting` (in display order, after the reference `reference`) to code as B pictures before the next
+/// P picture: the choice of 0 to `waiting.len() - 1` whose pictures, each choice's P picture and then the rest as P
+/// pictures, cost the least (ties go to more B pictures). With it, what each picture of the chosen group costs as it
+/// is coded (M6.740), in display order: its B pictures' error from their references, then its P picture's.
+pub(crate) fn plan(reference: &Small, waiting: &[&Small]) -> (usize, Vec<f64>) {
     let most = waiting.len().saturating_sub(1);
     let pictures: Vec<&Small> = std::iter::once(reference)
         .chain(waiting.iter().copied())
@@ -352,12 +361,70 @@ pub(crate) fn b_pictures(reference: &Small, waiting: &[&Small]) -> usize {
             best = (count, cost);
         }
     }
-    best.0
+    let count = best.0;
+    let anchor = count + 1;
+    let costs = (1..anchor)
+        .map(|picture| searches.b_cost(picture, (0, anchor)))
+        .chain(std::iter::once(searches.p_cost(anchor, 0)))
+        .collect();
+    (count, costs)
+}
+
+/// M6.740: what each of `pictures` costs as a B picture between `past` and `future` (an open GOP's leading B pictures,
+/// between the GOP before's last reference picture and the GOP's I picture).
+pub(crate) fn b_costs(past: &Small, future: &Small, pictures: &[&Small]) -> Vec<f64> {
+    let mut all: Vec<&Small> = vec![past];
+    all.extend(pictures.iter().copied());
+    all.push(future);
+    let anchor = all.len() - 1;
+    let needed: Vec<(usize, usize)> = (1..anchor)
+        .flat_map(|picture| [(picture, 0), (picture, anchor)])
+        .collect();
+    let found = needed
+        .into_par_iter()
+        .filter_map(|(current, reference)| {
+            let (picture, from) = (all.get(current)?, all.get(reference)?);
+            let found = motion(picture, from, reach(current.abs_diff(reference)));
+            Some(((current, reference), found))
+        })
+        .collect();
+    let searches = Searches {
+        pictures: all,
+        found,
+    };
+    (1..anchor)
+        .map(|picture| searches.b_cost(picture, (0, anchor)))
+        .collect()
+}
+
+impl Small {
+    /// M6.740: the picture's cost coded on its own (an I picture's): its inner blocks' distance from their means.
+    pub(crate) fn intra_cost(&self) -> f64 {
+        self.blocks()
+            .zip(&self.intra)
+            .filter(|(at, _)| self.inner(*at))
+            .map(|(_, &intra)| f64::from(intra))
+            .sum()
+    }
+
+    /// M6.741: the picture's cost predicted from `previous`, the frame before it (a P picture's one frame from its
+    /// reference): each inner block's error at its best vector, or its own cost when that is less. A picture of
+    /// another size than `previous` costs as on its own.
+    pub(crate) fn inter_cost(&self, previous: &Small) -> f64 {
+        if (self.width, self.height) != (previous.width, previous.height) {
+            return self.intra_cost();
+        }
+        let searches = Searches {
+            pictures: vec![previous, self],
+            found: HashMap::from([((1, 0), motion(self, previous, reach(1)))]),
+        };
+        searches.p_cost(1, 0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Small, b_pictures};
+    use super::{Small, b_costs, b_pictures, plan};
     use crate::Frame420;
 
     /// A smoothly textured picture moved `shift` pixels to the right.
@@ -438,5 +505,78 @@ mod tests {
             let waiting: Vec<&Small> = frames.iter().skip(1).collect();
             assert_eq!(b_pictures(&frames[0], &waiting), 2, "{step} px a picture");
         }
+    }
+
+    /// M6.740: the costs the rate control foretells pictures by: the chosen group's (its B pictures', then its P
+    /// picture's), an open GOP's leading B pictures' and an I picture's, more for a picture that changes or has more
+    /// detail.
+    #[test]
+    fn the_costs_grow_with_the_change_and_the_detail() {
+        let still: Vec<Small> = (0..4).map(|_| Small::of(&moved(0))).collect();
+        let zoom: Vec<Small> = (0..4)
+            .map(|t| Small::of(&zoomed(1.04f64.powi(t))))
+            .collect();
+        let group = |frames: &[Small]| {
+            let waiting: Vec<&Small> = frames.iter().skip(1).collect();
+            plan(&frames[0], &waiting)
+        };
+        let (count, quiet) = group(&still);
+        assert_eq!(quiet.len(), count + 1);
+        let (count, busy) = group(&zoom);
+        assert_eq!(busy.len(), count + 1);
+        let last = |costs: &[f64]| costs.last().copied().unwrap_or(f64::NAN);
+        assert!(
+            last(&busy) > 10.0 * last(&quiet).max(1.0),
+            "{busy:?} {quiet:?}"
+        );
+
+        let between = |frames: &[Small]| b_costs(&frames[0], &frames[3], &[&frames[1], &frames[2]]);
+        let (quiet, busy) = (between(&still), between(&zoom));
+        assert_eq!((quiet.len(), busy.len()), (2, 2));
+        assert!(
+            busy.iter()
+                .zip(&quiet)
+                .all(|(busy, quiet)| busy > &(10.0 * quiet.max(1.0))),
+            "{busy:?} {quiet:?}"
+        );
+
+        let flat = Small::of(&Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![128; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        });
+        assert_eq!(flat.intra_cost(), 0.0);
+        assert!(still[0].intra_cost() > 0.0);
+    }
+
+    /// M6.741: a picture's cost from the frame before it: nothing for a still, little for a slow pan (the vector finds
+    /// it), and no more than its cost on its own after a cut or between pictures of different sizes.
+    #[test]
+    fn the_cost_from_the_frame_before_follows_the_change() {
+        let (first, still, panned) = (
+            Small::of(&moved(0)),
+            Small::of(&moved(0)),
+            Small::of(&moved(2)),
+        );
+        assert_eq!(still.inter_cost(&first), 0.0);
+        assert!(panned.inter_cost(&first) < 0.1 * panned.intra_cost());
+        let flat = Small::of(&Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![128; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        });
+        assert!(first.inter_cost(&flat) <= first.intra_cost());
+        let other = Small::of(&Frame420 {
+            width: 352,
+            height: 240,
+            y: vec![128; 352 * 240],
+            cb: vec![128; 176 * 120],
+            cr: vec![128; 176 * 120],
+        });
+        assert_eq!(first.inter_cost(&other), first.intra_cost());
     }
 }
