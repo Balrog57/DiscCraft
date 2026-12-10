@@ -423,6 +423,9 @@ track for each (up to 8); see 5.4 for choosing which stream a track plays. When 
 A file whose streams are all English, or name none, is taken to be at its default and gives no language (the tracks
 take the disc's own).
 
+A whole standalone FLAC track with a compatible 48, 96 or 192 kHz layout also goes to Blu-ray as LPCM
+without resampling or downmixing, within the Blu-ray bitrate and RIFF WAV size limits.
+
 DV from a camcorder, as the AVI a computer captured (type 1 or type 2), as a raw `.dv` / `.dif` file, in a QuickTime
 movie (`.mov`, as iMovie and Final Cut wrote it), in a Matroska file (`.mkv`) or in an MXF file (`.mxf`, such as a P2 card's), is read by DiscCraft's own decoder: NTSC (4:1:1), PAL (4:2:0) and DVCPRO's PAL (4:1:1), 4:3 and 16:9. It is converted for the disc
 with its fields kept in their order, read from the DV frames' own flag (usually the lower field first; a frame marked

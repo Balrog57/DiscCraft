@@ -71,8 +71,10 @@ pub use pixel_aspect::{
     still_pixel_aspect,
 };
 pub use session::{document_metadata, document_of, set_compositions};
+mod flac_pcm;
 pub mod slideshow;
 mod sound_file;
+pub use flac_pcm::BluRayFlac;
 mod source;
 #[cfg(test)]
 mod test_mkv;

@@ -365,7 +365,7 @@ fn decoded_length(path: &Path, ext: Option<&str>, frames: u64) -> Option<u64> {
     Some(at.min(frames))
 }
 
-fn open_decoder(path: &Path, ext: Option<&str>) -> Result<Decoder<'static>, MediaError> {
+pub(crate) fn open_decoder(path: &Path, ext: Option<&str>) -> Result<Decoder<'static>, MediaError> {
     let file = File::open(path).map_err(|error| MediaError::Io(error.to_string()))?;
     let source = ReadSeekSource::new(file).map_err(|error| MediaError::Io(error.to_string()))?;
     Decoder::open(source, ext, &DecodeOptions::default()).map_err(decode_error)

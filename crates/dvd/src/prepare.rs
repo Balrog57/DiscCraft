@@ -13,7 +13,7 @@ use disccraft_transcode::slideshow::{
     Motion, SlideFit, SlideInput, SlideTransition, Transition, render_slideshow,
     render_slideshow_audio, render_slideshow_hd,
 };
-use disccraft_transcode::{Standard, TranscodeOptions, probe_seconds, transcode};
+use disccraft_transcode::{BluRayFlac, Standard, TranscodeOptions, probe_seconds, transcode};
 
 use crate::DvdError;
 
@@ -1739,7 +1739,9 @@ fn audio_bitrate_for_title(
         // (M6.346), not as the LPCM of its first clip's WAV. M6.725: at 448 kbit/s when a clip is 5.1, or at a
         // Dolby Digital clip's own rate when it is more (clips of one form are joined by their frames).
         let mixed = !track.more.is_empty() && !all_wav(project, track);
-        let bitrate = match wav_is_fine_lpcm(path, project.settings.kind)
+        let bitrate = match blu_ray_flac(project, track, path)
+            .map(BluRayFlac::bitrate)
+            .or_else(|| wav_is_fine_lpcm(path, project.settings.kind))
             .or_else(|| dvd_mp2(path, project))
         {
             _ if converted && wants_pcm(project, track.asset) => {
@@ -2258,6 +2260,53 @@ fn asset_path(project: &Project, id: AssetId) -> Result<std::borrow::Cow<'_, Pat
         .ok_or_else(|| DvdError::Invalid("referenced asset does not exist".to_string()))
 }
 
+/// Only an unedited standalone FLAC audio track can use the native LPCM path.
+fn blu_ray_flac(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    path: &Path,
+) -> Option<BluRayFlac> {
+    (project.settings.kind == DiscKind::BluRay
+        && track.stream == 0
+        && track.is_whole()
+        && track.more.is_empty())
+    .then(|| BluRayFlac::probe(path))
+    .flatten()
+}
+
+fn flac_to_cache(
+    input: &Path,
+    cache_dir: &Path,
+    flac: BluRayFlac,
+) -> Result<Option<PathBuf>, DvdError> {
+    fs::create_dir_all(cache_dir).map_err(|error| crate::io_error(cache_dir, error))?;
+    let key = audio_cache_key(input)?;
+    let output = crate::cache::file(cache_dir, &format!("{key}.flac-lpcm.wav"));
+    if output.is_file() {
+        return Ok(Some(output));
+    }
+    let partial = crate::cache::file(
+        cache_dir,
+        &format!("{key}.flac-lpcm.{}.part", part_number()),
+    );
+    if let Err(error) = flac.write_wav(input, &partial) {
+        let _ = fs::remove_file(&partial);
+        return match error {
+            // The existing converter can recover the usable frames of some damaged FLACs.
+            disccraft_transcode::TranscodeError::Decode(_) => Ok(None),
+            error => Err(DvdError::Unsupported(format!(
+                "FLAC to LPCM {}: {error}",
+                input.display()
+            ))),
+        };
+    }
+    if let Err(error) = fs::rename(&partial, &output) {
+        let _ = fs::remove_file(&partial);
+        return Err(crate::io_error(&partial, error));
+    }
+    Ok(Some(output))
+}
+
 /// Prepare explicit audio tracks, transcoding unsupported formats into cache.
 fn prepare_audio_tracks(
     project: &Project,
@@ -2273,6 +2322,13 @@ fn prepare_audio_tracks(
             .ok_or_else(|| DvdError::Invalid("referenced asset does not exist".to_string()))?;
         let media = asset.media_file();
         let path: &Path = &media;
+
+        if let Some(flac) = blu_ray_flac(project, track, path)
+            && let Some(wav) = flac_to_cache(path, cache_dir, flac)?
+        {
+            out.push(PreparedAudio::Wav(wav));
+            continue;
+        }
 
         // Another sound stream of the file than its first (M6.418): decoded from that stream, cut, and made Dolby
         // Digital (or PCM, as its asset asks), whatever the file's first stream could go on the disc as.
