@@ -192,7 +192,7 @@ impl DiscCraftApp {
     }
 
     /// トランジションの種類のコンボ（Encore の「トランジションの初期設定」。`slideshow.setTransition`）。
-    pub(crate) fn transition_combo(&mut self, ui: &mut Ui, id: u64, salt: &str) {
+    pub(crate) fn transition_combo(&mut self, ui: &mut Ui, id: u64, id_source: &str) {
         let Some(current) = self
             .session
             .project
@@ -202,7 +202,7 @@ impl DiscCraftApp {
             return;
         };
         let chosen = crate::select::Choice::new(tl!("Transition:"), current)
-            .salt((salt, id))
+            .id_source((id_source, id))
             .options(TransitionKind::ALL.map(|kind| (kind, transition_label(kind))))
             .width(150.0)
             .show(ui)
@@ -216,7 +216,7 @@ impl DiscCraftApp {
     }
 
     /// トランジションの長さのタイムコードの欄。
-    pub(crate) fn transition_duration_row(&mut self, ui: &mut Ui, id: u64, salt: &str) {
+    pub(crate) fn transition_duration_row(&mut self, ui: &mut Ui, id: u64, id_source: &str) {
         let Some(current) = self.session.project.slideshow(id).map(|slideshow| {
             format_time(
                 slideshow.transition_duration,
@@ -227,7 +227,7 @@ impl DiscCraftApp {
         };
         let typed = crate::properties::committed_text(
             ui,
-            &format!("slideshow_transition_duration_{salt}_{id}"),
+            &format!("slideshow_transition_duration_{id_source}_{id}"),
             &current,
             false,
         )
@@ -241,7 +241,7 @@ impl DiscCraftApp {
     }
 
     /// 「スライドのデュレーション」のタイムコードの欄（Encore と同じ。変えると、同じ長さだったスライドも変わる）。
-    pub(crate) fn slide_duration_row(&mut self, ui: &mut Ui, id: u64, salt: &str) {
+    pub(crate) fn slide_duration_row(&mut self, ui: &mut Ui, id: u64, id_source: &str) {
         let Some(current) =
             self.session.project.slideshow(id).map(|slideshow| {
                 format_time(slideshow.slide_duration, &self.session.project.settings)
@@ -255,7 +255,7 @@ impl DiscCraftApp {
             // フォーカスが外れたとき（Enter でも）に確定する。
             typed = crate::properties::committed_text(
                 ui,
-                &format!("slideshow_slide_duration_{salt}_{id}"),
+                &format!("slideshow_slide_duration_{id_source}_{id}"),
                 &current,
                 false,
             )

@@ -598,7 +598,7 @@ const COMBO_WIDTH: f32 = 260.0;
 /// setting of its own).
 pub(crate) fn preset_combo<P: Clone>(
     ui: &mut egui::Ui,
-    salt: &str,
+    id_source: &str,
     (current, automatic): (&str, &str),
     presets: &[(String, P)],
     (fits, forceable): (bool, bool),
@@ -627,7 +627,7 @@ pub(crate) fn preset_combo<P: Clone>(
             .map(Row::Preset)
     };
     let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
-        .salt(salt)
+        .id_source(id_source)
         .unlisted(current)
         .width(width)
         .list_width(300.0);
@@ -686,12 +686,12 @@ pub(crate) fn rendering_checkboxes(
 /// A combo of the ways of keeping the rate (VBR 1 pass, VBR 2 pass, CBR) for `mode`.
 fn encoding_combo(
     ui: &mut egui::Ui,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    id_source: impl std::hash::Hash + std::fmt::Debug,
     mode: &mut TranscodeMode,
 ) {
     let name = |mode: TranscodeMode| mode_name(mode).unwrap_or(tl!("VBR, 1 Pass"));
     if let Some(choice) = crate::select::Choice::new(tl!("Encoding"), *mode)
-        .salt(salt)
+        .id_source(id_source)
         .options(TranscodeMode::ALL.map(|choice| (choice, name(choice))))
         .show(ui)
         .picked
@@ -703,11 +703,11 @@ fn encoding_combo(
 /// A combo of what the sound is made (Dolby Digital or PCM) for `audio`.
 fn audio_combo(
     ui: &mut egui::Ui,
-    salt: impl std::hash::Hash + std::fmt::Debug,
+    id_source: impl std::hash::Hash + std::fmt::Debug,
     audio: &mut TranscodeAudio,
 ) {
     if let Some(choice) = crate::select::Choice::new(tl!("Audio:"), *audio)
-        .salt(&salt)
+        .id_source(&id_source)
         .options(TranscodeAudio::ALL.map(|choice| (choice, audio_name(choice))))
         .show(ui)
         .picked
@@ -893,7 +893,7 @@ impl DiscCraftApp {
     pub(crate) fn dvd_preset_combo(
         &self,
         ui: &mut egui::Ui,
-        salt: &str,
+        id_source: &str,
         shown: &Asset,
         (passes, width): (bool, f32),
     ) -> Option<Picked<DvdPreset>> {
@@ -906,7 +906,7 @@ impl DiscCraftApp {
         .collect();
         preset_combo(
             ui,
-            salt,
+            id_source,
             (&dvd_setting_name(shown), tl!("Automatic")),
             &presets,
             (passes, true),
@@ -919,7 +919,7 @@ impl DiscCraftApp {
     pub(crate) fn bluray_preset_combo(
         &self,
         ui: &mut egui::Ui,
-        salt: &str,
+        id_source: &str,
         shown: &Asset,
         passes: bool,
     ) -> Option<Picked<BlurayPreset>> {
@@ -938,7 +938,7 @@ impl DiscCraftApp {
         let automatic = tlf!("Automatic: {format}", format = format.automatic);
         preset_combo(
             ui,
-            salt,
+            id_source,
             (&bluray_setting_name(shown, Some(&format)), &automatic),
             &presets,
             (passes, true),
@@ -953,7 +953,7 @@ impl DiscCraftApp {
     pub(crate) fn bluray_list_combo(
         &self,
         ui: &mut egui::Ui,
-        salt: &str,
+        id_source: &str,
         shown: &Asset,
         passes: bool,
     ) -> Option<ListChoice> {
@@ -1000,7 +1000,7 @@ impl DiscCraftApp {
         };
         // As wide as the Properties panel allows (Encore's fields run to its right edge, M6.464).
         let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
-            .salt(salt)
+            .id_source(id_source)
             .unlisted(text)
             .width((ui.available_width() - 8.0).max(COMBO_WIDTH))
             .list_width(340.0);
@@ -1416,7 +1416,7 @@ fn preset_row(ui: &mut egui::Ui, index: usize, row: &mut PresetRow) -> bool {
     );
     // Encore's export formats: MPEG2-DVD, or a Blu-ray one (M6.328: for any Blu-ray format, with a peak rate).
     if let Some(bluray) = crate::select::Choice::new(tl!("Disc:"), row.bluray)
-        .salt(("quality_preset_disc", index))
+        .id_source(("quality_preset_disc", index))
         .option(false, "DVD")
         .option(true, "Blu-ray")
         .show(ui)

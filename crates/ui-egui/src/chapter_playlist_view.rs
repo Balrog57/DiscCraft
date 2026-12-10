@@ -280,10 +280,10 @@ impl DiscCraftApp {
         ui: &mut Ui,
         id: u64,
         current: PlaybackOrder,
-        salt: &str,
+        id_source: &str,
     ) {
         let chosen = crate::select::Choice::new(tl!("Playback:"), current)
-            .salt(("playback_order", id, salt))
+            .id_source(("playback_order", id, id_source))
             .options(PlaybackOrder::ALL.map(|order| (order, playback_order_label(order))))
             .show(ui)
             .picked;

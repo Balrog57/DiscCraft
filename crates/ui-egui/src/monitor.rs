@@ -909,7 +909,7 @@ pub(crate) fn zoom_combo_of(
 ) {
     let shown = crate::select::Choice::new(tl!("Magnification"), *zoom)
         .tooltip(tl!("Magnification"))
-        .salt(id)
+        .id_source(id)
         .options(choices.iter().map(|choice| (*choice, choice.label())))
         .unlisted(zoom.label())
         .width(80.0)
