@@ -67,6 +67,8 @@ for an HD Blu-ray.
 A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
 its check box before building (in SD neither can be turned on).
 
+For format references and source-to-disc checks, see [Blu-ray format qualification](../../bluray-format-qualification.md).
+
 ## 16.1 Pop-up Menus
 
 A pop-up menu is a menu that a Blu-ray shows over the playing video without stopping it. The remote's pop-up menu
