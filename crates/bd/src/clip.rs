@@ -255,7 +255,7 @@ fn build_inputs(
     Ok((inputs, streams))
 }
 
-/// Preserve Encore's default behavior, but never silently remove a unit in strict mode.
+/// Whole-track audio must fit the title. Ordinary tracks may be trimmed unless strict mode is enabled.
 fn finish_hd_audio(
     inputs: &mut [EsInput],
     end_90k: u64,
@@ -263,7 +263,8 @@ fn finish_hd_audio(
     reject_audio_tail: bool,
 ) -> Result<(), BdError> {
     for (index, input) in inputs.iter_mut().enumerate() {
-        if reject_audio_tail {
+        let whole_track = matches!(input.kind, StreamKind::TrueHd | StreamKind::DtsHdMa);
+        if reject_audio_tail || whole_track {
             let count = input
                 .units
                 .iter()
@@ -271,6 +272,11 @@ fn finish_hd_audio(
                 .count();
             if count > 0 {
                 let track = index.saturating_add(1);
+                if whole_track {
+                    return Err(BdError::Prepare(format!(
+                        "title {title}, audio track {track}: dropping {count} encoded units at or beyond the end of the video would truncate the whole Blu-ray audio track"
+                    )));
+                }
                 return Err(BdError::Prepare(format!(
                     "title {title}, audio track {track}: {count} audio units would be dropped at or beyond the end of the video; adjust the timeline or disable Reject Blu-ray Audio Truncation"
                 )));
@@ -914,6 +920,7 @@ mod audio_tail_tests {
                     pts,
                     dts: pts,
                     data: vec![0x0b, 0x77],
+                    stream_id_extension: None,
                     random_access: false,
                 })
                 .collect(),
@@ -944,6 +951,27 @@ mod audio_tail_tests {
         let mut normal = [track(&[0, 999, 1000])];
         assert!(finish_hd_audio(&mut normal, 1000, 1, false).is_ok());
         assert_eq!(normal[0].units.len(), 2);
+    }
+
+    #[test]
+    fn whole_hd_audio_requires_all_units_within_video_even_in_normal_mode() {
+        for kind in [StreamKind::TrueHd, StreamKind::DtsHdMa] {
+            let mut tracks = [EsInput {
+                kind,
+                ..track(&[0, 999, 1000])
+            }];
+            let message = finish_hd_audio(&mut tracks, 1000, 7, false)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default();
+            assert!(
+                message.contains("would truncate the whole Blu-ray audio track"),
+                "{message}"
+            );
+            assert_eq!(tracks[0].units.len(), 3);
+            assert!(finish_hd_audio(&mut tracks, 1001, 7, false).is_ok());
+            assert_eq!(tracks[0].units.len(), 3);
+        }
     }
 }
 

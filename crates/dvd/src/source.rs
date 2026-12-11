@@ -138,8 +138,14 @@ pub(crate) fn load_title(
     // along its track) is left off, so no cell ends in sound without pictures.
     if let Some(last) = video.pictures.iter().map(|picture| picture.pts).max() {
         let end = last.saturating_add(frame_time_27m(1, standard));
-        for track in &mut audio {
-            end_audio_at(track, first_pts, end);
+        for (index, track) in audio.iter_mut().enumerate() {
+            if !end_audio_at(track, first_pts, end) {
+                return Err(DvdError::Invalid(format!(
+                    "timeline {:?}, audio track {}: the whole Blu-ray audio track has encoded units at or beyond the end of the video",
+                    timeline.name,
+                    index + 1
+                )));
+            }
         }
     }
 
@@ -712,13 +718,16 @@ pub(crate) fn audio_language(project: &Project) -> Option<[u8; 2]> {
 
 /// Leaves off what `audio` plays from `end` on (27 MHz; the stream starts at `start`): the frames that start at or
 /// after it, or for LPCM the samples past it (whole 1/600 s frames).
-fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
+/// Returns false when a whole Blu-ray track cannot be used in that interval.
+fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) -> bool {
     match audio {
         LoadedAudio::Ac3 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Dts { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Mp2 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::BluRayHd { units, .. } => {
-            units.retain(|unit| i128::from(unit.pts) * 300 < i128::from(end))
+            return units
+                .iter()
+                .all(|unit| i128::from(unit.pts) * 300 < i128::from(end));
         }
         LoadedAudio::Lpcm { stream, .. } => {
             let bytes_per_second = u128::from(stream.sample_rate)
@@ -735,6 +744,7 @@ fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
             }
         }
     }
+    true
 }
 
 /// Load a whole encoded HD track, using the authored clip's declared layout and time origin.
@@ -1218,7 +1228,7 @@ mod audio_end_tests {
             language: None,
         };
         // The video ends in the middle of the fourth frame: that frame stays, the rest go.
-        end_audio_at(&mut ac3, 1000, 1000 + 3 * 864_000 + 5);
+        assert!(end_audio_at(&mut ac3, 1000, 1000 + 3 * 864_000 + 5));
         let LoadedAudio::Ac3 { stream, .. } = &ac3 else {
             panic!("not AC-3");
         };
@@ -1236,17 +1246,41 @@ mod audio_end_tests {
             },
             language: None,
         };
-        end_audio_at(&mut lpcm, 0, 13_500_000);
+        assert!(end_audio_at(&mut lpcm, 0, 13_500_000));
         let LoadedAudio::Lpcm { stream, .. } = &lpcm else {
             panic!("not LPCM");
         };
         assert_eq!(stream.data.len(), 96_000);
         // Sound shorter than the video is left as it is.
-        end_audio_at(&mut lpcm, 0, 270_000_000);
+        assert!(end_audio_at(&mut lpcm, 0, 270_000_000));
         let LoadedAudio::Lpcm { stream, .. } = &lpcm else {
             panic!("not LPCM");
         };
         assert_eq!(stream.data.len(), 96_000);
+    }
+
+    #[test]
+    fn sd_video_rejects_a_whole_bluray_track_with_a_unit_at_its_end() {
+        let mut audio = LoadedAudio::BluRayHd {
+            units: vec![disccraft_m2tsmux::EsUnit {
+                pts: 90_000,
+                dts: 90_000,
+                data: vec![0x7f],
+                stream_id_extension: Some(0x71),
+                random_access: false,
+            }],
+            coding: disccraft_bdmv::StreamCoding::DtsHdMa {
+                audio_format: 6,
+                sample_rate: 1,
+                language: *b"eng",
+            },
+        };
+        assert!(!end_audio_at(&mut audio, 0, 27_000_000));
+        assert!(end_audio_at(&mut audio, 0, 27_000_001));
+        let LoadedAudio::BluRayHd { units, .. } = audio else {
+            panic!("expected HD audio");
+        };
+        assert_eq!(units.len(), 1);
     }
 }
 
