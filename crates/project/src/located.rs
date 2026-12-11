@@ -23,10 +23,11 @@ impl Project {
     /// transcode of its own. Its transcoded sound, when it has one, becomes a sound asset of its own: it takes the
     /// video asset's place on audio tracks, and the timelines that play the video without audio tracks of their
     /// own get it as their soundtrack (cut as their video is).
+    /// Audio selected by a Blu-ray PID keeps the original M2TS because the PID belongs to that file.
     ///
     /// # Errors
     ///
-    /// When an asset for a transcoded sound cannot be added (the project's ids are used up).
+    /// When an asset for the original or transcoded sound cannot be added (the project's ids are used up).
     pub fn with_located_transcodes(&self) -> Result<Project, ProjectError> {
         let kind = self.settings.kind;
         let located: Vec<(AssetId, LocatedTranscode)> = self
@@ -41,6 +42,24 @@ impl Project {
             .collect();
         let mut project = self.clone();
         for (id, found) in located {
+            if project
+                .timelines
+                .values()
+                .flat_map(|timeline| &timeline.audio)
+                .any(|track| track.asset == id && track.blu_ray_pid.is_some())
+                && let Some(source) = self.assets.get(&id)
+            {
+                let original = project.add_asset(Path::new(&source.path))?;
+                for track in project
+                    .timelines
+                    .values_mut()
+                    .flat_map(|timeline| &mut timeline.audio)
+                {
+                    if track.asset == id && track.blu_ray_pid.is_some() {
+                        track.asset = original;
+                    }
+                }
+            }
             if let Some(asset) = project.assets.get_mut(&id) {
                 asset.path = found.video.clone();
                 asset.composition = None;
@@ -94,9 +113,56 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{AssetKind, ClipTrim, DiscKind, LocatedTranscode, Project};
+    use crate::model::{AssetKind, AudioTrack, ClipTrim, DiscKind, LocatedTranscode, Project};
+    use disccraft_test_support::TempDir;
     use std::error::Error;
     use std::path::Path;
+
+    #[test]
+    fn pid_selected_audio_keeps_its_original_source_when_video_is_replaced()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("located-pid-audio")?;
+        let source = dir.path().join("original.m2ts");
+        let video = dir.path().join("replacement.m2ts");
+        let audio = dir.path().join("replacement.ac3");
+        for path in [&source, &video, &audio] {
+            std::fs::write(path, [])?;
+        }
+
+        for located_audio in [None, Some(audio.display().to_string())] {
+            let mut project = Project::default();
+            project.settings.kind = DiscKind::BluRay;
+            let id = project.add_asset(&source)?;
+            let timeline = project.add_timeline(id, None)?;
+            project.timeline_mut(timeline).ok_or("timeline")?.audio = vec![
+                AudioTrack {
+                    blu_ray_pid: Some(0x1100),
+                    ..AudioTrack::of(id)
+                },
+                AudioTrack::of(id),
+            ];
+            project.assets.get_mut(&id).ok_or("asset")?.located_bluray = Some(LocatedTranscode {
+                video: video.display().to_string(),
+                audio: located_audio.clone(),
+            });
+            let seen = project.with_located_transcodes()?;
+            let timeline = seen.timeline(timeline).ok_or("timeline")?;
+            let asset_path = |id| seen.assets.get(&id).map(|asset| Path::new(&asset.path));
+            let [encoded, ordinary] = timeline.audio.as_slice() else {
+                return Err("expected two tracks".into());
+            };
+            assert_eq!(encoded.blu_ray_pid, Some(0x1100));
+            assert_eq!(asset_path(encoded.asset), Some(source.as_path()));
+            assert_eq!(asset_path(timeline.video), Some(video.as_path()));
+            let ordinary_path = if located_audio.is_some() {
+                &audio
+            } else {
+                &video
+            };
+            assert_eq!(asset_path(ordinary.asset), Some(ordinary_path.as_path()));
+        }
+        Ok(())
+    }
 
     /// A DVD build sees the located files: the video asset is the transcoded video, and its sound a new asset that
     /// the timeline without audio tracks takes, cut as its video; a Blu-ray build (nothing located for it) and
