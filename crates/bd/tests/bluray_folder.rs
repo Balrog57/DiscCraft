@@ -16,6 +16,66 @@ const TICKS_PER_SECOND: i64 = 254_016_000_000;
 /// ffmpeg's `bluray:` input ignores playlists shorter than 180 seconds.
 const SECONDS: u32 = 190;
 
+#[test]
+fn keeping_source_video_refuses_uhd_before_trying_to_decode_its_audio()
+-> Result<(), Box<dyn std::error::Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-uhd-source-guard")?;
+    let source = dir.path().join("uhd.mkv");
+    let fixture = Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=3840x2160:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=sample_rate=48000",
+            "-t",
+            "0.25",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "pools=none:frame-threads=1",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-c:a",
+            "truehd",
+            "-strict",
+            "experimental",
+        ])
+        .arg(&source)
+        .output()?;
+    assert!(
+        fixture.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    let mut project = Project::default();
+    project.settings.kind = DiscKind::BluRay;
+    project.settings.bd_video = disccraft_project::BdVideo::Hd1080p24;
+    project.settings.bd_source_video_only = true;
+    let asset = project.add_asset(&source)?;
+    project.add_timeline(asset, None)?;
+
+    let output = dir.path().join("out");
+    let error = build_bdmv(&project, &output).expect_err("the UHD source must be refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("3840x2160 source cannot be copied"),
+        "{message}"
+    );
+    assert!(!output.join("BDMV").exists());
+    Ok(())
+}
+
 /// A long, DVD-compliant MPEG-2 + AC-3 pair (passed through without transcoding).
 fn long_fixture(ffmpeg: &Path) -> (PathBuf, PathBuf) {
     let video = fixtures().join("bd_long.m2v");

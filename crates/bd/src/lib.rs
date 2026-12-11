@@ -299,6 +299,26 @@ pub fn build_bdmv_with(
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
 
+    if project.settings.bd_source_video_only {
+        let videos: std::collections::BTreeSet<_> = project
+            .timelines
+            .values()
+            .flat_map(disccraft_project::Timeline::videos)
+            .collect();
+        for id in videos {
+            if let Some(asset) = project.assets.get(&id)
+                && asset.bluray_transcode.is_none()
+                && let Ok(source) = disccraft_transcode::probe_video(&asset.media_file())
+                && (source.width > 1920 || source.height > 1080)
+            {
+                return Err(BdError::Prepare(format!(
+                    "{}: {}x{} source cannot be copied to an HD Blu-ray profile; select an explicit transcode preset to convert it",
+                    asset.name, source.width, source.height
+                )));
+            }
+        }
+    }
+
     let dirs = prepare_directories(out_dir)?;
     // In HD (and in SD as H.264, M10.41) the timelines' video is encoded below; their SD MPEG-2 would be made only to
     // be thrown away.
