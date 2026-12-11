@@ -320,12 +320,13 @@ fn decode_pixels(
     let top_count = height_usize.div_ceil(2);
     let bottom_count = height_usize / 2;
     let (top, bottom) = validate_offsets(state, first, bottom_count)?;
+    let (top_end, bottom_end) = field_ends(top, bottom, first, bottom_count);
 
-    decode_field(data, first, top, 0, top_count, width_usize, &mut pixels)?;
+    decode_field(data, top_end, top, 0, top_count, width_usize, &mut pixels)?;
     if bottom_count > 0 {
         decode_field(
             data,
-            first,
+            bottom_end,
             bottom,
             1,
             bottom_count,
@@ -364,6 +365,11 @@ fn validate_offsets(
     let top = usize::from(state.top.ok_or_else(|| spu_error("missing SET_DSPXA"))?);
     let bottom = usize::from(state.bottom.ok_or_else(|| spu_error("missing SET_DSPXA"))?);
 
+    // M6.703: the pixel data lies between the unit's header and its control table; a field that starts in the header
+    // would decode the unit's size and the control table's offset as pixels.
+    if top < HEADER_SIZE || (bottom_count > 0 && bottom < HEADER_SIZE) {
+        return Err(spu_error("field starts in the unit's header"));
+    }
     if top >= first {
         return Err(spu_error("top field out of range"));
     }
@@ -374,6 +380,23 @@ fn validate_offsets(
         return Err(spu_error("bottom field out of range"));
     }
     Ok((top, bottom))
+}
+
+/// The size of a subpicture unit's header: its size and the offset of its control table (2 bytes each).
+const HEADER_SIZE: usize = 4;
+
+/// M6.703: where each field's run-length data ends: at the other field's start when that comes after it, else at
+/// the control table (`first`). A field without lines (the bottom one of a one-line picture) bounds nothing, and two
+/// fields given the same start share the data up to the control table. Without this a top field whose data ran short
+/// decoded the bottom field's bytes as its own pixels instead of being refused.
+fn field_ends(top: usize, bottom: usize, first: usize, bottom_count: usize) -> (usize, usize) {
+    let top_end = if bottom_count > 0 && bottom > top {
+        bottom
+    } else {
+        first
+    };
+    let bottom_end = if top > bottom { top } else { first };
+    (top_end, bottom_end)
 }
 
 fn make_params(state: &DcsqState, x: u16, y: u16) -> SpuParams {
@@ -472,6 +495,77 @@ mod tests {
             *b = 0x08;
         }
         assert!(decode_spu(&c2).is_err());
+        Ok(())
+    }
+
+    /// Sets the unit's SET_DSPXA offsets (the first control sequence's, found after SET_DAREA).
+    fn with_offsets(data: &[u8], top: u16, bottom: u16) -> Result<Vec<u8>, SpuError> {
+        let first = usize::from(u16_at(data, 2)?);
+        let at = (first + 4..data.len())
+            .find(|&at| data.get(at) == Some(&0x06))
+            .ok_or_else(|| spu_error("no SET_DSPXA"))?;
+        let mut out = data.to_vec();
+        out[at + 1..at + 3].copy_from_slice(&top.to_be_bytes());
+        out[at + 3..at + 5].copy_from_slice(&bottom.to_be_bytes());
+        Ok(out)
+    }
+
+    /// M6.703: a field's data ends where the other field's starts. Here the bottom field is moved into the middle of
+    /// the top field's data (a three-line picture: lines 0 and 2 in the top field, line 1 in the bottom): the top field
+    /// then has only its first line's byte, and is refused instead of decoding its second line from the bytes after.
+    #[test]
+    fn a_field_does_not_run_into_the_other_field() -> Result<(), SpuError> {
+        let bitmap = Bitmap {
+            width: 2,
+            height: 3,
+            pixels: vec![0, 1, 2, 3, 1, 2],
+        };
+        let params = SpuParams {
+            x: 0,
+            y: 0,
+            colors: [0, 1, 2, 3],
+            alpha: [0, 5, 10, 15],
+            forced: false,
+            stop_delay: None,
+        };
+        let data = encode_spu(&bitmap, &params)?;
+        assert_eq!(decode_spu(&data)?.bitmap.pixels, bitmap.pixels);
+        // Each line of two pixels is one byte: the top field's two lines at 4 and 5, the bottom field's at 6.
+        let moved = with_offsets(&data, 4, 5)?;
+        assert!(decode_spu(&moved).is_err());
+        Ok(())
+    }
+
+    /// M6.703: a field that starts inside the unit's header (its size and the control table's offset) is refused.
+    #[test]
+    fn a_field_in_the_header_is_refused() -> Result<(), SpuError> {
+        let data = valid_spu()?;
+        for top in 0..4 {
+            assert!(
+                decode_spu(&with_offsets(&data, top, 5)?).is_err(),
+                "top at {top}"
+            );
+        }
+        assert!(
+            decode_spu(&with_offsets(&data, 4, 2)?).is_err(),
+            "bottom at 2"
+        );
+        Ok(())
+    }
+
+    /// M6.678: the full hostile variants of a subpicture unit decode without a panic or a hang, and a picture never
+    /// claims more pixels than its size.
+    #[test]
+    fn every_hostile_variant_decodes_without_a_panic() -> Result<(), SpuError> {
+        let data = valid_spu()?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            if let Ok(decoded) = decode_spu(variant) {
+                assert_eq!(
+                    decoded.bitmap.pixels.len(),
+                    usize::from(decoded.bitmap.width) * usize::from(decoded.bitmap.height)
+                );
+            }
+        });
         Ok(())
     }
 }

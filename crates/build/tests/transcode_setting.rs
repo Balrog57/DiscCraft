@@ -155,10 +155,21 @@ fn an_assets_bit_rate_is_what_it_is_encoded_at() {
         repeats.chunks(4).all(|four| four == ["1", "0", "1", "0"]),
         "{repeats:?}"
     );
+    // Decoded with the stream's own times (M6.656): re-timed to ffmpeg's frame rate, two pulldown pictures can round
+    // to one output time and ffmpeg's null muxer warns "non monotonically increasing dts" though the VOB's DTS rise
+    // (seen once the pictures, and with them the B pictures chosen (M6.647), changed).
     let decoded = Command::new(&ffmpeg)
         .args(["-v", "error", "-xerror", "-i"])
         .arg(&vob)
-        .args(["-f", "null", "-"])
+        .args([
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base",
+            "demux",
+            "-f",
+            "null",
+            "-",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -174,6 +185,12 @@ fn an_assets_bit_rate_is_what_it_is_encoded_at() {
     );
 
     // An HD Blu-ray (720p, where the file is encoded): its own Blu-ray setting (M6.307; the DVD one is not used).
+    // M6.649: scaled as before (bilinear): enlarged by the Lanczos kernel of "Use Maximum Render Quality" (now on
+    // unless turned off), this fixture's noise of strength 40 takes 4.8 Mbit/s at H.264's coarsest quantiser (QP 51
+    // in every slice), more than the 3 Mbit/s setting, so the rates would no longer follow it.
+    if let Some(found) = project.assets.get_mut(&asset) {
+        found.max_render_quality = false;
+    }
     project.settings.kind = DiscKind::BluRay;
     project.settings.capacity = disccraft_project::Capacity::Bd25;
     project.settings.bd_video = BdVideo::Hd720p59;

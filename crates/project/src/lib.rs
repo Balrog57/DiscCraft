@@ -73,7 +73,8 @@ pub use graphic::{
 pub use hd_frame::{design_rect, hd_frame};
 pub use ids::{AssetId, MenuId, TimelineId};
 pub use io::{
-    FORMAT, MAX_FILE_BYTES, ProjectError, SCHEMA_VERSION, from_json, load, save, to_json,
+    FORMAT, MAX_FILE_BYTES, MOST_NAME_UNITS, ProjectError, SCHEMA_VERSION, fitted_name, from_json,
+    load, save, to_json,
 };
 pub use library::{
     ButtonSpec, LIBRARY, LibraryItem, LibraryKind, MenuSpec, PresetButton, library_item,

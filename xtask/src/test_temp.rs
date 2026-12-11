@@ -5,7 +5,7 @@
 //! up, and fails the run: such a test leaves the same in the temporary folder of a plain `cargo test`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Result;
@@ -22,6 +22,30 @@ const KEPT: [&str; 5] = [
     "DiscCraft",
     "disccraft-test-settings-",
 ];
+
+/// What a failing test leaves on purpose, to be looked at again: the histories of the windows in which the UI sweep
+/// found a problem (`DISCCRAFT_SWEEP_REPLAY` replays one, M6.609). A binary that failed among others and passed when
+/// run again alone leaves its first run's there (a busy machine made five sweeps' passes slow at once, 2026-12-09);
+/// [`keep_records`] moves them beside the logs.
+const RECORDS: [&str; 1] = ["disccraft-sweep-problems"];
+
+/// Moves the [`RECORDS`] in `dir` into `logs` (replacing older ones) and returns where they went. One that cannot be
+/// moved stays, and is a leftover.
+pub fn keep_records(dir: &Path, logs: &Path) -> Vec<PathBuf> {
+    let mut moved = Vec::new();
+    for name in RECORDS {
+        let from = dir.join(name);
+        if !from.exists() {
+            continue;
+        }
+        let to = logs.join(name);
+        let _ = fs::remove_dir_all(&to);
+        if fs::rename(&from, &to).is_ok() {
+            moved.push(to);
+        }
+    }
+    moved
+}
 
 /// Whether `name` is one of [`KEPT`].
 fn kept(name: &str) -> bool {
@@ -105,6 +129,31 @@ mod tests {
             )
         );
         assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_runs_records_go_beside_the_logs() -> std::result::Result<(), String> {
+        let base = std::env::temp_dir().join(format!("xtask-test-records-{}", std::process::id()));
+        let (dir, logs) = (base.join("tmp"), base.join("logs"));
+        prepare(&dir)?;
+        let record = dir.join("disccraft-sweep-problems");
+        fs::create_dir_all(&record).map_err(|error| error.to_string())?;
+        fs::write(record.join("Menu__the_window-1-1.txt"), b"Menu")
+            .map_err(|error| error.to_string())?;
+        // An older run's records there are replaced.
+        let older = logs.join("disccraft-sweep-problems");
+        fs::create_dir_all(&older).map_err(|error| error.to_string())?;
+        fs::write(older.join("old.txt"), b"old").map_err(|error| error.to_string())?;
+        let moved = keep_records(&dir, &logs);
+        let left = leftovers(&dir);
+        let kept = fs::read_to_string(older.join("Menu__the_window-1-1.txt")).unwrap_or_default();
+        let old_gone = !older.join("old.txt").exists();
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(moved, vec![older]);
+        assert_eq!(left, (Vec::new(), 0));
+        assert_eq!(kept, "Menu");
+        assert!(old_gone);
         Ok(())
     }
 }

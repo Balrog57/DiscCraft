@@ -38,11 +38,11 @@ pub enum Layout {
 /// Pixels a line.
 const WIDTH: usize = 720;
 /// Bytes of a DIF block, of its ID, and of a DIF sequence.
-const BLOCK: usize = 80;
-const ID: usize = 3;
-const SEQUENCE: usize = 150 * BLOCK;
+pub(crate) const BLOCK: usize = 80;
+pub(crate) const ID: usize = 3;
+pub(crate) const SEQUENCE: usize = 150 * BLOCK;
 /// Bits of a compressed macro block (77 bytes after the ID).
-const MACRO_BITS: usize = 77 * 8;
+pub(crate) const MACRO_BITS: usize = 77 * 8;
 /// The compressed-data areas of the six DCT blocks (four Y, Cr, Cb) in a compressed macro block, in bits from its
 /// first byte (STA and QNO): Y 14 bytes each, Cr and Cb 10 (Fig. 30).
 const AREAS: [(usize, usize); 6] = [
@@ -61,11 +61,11 @@ const EXTRA_422: [(usize, usize); 2] = [(136, 232), (360, 456)];
 /// Bits of a block's DC coefficient, DCT mode and class number.
 const DC_BITS: usize = 12;
 /// The DC error code (§2.6, Video error code): a block whose DC is this was not reproduced.
-const DC_ERROR: i32 = -256;
+pub(crate) const DC_ERROR: i32 = -256;
 
 /// The order the coefficients are sent in (Fig. 27), as indices `8 × v + h` (`v` the row: vertical frequency, or
 /// for 2-4-8 the sum (0–3) and difference (4–7) of the fields): for 8-8 and for 2-4-8.
-const SCAN: [[u8; 64]; 2] = [
+pub(crate) const SCAN: [[u8; 64]; 2] = [
     scan_of(&[
         1, 2, 6, 7, 15, 16, 28, 29, //
         3, 5, 8, 14, 17, 27, 30, 43, //
@@ -157,7 +157,7 @@ const STEPS: [[u8; 4]; 22] = [
 const CLASS_ROW: [usize; 4] = [0, 3, 6, 5];
 
 /// The tables computed once: the inverse of each coefficient's weight (§2.2.2) and the cosines of the inverse DCT.
-struct Tables {
+pub(crate) struct Tables {
     /// 1 / W(h, v) by mode and index `8 × v + h`.
     unweight: [[f32; 64]; 2],
     /// C(k) cos(π k (2x + 1) / 16) by `8 × k + x`.
@@ -166,7 +166,7 @@ struct Tables {
     cos4: [f32; 16],
 }
 
-fn tables() -> &'static Tables {
+pub(crate) fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
         let pi = std::f64::consts::PI;
@@ -221,28 +221,31 @@ fn tables() -> &'static Tables {
 
 /// One DCT block while a video segment is read.
 #[derive(Clone)]
-struct Block {
+pub(crate) struct Block {
     /// The quantised AC coefficients by index `8 × v + h` (the DC is in `dc`).
-    coefficients: [i32; 64],
-    dc: i32,
-    /// 0: 8-8, 1: 2-4-8.
-    mode: usize,
-    class: usize,
+    pub(crate) coefficients: [i32; 64],
+    pub(crate) dc: i32,
+    /// 0: 8-8, 1: 2-4-8 (DVCPRO HD: 0 frame, 1 field DCT, block 0's for its macro block).
+    pub(crate) mode: usize,
+    pub(crate) class: usize,
+    /// The order its coefficients are sent in: [`SCAN`]`[scan]` (its mode, but always 0 for DVCPRO HD).
+    scan: usize,
     /// The place in the scan order of the next coefficient (1 to 64).
     next: usize,
     /// Its EOB was read (or its data is broken).
-    done: bool,
+    pub(crate) done: bool,
     /// The start of a code that did not fit where the block's data broke off, value and length.
     pending: (u32, usize),
 }
 
 impl Block {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Block {
             coefficients: [0; 64],
             dc: 0,
             mode: 0,
             class: 0,
+            scan: 0,
             next: 1,
             done: false,
             pending: (0, 0),
@@ -317,7 +320,7 @@ fn read_codes(block: &mut Block, source: &mut Source<'_>) {
             Code::Pair { run, amplitude } => {
                 let place = block.next + usize::from(run);
                 if amplitude != 0
-                    && let Some(&index) = SCAN[block.mode].get(place)
+                    && let Some(&index) = SCAN.get(block.scan).and_then(|scan| scan.get(place))
                     && let Some(slot) = block.coefficients.get_mut(usize::from(index))
                 {
                     *slot = i32::from(amplitude);
@@ -537,17 +540,48 @@ fn decode_segment(
     let mut qno = [0usize; 5];
     for (m, chunk) in bits.as_chunks_mut::<MACRO_BITS>().0.iter_mut().enumerate() {
         // Video DIF block 5k + m of the sequence: after the header, subcode and VAUX blocks, 15 to an audio block.
-        let v = 5 * k + m;
-        let index = 6 + (v / 15) * 16 + 1 + v % 15;
-        let start = (channel * n + sequence) * SEQUENCE + index * BLOCK + ID;
-        let bytes = frame.get(start..start + MACRO_BITS / 8)?;
-        for (i, bit) in chunk.iter_mut().enumerate() {
-            *bit = (bytes[i / 8] >> (7 - i % 8)) & 1;
-        }
-        qno[m] = usize::from(bytes[0] & 0x0F);
+        let start = (channel * n + sequence) * SEQUENCE + video_block(5 * k + m) * BLOCK + ID;
+        qno[m] = unpack(frame.get(start..start + MACRO_BITS / 8)?, chunk);
     }
     // Six DCT blocks a macro block, four at 50 Mb/s (the rest marked done, so no pass reads into them).
-    let mut blocks: [[Block; 6]; 5] = std::array::from_fn(|_| {
+    let blocks: [[Block; 6]; 5] = read_segment(&bits, areas, extra, true);
+
+    // The pixels.
+    let tables = tables();
+    Some(std::array::from_fn(|m| {
+        let (x, y, shape) = place(header.sampling, rows[m], columns[m], k);
+        let pixels = std::array::from_fn(|l| reconstruct(&blocks[m][l], qno[m], tables));
+        (x, y, shape, pixels)
+    }))
+}
+
+/// The index in its DIF sequence of video DIF block `v` (0–134): after the header, subcode and VAUX blocks, 15 to an
+/// audio block (Fig. 4).
+pub(crate) fn video_block(v: usize) -> usize {
+    6 + (v / 15) * 16 + 1 + v % 15
+}
+
+/// The 77 bytes of a compressed macro block as its bits, one a byte, in `bits`; its quantisation number.
+pub(crate) fn unpack(bytes: &[u8], bits: &mut [u8; MACRO_BITS]) -> usize {
+    for (i, bit) in bits.iter_mut().enumerate() {
+        *bit = bytes.get(i / 8).map_or(0, |byte| (byte >> (7 - i % 8)) & 1);
+    }
+    bytes.first().map_or(0, |&byte| usize::from(byte & 0x0F))
+}
+
+/// The DCT blocks of a video segment (`bits`: its five compressed macro blocks, a bit a byte), read in the three
+/// passes of §2.6 (and ST 370 §4.6): each block from its compressed-data area of `areas` (in bits from the macro
+/// block's first byte), then what is left over from the unused space of the same macro block (each area's end, and
+/// after a block of `extra` its additional AC area), then from the space no macro block used. Blocks past `areas`
+/// are left empty. `scan_by_mode`: a block's DCT mode chooses its scan order (DV's 2-4-8); otherwise every block is
+/// sent in the 8-8 order.
+pub(crate) fn read_segment<const N: usize>(
+    bits: &[u8],
+    areas: &[(usize, usize)],
+    extra: &[(usize, usize)],
+    scan_by_mode: bool,
+) -> [[Block; N]; 5] {
+    let mut blocks: [[Block; N]; 5] = std::array::from_fn(|_| {
         std::array::from_fn(|l| {
             let mut block = Block::new();
             block.done = l >= areas.len();
@@ -555,37 +589,38 @@ fn decode_segment(
         })
     });
     // The unused end of each block's area after pass 1: (start, end) in `bits`.
-    let mut unused = [[(0usize, 0usize); 6]; 5];
+    let mut unused = [[(0usize, 0usize); N]; 5];
+    let field = |from: usize, count: usize| {
+        bits.get(from..from + count)
+            .unwrap_or(&[])
+            .iter()
+            .fold(0u32, |v, &b| (v << 1) | u32::from(b))
+    };
 
     // Pass 1: each block from its own area.
     for (m, macro_blocks) in blocks.iter_mut().enumerate() {
-        for (block, &(start, end)) in macro_blocks.iter_mut().zip(areas) {
-            let l = (start, end);
+        for (index, (block, &(start, end))) in macro_blocks.iter_mut().zip(areas).enumerate() {
             let base = m * MACRO_BITS;
-            let area = &bits[base + start..base + end];
-            let field = |from: usize, count: usize| {
-                area[from..from + count]
-                    .iter()
-                    .fold(0u32, |v, &b| (v << 1) | u32::from(b))
-            };
-            let dc = field(0, 9);
+            let area = bits.get(base + start..base + end).unwrap_or(&[]);
+            let dc = field(base + start, 9);
             block.dc = if dc & 0x100 != 0 {
                 dc as i32 - 512
             } else {
                 dc as i32
             };
-            block.mode = field(9, 1) as usize;
-            block.class = field(10, 2) as usize;
+            block.mode = field(base + start + 9, 1) as usize;
+            block.class = field(base + start + 10, 2) as usize;
+            block.scan = if scan_by_mode { block.mode } else { 0 };
             let mut source = Source {
                 head: (0, 0),
-                tail: &area[DC_BITS..],
+                tail: area.get(DC_BITS..).unwrap_or(&[]),
                 at: 0,
             };
             read_codes(block, &mut source);
             if block.done {
                 let from = base + start + DC_BITS + source.tail_used();
-                if let Some(index) = areas.iter().position(|&area| area == l) {
-                    unused[m][index] = (from, base + end);
+                if let Some(slot) = unused[m].get_mut(index) {
+                    *slot = (from, base + end);
                 }
             } else {
                 block.pending = source.rest();
@@ -605,7 +640,10 @@ fn decode_segment(
                 let more = extra
                     .get(l)
                     .map_or((0, 0), |&(start, end)| (base + start, base + end));
-                bits[from..to].iter().chain(&bits[more.0..more.1]).copied()
+                let own = bits.get(from..to).unwrap_or(&[]);
+                own.iter()
+                    .chain(bits.get(more.0..more.1).unwrap_or(&[]))
+                    .copied()
             })
             .collect();
         let mut used = 0;
@@ -622,14 +660,7 @@ fn decode_segment(
     for block in blocks.iter_mut().flatten().filter(|b| !b.done) {
         used = continue_block(block, &leftover, used);
     }
-
-    // The pixels.
-    let tables = tables();
-    Some(std::array::from_fn(|m| {
-        let (x, y, shape) = place(header.sampling, rows[m], columns[m], k);
-        let pixels = std::array::from_fn(|l| reconstruct(&blocks[m][l], qno[m], tables));
-        (x, y, shape, pixels)
-    }))
+    blocks
 }
 
 /// Continues `block` from `stream`, of which `used` bits were taken already; how many are taken after it.
@@ -685,7 +716,7 @@ fn reconstruct(block: &Block, qno: usize, tables: &Tables) -> [u8; 64] {
 }
 
 /// The 8-8 inverse DCT: `c` by `8 × v + h`, `out` by `8 × y + x`.
-fn idct88(c: &[f32; 64], out: &mut [f32; 64], tables: &Tables) {
+pub(crate) fn idct88(c: &[f32; 64], out: &mut [f32; 64], tables: &Tables) {
     // Across: t[v][x] = Σ_h C(h) c[v][h] cos(π h (2x + 1) / 16).
     let mut t = [0.0f32; 64];
     for v in 0..8 {

@@ -1,4 +1,4 @@
-//! AC-3 エンコーダ（モノラル / ステレオ）。
+//! AC-3 エンコーダ（モノラル / ステレオ / 5.1）。
 //!
 //! 層: L0（docs/architecture.md §5）。
 //!
@@ -25,6 +25,9 @@ use craft_audio::ac3::encoder::{Codec, CodingMode, Config, Encoder};
 pub const STEREO_KBPS: u32 = 192;
 /// The rate of a mono soundtrack.
 pub const MONO_KBPS: u32 = 96;
+/// The rate of a 5.1 soundtrack (M6.725): 448 kbit/s, the most a DVD's AC-3 may have (a Blu-ray's too, for one
+/// encode for both).
+pub const FIVE_ONE_KBPS: u32 = 448;
 
 /// The sample rate DVD and Blu-ray audio uses.
 const SAMPLE_RATE: u32 = 48_000;
@@ -46,7 +49,7 @@ pub enum Ac3Error {
         /// What went wrong.
         message: String,
     },
-    /// The WAV is not 48 kHz, 16-bit PCM in one or two channels.
+    /// The WAV is not 48 kHz, 16-bit PCM in one, two or six channels.
     #[error("unsupported WAV: {0}")]
     Unsupported(String),
     /// The encoder refused the input.
@@ -59,23 +62,24 @@ pub enum Ac3Error {
 pub struct Encoded {
     /// AC-3 frames written (1536 samples each).
     pub frames: u64,
-    /// Channels of the source (1 or 2).
+    /// Channels of the source (1, 2 or 6).
     pub channels: u16,
     /// The rate in kbit/s.
     pub kbps: u32,
 }
 
-/// The rate for `channels` of audio.
+/// The rate for `channels` of audio: [`MONO_KBPS`], [`STEREO_KBPS`], or [`FIVE_ONE_KBPS`] for more than two (5.1).
 pub fn kbps_for(channels: u16) -> u32 {
-    if channels == 1 {
-        MONO_KBPS
-    } else {
-        STEREO_KBPS
+    match channels {
+        1 => MONO_KBPS,
+        0 | 2 => STEREO_KBPS,
+        _ => FIVE_ONE_KBPS,
     }
 }
 
-/// Encodes the 48 kHz 16-bit PCM WAV `wav` (one or two channels) into the raw AC-3 stream `out`, at
-/// [`kbps_for`] its channels.
+/// Encodes the 48 kHz 16-bit PCM WAV `wav` (one, two, or six channels: 5.1 in WAV's order, front left, front right,
+/// centre, LFE, surround left, surround right) into the raw AC-3 stream `out`, at [`kbps_for`] its channels: mono,
+/// stereo (2/0), or 3/2 with the LFE (M6.725).
 ///
 /// The encoder's analysis window delays the decoded sound by its priming samples (256); as many samples are taken off
 /// the front of the PCM, so the decoded stream lines up with the source sample for sample (its first 5 ms are the
@@ -195,16 +199,22 @@ fn frame_len(kbps: u32) -> usize {
 }
 
 fn new_encoder(channels: u16) -> Result<Encoder, Ac3Error> {
+    let (mode, lfe) = match channels {
+        1 => (CodingMode::Mono, false),
+        2 => (CodingMode::Stereo, false),
+        6 => (CodingMode::ThreeFrontTwoSurround, true),
+        other => {
+            return Err(Ac3Error::Unsupported(format!(
+                "{other} channels (1, 2 or 6 are encoded)"
+            )));
+        }
+    };
     Encoder::new(Config {
         codec: Codec::Ac3,
         sample_rate: SAMPLE_RATE,
         bitrate_kbps: kbps_for(channels),
-        mode: if channels == 1 {
-            CodingMode::Mono
-        } else {
-            CodingMode::Stereo
-        },
-        lfe: false,
+        mode,
+        lfe,
     })
     .map_err(|e| Ac3Error::Encoder(e.to_string()))
 }
@@ -272,6 +282,10 @@ impl Source<'_> {
             for plane in &mut planes {
                 plane.clear();
             }
+            // One plane a channel, in the WAV's order: the encoder takes 3/2 + LFE's planes in that order too (front
+            // left, front right, centre, LFE, surround left, surround right). Found by the test
+            // `five_one_channels_land_where_they_belong` with ffmpeg as the oracle (planes fed in another order came
+            // out in that order), not from the encoder's source.
             for frame in bytes
                 .get(..got)
                 .unwrap_or_default()
@@ -423,9 +437,10 @@ fn read_header(reader: &mut (impl Read + Seek), size: u64) -> Result<Format, Hea
                 if tag != 1 && tag != 0xFFFE {
                     return Err(bad("not PCM"));
                 }
-                if rate != SAMPLE_RATE || bits != 16 || !(1..=2).contains(&count) {
+                if rate != SAMPLE_RATE || bits != 16 || !matches!(count, 1 | 2 | 6) {
                     return Err(HeaderError::Bad(format!(
-                        "{count} channels of {bits}-bit PCM at {rate} Hz (48 kHz 16-bit mono or stereo needed)"
+                        "{count} channels of {bits}-bit PCM at {rate} Hz (48 kHz 16-bit mono, stereo or 5.1 \
+                         needed)"
                     )));
                 }
                 channels = Some(count);
@@ -437,7 +452,13 @@ fn read_header(reader: &mut (impl Read + Seek), size: u64) -> Result<Format, Hea
             }
             b"data" => {
                 let channels = channels.ok_or_else(|| bad("data before fmt"))?;
-                let data_bytes = length.min(size.saturating_sub(position));
+                let rest = size.saturating_sub(position);
+                // `0xFFFFFFFF`: to the end of the file, however long (M6.725: 5.1 past 4 GiB).
+                let data_bytes = if length == u64::from(u32::MAX) {
+                    rest
+                } else {
+                    length.min(rest)
+                };
                 return Ok(Format {
                     channels,
                     data_bytes,
@@ -502,11 +523,11 @@ mod tests {
 
     #[test]
     fn other_wavs_are_refused_not_crashed_on() {
-        // 44.1 kHz, 8-bit, 6 channels, not RIFF, truncated, data before fmt.
+        // 44.1 kHz, 8-bit, 5 channels, not RIFF, truncated, data before fmt.
         let mut rate = wav(2, &[0; 4]);
         rate[24..28].copy_from_slice(&44_100u32.to_le_bytes());
         let mut six = wav(2, &[0; 4]);
-        six[22..24].copy_from_slice(&6u16.to_le_bytes());
+        six[22..24].copy_from_slice(&5u16.to_le_bytes());
         let mut riff = wav(2, &[0; 4]);
         riff[0] = b'X';
         let truncated = wav(2, &[0; 4])[..30].to_vec();

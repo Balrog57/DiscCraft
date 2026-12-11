@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 disccraft-project.workspace = true
 disccraft-nav.workspace = true
+disccraft-menu.workspace = true
 disccraft-dvd.workspace = true
 
 [lints]

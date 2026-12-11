@@ -167,6 +167,13 @@ pub struct DiscSettings {
     /// M10.39).
     #[serde(default, skip_serializing_if = "BdCodec::is_auto")]
     pub bd_codec: BdCodec,
+    /// Fail if the Blu-ray HD multiplexer would discard audio units at the end of a title.
+    /// This does not disable transcoding or override an explicit timeline edit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_reject_audio_tail: bool,
+    /// For an HD Blu-ray, keep a title clip's video or require an explicit transcode preset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_source_video_only: bool,
     /// The folder whose files go on the disc beside the video, for a computer to read (Encore's Build panel:
     /// DVD-ROM content / BD-ROM content). Its files are in the disc's root, its folders with them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +335,23 @@ impl BdVideo {
     /// Whether this is SD (nothing written to the project file).
     pub fn is_sd(&self) -> bool {
         *self == BdVideo::Sd
+    }
+
+    /// A profile with the same coded dimensions and the source's exact frame rate (M6.701, from GitHub PR #44): at
+    /// 1080 lines a 29.97 or 25 frames/s source takes 1080i59.94 / 1080i50 (the Blu-ray formats at those rates carry
+    /// progressive frames as two fields each); a rate no format has at that size (50 or 59.94 at 1080, 30) has none.
+    pub fn with_source_frame_rate(self, num: u32, den: u32) -> Option<Self> {
+        let (_, height, ..) = self.hd()?;
+        let width = self.video_width()?;
+        if num == 0 || den == 0 {
+            return None;
+        }
+        Self::ALL.into_iter().find(|video| {
+            video.video_width() == Some(width)
+                && video.hd().is_some_and(|(_, h, n, d)| {
+                    h == height && u64::from(n) * u64::from(den) == u64::from(num) * u64::from(d)
+                })
+        })
     }
 
     /// The name in project files and commands.
@@ -678,8 +702,10 @@ pub struct Asset {
     #[serde(default = "best_quality", skip_serializing_if = "is_best_quality")]
     pub transcode_quality: u8,
     /// Encore's "Use Maximum Render Quality": its transcodes scale the pictures with the filtered scaler (fine
-    /// detail averages out instead of aliasing).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// detail averages out instead of aliasing). M6.649: on unless turned off (Encore's is off): an HD video made
+    /// into a DVD came 2 to 3.4 dB nearer a filtered reference for 1 to 3 % more time. Stored only when off, so a
+    /// project saved before (which stored it only when on) opens with it on.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
     pub max_render_quality: bool,
     /// Encore's "Use Frame Blending": where its transcodes' pictures fall between two of its frames (another frame
     /// rate), the two are mixed.
@@ -699,6 +725,15 @@ pub const MIN_QUALITY: u8 = 1;
 
 fn best_quality() -> u8 {
     BEST_QUALITY
+}
+
+fn on() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
+fn is_on(value: &bool) -> bool {
+    *value
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if takes a reference
@@ -1919,7 +1954,7 @@ impl Project {
                 bluray_video: None,
                 bluray_codec: None,
                 transcode_quality: BEST_QUALITY,
-                max_render_quality: false,
+                max_render_quality: true,
                 frame_blend: false,
                 menu_file: false,
             },
@@ -2589,7 +2624,80 @@ mod flowchart_tests {
 }
 
 #[cfg(test)]
+mod render_quality_tests {
+    use super::Project;
+    use std::path::Path;
+
+    /// M6.649: "Use Maximum Render Quality" is on for a new asset and for one a project saved before (which
+    /// stored it only when on); turned off, it is stored and opens off.
+    #[test]
+    fn maximum_render_quality_is_on_unless_turned_off() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let quality = |project: &Project| project.assets.get(&asset).map(|a| a.max_render_quality);
+        assert_eq!(quality(&project), Some(true));
+        let text = serde_json::to_string(&project)?;
+        assert!(!text.contains("maxRenderQuality"), "{text}");
+        // An older project's asset says nothing of it: on.
+        let back: Project = serde_json::from_str(&text)?;
+        assert_eq!(quality(&back), Some(true));
+        if let Some(found) = project.assets.get_mut(&asset) {
+            found.max_render_quality = false;
+        }
+        let text = serde_json::to_string(&project)?;
+        assert!(text.contains("\"maxRenderQuality\":false"), "{text}");
+        let back: Project = serde_json::from_str(&text)?;
+        assert_eq!(quality(&back), Some(false));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    /// M6.701: "Same as Source Frame Rate" keeps the format's size and takes the source's exact rate: 23.976 is not
+    /// 24, a 29.97 or 25 frames/s source at 1080 lines takes the interlaced format at that rate (1440-wide stays
+    /// 1440-wide), and a rate no format has at that size (50 or 59.94 at 1080, 30, 0) or an SD disc has none.
+    #[test]
+    fn a_format_takes_the_source_rate_at_its_size() {
+        use super::BdVideo;
+        assert_eq!(
+            BdVideo::Hd720p50.with_source_frame_rate(24_000, 1001),
+            Some(BdVideo::Hd720p23)
+        );
+        assert_eq!(
+            BdVideo::Hd720p50.with_source_frame_rate(24, 1),
+            Some(BdVideo::Hd720p24)
+        );
+        assert_eq!(
+            BdVideo::Hd720p23.with_source_frame_rate(60_000, 1001),
+            Some(BdVideo::Hd720p59)
+        );
+        assert_eq!(
+            BdVideo::Hd1080p24.with_source_frame_rate(30_000, 1001),
+            Some(BdVideo::Hd1080i59)
+        );
+        assert_eq!(
+            BdVideo::Hd1080p23.with_source_frame_rate(25, 1),
+            Some(BdVideo::Hd1080i50)
+        );
+        assert_eq!(
+            BdVideo::Hd1080i59.with_source_frame_rate(48_000, 2002),
+            Some(BdVideo::Hd1080p23)
+        );
+        assert_eq!(
+            BdVideo::Hd1440p24.with_source_frame_rate(30_000, 1001),
+            Some(BdVideo::Hd1440i59)
+        );
+        for (num, den) in [(60_000, 1001), (50, 1), (30, 1), (0, 1), (24, 0)] {
+            assert_eq!(
+                BdVideo::Hd1080p24.with_source_frame_rate(num, den),
+                None,
+                "{num}/{den}"
+            );
+        }
+        assert_eq!(BdVideo::Sd.with_source_frame_rate(24_000, 1001), None);
+    }
+
     /// M13.17: chapters for levels 6 and 4 make three versions: 6 to 8 plays both chapters, 4 and 5 the first's
     /// alternative, 1 to 3 both alternatives; each version's parental ID has a bit for each of its levels. A chapter
     /// for level 8 alone makes two; none, none. An out-of-range chapter, a level 1 and a sound are problems.

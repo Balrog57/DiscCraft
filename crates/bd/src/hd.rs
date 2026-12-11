@@ -581,6 +581,21 @@ pub(crate) fn hd_title(
             let alone = videos.len() == 1 && gap == 0;
             // A Blu-ray preset of its own transcodes it all the same (Encore's preset picked for a compliant asset).
             let forced = asset.bluray_transcode.is_some();
+            // The legacy mux may accept nearby rates. In source-only mode we must not silently retime them.
+            if project.settings.bd_source_video_only && !forced {
+                let (num, den) = disccraft_transcode::source_frame_rate(source)
+                    .map_err(|error| BdError::Prepare(format!("{}: {error}", asset.name)))?;
+                // M6.738: as near as a clip that goes on as it is must be (M6.737: 24 is not 23.976), so a rate
+                // a file gives only rounded is not refused.
+                let fps = f64::from(num) / f64::from(den.max(1));
+                if !disccraft_dvd::same_bd_rate(fps, (fps_num, fps_den)) {
+                    return Err(BdError::Prepare(format!(
+                        "{}: clip {} has source frame rate {num}/{den}, not the selected {fps_num}/{fps_den}; choose a matching profile or select an explicit transcode preset",
+                        asset.name,
+                        clip.saturating_add(1)
+                    )));
+                }
+            }
             let passthrough = if (options.codec == HdCodec::H264 || alone) && !forced {
                 let label = format!("HD: {}", asset.name);
                 disccraft_dvd::demux_h264_for_bd(source, cache_dir, format, &mut |fraction| {
@@ -670,6 +685,13 @@ pub(crate) fn hd_title(
                     disccraft_dvd::Passthrough::Stream { es, index }
                     | disccraft_dvd::Passthrough::Mpeg2 { es, index },
                 ) => (es, index),
+                None if project.settings.bd_source_video_only && !forced => {
+                    return Err(BdError::Prepare(format!(
+                        "{}: clip {} cannot be copied to the selected HD Blu-ray profile as edited; choose a compatible profile or select an explicit transcode preset",
+                        asset.name,
+                        clip.saturating_add(1)
+                    )));
+                }
                 None => cached_paths(
                     cache_dir,
                     source,

@@ -7,8 +7,10 @@
 //! show, frame by frame, the pictures the CPU's path shows (ffmpeg decodes both); M12.57: so do MP4s turned by their
 //! matrix (a phone held upright) a quarter either way and a half, turned on the card; a mirrored one goes the other
 //! way. M12.58: so do HLG and PQ (HDR) at 10 bits and BT.2020 at 8, their colours converted on the card by a table of
-//! the processor's path's conversion. It runs only on a computer with an NVIDIA card; elsewhere it says why and passes
-//! (as without ffmpeg).
+//! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`). The system's
+//! hardware H.264 encoder dropped on several threads at once leaves the process standing (NVIDIA's encoder still had a
+//! work item queued when it was released, 0xc0000005). It runs only on a computer with an NVIDIA card; elsewhere it
+//! says why and passes (as without ffmpeg).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -532,4 +534,267 @@ fn the_card_takes_other_shapes_rates_and_fields() {
     assert_eq!(frames, 24);
     disccraft_platform::use_for_transcodes(false);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M12.59: a transport stream (a Blu-ray's `.m2ts` with its 192-byte packets, a recorder's `.ts`) goes on the card
+/// too: H.264 and 10-bit HEVC, put into each by ffmpeg as they are, become frames the CPU's path makes from them.
+#[test]
+fn transport_streams_go_on_the_card() {
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-transport-streams").unwrap();
+    let h264 = dir.join("h264.mp4");
+    pattern(&ffmpeg, &h264, (1920, 1080, "24000/1001"), 48);
+    let hevc = dir.join("hevc10.mp4");
+    run(
+        &ffmpeg,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=2560x1440:rate=24000/1001",
+            "-frames:v",
+            "48",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-x265-params",
+            "log-level=error",
+            &hevc.to_string_lossy(),
+        ],
+    );
+    let mut streams = Vec::new();
+    for (from, name, m2ts) in [
+        (&h264, "h264.m2ts", true),
+        (&h264, "h264.ts", false),
+        (&hevc, "hevc10.m2ts", true),
+    ] {
+        let to = dir.join(name);
+        let mode = if m2ts { "1" } else { "0" };
+        run(
+            &ffmpeg,
+            &[
+                "-i",
+                &from.to_string_lossy(),
+                "-c",
+                "copy",
+                "-f",
+                "mpegts",
+                "-mpegts_m2ts_mode",
+                mode,
+                &to.to_string_lossy(),
+            ],
+        );
+        streams.push(to);
+    }
+    // The MP4 says whether there is a card that takes these at all.
+    if on_card_and_cpu(&ffmpeg, &h264, &options(), &dir).is_none() {
+        eprintln!("no NVIDIA card here; skipping");
+        return;
+    }
+    for source in &streams {
+        let what = source.display().to_string();
+        let (card, cpu, frames) = on_card_and_cpu(&ffmpeg, source, &options(), &dir)
+            .unwrap_or_else(|| panic!("the card did not take {what}"));
+        assert_eq!(frames, 48, "{what}");
+        same_frames((&card, &cpu), 1920, (&[], &[]), &what);
+    }
+}
+
+/// M12.60: an interlaced source whose fields stay apart (1080i H.264 into 1080i at its rate) goes on the card too:
+/// decoded woven, scaled across only (1440 wide too), each frame coded as its two fields in the source's order (the
+/// top first or the bottom), and its frames are the CPU's path's (which scales each field on its own).
+#[test]
+fn interlaced_sources_keep_their_fields_on_the_card() {
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
+        eprintln!("ffmpeg / ffprobe not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-interlaced").unwrap();
+    let mut interlaced = options();
+    interlaced.interlaced = true;
+    interlaced.fps_num = 30_000;
+    interlaced.fps_den = 1001;
+    // A progressive source into 1080i says whether the card here codes fields at all.
+    let progressive = dir.join("progressive.mp4");
+    pattern(&ffmpeg, &progressive, (1920, 1080, "30000/1001"), 30);
+    if on_card_and_cpu(&ffmpeg, &progressive, &interlaced, &dir).is_none() {
+        eprintln!("no NVIDIA card here that codes fields; skipping");
+        return;
+    }
+    for (name, width, interleave, order, top_first) in [
+        (
+            "tff1920.m2ts",
+            1920,
+            "interleave_top",
+            "tff=1:bframes=0",
+            true,
+        ),
+        (
+            "bff1920.m2ts",
+            1920,
+            "interleave_bottom",
+            "bff=1:bframes=0",
+            false,
+        ),
+        (
+            "tff1440.m2ts",
+            1440,
+            "interleave_top",
+            "tff=1:bframes=0",
+            true,
+        ),
+    ] {
+        let source = dir.join(name);
+        run(
+            &ffmpeg,
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!(
+                    "testsrc2=s=1920x1080:rate=60000/1001,scale={width}:1080,tinterlace=mode={interleave},format=yuv420p"
+                ),
+                "-t",
+                "1",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-qp",
+                "10",
+                "-flags",
+                "+ildct+ilme",
+                "-x264-params",
+                order,
+                "-aspect",
+                "16:9",
+                "-f",
+                "mpegts",
+                &source.to_string_lossy(),
+            ],
+        );
+        let (card, cpu, frames) = on_card_and_cpu(&ffmpeg, &source, &interlaced, &dir)
+            .unwrap_or_else(|| panic!("the card did not take {name}"));
+        assert_eq!(frames, 30, "{name}");
+        same_frames((&card, &cpu), 1920, (&[], &[]), name);
+        // The card's stream is coded as fields, in the source's order.
+        let probed = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                // A field a packet: the first frame takes two.
+                "-read_intervals",
+                "%+#4",
+                "-show_entries",
+                "frame=interlaced_frame,top_field_first",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(dir.join("card.h264"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&probed.stdout).into_owned();
+        let first = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(',');
+        assert_eq!(
+            first,
+            if top_first { "1,1" } else { "1,0" },
+            "{name}: {text}"
+        );
+    }
+}
+
+/// The system's hardware H.264 encoder (Media Foundation's; NVIDIA's on an NVIDIA card) opened, fed a few small
+/// pictures, finished and dropped over and over on four threads at once. NVIDIA's encoder can still have a work item
+/// of its own queued when it is shut down: released at once, the item ran on the freed encoder (0xc0000005, the whole
+/// test process gone, seen in the shapes test's mirrored source under the gate's load). Without the wait before the
+/// release this test crashed in 1 to 17 seconds (6 runs of 6); the crash ends the process, so it fails by the
+/// binary's exit code.
+#[test]
+fn encoders_dropped_on_several_threads_at_once_do_not_crash() {
+    use disccraft_platform::{HwCodec, HwVideoConfig, HwVideoEncoder};
+
+    const THREADS: usize = 4;
+    const FRAMES: usize = 4;
+    const RUNNING: std::time::Duration = std::time::Duration::from_secs(20);
+
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let config = HwVideoConfig {
+        codec: HwCodec::H264,
+        width: 640,
+        height: 360,
+        fps_num: 24_000,
+        fps_den: 1001,
+        bitrate: 15_000_000,
+        max_bitrate: 40_000_000,
+        buffer_bits: 40_000_000,
+        gop: 24,
+        b_frames: 0,
+        slices: 4,
+        sar: (1, 1),
+        cbr: false,
+        fields: None,
+    };
+    if disccraft_platform::hardware_h264_encoders().is_empty() {
+        eprintln!("no hardware H.264 encoder; skipping");
+        return;
+    }
+    if let Err(error) = HwVideoEncoder::open(&config) {
+        eprintln!("the hardware H.264 encoder refuses 640 x 360 ({error}); skipping");
+        return;
+    }
+    let (width, height) = (640usize, 360usize);
+    let round = |config: &HwVideoConfig| {
+        let mut encoder = HwVideoEncoder::open(config).unwrap();
+        let mut picture = vec![128u8; width * height * 3 / 2];
+        let mut packets = 0;
+        for frame in 0..FRAMES {
+            for (index, byte) in picture.iter_mut().take(width * height).enumerate() {
+                *byte = u8::try_from((index + frame * 7) % 200 + 16).unwrap();
+            }
+            let pts = i64::try_from(frame).unwrap() * 417_083;
+            packets += encoder.encode(&picture, pts, frame == 0).unwrap().len();
+        }
+        packets += encoder.finish().unwrap().len();
+        assert_eq!(packets, FRAMES);
+    };
+    let started = std::time::Instant::now();
+    let rounds = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                while started.elapsed() < RUNNING {
+                    // Each encoder on a thread of its own, which ends after it.
+                    std::thread::scope(|inner| {
+                        inner.spawn(|| round(&config));
+                    });
+                    rounds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    eprintln!(
+        "{} encoders opened and dropped in {:?}",
+        rounds.into_inner(),
+        started.elapsed()
+    );
 }

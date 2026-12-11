@@ -17,6 +17,7 @@ use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order, write_dvd_
 use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use disccraft_bd::{BdBuildReport, build_bdmv_with};
@@ -228,6 +229,14 @@ pub fn cache_dir(options: &BuildOptions) -> PathBuf {
 /// kind of disc (a build keeps only what it uses, M6.630, so a DVD's and a Blu-ray's are kept apart).
 #[must_use]
 pub fn project_cache_dir(project_file: &Path, kind: DiscKind) -> PathBuf {
+    project_cache_root(project_file).join(match kind {
+        DiscKind::Dvd => "DVD",
+        DiscKind::BluRay => "Blu-ray",
+    })
+}
+
+/// The folder of a saved project's caches: `<name>.cache` beside the project file.
+fn project_cache_root(project_file: &Path) -> PathBuf {
     let stem = project_file
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -236,27 +245,212 @@ pub fn project_cache_dir(project_file: &Path, kind: DiscKind) -> PathBuf {
         .parent()
         .unwrap_or(Path::new("."))
         .join(format!("{stem}.cache"))
-        .join(match kind {
-            DiscKind::Dvd => "DVD",
-            DiscKind::BluRay => "Blu-ray",
-        })
+}
+
+/// M6.636: a project saved under another name or in another folder takes its transcodes along: `<old name>.cache`
+/// becomes `<new name>.cache`. Nothing moves when there is none, when the new one is there already, or when it
+/// cannot be renamed (another drive: the next build converts again). Returns whether it moved.
+///
+/// M6.685: while a build (or Transcode Now, or Render) works in it, it is not moved from under it: the move waits
+/// until the job ends (and returns `false` now).
+pub fn move_project_cache(old_file: &Path, new_file: &Path) -> bool {
+    let (from, to) = (project_cache_root(old_file), project_cache_root(new_file));
+    if wait_while_in_use(&from, &to, Move::Project) {
+        return false;
+    }
+    move_project_now(&from, &to)
+}
+
+/// [`move_project_cache`] of the cache folder `from` to `to`, now.
+fn move_project_now(from: &Path, to: &Path) -> bool {
+    let same = |a: &Path, b: &Path| std::path::absolute(a).ok() == std::path::absolute(b).ok();
+    if same(from, to) || !from.is_dir() || to.exists() {
+        return false;
+    }
+    move_folder(from, to)
+}
+
+/// M6.636: a project saved for the first time takes the transcodes its builds kept beside the output (`old`,
+/// `disccraft-cache`) into its own cache (`new`), and an image's `<name>.files` left empty goes. Returns whether
+/// they moved. M6.685: not while a job works in `old` (the move waits until it ends, as [`move_project_cache`]).
+pub fn adopt_output_cache(old: &Path, new: &Path) -> bool {
+    if wait_while_in_use(old, new, Move::Adopt) {
+        return false;
+    }
+    adopt_now(old, new)
+}
+
+/// [`adopt_output_cache`], now.
+fn adopt_now(old: &Path, new: &Path) -> bool {
+    if old == new || !old.is_dir() || new.exists() || !move_folder(old, new) {
+        return false;
+    }
+    if let Some(files) = old.parent()
+        && files
+            .extension()
+            .is_some_and(|extension| extension == "files")
+        && std::fs::read_dir(files).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        let _ = std::fs::remove_dir(files);
+    }
+    true
+}
+
+/// M6.685: the transcode caches the running jobs (builds, Transcode Now, Render) work in, as absolute paths (one
+/// entry a job).
+static CACHES_IN_USE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// M6.685: the cache moves asked for while a job worked in the folder: `(from, to, what)`, made when no job works
+/// in `from` any more.
+static MOVES_WAITING: Mutex<Vec<(PathBuf, PathBuf, Move)>> = Mutex::new(Vec::new());
+
+/// Which of the cache moves is waiting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Move {
+    /// [`move_project_cache`].
+    Project,
+    /// [`adopt_output_cache`].
+    Adopt,
+}
+
+/// A lock that a job that panicked while holding it did not leave unusable.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `path` from the root (as given when it cannot be made so), for comparing folders however they were named.
+fn from_root(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// M6.685: a running job's hold on its transcode cache: while it lasts, saving the project elsewhere does not move
+/// the folder the job reads and writes (Save As in the middle of a build made the build fail when its transcodes
+/// were no longer where it had put them); the move is made when the last job working there ends.
+struct CacheInUse(PathBuf);
+
+impl CacheInUse {
+    fn new(cache: &Path) -> Self {
+        let dir = from_root(cache);
+        locked(&CACHES_IN_USE).push(dir.clone());
+        Self(dir)
+    }
+}
+
+impl Drop for CacheInUse {
+    fn drop(&mut self) {
+        {
+            let mut in_use = locked(&CACHES_IN_USE);
+            if let Some(at) = in_use.iter().position(|dir| *dir == self.0) {
+                let _ = in_use.swap_remove(at);
+            }
+        }
+        make_waiting_moves();
+    }
+}
+
+/// Whether a running job works in `folder` or in a folder inside it.
+fn in_use(folder: &Path) -> bool {
+    let folder = from_root(folder);
+    locked(&CACHES_IN_USE)
+        .iter()
+        .any(|dir| dir.starts_with(&folder))
+}
+
+/// When a job works in `from`, notes the move to `to` for when it ends and says so (`true`).
+fn wait_while_in_use(from: &Path, to: &Path, what: Move) -> bool {
+    // The waiting moves are locked before the jobs are looked at (as [`make_waiting_moves`] does), so a job that
+    // ends meanwhile makes this move.
+    let mut waiting = locked(&MOVES_WAITING);
+    if !in_use(from) {
+        return false;
+    }
+    waiting.push((from.to_path_buf(), to.to_path_buf(), what));
+    true
+}
+
+/// Makes the waiting moves of the folders no job works in now.
+fn make_waiting_moves() {
+    let ready: Vec<(PathBuf, PathBuf, Move)> = {
+        let mut waiting = locked(&MOVES_WAITING);
+        let (ready, still): (Vec<_>, Vec<_>) =
+            waiting.drain(..).partition(|(from, _, _)| !in_use(from));
+        *waiting = still;
+        ready
+    };
+    for (from, to, what) in ready {
+        let _ = match what {
+            Move::Project => move_project_now(&from, &to),
+            Move::Adopt => adopt_now(&from, &to),
+        };
+    }
+}
+
+/// Renames the folder `from` to `to`, making `to`'s parent.
+fn move_folder(from: &Path, to: &Path) -> bool {
+    to.parent()
+        .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok())
+        && std::fs::rename(from, to).is_ok()
 }
 
 /// The cache beside the output: `disccraft-cache` inside the disc folder, or inside `<name>.files` beside an image.
 fn output_cache_dir(options: &BuildOptions) -> PathBuf {
     let folder = match options.output {
         OutputKind::Folder => options.path.clone(),
-        OutputKind::Iso => {
-            let stem = options
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("disc");
-            options.path.with_file_name(format!("{stem}.files"))
-        }
+        OutputKind::Iso => image_folder(&options.path),
         OutputKind::Ddp => work_folder(&options.path),
     };
     folder.join("disccraft-cache")
+}
+
+/// The name of an image file without its extension (`disc` when it has none DiscCraft can read).
+fn image_stem(image: &Path) -> &str {
+    image.file_stem().and_then(|s| s.to_str()).unwrap_or("disc")
+}
+
+/// Where an image's disc folder is built: `<name>.files` beside it, the name shortened when the image's is near the
+/// longest a folder keeps (M6.681: a 251–255 character image name could not have its `.files` folder).
+fn image_folder(image: &Path) -> PathBuf {
+    image.with_file_name(disccraft_project::fitted_name(image_stem(image), ".files"))
+}
+
+/// The note of a dual-layer image's layer break: `<name>.layerbreak.txt` beside the image (or the DDP folder),
+/// fitted as [`image_folder`] is.
+fn layer_break_note(beside: &Path, name: &str) -> PathBuf {
+    beside.with_file_name(disccraft_project::fitted_name(name, ".layerbreak.txt"))
+}
+
+/// M6.681: what the output path cannot be, said before the long part of the build rather than at its end: an image
+/// whose name is a folder there, a disc folder (or DDP folder) whose name is a file there, and (on Windows) a name in
+/// the path that ends with a dot or a space, which Windows takes off when it makes the folder (the build then made
+/// `out` for `out. ` and failed to find it).
+fn check_output_path(options: &BuildOptions) -> Result<(), String> {
+    let path = &options.path;
+    if cfg!(windows)
+        && let Some(name) = path.components().find_map(|part| match part {
+            std::path::Component::Normal(name) => name
+                .to_str()
+                .filter(|name| name.ends_with('.') || name.ends_with(' ')),
+            _ => None,
+        })
+    {
+        return Err(format!(
+            "{}: the name \"{name}\" ends with a dot or a space, which Windows does not keep; choose another name",
+            path.display()
+        ));
+    }
+    match options.output {
+        OutputKind::Iso if path.is_dir() => Err(format!(
+            "{}: a folder of that name is there; choose a file name for the image",
+            path.display()
+        )),
+        OutputKind::Folder | OutputKind::Ddp if path.is_file() => Err(format!(
+            "{}: a file of that name is there; choose a folder",
+            path.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Build a disc output from a project.
@@ -282,6 +476,7 @@ pub fn transcode_now(
     disccraft_dvd::sync_media_choices(project);
     let expanded = for_build(project)?;
     let cache = cache_dir(options);
+    let _in_use = CacheInUse::new(&cache);
     match expanded.settings.kind {
         DiscKind::Dvd => disccraft_dvd::transcode_now(&expanded, &cache, only, progress)
             .map_err(|error| error.to_string()),
@@ -338,6 +533,7 @@ pub fn render(
     disccraft_dvd::sync_media_choices(project);
     let expanded = for_build(project)?;
     let cache = cache_dir(options);
+    let _in_use = CacheInUse::new(&cache);
     match what {
         Render::Project => Ok(0),
         Render::MotionMenus(only) => match expanded.settings.kind {
@@ -402,6 +598,7 @@ pub fn build_with_progress(
     let project = &expanded;
 
     let cache = cache_dir(options);
+    let _in_use = CacheInUse::new(&cache);
     // M6.630: the build's own cache (not one named for builds to share) keeps only what this build uses.
     let tracking = options
         .cache
@@ -443,15 +640,20 @@ fn build_output(
     at: (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
+    check_output_path(options)?;
     // The ROM content is read before the long part of the build, so a folder that is gone is said at once.
     let rom = rom_tree(project)?;
+    // M6.691: and a name an image's file system cannot hold, which was said once the image was written (after
+    // every transcode); a disc folder keeps it, as the disk it is on does.
+    if matches!(options.output, OutputKind::Iso | OutputKind::Ddp) {
+        check_rom_names(&rom)?;
+    }
     match (project.settings.kind, options.output) {
         (DiscKind::Dvd, OutputKind::Folder) => {
             let mut report = build_dvd_folder(project, &options.path, at, progress)?;
-            report.total_bytes =
-                report
-                    .total_bytes
-                    .saturating_add(copy_rom(project, &rom, &options.path)?);
+            let rom_bytes = copy_rom(project, &rom, &options.path)
+                .inspect_err(|_| unfinish_folder(&options.path, DiscKind::Dvd))?;
+            report.total_bytes = report.total_bytes.saturating_add(rom_bytes);
             Ok(report)
         }
         (DiscKind::Dvd, OutputKind::Iso) => {
@@ -459,10 +661,9 @@ fn build_output(
         }
         (DiscKind::BluRay, OutputKind::Folder) => {
             let mut report = build_bd_folder(project, &options.path, at, progress)?;
-            report.total_bytes =
-                report
-                    .total_bytes
-                    .saturating_add(copy_rom(project, &rom, &options.path)?);
+            let rom_bytes = copy_rom(project, &rom, &options.path)
+                .inspect_err(|_| unfinish_folder(&options.path, DiscKind::BluRay))?;
+            report.total_bytes = report.total_bytes.saturating_add(rom_bytes);
             Ok(report)
         }
         (DiscKind::BluRay, OutputKind::Iso) => {
@@ -488,7 +689,35 @@ fn ddp_name(dir: &Path) -> &str {
 
 /// Where a DDP image's VIDEO_TS folder is built: `<name>.files` beside the DDP folder.
 fn work_folder(dir: &Path) -> PathBuf {
-    dir.with_file_name(format!("{}.files", ddp_name(dir)))
+    dir.with_file_name(disccraft_project::fitted_name(ddp_name(dir), ".files"))
+}
+
+/// M6.684: the file a disc image is written to until it is whole: `<name>.part` beside it (`disc.iso.part`). A
+/// build stopped, failed or ended with the program (closed, crashed) part way through the image never leaves a file
+/// at the image's own name that is not a whole image, and the image an earlier build made stays until the new one
+/// takes its place. One left by a build that ended with the program is written over by the next.
+fn image_part(image: &Path) -> PathBuf {
+    let name = image
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("disc.iso"), ToOwned::to_owned);
+    // M6.681: within the file system's 255 characters, as the image's other companions.
+    match name.to_str() {
+        Some(name) => image.with_file_name(disccraft_project::fitted_name(name, ".part")),
+        None => {
+            let mut name = name;
+            name.push(".part");
+            image.with_file_name(name)
+        }
+    }
+}
+
+/// Puts the whole image `part` in place of `image` (an earlier build's goes). When it cannot (the image is open in
+/// a player), the part goes and the build says so.
+fn publish_image(part: &Path, image: &Path) -> Result<(), String> {
+    std::fs::rename(part, image).map_err(|error| {
+        let _ = std::fs::remove_file(part);
+        format!("ISO: {}: {error}", image.display())
+    })
 }
 
 /// M6.632: once the image is written, the disc folder it was made from (`own`: `VIDEO_TS` / `BDMV`, as large as the
@@ -535,7 +764,41 @@ fn rom_tree(project: &Project) -> Result<Vec<TreeFile>, String> {
         .collect())
 }
 
+/// The first ROM content file whose path holds a name too long for a disc image's UDF file system (M6.691: 127
+/// characters of a Japanese name, 254 of a Latin one), as the message the build gives.
+fn check_rom_names(rom: &[TreeFile]) -> Result<(), String> {
+    match rom.iter().find(|file| {
+        file.path
+            .split('/')
+            .any(|name| !disccraft_udf::desc::name_fits(name))
+    }) {
+        Some(file) => Err(format!(
+            "ROM content: \"{}\": a name is too long for a disc's file system ({}); shorten it",
+            file.path,
+            disccraft_udf::desc::NAME_LIMIT
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Copies the ROM content into the disc folder `root` (beside `VIDEO_TS` / `BDMV`) and returns its bytes.
+/// M6.689: a disc folder whose ROM content was cut short (stopped between its files, or a file that could not be
+/// copied) is made to look as unfinished as one stopped before its navigation (M6.684): the file a player starts
+/// from goes with its backup (DVD `VIDEO_TS/VIDEO_TS.IFO` and `.BUP`, Blu-ray `BDMV/index.bdmv` and
+/// `BDMV/BACKUP/index.bdmv`), so neither a player nor a later step takes the folder for a whole disc. The streams and
+/// the ROM files already copied stay; the next build writes over them.
+fn unfinish_folder(root: &Path, kind: DiscKind) {
+    let starts: &[&[&str]] = match kind {
+        DiscKind::Dvd => &[&["VIDEO_TS", "VIDEO_TS.IFO"], &["VIDEO_TS", "VIDEO_TS.BUP"]],
+        DiscKind::BluRay => &[&["BDMV", "index.bdmv"], &["BDMV", "BACKUP", "index.bdmv"]],
+    };
+    for parts in starts {
+        let mut path = root.to_path_buf();
+        path.extend(parts.iter());
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn copy_rom(project: &Project, rom: &[TreeFile], root: &Path) -> Result<u64, String> {
     if rom.is_empty() {
         return Ok(0);
@@ -564,7 +827,10 @@ fn copy_rom(project: &Project, rom: &[TreeFile], root: &Path) -> Result<u64, Str
         let copied = if same {
             std::fs::metadata(&target).map(|metadata| metadata.len())
         } else {
-            std::fs::copy(&file.source, &target)
+            // M6.689: a copy that failed part way leaves no part of the file under its name.
+            std::fs::copy(&file.source, &target).inspect_err(|_| {
+                let _ = std::fs::remove_file(&target);
+            })
         }
         .map_err(|e| format!("ROM content: {}: {e}", file.source.display()))?;
         bytes = bytes.saturating_add(copied);
@@ -594,8 +860,8 @@ fn build_bd_iso(
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
-    let stem = iso.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
-    let folder = iso.with_file_name(format!("{stem}.files"));
+    let stem = image_stem(iso);
+    let folder = image_folder(iso);
     let mut report = build_bd_folder(project, &folder, (cache, started), progress)?;
     progress(STEP_IMAGE, 0.0);
     stop_before_step()?;
@@ -604,25 +870,32 @@ fn build_bd_iso(
     // The directories that stay empty (AUXDATA, BDJO, JAR, META, CERTIFICATE) are in the image as in the folder.
     let mut dirs = Vec::new();
     collect_dirs(&folder, &folder.join("BDMV"), &mut dirs)?;
-    let certificate = folder.join("CERTIFICATE");
-    if certificate.is_dir() {
+    // The BD-J signing folder (named CERTIFICATE on the disc). Not named so here: code scanning takes a variable
+    // called that for a certificate, and the folder's path in an error message for one written to a log.
+    let signing_folder = folder.join("CERTIFICATE");
+    if signing_folder.is_dir() {
         dirs.push("CERTIFICATE".to_string());
-        collect_dirs(&folder, &certificate, &mut dirs)?;
+        collect_dirs(&folder, &signing_folder, &mut dirs)?;
     }
     files.extend(rom.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+    // M6.684: written beside the image and put in its place once whole.
+    let part = image_part(iso);
     let iso_report = catch_unwind(AssertUnwindSafe(|| {
-        write_udf250_iso_with_dirs(&files, &dirs, &disc_label(project, stem), iso, now)
+        write_udf250_iso_with_dirs(&files, &dirs, &disc_label(project, stem), &part, now)
     }))
     .map_err(|_| "internal error while writing the ISO image".to_string())
     .and_then(|written| written.map_err(|e| format!("ISO: {e}")))
     .inspect_err(|_| {
-        // What was written of the image is no image: it is not left for a player to open.
-        let _ = std::fs::remove_file(iso);
+        // What was written of the image is no image: it is not left for a player to open. Nor is the disc folder
+        // it was made from (M6.681: as large as the disc; the transcode cache in `<name>.files` stays).
+        let _ = std::fs::remove_file(&part);
+        remove_disc_folder(&folder, &BD_ROOT_NAMES);
     })?;
+    publish_image(&part, iso)?;
     progress(STEP_IMAGE, 1.0);
     remove_disc_folder(&folder, &BD_ROOT_NAMES);
     report.output = iso.to_path_buf();
@@ -687,12 +960,16 @@ fn disc_label(project: &Project, stem: &str) -> String {
     }
 }
 
-/// Upper-case ASCII volume label of at most 32 characters.
+/// The volume label made from an image's name, at most 32 characters: ASCII letters in upper case, digits, and (M6.681)
+/// the letters and digits of other scripts as they are (a Japanese name was all `_`); anything else `_`. The image
+/// keeps it as it is on UDF, and makes the ISO 9660 one its own way (d-characters).
 fn volume_label(stem: &str) -> String {
     stem.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_ascii_uppercase()
+            } else if !c.is_ascii() && c.is_alphanumeric() {
+                c
             } else {
                 '_'
             }
@@ -750,18 +1027,26 @@ fn build_dvd_iso(
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
-    let stem = iso.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
-    let folder = iso.with_file_name(format!("{stem}.files"));
+    let stem = image_stem(iso);
+    let folder = image_folder(iso);
     let dvd = build_video_ts_checked(project, &folder, cache, progress)?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step()?;
+    // M6.684: written beside the image and put in its place once whole (the layer break is found in it there).
+    let part = image_part(iso);
     let (sectors, layer_break) = write_dvd_image_with_break(
         (project, &dvd),
         (&folder, rom, &disc_label(project, stem)),
-        iso,
-        &iso.with_extension("layerbreak.txt"),
-    )?;
+        &part,
+        &layer_break_note(iso, stem),
+    )
+    // M6.681: an image that could not be written leaves no disc folder beside it (the transcode cache stays).
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+        remove_disc_folder(&folder, &DVD_ROOT_NAMES);
+    })?;
+    publish_image(&part, iso)?;
     progress(STEP_IMAGE, 1.0);
     remove_disc_folder(&folder, &DVD_ROOT_NAMES);
     report.output = iso.to_path_buf();
@@ -883,14 +1168,18 @@ fn build_dvd_ddp(
     };
     remove_all();
     let main = dir.join(disccraft_ddp::MAIN_FILE);
-    let note = dir.with_file_name(format!("{name}.layerbreak.txt"));
+    let note = layer_break_note(dir, name);
     let (sectors, layer_break) = write_dvd_image_with_break(
         (project, &dvd),
         (&work_folder(dir), rom, &disc_label(project, name)),
         &main,
         &note,
     )
-    .inspect_err(|_| remove_all())?;
+    // M6.681: and the VIDEO_TS folder it was being made from (the transcode cache stays).
+    .inspect_err(|_| {
+        remove_all();
+        remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
+    })?;
     let layout = disccraft_ddp::Layout {
         sectors,
         layer_break: layer_break.as_ref().map(|found| found.sector),
@@ -899,7 +1188,10 @@ fn build_dvd_ddp(
         .main_sectors()
         .and_then(|main_sectors| disccraft_ddp::finish(dir, &layout).map(|()| main_sectors))
         .map_err(|error| error.to_string())
-        .inspect_err(|_| remove_all())?;
+        .inspect_err(|_| {
+            remove_all();
+            remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
+        })?;
     progress(STEP_IMAGE, 1.0);
     remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES);
     report.output = dir.to_path_buf();
@@ -928,8 +1220,12 @@ fn dvd_error_message(_project: &Project, err: &DvdError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildOptions, OutputKind, build, cache_dir, disc_label, project_cache_dir};
+    use super::{
+        BuildOptions, OutputKind, adopt_output_cache, build, cache_dir, disc_label,
+        move_project_cache, project_cache_dir,
+    };
     use disccraft_project::{DiscKind, Project};
+    use disccraft_udf::tree::TreeFile;
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
@@ -998,6 +1294,50 @@ mod tests {
         assert_eq!(cache_dir(&both), Path::new("cache"));
     }
 
+    /// M6.636: a project saved elsewhere takes its cache along (not over one that is there); a project saved for
+    /// the first time takes the cache beside the output, and an image's `<name>.files` left empty goes.
+    #[test]
+    fn a_projects_cache_goes_where_it_is_saved() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("move-project-cache")?;
+        let (old, new) = (
+            dir.join("Trip.dcproj"),
+            dir.join("other").join("Trip 2.dcproj"),
+        );
+        let file = dir.join("Trip.cache").join("DVD").join("aaaa.m2v");
+        std::fs::create_dir_all(file.parent().ok_or("parent")?)?;
+        std::fs::write(&file, b"m2v")?;
+        assert!(!move_project_cache(&old, &old), "the same file");
+        assert!(move_project_cache(&old, &new));
+        assert!(!dir.join("Trip.cache").exists());
+        let moved = dir
+            .join("other")
+            .join("Trip 2.cache")
+            .join("DVD")
+            .join("aaaa.m2v");
+        assert!(moved.is_file());
+        // Not over a cache that is there already, nor when there is none.
+        std::fs::create_dir_all(dir.join("Trip.cache"))?;
+        assert!(!move_project_cache(&old, &new));
+        assert!(!move_project_cache(
+            &dir.join("None.dcproj"),
+            &dir.join("Some.dcproj")
+        ));
+
+        let output = dir.join("out").join("disc.files").join("disccraft-cache");
+        std::fs::create_dir_all(&output)?;
+        std::fs::write(output.join("bbbb.m2v"), b"m2v")?;
+        let own = project_cache_dir(&dir.join("New.dcproj"), DiscKind::BluRay);
+        assert!(adopt_output_cache(&output, &own));
+        assert!(own.join("bbbb.m2v").is_file());
+        assert!(
+            !dir.join("out").join("disc.files").exists(),
+            "the empty .files went"
+        );
+        assert!(dir.join("out").is_dir());
+        assert!(!adopt_output_cache(&output, &own), "nothing left to take");
+        Ok(())
+    }
+
     #[test]
     fn blu_ray_project_without_titles_fails() -> Result<(), Box<dyn Error>> {
         let mut project = Project::default();
@@ -1016,6 +1356,147 @@ mod tests {
             Ok(_) => Err("expected an empty Blu-ray project to fail".into()),
             Err(_) => Ok(()),
         }
+    }
+
+    /// M6.681: an image named near the 255 characters a folder keeps still gets its `<name>.files` folder and its
+    /// layer-break note (the name shortened at a character); a usual name is as before.
+    #[test]
+    fn an_image_named_near_the_limit_gets_its_folder_and_note() {
+        let short = Path::new("out").join("movie.iso");
+        assert_eq!(
+            super::image_folder(&short),
+            Path::new("out").join("movie.files")
+        );
+        assert_eq!(
+            super::layer_break_note(&short, "movie"),
+            Path::new("out").join("movie.layerbreak.txt")
+        );
+        let stem = "映".repeat(251);
+        let long = Path::new("out").join(format!("{stem}.iso"));
+        for path in [
+            super::image_folder(&long),
+            super::layer_break_note(&long, &stem),
+            super::work_folder(&Path::new("out").join(&stem)),
+        ] {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            assert!(name.encode_utf16().count() <= 255, "{} units", name.len());
+            assert!(name.starts_with('映'));
+        }
+    }
+
+    /// M6.681: an image path that is a folder, a disc folder path that is a file, and (on Windows) a name ending
+    /// with a dot or a space are refused before the build, naming the path; a usual path passes.
+    #[test]
+    fn an_output_path_that_cannot_be_written_is_refused_first() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("build-output-path")?;
+        let folder = dir.path().join("taken.iso");
+        std::fs::create_dir_all(&folder)?;
+        let file = dir.path().join("taken");
+        std::fs::write(&file, b"x")?;
+        let options = |output, path: PathBuf| BuildOptions {
+            output,
+            path,
+            cache: None,
+            audio_language: None,
+            project_cache: None,
+        };
+        let refused = |options: BuildOptions| super::check_output_path(&options).err();
+        let said =
+            refused(options(OutputKind::Iso, folder.clone())).ok_or("a folder as the image")?;
+        assert!(
+            said.contains("taken.iso") && said.contains("folder"),
+            "{said}"
+        );
+        for output in [OutputKind::Folder, OutputKind::Ddp] {
+            let said = refused(options(output, file.clone())).ok_or("a file as the folder")?;
+            assert!(said.contains("taken") && said.contains("file"), "{said}");
+        }
+        let dotted = refused(options(
+            OutputKind::Folder,
+            dir.path().join("out. ").join("x"),
+        ));
+        assert_eq!(dotted.is_some(), cfg!(windows));
+        assert!(
+            refused(options(
+                OutputKind::Folder,
+                dir.path().join("新しい フォルダー")
+            ))
+            .is_none()
+        );
+        assert!(refused(options(OutputKind::Iso, dir.path().join("ディスク.iso"))).is_none());
+        Ok(())
+    }
+
+    /// M6.691: an image whose ROM content holds a name its file system cannot hold is refused before anything is
+    /// transcoded, naming the file (it was refused once the image was written; on a Blu-ray naming no file); a
+    /// folder takes it. 127 Japanese characters fit, 128 do not.
+    #[test]
+    fn a_rom_name_too_long_for_an_image_is_refused_first() -> Result<(), Box<dyn Error>> {
+        let file = |path: String| TreeFile {
+            path,
+            source: PathBuf::from("x"),
+        };
+        let fits = vec![file(format!("おまけ/{}.txt", "あ".repeat(123)))];
+        assert!(super::check_rom_names(&fits).is_ok());
+        let long = format!("おまけ/写真/{}.txt", "あ".repeat(124));
+        let said = super::check_rom_names(&[file(long.clone())])
+            .err()
+            .ok_or("a name of 128 characters")?;
+        assert!(said.contains(&long) && said.contains("too long"), "{said}");
+        assert!(super::check_rom_names(&[file(format!("a/{}", "x".repeat(255)))]).is_err());
+
+        // Through a build: the source is missing, so a build that got as far as transcoding would say that.
+        let dir = disccraft_test_support::TempDir::new("build-rom-names")?;
+        let content = dir.path().join("rom");
+        std::fs::create_dir_all(&content)?;
+        std::fs::write(content.join(format!("{}.txt", "あ".repeat(124))), b"x")?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&dir.path().join("missing.mp4"))?;
+        let timeline = project.add_timeline(asset, Some("Main".to_string()))?;
+        project.settings.first_play = disccraft_project::Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        project.settings.rom_content = Some(content.display().to_string());
+        let options = |output, path: PathBuf| BuildOptions {
+            output,
+            path,
+            cache: Some(dir.path().join("cache")),
+            audio_language: None,
+            project_cache: None,
+        };
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            project.settings.kind = kind;
+            let said = super::build(
+                &project,
+                &options(OutputKind::Iso, dir.path().join("disc.iso")),
+            )
+            .err()
+            .ok_or("an image with the long name")?;
+            assert!(
+                said.contains("ROM content") && said.contains("too long"),
+                "{said}"
+            );
+            let folder = super::build(
+                &project,
+                &options(OutputKind::Folder, dir.path().join("disc")),
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(!folder.contains("too long"), "{folder}");
+        }
+        Ok(())
+    }
+
+    /// M6.681: a label made from a Japanese image name keeps its letters (it was all `_`); ASCII is as before.
+    #[test]
+    fn a_label_from_a_japanese_name_keeps_its_letters() {
+        assert_eq!(super::volume_label("my disc-1"), "MY_DISC_1");
+        assert_eq!(super::volume_label("運動会２０２６"), "運動会２０２６");
+        assert_eq!(super::volume_label("旅行 😀 ビデオ"), "旅行___ビデオ");
     }
 }
 

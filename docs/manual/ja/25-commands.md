@@ -80,7 +80,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.fitsBluray` — Blu-ray の形式にそのまま合うか（アセット）。取り消せない  
   `{"asset": id, "video": "sd" | "1080p23.976" | "1080p24" | "1080i59.94" | "1080i50" | "1440p23.976" | "1440p24" | "1440i59.94" | "1440i50" | "720p59.94" | "720p50" | "720p23.976" | "720p24"} → {"fits": bool (whether this video goes into a title of that format without transcoding)}`
 - `asset.setRendering` — レンダリングの設定 (最高レンダリング画質、フレームブレンド)（アセット）  
-  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling down averages the pixels covered, scaling up interpolates between pixel centres), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
+  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling with a Lanczos filter, stretched by the scale when scaling down), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
 - `asset.setIgnoreAlpha` — 素材を解釈 (アルファチャンネルを無視)（アセット）  
   `{"asset": id, "ignore": bool}`
 - `asset.setPixelAspect` — 素材を解釈（アセット）  
@@ -177,7 +177,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.removeAudioTrack` — オーディオトラックを削除（タイムライン）  
   `{"timeline": id, "track": index}`
 - `timeline.importBluray` — Blu-ray から読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
+  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
 - `timeline.addBluraySubtitle` — Blu-ray の字幕を字幕トラックに（タイムライン）  
   `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track", "kind": "subtitle" | "audio"}`
 
@@ -299,7 +299,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.11 メニュー (`menu`)
 
 - `menu.importBluray` — Blu-ray のメニューを読み込み（ファイル ▸ 読み込み）  
-  `{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
+  `{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
 - `menu.setAspect` — メニューの縦横比を設定（メニュー）  
   `{"menu": id, "aspect": "4:3" | "16:9"}`
 - `menu.setRichHighlights` — リッチカラーのハイライトを変更（メニュー）  
@@ -538,8 +538,14 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"aspect": "4:3"|"16:9"}`
 - `disc.setBlurayVideo` — Blu-ray のビデオを設定（ディスク）  
   `{"video": "sd"|"1080p23.976"|"1080p24"|"1080i59.94"|"1080i50"|"1440p23.976"|"1440p24"|"1440i59.94"|"1440i50"|"720p59.94"|"720p50"|"720p23.976"|"720p24"}`
+- `disc.matchSourceFrameRate` — 素材と同じフレームレート（ディスク）  
+  `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Blu-ray のコーデックを設定（ディスク）  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayRejectAudioTail` — Blu-ray の音声を途中で切らない（ディスク）  
+  `{"on": bool}`
+- `disc.setBluraySourceVideoOnly` — トランスコードを選ばない限り Blu-ray の元の映像を維持（ディスク）  
+  `{"on": bool}`
 - `disc.setCapacity` — 容量を設定（ディスク）  
   `{"capacity": "dvd5"|"dvd9"|"bd25"|"bd50"|"bd100"|"bd128"|{"custom":{"bytes":n}}}`
 - `disc.setParentalLevel` — ペアレンタルレベルを設定（ディスク）  
@@ -554,7 +560,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.18 Blu-ray のディスク (`bluray`)
 
 - `bluray.playlists` — Blu-ray のプレイリスト（ファイル ▸ 読み込み）。取り消せない  
-  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}`
+  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "hevc"?, "error"?}]}`
 
 ## 25.19 FilmCraft (`filmcraft`)
 

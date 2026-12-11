@@ -389,7 +389,7 @@ fn property_row(
         PropertyKind::Rating => {
             let width = ui.available_width().max(60.0);
             if let Some(choice) = crate::select::Choice::new(name.to_string(), value.clone())
-                .salt(("xmp_rating", schema.prefix))
+                .id_source(("xmp_rating", schema.prefix))
                 .options(
                     ["", "-1", "0", "1", "2", "3", "4", "5"]
                         .map(|choice| (choice.to_owned(), rating_label(choice))),

@@ -95,6 +95,12 @@ fn add(a: u32, b: u32) -> Result<u32, UdfError> {
         .ok_or_else(|| invalid("the DVD-ROM content does not fit the image"))
 }
 
+/// Whether a file of `size` bytes fits an ISO 9660 directory record's 32-bit data length: 4 GiB - 1 bytes does
+/// (M6.706: it was refused as "4 GB or more").
+fn fits_iso9660(size: u64) -> bool {
+    size <= MAX_FILE_BYTES
+}
+
 fn sectors_of(bytes: u64) -> Result<u32, UdfError> {
     u32::try_from(bytes.div_ceil(SECTOR)).map_err(|_| invalid("DVD-ROM content too large"))
 }
@@ -107,7 +113,14 @@ fn check_name(name: &str, path: &str) -> Result<(), UdfError> {
     } else {
         name.chars().count() > MAX_NAME_CHARS_8
     };
-    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) || too_long {
+    if too_long {
+        // M6.691: said as the Blu-ray image and the build's own check say it.
+        return Err(invalid(format!(
+            "DVD-ROM content: \"{path}\": a name is too long for a disc's file system ({})",
+            crate::desc::NAME_LIMIT
+        )));
+    }
+    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', '\0']) {
         return Err(invalid(format!(
             "DVD-ROM content: \"{path}\" has a name that cannot be written"
         )));
@@ -206,7 +219,7 @@ impl RomTree {
                     message: error.to_string(),
                 })?
                 .len();
-            if size >= MAX_FILE_BYTES {
+            if !fits_iso9660(size) {
                 return Err(invalid(format!(
                     "DVD-ROM content: \"{}\" is 4 GB or more, too large for a DVD's file system",
                     file.path
@@ -607,9 +620,23 @@ pub(crate) fn file_extents(lbn: u32, size: u64) -> Result<Vec<Extent>, UdfError>
 
 #[cfg(test)]
 mod tests {
-    use super::{RomTree, file_extents, unique_iso_name};
+    use super::{RomTree, file_extents, fits_iso9660, unique_iso_name};
     use crate::tree::TreeFile;
     use std::collections::BTreeSet;
+
+    /// M6.706: an ISO 9660 directory record holds a 32-bit length, so a file of 4 GiB - 1 bytes fits and one of
+    /// 4 GiB does not (the first was refused before).
+    #[test]
+    fn a_file_of_4_gib_less_a_byte_fits() {
+        assert!(fits_iso9660(4_294_967_295));
+        assert!(!fits_iso9660(4_294_967_296));
+        assert_eq!(
+            file_extents(0, 4_294_967_295)
+                .map(|extents| extents.len())
+                .ok(),
+            Some(5)
+        );
+    }
 
     fn files(dir: &std::path::Path, paths: &[&str]) -> Vec<TreeFile> {
         std::fs::create_dir_all(dir).unwrap();

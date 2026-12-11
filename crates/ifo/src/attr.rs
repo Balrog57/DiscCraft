@@ -85,7 +85,12 @@ impl VideoAttr {
         [coding | standard | aspect, self.resolution.code() << 3]
     }
 
-    /// Decode the two-byte DVD video attribute field, accepting only M2 values.
+    /// Decode the two-byte DVD video attribute field.
+    ///
+    /// M6.717: every value the attribute pages define reads (another tool's disc may set them): the aspect ratio
+    /// 4:3 (0) or 16:9 (3) with either display conversion disallowed or not (bits 1 and 0), and in the second byte
+    /// the line 21 closed caption flags (bits 7 and 6), the letterboxed flag (bit 2), the film mode flag (bit 0) and
+    /// the bit between them. Only the reserved values are refused: aspect ratios 1 and 2, resolutions 4 to 7.
     pub fn from_bytes(b: [u8; 2]) -> Result<Self, IfoError> {
         let (standard, mpeg1) = match b[0] & 0xF0 {
             0x40 => (Standard::Ntsc, false),
@@ -94,20 +99,17 @@ impl VideoAttr {
             0x10 => (Standard::Pal, true),
             _ => return Err(IfoError("unsupported video attributes".to_string())),
         };
-        let wide = match b[0] & 0x0F {
-            0x00 | 0x03 => false,
-            0x0E => true,
+        let wide = match (b[0] >> 2) & 0x03 {
+            0 => false,
+            3 => true,
             _ => return Err(IfoError("unsupported video aspect flags".to_string())),
         };
-        // Only the resolution bits may be set (no line 21 data, not letterboxed, camera mode).
-        if b[1] & !0x18 != 0 {
-            return Err(IfoError("unsupported video attributes".to_string()));
-        }
-        let resolution = match b[1] >> 3 {
+        let resolution = match (b[1] >> 3) & 0x07 {
             0 => Resolution::Full,
             1 => Resolution::Cropped,
             2 => Resolution::Half,
-            _ => Resolution::Quarter,
+            3 => Resolution::Quarter,
+            _ => return Err(IfoError("unsupported video resolution".to_string())),
         };
         Ok(Self {
             standard,
@@ -170,10 +172,18 @@ impl AudioAttr {
         out
     }
 
-    /// Decode the eight-byte DVD audio attribute field, accepting only M2 values.
+    /// Decode the eight-byte DVD audio attribute field.
+    ///
+    /// M6.717: every value the attribute pages define reads (another tool's disc may set them), though only the
+    /// coding, the channels, the language, the word length and the sampling frequency are kept: the multichannel
+    /// extension flag (byte 0 bit 4), the application mode (bits 1 and 0: karaoke, surround), the quantization / DRC
+    /// field of a coding other than LPCM (byte 1 bits 7 and 6, DRC for MPEG audio, not defined for AC-3 and DTS),
+    /// the code extension (byte 5), the application information (byte 7) and language bytes without a language
+    /// type. LPCM's word length is 16, 20 or 24 bits; its quantization 3, the reserved application mode 3 and
+    /// language types 2 and 3 are refused, as is a sampling frequency other than 48 kHz (or 96 kHz for LPCM).
     pub fn from_bytes(b: [u8; 8]) -> Result<Self, IfoError> {
-        if b[0] & 0x13 != 0 {
-            return Err(IfoError("invalid audio attribute bits".to_string()));
+        if b[0] & 0x03 == 0x03 {
+            return Err(IfoError("invalid audio application mode".to_string()));
         }
         let coding = match b[0] >> 5 {
             0 => AudioCoding::Ac3,
@@ -188,10 +198,14 @@ impl AudioAttr {
         }
         let quant = b[1] >> 6;
         let rate = (b[1] >> 4) & 0x03;
-        let bits = match quant {
-            0 => 16,
-            2 if coding == AudioCoding::Lpcm => 24,
-            _ => return Err(IfoError("unsupported audio quantization".to_string())),
+        let bits = match (coding, quant) {
+            (AudioCoding::Lpcm, 0) => 16,
+            (AudioCoding::Lpcm, 1) => 20,
+            (AudioCoding::Lpcm, 2) => 24,
+            (AudioCoding::Lpcm, _) => {
+                return Err(IfoError("unsupported audio quantization".to_string()));
+            }
+            _ => 16,
         };
         let sample_rate = match rate {
             0 => 48_000,
@@ -199,21 +213,7 @@ impl AudioAttr {
             _ => return Err(IfoError("unsupported audio sampling rate".to_string())),
         };
         let channels = (b[1] & 0x07) + 1;
-        let language = if lang_type == 1 {
-            Some([b[2], b[3]])
-        } else {
-            if b[2] != 0 || b[3] != 0 {
-                return Err(IfoError(
-                    "language bytes present without language type".to_string(),
-                ));
-            }
-            None
-        };
-        if b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
-            return Err(IfoError(
-                "non-zero reserved audio attribute bytes".to_string(),
-            ));
-        }
+        let language = (lang_type == 1).then_some([b[2], b[3]]);
         Ok(Self {
             coding,
             channels,

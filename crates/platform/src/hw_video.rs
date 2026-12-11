@@ -206,6 +206,7 @@ pub fn gpu_transcode_factory(
             shown: Some(source.shown),
             area: source.area,
             turn: source.turn,
+            fields: source.fields,
             colours: source
                 .colours
                 .as_ref()
@@ -948,6 +949,17 @@ mod imp {
         }
     }
 
+    /// How long a shut-down encoder is kept before it is released. NVIDIA's H.264 encoder (`nvEncMFTH264x.dll`) can
+    /// still have a work item of its own on Media Foundation's work queue (RTWorkQ) when it is shut down; released at
+    /// once, the encoder was freed under that item, which then ran on the freed memory: an access violation
+    /// (0xc0000005) in `RtlEnterCriticalSection` called from `nvEncMFTH264x.dll` on an RTWorkQ thread, which ended
+    /// the process (seen in `gpu_transcode`'s shapes test under the gate's load). Four threads opening, feeding and
+    /// dropping the encoder crashed in 2 to 15 seconds without a wait; with 1, 5 or 20 ms none crashed in 90 seconds
+    /// (800 encoders or more each), nor with 50 ms in about 1500 under heavy load. Shutting down through the
+    /// activation object (`ShutdownObject`) instead, or not shutting down, crashed as well. The wait is four times
+    /// the one measured under load: once per encoder, next to its seconds of coding.
+    const RELEASE_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
+
     impl Drop for Encoder {
         fn drop(&mut self) {
             // SAFETY: plain COM calls on the live MFT; it is not used after Shutdown.
@@ -959,6 +971,9 @@ mod imp {
                     let _ = shutdown.Shutdown();
                 }
             }
+            // The fields (the MFT and its interfaces) are released after this, once the encoder's own work items
+            // have run (RELEASE_GRACE).
+            std::thread::sleep(RELEASE_GRACE);
         }
     }
 }

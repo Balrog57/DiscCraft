@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use disccraft_ifo::{
     AudioAttr, AudioCoding, BcdTime, BlockPlace, Cell, Pgc, PgcCategory, SECTOR, Standard, TimeMap,
-    VideoAttr, VtsRootMenu, Vtsi, vts_attr_block, write_vtsi,
+    VideoAttr, VtsMenus, Vtsi, vts_attr_block, write_vtsi,
 };
 use disccraft_nav::{ChapterPlaylistNav, TitleNav};
 use disccraft_project::PlaybackOrder;
@@ -206,7 +206,7 @@ pub(crate) fn build_title_set(
         tmaps,
         vobu_starts,
         subpictures: loaded.subtitle_languages.clone(),
-        root_menu: root_menu(nav),
+        menus: root_menu(nav),
     };
 
     let ifo = write_vtsi(&vtsi)?;
@@ -401,15 +401,17 @@ fn build_playlist_tmap(
 
 /// The title set's root menu: the commands the remote's MENU key runs during the title (the timeline's menu
 /// remote). `None` when the timeline has none.
-fn root_menu(nav: &TitleNav) -> Option<VtsRootMenu> {
-    (!nav.menu_remote.is_empty()).then(|| VtsRootMenu {
-        // Same language unit as the VMGM menus.
-        language: *b"en",
-        pgc: Pgc {
-            prohibited_ops: crate::UOP_TIME_PLAY,
-            pre: vm_commands(&nav.menu_remote),
-            ..Pgc::default()
-        },
+fn root_menu(nav: &TitleNav) -> Option<VtsMenus> {
+    (!nav.menu_remote.is_empty()).then(|| {
+        VtsMenus::command_root(
+            // Same language unit as the VMGM menus.
+            *b"en",
+            Pgc {
+                prohibited_ops: crate::UOP_TIME_PLAY,
+                pre: vm_commands(&nav.menu_remote),
+                ..Pgc::default()
+            },
+        )
     })
 }
 
@@ -596,6 +598,7 @@ fn build_pgc(
                 first_sector: cell.first_sector,
                 last_vobu_start: cell.last_vobu_start,
                 last_sector: cell.last_sector,
+                command: 0,
             })
         })
         .collect::<Result<Vec<_>, DvdError>>()?;
@@ -711,6 +714,7 @@ mod tests {
                     last_vobu_start: c.last_vobu_start,
                     last_sector: c.last_sector,
                     still_time: 0,
+                    command: 0,
                 })
                 .collect(),
             ..Pgc::default()

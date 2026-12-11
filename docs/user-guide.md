@@ -71,7 +71,8 @@ subtitles stay 1920×1080 as the Blu-ray specification draws them. Sources shot 
 HD video averages 12 Mbps as H.264 and 25 Mbps as 1080i MPEG-2. When the titles are too long to fit the disc at that rate,
 it is lowered automatically until they fit (down to 3 Mbps for H.264 and 8 Mbps for MPEG-2; past that the disc cannot be built).
 The capacity meter and Check Project estimate with the same bitrate.
-H.264 in an `.m2ts` / `.mkv` / `.mp4` / `.mov` that a Blu-ray can carry goes on the disc as it is, without conversion (see 4.1).
+H.264 in an `.m2ts` / `.mkv` / `.mp4` / `.mov` that a Blu-ray can carry, at exactly the disc's frame rate, goes on the disc as it is,
+without conversion (see 4.1).
 
 ## 2. Getting started
 
@@ -118,6 +119,8 @@ and size under **Disc Info** in the **Build** panel; all the disc's settings in 
 - **File ▸ Save** (Ctrl+S). Building saves first as well
 - **File ▸ Save As…** (Shift+Ctrl+S)
 - Closing a project, opening another or quitting with unsaved changes asks first
+- Closing, opening or creating a project while a build, Transcode Now or Render runs asks whether to stop it
+  (**Stop** stops it and goes on once it has ended; **Cancel** leaves it running)
 
 A project (`.dcproj`) is a JSON text file. Media is not copied; it is referred to by path.
 Media that is moved elsewhere becomes "offline"; tell DiscCraft the new place with **Replace Asset…**.
@@ -274,6 +277,8 @@ switches as well.
 ### 4.1 How to import
 
 - **File ▸ Import ▸ Asset…** (Ctrl+I)
+- While a PSD or PhotoCraft file is read for importing or placing, the status bar says "Reading ‹name›…"; the
+  window keeps going, and the import (or placing) happens once the read is done
 - Drag and drop files onto the window (a dropped folder gives the media files inside it; up to 500 at a time)
 - **File ▸ Import ▸ Timeline…** (Shift+Ctrl+T): makes an asset and a timeline for each chosen video
 - **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G): makes one slideshow with the chosen images as its slides
@@ -283,10 +288,13 @@ switches as well.
   The playlist's clips are laid out in order, trimmed as it plays them, with its chapter points and an audio track
   for each sound stream DiscCraft reads (LPCM, AC-3) in the disc's language. DTS sound (of DTS-HD, its core) is
   taken out of the disc with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (it
-  does not play in the monitor); Dolby TrueHD and DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
+  does not play in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the Dolby Digital (AC-3)
+  it carries beside its own, and becomes an ordinary Dolby Digital audio track (a TrueHD stream without Dolby Digital
+  in it is named as left out, with that reason); DTS-HD LBR streams are named as left out in the status bar. Its subtitles (PG) come in too, as subtitle tracks in the disc's languages:
   they are taken out of the disc after the timeline is made, while you go on working (the status bar shows how far;
   the first time, reading a disc in a drive through takes some minutes). In a DVD project the build turns them into
-  DVD subtitles (four-color pictures). Encrypted discs cannot be read. The timeline shows at once; the clips are opened in the
+  DVD subtitles (four-color pictures). Encrypted discs cannot be read, nor the HEVC playlists of an Ultra HD Blu-ray
+  (the list says so). The timeline shows at once; the clips are opened in the
   background, so their pictures may take a minute to appear.
   With **Make the disc's menu a menu too** (on at first), the first menu the disc shows becomes a motion menu of
   the project: its picture is the first 30 seconds of the disc's menu video, with its music, and each of its
@@ -319,11 +327,16 @@ Blu-ray still carries it as it is, without conversion ("H.264 that goes on an HD
 An interlaced video at the DVD's own frame rate (1080i 59.94 or 480i for NTSC, 1080i 50 or 576i for PAL; MPEG-2 or
 H.264) keeps its two fields apart on a DVD: each field is scaled on its own and the pictures are marked interlaced, in
 the source's field order, so motion stays as smooth as in the source instead of two moments blending in every line
-(with "Use Maximum Render Quality" too, which then scales such video with the usual scaler). Where the picture moves,
+(with "Use Maximum Render Quality", when the height changes, each field's moment is first made a whole picture with
+the frames before and after it, then scaled with the filter and woven back into fields: still parts take the lines of
+both fields, so fine detail stays). Where the picture moves,
 the two fields are also predicted each on its own, so it looks better at the same bit rate. Converted to Blu-ray's
 interlaced formats (1080i 59.94 / 50 and SD), such video keeps its two fields apart the same way (predicted as fields
 too with MPEG-2); video with the bottom field first stays bottom field first. Film (23.976) and video of another frame rate are scaled as whole frames as
-before.
+before. Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD,
+another frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after
+show no motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments
+appear (720p 59.94 gets each field's motion).
 A video whose picture cannot be decoded (for example MPEG-4 Part 2, DivX / Xvid) imports, but on a disc that has to
 convert it, Check Project reports the error "The picture cannot be decoded, so the video cannot be converted for this
 disc." (so you know before a build starts).
@@ -340,7 +353,8 @@ pictures show and convert as above, chapter thumbnails included.
 
 - Its size, frame rate and scan are those of Blu-ray Video in the disc's properties (interlaced 1920×1080 at
   29.97 / 25 fps for 1080i 59.94 / 50; progressive for 1080p 23.976 / 24 and 720p). The 1080-line formats also take
-  the 1440×1080 of camcorders (HDV / AVCHD)
+  the 1440×1080 of camcorders (HDV / AVCHD). The frame rate must be exactly the same (24 fps does not match 23.976,
+  30 fps not 29.97, 60 fps not 59.94: it would play 0.1 % fast, so it is converted)
 - High or Main profile, up to level 4.1, 4:2:0 at 8 bits, and no more than 40 Mbps averaged over the whole file
 - In the disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
 - It starts with a key frame (IDR)
@@ -371,12 +385,17 @@ holding the pointer over the asset's **Blu-ray Transcode Status** in the Propert
 
 ### 4.2 Files that can be read
 
+A file's type comes from its first bytes: a file with a wrong extension or none (an MP4 named `.dat`, say) is
+imported as what it is when its format is one DiscCraft reads (the video, audio and image formats below). When the
+contents do not tell (subtitles, Craft documents, raw AC-3 or DTS streams, a file that is not found), the extension
+decides.
+
 | Kind | Extensions |
 |---|---|
-| Video | mp4, mov, m4v, avi, mkv, webm, mxf, m2v, m1v, mpg, mpeg, vob, m2ts, mts, m2t, ts, dv, dif |
+| Video | mp4, mov, m4v, avi, mkv, webm, mxf, m2v, m1v, mpg, mpeg, vob, m2ts, mts, m2t, ts, dv, dif, ogv, 3gp, 3g2 |
 | Audio | wav, ac3, eac3, ec3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff |
 | Images | png, jpg, jpeg, bmp, tif, tiff, psd, psb, pcraft, svg |
-| Subtitles | srt, vtt, txt, idx (VobSub), sup (PGS) |
+| Subtitles | srt, vtt, txt, ass, ssa, scc, mcc, stl, ttml, dfxp, smi, sami, idx (VobSub), sup (PGS) |
 | Menu designs | psd, pcraft |
 | Craft documents | `.scraft` (a SoundCraft session → audio), `.ecproj` (an EffectCraft project → video), `.fcproj` (a FilmCraft sequence → a timeline) |
 
@@ -384,7 +403,9 @@ A long sound file is not read into memory when it is opened: the part being play
 An MPEG-2 `.m2v` is also read from the file a picture at a
 time.
 
-A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted. On a DVD
+A WAV goes on the disc as it is (LPCM) when it is 16-bit 48 kHz; any other (44.1 kHz and so on) is converted (sound
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble; converted sound of five to eight channels stays
+5.1, Dolby Digital at 448 kbps, and other converted sound becomes stereo). On a DVD
 a 24-bit or 96 kHz WAV is LPCM as it is too (96 kHz 24-bit up to stereo; it takes 4.6 Mbps, which comes off the video's
 bit rate, and Check Project warns when it and a video used as it is pass the limit together). A 20-bit WAV goes on
 as 24-bit.
@@ -404,13 +425,24 @@ take the disc's own).
 
 DV from a camcorder, as the AVI a computer captured (type 1 or type 2), as a raw `.dv` / `.dif` file, in a QuickTime
 movie (`.mov`, as iMovie and Final Cut wrote it), in a Matroska file (`.mkv`) or in an MXF file (`.mxf`, such as a P2 card's), is read by DiscCraft's own decoder: NTSC (4:1:1), PAL (4:2:0) and DVCPRO's PAL (4:1:1), 4:3 and 16:9. It is converted for the disc
-with its fields kept in their order (the lower field first). A type 2 AVI's sound is its PCM stream. The sound inside the
+with its fields kept in their order, read from the DV frames' own flag (usually the lower field first; a frame marked
+upper field first or progressive is followed). A type 2 AVI's sound is its PCM stream. The sound inside the
 DV frames (a type 1 AVI, a raw DV file) is read whichever way the camera recorded it: 16-bit (48, 44.1 or 32 kHz) or
 12-bit 32 kHz. A camcorder's 12-bit sound 2 (the pair kept for audio dubbing), when it was recorded, is the file's second
-sound stream. DVCPRO50 (4:2:2, 50 Mb/s) is read too (its CH3 / CH4 are the second sound stream); DVCPRO HD is not.
+sound stream. DVCPRO50 (4:2:2, 50 Mb/s) is read too (its CH3 / CH4 are the second sound stream), and DVCPRO HD (100 Mb/s:
+1080/60i, 1080/50i, 720/60p, 720/50p): its horizontally squeezed picture (1280 × 1080, 1440 × 1080, 960 × 720) is shown
+16:9, scaled down for a DVD and kept HD on a Blu-ray, and its pairs CH1 / CH2 to CH7 / CH8 are the first to fourth sound
+streams.
 
 MPEG-1 and MPEG-2 video in an AVI (as some capture cards and converters wrote it) is read too, with the AVI's sound,
 and converted for the disc.
+
+SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) is read as BT.601, as its file
+description says.
+
+A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
+Matroska file (sound alone too), an MP4 or MOV (to the last picture it holds; a fragmented one too, even when it is
+cut inside a fragment), an AVI (up to its last whole frame) and a FLAC file.
 
 SVG is drawn at the size it is shown, so it does not blur. Subtitle text is read as UTF-8 / UTF-16 / Shift_JIS.
 
@@ -428,7 +460,7 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   Field First** or **Even Field First** (read from the headers of MPEG-2 and H.264 video, H.264 from its first picture's; interlaced H.264 in MP4
   and MKV is shown as odd field first)
 - Media that does not fit the format is converted automatically at build time (audio to Dolby Digital (AC-3)
-  192 kbps; the video bit rate is chosen to fit the disc, up to 9.8 Mbps by default)
+  192 kbps stereo or 448 kbps 5.1; the video bit rate is chosen to fit the disc, up to 9.8 Mbps by default)
 - MPEG-2 video that already fits a DVD is not converted: elementary streams (`.m2v`), program streams with
   video and sound together (`.mpg` / `.vob`; their AC-3 sound as it is), and 704×480, 352×480 and 352×240 video
   (576 / 288 lines for PAL) are all used as they are. An HD Blu-ray runs no conversion for DVD
@@ -438,8 +470,9 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   **Show in Explorer**
 - **Transcode Now**, in the right-click menu or under **File ▸ Transcode**, converts that media ahead of the build. It runs in the background (the
   status bar shows how far it is), and you can go on editing meanwhile. When it is done the transcode status becomes
-  "Transcoded", and the build uses that conversion. The conversion is kept inside the Build panel's destination. It
-  cannot be chosen for media that needs no conversion, nor for media whose picture cannot be decoded (what cannot
+  "Transcoded", and the build uses that conversion. The conversion is kept beside a saved project in
+  `<project name>.cache`, or inside the Build panel's destination for a project not saved yet. While Transcode Now or
+  Render runs, a build cannot be started (wait for it, or stop it in the Progress panel). It cannot be chosen for media that needs no conversion, nor for media whose picture cannot be decoded (what cannot
   be decoded cannot be converted either). **Revert to Original** throws a finished conversion away, so the status is
   "Untranscoded" again (the next build, or Transcode Now, makes it anew). **File ▸ Transcode ▸ Transcode All**
   converts ahead everything the project's build would convert
@@ -482,12 +515,13 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   so the rows are grayed there (**Transcode Defaults…** on the right opens the project settings where it is
   chosen). On the right are **OK**,
   **Cancel**, **Edit Quality Presets…**, **Transcode Defaults…** and two checkboxes for how the video's conversions
-  (for either kind of disc) make their pictures. **Use Maximum Render Quality** scales with a filter: a picture made
-  smaller averages the pixels each new one covers, so fine detail (thin lines, a fine pattern) turns into its
-  average instead of shimmering, and a picture made larger blends between pixel centers; it is slower. **Use Frame
+  (for either kind of disc) make their pictures. **Use Maximum Render Quality** scales with a sharp filter (Lanczos): a
+  picture made smaller keeps fine detail (thin lines, a fine pattern) from shimmering and stays crisp (an interlaced
+  video whose height changes is first made into pictures at its fields' moments), and a picture made larger is interpolated with the same filter; it is on
+  unless turned off (Encore's is off): HD video made into a DVD came 2 to 3.4 dB clearer for 1 to 3 % more time. **Use Frame
   Blending**: when the disc's frame rate differs from the video's (24 fps on a 29.97 DVD, say), a picture that falls
   between two of the video's frames mixes them by how near it is to each, instead of showing the one before it
-  again. Both are off at first, and changing one makes a new conversion. The same two preset lists are combos in
+  again. The first is on at first and the second off, and changing one makes a new conversion. The same two preset lists are combos in
   the Properties panel when a video asset is selected, with the two checkboxes under them shown gray as in Encore
   (they are changed here, in Transcode Settings), and the Transcode Settings columns show the preset's name. The
   Properties panel's **Blu-ray Transcode** combo is Encore's whole list, as in Encore: every Blu-ray preset of the TV
@@ -505,14 +539,18 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   fewer pictures, each with more bits). "High" / "Low" quality is how hard the encoder looks for movement (Encore's
   quality, 5 and 2): a "Low quality" preset searches a smaller range, to whole pixels only, so it converts faster
   and the picture is a little worse at the same bit rate. Converted MPEG-2 video (a DVD's, and an HD Blu-ray's at
-  1080i) is coded in GOPs of I B B P… as Encore's (two B pictures between the reference pictures; film too, each
-  picture repeating a field by its place in the 3:2 pulldown). A preset sets the video bit rate (used for that video whatever the others get; the others share what it
+  1080i) is coded in GOPs of I, P and B pictures: two B pictures between the reference pictures as Encore's, fewer
+  where the picture moves fast (the encoder looks ahead at the pictures and takes whichever predicts them for fewer
+  bits); film too, each picture repeating a field by its place in the 3:2 pulldown. A preset sets the video bit rate (used for that video whatever the others get; the others share what it
   leaves of the disc, and the size estimate counts it), how it is kept and the sound:
-  **VBR, 1 Pass** (the rate averages the bit rate, up to the maximum), **VBR, 2 Pass** (the whole video is gone
+  **VBR, 1 Pass** (the rate averages the bit rate, up to the maximum; Automatic uses it too. MPEG-2 first looks quickly
+  over the whole clip, writing nothing, in the first 20 % of the progress bar, so it keeps bits for the hard scenes to
+  come: the conversion takes about 1.5 times as long as without that look, about twice for HD video made into a DVD,
+  nearly as long as two passes), **VBR, 2 Pass** (the whole video is gone
   through once to measure it, writing nothing, then converted giving hard scenes more of the bits and easy ones
   fewer; it takes twice as long, and the progress bar runs once over both passes) or **CBR, 1 Pass** (the bit rate
-  is also the maximum); and **Dolby Digital** (192 kbit/s stereo) or **PCM** (the converted 48 kHz 16-bit stereo as
-  it is, 1.536 Mbit/s: it takes more of the disc and leaves that title's video less of the 9.8 Mbit/s; it covers the
+  is also the maximum); and **Dolby Digital** (192 kbit/s stereo, 448 kbit/s 5.1) or **PCM** (the converted 48 kHz 16-bit
+  sound as it is, 1.536 Mbit/s for stereo and 4.608 Mbit/s for 5.1: it takes more of the disc and leaves that title's video less of the 9.8 Mbit/s; it covers the
   video's own sound and an audio track made of it, also moved, trimmed or of several clips; the Properties panel
   shows it). A video that goes on the disc as it is shows **Don't Transcode**; a preset picked for it converts it
   all the same at the preset's settings (as in Encore; a DVD preset on a DVD, a Blu-ray one on a Blu-ray, also for
@@ -538,7 +576,8 @@ A DTS file (`.dts`) goes into a DVD's or a Blu-ray's audio track as it is, witho
   **Slideshow** (the selected slideshow). The build then takes them as they are. Any change to the project makes a
   motion menu anew. An HD Blu-ray's motion menus are made at its HD size
 - **Interpret Footage…**, in the Project panel's right-click menu, says what shape a video's pixels are. **Use the
-  asset's pixel aspect ratio** (the default) takes what the file says; **Specify pixel aspect ratio** chooses one of
+  asset's pixel aspect ratio** (the default) takes what the file says (a 4:3 or 16:9 SD AVI, Motion JPEG, uncompressed
+  or DV, says it in its OpenDML header); **Specify pixel aspect ratio** chooses one of
   Square Pixels (1.0), D1/DV NTSC (0.9091), D1/DV NTSC Widescreen 16:9 (1.2121), D1/DV PAL (1.0940), D1/DV PAL
   Widescreen 16:9 (1.4587), Anamorphic 2:1 (2.0), HD Anamorphic 1080 (1.333) and DVCPRO HD (1.5). Use it for a file
   that is shown squeezed or stretched because it says the wrong thing (or nothing) about its pixels. The thumbnail,
@@ -1081,7 +1120,7 @@ For reading a whole disc off the page — First Play, menus that lead back up, w
 ### 10.1 Importing
 
 - **Timeline ▸ Import Subtitles ▸ Text Script…** (SRT / WebVTT / text with timecodes; UTF-8 / UTF-16 /
-  Shift_JIS) adds one subtitle track to the selected timeline
+  Shift_JIS; ASS / SSA, SCC, MCC, EBU STL, TTML / DFXP and SAMI files can be chosen too) adds one subtitle track to the selected timeline
 - **Timeline ▸ Import Subtitles ▸ FAB Image Script… / Image Script…** read subtitles that are pictures (JPG,
   GIF, PNG, TIF or BMP), as Encore does. A FAB image script has one line per picture
   (`file start end left top right bottom`) and asks for the folder of its pictures; an image script starts with
@@ -1158,7 +1197,7 @@ Build panel's check list, its result and the layer break check (a tick for a goo
 
 | Category | What it looks at |
 |---|---|
-| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist |
+| Button Links | Buttons whose target is missing or whose link is not set, buttons outside the frame, a default button that does not exist, buttons the arrow keys cannot reach from the button a menu opens on, menus whose links lead only to other menus |
 | First play | Whether First Play is set |
 | Orphans | Timelines and menus no item leads to |
 | End actions | Items whose end action is not set |
@@ -1244,7 +1283,7 @@ DTS tracks are silent.
 | Region Codes | DVD only. All regions / custom (ticks for 1 to 8). **Parental level**: none, or 1 to 8 (8 is the most restricted). A player whose parental level is set lower asks for its password before the disc plays (at the start, and when a title is started from the remote) and stops when it is not given; a player with no level set plays as usual. A timeline, slideshow or chapter playlist can ask a level of its own (**Parental level** in its properties: the disc's, none, or 1 to 8), and a timeline can name what plays in its place when the level is not raised (**If Not Allowed**: another title or a menu; not set, the player stops). A timeline's chapter can have another video for players below a level (the DVD standard's parental block: **Parental Alternative** and **For Levels Below** (2 to 8) in the chapter's properties; the command is `timeline.setParentalChapter`): the title then becomes a version for each range of levels, which the player chooses by its own level (it asks no password; the other video goes on the disc with its own sound; the Project Preview plays the version for the player's parental level in Preferences ▸ Preview, the other video in its chapter, while the Monitor shows the timeline itself). The same levels are written for every country, and this has not been tried on a hardware player |
 | Parental Control | Blu-ray only. **Parental level**: none, or 1 to 8. A Blu-ray player sets its parental control as an age, so each level is given one (1 all ages, 2 six, 3 ten, 4 thirteen, 5 fifteen, 6 seventeen, 7 eighteen, 8 twenty-one). A player below that age does not start the disc (it asks no password). The levels of timelines, slideshows and chapter playlists work the same way, and a timeline below its level plays its **If Not Allowed** link (not set: the player stops); links to a chapter of that title are checked too. A chapter's **Parental Alternative** works too: the title becomes versions by age (playlists of its chapters with the alternative video in place), chosen by the player's age (a link to a chapter plays that chapter of the version). A playlist plays its items' titles in turn, as on a DVD, so each item asks its level and plays its version for the player's age. A built Blu-ray in the Project Preview plays as a player whose age is the parental level in Preferences ▸ Preview, and shows the version for that age (with the alternative video). Not tried on a hardware player |
 | Project Check | The check results (the same rows as the check window) |
-| Result | Errors, the number of titles / chapters / the size, **Simulate** (runs the VM after building to a folder) |
+| Result | Errors, the number of titles / chapters / the size, **Simulate** (runs the VM through the built DVD folder or image) |
 
 During a build the **Build Progress** dialog sits in the middle of the window, as in Encore, and the rest of the
 window cannot be used until the build ends (keys and dropped files included). It shows one bar for each thing the
@@ -1257,7 +1296,8 @@ says why in a dialog (**Copy** puts the error on the clipboard); the error also 
 - Converted media stays in `<project name>.cache` beside the project file (a folder each for DVD and Blu-ray; the next
   build skips the conversion, and folder and ISO builds use the same media). The output gets only the disc, and the
   `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps it in `disccraft-cache` at
-  the output. When a build goes through, what it did not use (conversions made before a setting changed, conversions
+  the output and moves it beside the project file when it is first saved. **Save As** under another name or in another
+  folder takes the cache along (not to another drive: the next build converts again). When a build goes through, what it did not use (conversions made before a setting changed, conversions
   of media taken out of the project) is removed from there. `--cache` on the command line keeps it elsewhere to share
   it (nothing is removed from a shared cache)
 - An ISO is UDF + ISO 9660. On Windows a double click in Explorer mounts it. The disc folder is built beside it
@@ -1278,7 +1318,7 @@ says why in a dialog (**Copy** puts the error on the clipboard); the error also 
 - With the output set to **DVD Disc** / **Blu-ray Disc**, the destination becomes **Recorder** (the drives that
   can write; **Refresh** looks again), **Write Speed** (the speeds the disc in it takes; **Maximum** is the
   fastest), **Copies** (1 to 99) and **Auto-erase rewritable discs** (a DVD-RW and the like is erased first, a
-  DVD+RW or BD-RE written over; off, only a blank disc is written) and **Verify the disc after writing** (on at
+  DVD+RW or BD-RE written over, erased first when it holds data and Windows can erase it; off, only a blank disc is written) and **Verify the disc after writing** (on at
   first; DiscCraft's own: the disc is read back and compared with the image sector by sector before it comes out),
   with the kind of disc in the recorder and its free space under them. **Build** makes an image beside the project,
   writes it to the disc, closes the disc, verifies it and opens the tray. A disc that differs from the image is
@@ -1618,7 +1658,7 @@ bit rate is what gives.
 - If the disc is over, the choices are the same three they always were: cut content, lower the rate, or
   use a bigger disc (DVD9, BD50…). DVD-9 adds the layer break, which is best placed at a scene change —
   set it by timeline and timecode under **Layer Break** ([13](#13-building)).
-- Keep the audio honest too. Converted audio is AC-3 192 kbps; AC-3, WAV and DTS go on as they are, so a
+- Keep the audio honest too. Converted audio is AC-3 192 kbps (448 kbps for 5.1); AC-3, WAV and DTS go on as they are, so a
   1.5 Mbps WAV track or a 1.5 Mbps DTS track is 1.5 Mbps taken off the video.
 - A rough figure for a DVD5: about an hour at the top rate, and two hours at a rate most people will not
   complain about. Two hours of busy action on one disc is where the quality starts to suffer.
@@ -1642,6 +1682,20 @@ authoring mode, and the **Disc** panel also chooses the video's size, SD (MPEG-2
   otherwise such a button leaves the title for that page's menu, as before)
 - HD (1080p, 720p) is H.264, and clips are joined at IDR pictures, so trims come out exactly where you
   cut them (on a DVD a converted clip is too; MPEG-2 that goes on the disc as it is is cut at a GOP start).
+- To give the disc a video's frame rate, choose an HD format in the **Disc** panel, then right-click the video
+  asset in **Project** and choose **Same as Source Frame Rate**: the disc takes the format at that size with the
+  video's frame rate (one **Edit ▸ Undo** takes it back). At 1080 lines a 29.97 or 25 frames/s video takes
+  1080i59.94 or 1080i50, the Blu-ray formats at those rates, which carry its progressive frames as two fields each;
+  a rate no format has at that size (50 or 59.94 at 1080 lines, 30) is refused, and so is a video whose pictures
+  are not evenly timed (MPEG-2 with soft pulldown). A variable-frame-rate file is taken at the rate it declares,
+  so use a fixed-rate video as the reference. The clips themselves are imported and transcoded as before.
+- Below **Blu-ray codec** the **Disc** panel of an HD Blu-ray has two check boxes, both off at first. **Keep source
+  video** stops the build when a title's clip cannot go on as it is at its exact source frame rate, instead of
+  converting it (a transcode setting chosen for the asset is still used; menus and the video that fills gaps between
+  clips are not covered). **Reject audio truncation** stops the build when sound that starts at or after the end of a
+  title's video would be left off (when it is off, a title is as long as its video, and that sound does not go on).
+  A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off
+  with its check box before building.
 - A DTS file goes on a Blu-ray as it is (its core), as on a DVD.
 - To copy an existing Dolby TrueHD track (including Atmos and the accompanying AC-3) or DTS-HD Master Audio
   track without decoding it, import the original `BDMV/STREAM/*.m2ts` file as an asset, and use
@@ -1675,9 +1729,9 @@ So that you are not looking for it:
 | Audio/Video Output | **Audio output device**: the system's default, or one of the output devices, for playback in the Monitor and the previews (from the next time playback starts; a device that is no longer there gives way to the default). **Video output**: Off, **A window of its own**, or (on Windows) one of the connected displays — the picture of the title the Monitor or a preview plays is then also shown there, full screen on that display or in a window you can put anywhere; Esc in that window turns it off. Full screen on a display of its own, the picture stays above the other windows and that display's taskbar while you work in DiscCraft's window (not when DiscCraft's window is on the same display). Menus are not sent out, only titles' pictures. **Disable video output when in the background** (on by default) takes the output window away while no DiscCraft window is in front. Kept in `config.toml` |
 | Timelines | Still duration (the slide duration of new slideshows; 6 seconds by default), Subtitle duration (the length of a subtitle added in the Monitor; 2 seconds by default), Audio language / Subtitle language (the language of new tracks; empty uses the disc's audio language), Snap subtitle clips (off by default). Kept in `config.toml` |
 | Preview | The player the Project Preview and the Monitor stand for. **TV mode**: 16:9 Widescreen, 4:3 Letterbox (a 16:9 title is shown with bars above and below, on a 4:3 screen), or 4:3 Pan & Scan (the middle of a 16:9 title fills the 4:3 screen, its sides cut). **Player region code**: All regions, or one of 1 to 8 — a DVD limited to other regions does not open in the preview (the status bar says why). **Audio language**: when the disc chooses no audio track itself, a title's first track in this language is heard. **Subtitle language**: when no subtitles are shown, a title's first subtitle track in this language is shown. A built Blu-ray opened in the preview picks its first audio and subtitle streams in these languages too, as a player does, while the disc has chosen none. **Player parental level**: None, or 1 to 8 — a disc whose parental level (Build panel) is higher does not play, as on a locked player (the preview has no password to give). The defaults (widescreen, all regions, no language, no level) play every disc as it is. **Preview playback quality**: the same choice for the Project Preview's titles (High by default). Kept in `config.toml` |
-| Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes are in the build's destination and are not touched). Nothing is ever written into or beside your media files |
+| Media | Where DiscCraft keeps its **Library Content** (your own library items) and its **Media Cache Database** (the lengths, sizes and thumbnails remembered of media files, and the indexes of MKV files and of transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`), so a large file opens at once in a later session instead of being read through again), each with **Browse…** (put it in another folder), **Default** (back beside the settings) and **Show in Explorer**. A library folder that already holds a library is opened as it is; an empty one gets the items you have now. A new cache folder is used from then on, and the old one is left as it is. **Clean** empties the media cache: the files are read again when next needed (a build's transcodes, kept beside a saved project in `<project name>.cache` or at the build's destination for a project not saved yet, are not touched). Nothing is ever written into or beside your media files |
 | Menus | Button routing (movement up, down, left and right, how and by which rule to wrap, leaving out "Next" and "Previous" buttons), the default for syncing button names. **Kept in the project** (the routing is the same whichever computer builds it) |
-| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colors goes to the encoder as it was decoded, with nothing converted. On an NVIDIA card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file, in BT.709 or in HDR (HLG, PQ) and BT.2020 (its colors converted as the processor converts them), is decoded and encoded inside the card (4K 10-bit HEVC goes from 20 frames a second to about 400), also at another frame rate, with black bars for another shape, turned upright as its file says (as a phone's often is), and as fields on a 1080i disc. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
+| Memory | **Installed RAM**, and **Transcodes at a time**: Automatic (one for every processor core), or a number. A build and Transcode Now convert several titles at once and each takes memory of its own, so choose fewer to leave more for other applications. **Use the hardware encoder for HD H.264** (Windows; it can be chosen only when a graphics card's encoder is found; off by default): a Blu-ray's 1080p and 720p H.264 is encoded on the hardware instead of the processor. In one pass (VBR or CBR) as it is; in two passes as one pass and, when its size came out more than 2 % off the target, once more with the average corrected, so that it fits the size (about four to six times as fast as two passes on the processor, at a picture as good or better). A video already at the disc's size and colors goes to the encoder as it was decoded, with nothing converted. On an NVIDIA card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport stream (`.m2ts` / `.ts` / `.mts`), in BT.709 or in HDR (HLG, PQ) and BT.2020 (its colors converted as the processor converts them), is decoded and encoded inside the card (4K 10-bit HEVC goes from 20 frames a second to about 400), also at another frame rate, with black bars for another shape, turned upright as its file says (as a phone's often is), and as fields on a 1080i disc. An interlaced source goes inside the card too when the disc is interlaced at its height and frame rate (1080i): its fields stay apart, scaled across only. 1080i is encoded on the hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50 series). Standard definition, and a video the encoder cannot open or fails on, are converted on the processor. From the CLI, the environment variable `DISCCRAFT_HARDWARE_ENCODER=1`. **Hardware encoding** (**Best Quality** / **Balanced** / **Fastest**; Balanced by default): how the hardware encoder weighs speed against quality. Balanced is about 1.4 times as fast as Best Quality with nearly the same picture (from the CLI, `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed`). **Use the graphics card to scale and convert pictures** (off by default): pictures that cannot go to the encoder as they are are scaled and converted on the card. Faster mainly when a small source is enlarged to HD (from the CLI, `DISCCRAFT_GPU_CONVERSION=1`). Kept in `config.toml` |
 | Interface | Display language (日本語 / English). On macOS the app menu's **Language** switches it too. Until you choose one, every start follows the operating system's display language (Japanese on a Japanese system; English on an English system and on one in any other language). **Appearance**: **System** (follows the OS's dark or light), **Dark** (the default) or **Light**. **Dark Theme** / **Light Theme**: the theme for each appearance (**DiscCraft (Encore)**, the default, DiscCraft's colors after Encore's; the built-in themes the other Craft apps have; or a theme in the Craft theme library). They change at once and are kept for the next start. The appearance and the themes are shared with the other Craft apps |
 
 ## 16. Keyboard shortcuts
@@ -1768,6 +1822,7 @@ cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
 cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
 cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
 cargo run -p disccraft-cli -- bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
+cargo run -p disccraft-cli -- check-disc <disc folder | .iso | DDP folder> [--json]
 cargo run -p disccraft-cli -- disc-info [--recorder E:]
 ```
 
@@ -1785,6 +1840,10 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
   playlist's chapters, `--json` gives all of it in seconds, and `--ogm` prints the chapters as an OGM chapter
   file (`CHAPTER01=00:00:00.000`). Handy for placing chapter points where a Blu-ray of the same video has them.
   Only the playlists are read; an encrypted disc's playlists are not encrypted, but its video cannot be used
+- `check-disc` checks the structure of a built DVD-Video or Blu-ray (HDMV) disc before you play or burn it: the folder
+  the disc was built into, its `VIDEO_TS` or `BDMV` folder, an image (`.iso`) or a DDP image's folder. It reads the disc
+  as it was built, without the project, and lists every broken reference or bound it finds with the file and the object
+  in it (`--json` as JSON). It exits with 1 when there is an error, so a script can stop there. Nothing is written
 - `disc-info` prints what the drive tells of the disc in a recorder: a DVD+R's or DVD+RW's media ID, whether it is
   empty, open or finalized, its sessions, each track (its start and size, whether it is reserved or blank, where
   the next write goes, the last sector written) and a dual-layer disc's first layer (and whether a writing stopped
@@ -1842,8 +1901,8 @@ Other rules:
   converted is cut on the frame
 - A 16:9 menu also uses the same 720×480 frame in SD and is shown stretched sideways (an HD Blu-ray uses a
   1920×1080 frame). The aspect ratio of a DVD's menus is the same for the whole disc
-- Converted audio is Dolby Digital (AC-3) 192 kbps. AC-3 and WAV media are used as they are, and so is DTS
-  (`.dts`)
+- Converted audio is Dolby Digital (AC-3) 192 kbps stereo, or 448 kbps 5.1 for sound of five to eight channels. AC-3 and WAV media are used as they are, and so is DTS
+  (`.dts`). Dolby Digital Plus (E-AC-3: `.eac3`, `.ec3`, or an `.ac3` holding E-AC-3) is converted to Dolby Digital
 - MPEG-2 video that fits a DVD (720 / 704 / 352 wide) is not converted. The clips of one title must have the same
   width
 - MPEG-1 video (a VCD's `.mpg`, an `.m1v`) of 352x240 (NTSC) or 352x288 (PAL) whose stream says up to 1.856 Mbps goes
@@ -1867,5 +1926,5 @@ Other rules:
 | The layout is a mess | **Window ▸ Workspace ▸ Reset “name”** |
 | The written disc does not play | Open the written folder or image in a software player (VLC and the like) and see whether ffprobe reads its streams, to tell where it stops |
 | You want to report a problem | **Copy** in **Help ▸ System Compatibility Report…** gives your setup, and **Help ▸ Reveal Log Files…** gives the log since DiscCraft started (`disccraft.log`); add them to **Help ▸ Report an Issue…**. The logs of the two starts before are `disccraft.1.log` / `.2.log`, and what happened when DiscCraft stopped unexpectedly is in `crash-<day>.log` in the same folder |
-| You want to know whether there is a newer version | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart**. DiscCraft contacts GitHub only then, and at each start once that is turned on in Preferences ▸ General |
+| You want to know whether there is a newer version | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart** (once nothing is unsaved and no disc is being written, and no build, Transcode Now or Render runs: an update that is ready waits for them, then restarts DiscCraft). DiscCraft contacts GitHub only then, and at each start once that is turned on in Preferences ▸ General |
 | A panel cannot be found | The **Window** menu has the name of every panel (one closed with × opens again from here) |

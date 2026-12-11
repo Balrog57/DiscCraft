@@ -47,7 +47,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 |---|---|
 | Want to report an issue | Use **Copy** in **Help ▸ System Compatibility Report…** for environment info, and **Help ▸ Reveal Log Files…** for the log since this launch (`disccraft.log`), then attach them to **Help ▸ Report an Issue…**. The logs of the two launches before are `disccraft.1.log` / `.2.log`, and what happened when DiscCraft crashed is in `crash-<day>.log` in the same folder |
 | Want to investigate playback compatibility in detail | Open the written folder or image in a PC player (VLC and the like) to see where it stops |
-| Want to know if a new version is available | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart**. DiscCraft contacts GitHub only then, and at each start once that is turned on in [Preferences ▸ General](18-preferences.md#181-general) |
+| Want to know if a new version is available | **Help ▸ Check for Updates…** asks GitHub. If there is a newer version, it is shown with **Download** (which opens its release page). A copy installed from the Linux AppImage, .deb, .rpm or Flatpak is replaced with **Update and Restart** (once nothing is unsaved and no disc is being written, and no build, Transcode Now or Render runs: an update that is ready waits for them, then restarts DiscCraft). DiscCraft contacts GitHub only then, and at each start once that is turned on in [Preferences ▸ General](18-preferences.md#181-general) |
 
 ## 23.5 Messages
 
@@ -64,6 +64,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Imported as timelines** | **File ▸ Import ▸ Timeline…** made a timeline of each video |
 | **Imported as a slideshow** | **File ▸ Import ▸ Slideshow…** made a slideshow of the pictures |
 | **Imported the menu** | A PSD or PhotoCraft file became a menu |
+| **Reading ‹name›…** | A PSD or PhotoCraft file is read before it is imported or placed; the window goes on meanwhile, and the import or placing happens once it is read |
 | **Replaced the menu** | **Replace Menu…** or the Library's **Replace** swapped the menu's design, keeping its links |
 | **Added a video clip** | A video went onto the timeline |
 | **Added an audio clip** | A sound file went onto an audio track |
@@ -113,7 +114,8 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Enter a timecode, a frame number (45f) or milliseconds (1501.5ms)** | The layer break's place could not be read |
 | **Enter a chapter number** | **Go to Chapter** takes a number |
 | **A build or a transcode is already running** | Wait for it to finish or stop it |
-| **Simulate is available after a folder build** | **Simulate** plays a folder output, not an image |
+| **A build or a transcode of this project is running. Stop it?** | Asked before closing the project, opening another or making a new one while a build, Transcode Now or Render runs: **Stop** stops it, and the project closes once it has ended (asking about unsaved changes then); **Cancel** keeps both. **File ▸ Exit** does not ask, as the window's close box; neither ends DiscCraft while a disc is being written |
+| **Transcode Now or Render is running: wait for it, or stop it in the Progress panel** | The tip of the unavailable **Build** button: a build does not start while Transcode Now or Render works in the same cache (writing a disc image made before does not wait) |
 | **There is no build result** | Build first |
 | **The build thread ended** | The build ended unexpectedly: build again, and report it with the log if it repeats ([23.4](#234-reporting-and-new-versions)) |
 | **The Blu-ray has no playlists** | **Import from Blu-ray** found no playlist in that folder: choose the disc's top folder |
@@ -127,6 +129,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Saved: ‹path›** | The project was saved there |
 | **Opened: ‹path›** | The project was opened |
 | **Exported: ‹path›** | The color set was written to that file |
+| **Blu-ray video set to ‹format›** | **Same as Source Frame Rate** gave the disc that format ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 | **Language: ‹name› (could not save: ‹error›)** | The language changed, but the setting could not be saved: the next start uses the old one ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
 | **The interface's theme changed** (or **The interface's theme changed (it could not be saved: ‹error›)**) | The light or dark look changed (and could not be kept for the next start) |
 | **Build finished: ‹path›** | The build is done; the path is what it made |
@@ -154,6 +157,8 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Transcoding… (‹time›)**, **Transcode finished (‹time›)** | **Transcode Now** runs, and is done |
 | **Cannot transcode: ‹reason›** | The transcode could not start or failed: the reason says why |
 | **Chapters reached: ‹n›** | **Simulate** reached that many chapters of the built disc |
+| **The built disc has ‹n› structural errors: the Build panel's Result lists them** | The disc the preview opened was checked in the background and has errors: the lines under **Simulate** in the Build panel say which file and what ([14.6](14-build.md#146-about-output)). Fix the project and build again |
+| **Copied the structure check's report** | **Copy Report** put the check's report (in English) on the clipboard, to paste into a problem report |
 | **The master timeline of this chapter playlist no longer exists.** | The chapter playlist's timeline was deleted: delete the playlist, or make a new one |
 | **Add images from the options on the right.** | An empty slideshow: add pictures |
 | **Open a menu to see its layers.** | The Layers panel shows the open menu's layers |
@@ -203,7 +208,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Cannot make the disc label: ‹reason›** | The reason says why |
 | **The disc's menu was not made: ‹reason›** | **Import from Blu-ray** took the playlist, but not the disc's first menu |
 | **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks** (and **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks (left out: ‹streams›)**, **Its menu: ‹n› buttons.**) | The playlist became a timeline (streams DiscCraft does not read were left out; the motion menu has that many buttons) |
-| **‹message› Taking the subtitles and sound out of the Blu-ray: ‹n› of ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n› (not taken out: ‹streams›)**, **‹message› Not taken out of the Blu-ray: ‹streams›** | Its subtitles and DTS sound are taken out after the import, and become subtitle and audio tracks |
+| **‹message› Taking the subtitles and sound out of the Blu-ray: ‹n› of ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n› (not taken out: ‹streams›)**, **‹message› Not taken out of the Blu-ray: ‹streams›** | Its subtitles and DTS sound (and the Dolby Digital of Dolby TrueHD sound) are taken out after the import, and become subtitle and audio tracks. A Dolby TrueHD stream without Dolby Digital in it is named among those not taken out as **‹stream› (no Dolby Digital in it)** |
 
 ### Writing a Disc
 

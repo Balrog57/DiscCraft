@@ -18,9 +18,11 @@ mod gpu_yuv;
 pub use field_type::{FieldType, field_type};
 pub use gpu_yuv::{GpuConverter, set_gpu_converter};
 mod audio;
+pub use audio::Fold;
 mod avi;
 mod avi_mpeg;
 mod blend;
+mod deinterlace;
 mod dv_decoder;
 mod dv_source;
 mod dvd_planes;
@@ -30,10 +32,15 @@ mod file_chapters;
 pub use file_chapters::file_chapters;
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
+mod bd_ac3;
+mod bd_audio;
 mod bd_dts;
 mod bd_subtitles;
 mod coded_video;
 mod colour_table;
+mod container_colour;
+mod cut_short;
+pub use bd_ac3::extract_bd_ac3;
 pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
 mod embedded_subtitles;
@@ -55,6 +62,7 @@ mod picture;
 mod pixel_aspect;
 mod plane_colour;
 mod pulldown;
+mod rate;
 mod raw_ac3;
 mod resample;
 mod session;
@@ -66,6 +74,8 @@ pub use session::{document_metadata, document_of, set_compositions};
 pub mod slideshow;
 mod sound_file;
 mod source;
+#[cfg(test)]
+mod test_mkv;
 mod ts_audio;
 pub mod ts_index;
 mod ts_probe;
@@ -167,8 +177,9 @@ pub struct TranscodeOptions {
 /// "Use Frame Blending". Both off is how DiscCraft always made them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rendering {
-    /// Scale with an area filter (scaling down) or between pixel centres (scaling up) instead of sampling two by
-    /// two pixels bilinearly: fine detail averages out instead of aliasing.
+    /// Scale with a Lanczos filter (scaling up, M6.648; down, stretched by the scale, M6.656; an interlaced picture's
+    /// fields made smaller by an area filter) instead of sampling two by two pixels bilinearly: fine detail turns into
+    /// what the smaller picture can hold instead of aliasing.
     pub max_quality: bool,
     /// Where an output picture falls between two of the source's (another frame rate), mix the two by how near
     /// it is to each instead of showing the one before it.
@@ -213,7 +224,7 @@ impl Default for TranscodeOptions {
 pub struct TranscodeOutput {
     /// MPEG-2 video elementary stream path.
     pub video: PathBuf,
-    /// Optional LPCM WAV path.
+    /// Optional LPCM WAV path: stereo, or 5.1 for a source of five to eight channels ([`Fold::FiveOne`]).
     pub audio: Option<PathBuf>,
     /// Number of encoded video frames.
     pub frames: u64,
@@ -250,7 +261,14 @@ pub fn transcode(
 
     picture::encode_video(&source, video_out, options, max_bitrate, frames, progress)?;
 
-    let audio = audio::extract_audio(&source, frames, (options.standard, film), audio_out)?;
+    // A title's sound: 5.1 stays 5.1 (M6.725).
+    let audio = audio::extract_audio(
+        &source,
+        frames,
+        (options.standard, film),
+        audio_out,
+        Fold::FiveOne,
+    )?;
 
     Ok(TranscodeOutput {
         video: video_out.to_path_buf(),
@@ -259,7 +277,7 @@ pub fn transcode(
     })
 }
 
-/// Transcode an audio-only input to a 48 kHz stereo 16-bit WAV file.
+/// Transcode an audio-only input to a 48 kHz stereo 16-bit WAV file (a DVD menu's sound).
 ///
 /// If `seconds` is `None`, the source duration is used. Returns the number of
 /// seconds actually written.
@@ -268,10 +286,11 @@ pub fn transcode_audio(
     wav_out: &Path,
     seconds: Option<f64>,
 ) -> Result<f64, TranscodeError> {
-    transcode_audio_stream(input, 0, wav_out, seconds)
+    transcode_audio_stream(input, 0, wav_out, seconds, Fold::Stereo)
 }
 
-/// [`transcode_audio`] of sound stream `stream` of the file (M6.418: 0 the first).
+/// [`transcode_audio`] of sound stream `stream` of the file (M6.418: 0 the first), with as many channels as `fold`
+/// says (M6.725: [`Fold::FiveOne`] keeps a source of five to eight channels 5.1).
 ///
 /// # Errors
 ///
@@ -281,6 +300,7 @@ pub fn transcode_audio_stream(
     stream: usize,
     wav_out: &Path,
     seconds: Option<f64>,
+    fold: Fold,
 ) -> Result<f64, TranscodeError> {
     let source = source::Source::open_audio_or_extracted(input)?.with_stream(stream);
 
@@ -293,8 +313,33 @@ pub fn transcode_audio_stream(
         })?,
     };
 
-    let written = audio::extract_audio_samples(&source, sample_frames, wav_out)?;
+    let written = audio::extract_audio_samples(&source, sample_frames, wav_out, fold)?;
     Ok(written as f64 / f64::from(audio::SAMPLE_RATE))
+}
+
+/// The channels of the WAV [`transcode_audio_stream`] with [`Fold::FiveOne`] (and [`transcode`]) makes of sound stream
+/// `stream` of `input` (M6.725): 6 (5.1) when the file says the stream has five to eight channels, else 2. 2 when the
+/// file cannot be read or has no such stream. What the file says is remembered in the probe cache, so a build's
+/// bit-rate budget does not open the file again.
+#[must_use]
+pub fn converted_channels(input: &Path, stream: usize) -> u16 {
+    let kind = format!("channels{stream}");
+    let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
+        Some(channels) => channels,
+        None => {
+            let Ok(source) = source::Source::open_audio_or_extracted(input) else {
+                return 2;
+            };
+            let source = source.with_stream(stream);
+            if !source.has_audio() {
+                return 2;
+            }
+            let channels = source.audio_channels();
+            media_cache::remember(&kind, input, &channels.to_string());
+            channels
+        }
+    };
+    audio::wav_channels(channels, Fold::FiveOne)
 }
 
 pub(crate) fn io_error(path: &Path, error: std::io::Error) -> TranscodeError {
@@ -325,8 +370,14 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         wide: parts.next()? == "1",
         has_audio: parts.next()? == "1",
     };
-    (probe.seconds.is_finite() && probe.fps.is_finite()).then_some(probe)
+    // What was remembered before the length of a Matroska file became its picture's is measured again.
+    (parts.next()? == VIDEO_FACTS && probe.seconds.is_finite() && probe.fps.is_finite())
+        .then_some(probe)
 }
+
+/// The version of the video facts remembered of a file (M6.666: a Matroska file's length is its picture's, no longer
+/// its segment's): the last field of what is remembered, so facts of an older version are measured again.
+const VIDEO_FACTS: &str = "2";
 
 /// The GOPs of an MPEG-2 video elementary stream (`.m2v`), read without decoding: when each one's first picture is
 /// shown, in seconds from the stream's first shown picture (soft pulldown counted), and whether it is closed. A DVD
@@ -378,6 +429,14 @@ pub fn is_wide(width: u32, height: u32, par: (u32, u32)) -> bool {
     u128::from(width) * u128::from(par_num) * 100 > u128::from(height) * u128::from(par_den) * 155
 }
 
+/// Whether `path` is an MP4, QuickTime or Matroska file cut short (M6.732): a copy or a download that stopped, or a
+/// recording whose writer stopped. Its coded pictures do not go on a Blu-ray as they are (they are read one after
+/// another to the cut, where the reading fails); it is converted, as long as it holds.
+#[must_use]
+pub fn is_cut_short(path: &Path) -> bool {
+    cut_short::is_cut_short(path)
+}
+
 /// Probe a video file: duration, dimensions and frame rate.
 pub fn probe_video(input: &Path) -> Result<VideoProbe, TranscodeError> {
     let mut probe = probe_video_as_it_is(input)?;
@@ -386,6 +445,29 @@ pub fn probe_video(input: &Path) -> Result<VideoProbe, TranscodeError> {
         probe.wide = is_wide(probe.width, probe.height, aspect);
     }
     Ok(probe)
+}
+
+/// The declared frame rate as a fraction, for choosing a fixed disc profile.
+/// Reject sources the reader identifies as uneven, such as MPEG soft pulldown.
+pub fn source_frame_rate(input: &Path) -> Result<(u32, u32), TranscodeError> {
+    let source = source::Source::open(input)?;
+    if source.has_uneven_video_timing() {
+        return Err(TranscodeError::Unsupported(
+            "source has uneven frame timing; select a fixed Blu-ray profile".to_string(),
+        ));
+    }
+    let rate = source
+        .info()
+        .video
+        .as_ref()
+        .map(|video| video.frame_rate)
+        .ok_or_else(|| TranscodeError::Unsupported("input has no video stream".to_string()))?;
+    match (u32::try_from(rate.num), u32::try_from(rate.den)) {
+        (Ok(num), Ok(den)) if num > 0 && den > 0 => Ok((num, den)),
+        _ => Err(TranscodeError::Unsupported(
+            "source has no usable frame rate; select a fixed Blu-ray profile".to_string(),
+        )),
+    }
 }
 
 /// [`probe_video`] as the file itself says (what is remembered of a file is the file's own).
@@ -398,7 +480,7 @@ fn probe_video_as_it_is(input: &Path) -> Result<VideoProbe, TranscodeError> {
         "video",
         input,
         &format!(
-            "{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{VIDEO_FACTS}",
             probe.seconds,
             probe.width,
             probe.height,
@@ -424,7 +506,7 @@ pub fn tell_video(input: &Path, probe: &VideoProbe) {
         return;
     }
     let text = format!(
-        "{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{VIDEO_FACTS}",
         probe.seconds,
         probe.width,
         probe.height,

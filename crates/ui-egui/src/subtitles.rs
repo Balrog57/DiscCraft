@@ -466,3 +466,169 @@ mod tests {
         assert_eq!(cue_at(&cues, 3.0).map(|cue| cue.text.as_str()), Some("b"));
     }
 }
+
+#[cfg(test)]
+mod window_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic
+    )]
+    use super::ShownSubtitle;
+    use crate::i18n::tlf;
+    use crate::ui_test::Window;
+    use craft_dialogs::{Answer, Request};
+    use disccraft_project::{AssetId, CueLook, SubtitleColor, SubtitleGroup};
+    use serde_json::{Value, json};
+
+    /// Red letters with a green outline, fully opaque.
+    fn red_and_green() -> SubtitleGroup {
+        SubtitleGroup {
+            fill: SubtitleColor {
+                rgb: [255, 0, 0],
+                opacity: 100,
+            },
+            stroke: SubtitleColor {
+                rgb: [0, 255, 0],
+                opacity: 100,
+            },
+            antialias: None,
+        }
+    }
+
+    /// M6.641: a picture subtitle (an image script's) is drawn over the picture as the disc shows it: the picture's
+    /// fill and outline colours in the colour group's, the rest transparent, at its place in the frame (scaled with
+    /// the frame) and two rows high at least (a disc's subtitle is an even number of rows); drawn once and kept, and
+    /// a picture that cannot be read draws nothing and says why.
+    #[test]
+    fn a_picture_subtitle_is_drawn_in_its_groups_colours() {
+        let dir = disccraft_test_support::TempDir::new("image-subtitle").unwrap();
+        // 4 x 2: the top row and the first pixel of the bottom one the background (blue), then two pixels of fill
+        // (white) and one of outline (black).
+        {
+            let file = std::fs::File::create(dir.join("one.png")).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 4, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[
+                    0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255, //
+                    0, 0, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0,
+                ])
+                .unwrap();
+        }
+        let fab = dir.join("fab.txt");
+        std::fs::write(&fab, "one.png 00;00;01;00 00;00;02;00 0 400 720 470\r\n").unwrap();
+        let mut window = Window::new();
+        let imported = window.run(
+            "subtitle.importImageScript",
+            json!({ "path": fab, "fab": true, "folder": dir.path() }),
+        );
+        let asset = AssetId(imported["asset"].as_u64().unwrap());
+        let cues = window.app.subtitle_cues(asset);
+        let image = cues[0].image.clone().expect("a picture subtitle");
+        let shown = ShownSubtitle {
+            text: String::new(),
+            colors: red_and_green(),
+            look: CueLook::default(),
+            image: Some(image.clone()),
+        };
+        // The SD frame (720 x 480) drawn twice as large.
+        let frame = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1440.0, 960.0));
+        let draw = |window: &mut Window, shown: &ShownSubtitle| {
+            let app = &mut window.app;
+            let mut at = egui::Rect::NOTHING;
+            let mut output = window.ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter().clone();
+                at = app.draw_shown_subtitle(ui.ctx(), &painter, (frame, frame), shown);
+            });
+            let made = output.textures_delta.set.clone();
+            // Taken here (egui asks every delta to be handled).
+            output.textures_delta.clear();
+            (at, made)
+        };
+        let (at, made) = draw(&mut window, &shown);
+        // From (1, 401), three wide; one row of the picture and a transparent one under it.
+        let expected = egui::Rect::from_min_size(egui::pos2(12.0, 822.0), egui::vec2(6.0, 4.0));
+        assert!(
+            (at.min - expected.min).length() < 1e-3 && (at.max - expected.max).length() < 1e-3,
+            "{at:?}"
+        );
+        let pictures: Vec<&egui::epaint::ImageDelta> = made
+            .values()
+            .flat_map(|deltas| deltas.iter())
+            .filter(|delta| delta.image.size() == [3, 2])
+            .collect();
+        assert_eq!(pictures.len(), 1, "one picture made");
+        let egui::ImageData::Color(picture) = &pictures[0].image;
+        let (fill, stroke) = (
+            crate::monitor::subtitle_color(red_and_green().fill),
+            crate::monitor::subtitle_color(red_and_green().stroke),
+        );
+        let clear = egui::Color32::TRANSPARENT;
+        assert_eq!(picture.pixels, [fill, fill, stroke, clear, clear, clear]);
+        // Drawn again from what was kept.
+        let (again, made) = draw(&mut window, &shown);
+        assert_eq!(again, at);
+        assert!(
+            made.values()
+                .flat_map(|deltas| deltas.iter())
+                .all(|delta| delta.image.size() != [3, 2])
+        );
+        assert_eq!(window.app.image_subtitles.len(), 1);
+
+        // A picture that is gone: nothing drawn, and the reason in the status line.
+        let mut gone = image;
+        gone.path = dir.join("gone.png").to_string_lossy().into_owned();
+        let missing = ShownSubtitle {
+            image: Some(gone),
+            ..shown
+        };
+        let (nothing, _) = draw(&mut window, &missing);
+        assert_eq!(nothing, egui::Rect::NOTHING);
+        assert!(
+            window.app.status.contains("gone.png"),
+            "{}",
+            window.app.status
+        );
+    }
+
+    /// M6.641: Timeline ▸ Export Subtitles writes the track's subtitles as SRT where the save dialog says, and says
+    /// so.
+    #[test]
+    fn subtitles_are_exported_where_the_dialog_says() {
+        let dir = disccraft_test_support::TempDir::new("export-subtitles").unwrap();
+        let source = dir.join("movie.en.srt");
+        std::fs::write(
+            &source,
+            "1\n00:00:01,000 --> 00:00:02,500\nHello\n\n2\n00:00:03,000 --> 00:00:04,000\nAgain\n",
+        )
+        .unwrap();
+        let mut window = Window::new();
+        let imported = window.run("asset.import", json!({ "path": source }));
+        let asset = AssetId(imported.get("asset").and_then(Value::as_u64).unwrap());
+        let target = dir.join("out.srt");
+        let answer = target.clone();
+        window.answer_dialogs(move |request: &Request| match request {
+            Request::File(_) => Answer::Saved {
+                path: answer.clone(),
+                filter: None,
+            },
+            Request::Message(_) => Answer::Cancelled,
+        });
+        window.app.export_subtitles(asset);
+        let _ = window.settle();
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            written.contains("00:00:01,000 --> 00:00:02,500") && written.contains("Again"),
+            "{written}"
+        );
+        assert_eq!(
+            window.app.status,
+            tlf!("Exported: {path}", path = target.to_string_lossy())
+        );
+    }
+}

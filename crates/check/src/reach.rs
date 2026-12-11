@@ -11,6 +11,8 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     state.visit(project, &project.settings.title_remote);
     state.drain(project);
     add_warnings(project, &state, problems);
+    // M6.699: reachable menus that never lead out of the menus.
+    crate::menu_exits::check(project, &state.menus, problems);
 }
 
 /// Tracks reachable objects and pending links.

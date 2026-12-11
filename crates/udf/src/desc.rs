@@ -158,6 +158,16 @@ pub fn fid_identifier(text: &str) -> Vec<u8> {
     out
 }
 
+/// The longest file or folder name a disc's UDF file system holds, as a message (M6.691).
+pub const NAME_LIMIT: &str = "at most 127 characters, or 254 in Latin letters";
+
+/// Whether `name` fits a file identifier as [`fid_identifier`] writes it (M6.691): at most 255 bytes with the
+/// compression byte (ECMA-167 4/14.4.4: L_FI is one byte), so 254 Latin-1 characters or 127 UTF-16 units (a
+/// Japanese name; an emoji is two). A name that does not fit cannot go on a disc as it is.
+pub fn name_fits(name: &str) -> bool {
+    fid_identifier(name).len() <= 255
+}
+
 /// Build a 12-byte UDF timestamp from UNIX seconds.
 ///
 /// The timestamp type is `1`, time zone offset is `0`, and the civil date is

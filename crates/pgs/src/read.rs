@@ -19,6 +19,13 @@ const PDS_TYPE: u8 = 0x14;
 const MAX_OBJECTS: usize = 4096;
 /// The most bytes of run-length data one object may hold.
 const MAX_OBJECT_DATA: usize = 4 * 1024 * 1024;
+/// The widest and tallest object read (M6.678): an object is drawn on the graphics plane, at most the video's size
+/// (1920 x 1080; 3840 x 2160 on an Ultra HD disc). Run-length data of a few bytes a line can claim any size, so a
+/// larger one would decode to gigabytes from the 4 MB above.
+const MAX_OBJECT_SIDE: u16 = 4096;
+/// The most pixels of all the objects read from one stream together (M6.705): each object's side is bounded above,
+/// but 4,096 objects of 4,096 x 4,096 would still be 64 GiB. This is 32 screens of 1920 x 1080.
+const MAX_TOTAL_PIXELS: u64 = 64 * 1024 * 1024;
 /// The first fragment of a composition's data.
 const FIRST_IN_SEQUENCE: u8 = 0x80;
 /// The last fragment of a composition's data.
@@ -55,10 +62,17 @@ pub fn segments(data: &[u8]) -> Vec<(u8, &[u8])> {
 /// The graphics objects of a graphics stream (M6.430: a Blu-ray menu's buttons' pictures), each id's first,
 /// decoded to palette indices. An object is an ODS with its id (2), version (1), sequence flags (1) and, in its first
 /// fragment, the data's length (3), width (2) and height (2) before the run-length data; later fragments carry
-/// more of the data after the first four bytes. An object whose data does not decode is left out.
+/// more of the data after the first four bytes. An object whose data does not decode, or wider or taller than a
+/// graphics plane can be, is left out.
 #[must_use]
 pub fn objects(stream: &[u8]) -> Vec<IgObject> {
+    objects_within(stream, MAX_TOTAL_PIXELS)
+}
+
+/// [`objects`], the ones that would take all of them past `max_pixels` left out.
+fn objects_within(stream: &[u8], max_pixels: u64) -> Vec<IgObject> {
     let mut out: Vec<IgObject> = Vec::new();
+    let mut total_pixels = 0_u64;
     // The object being joined: its id, size and data so far.
     let mut open: Option<(u16, u16, u16, Vec<u8>)> = None;
     for (kind, body) in segments(stream) {
@@ -94,9 +108,15 @@ pub fn objects(stream: &[u8]) -> Vec<IgObject> {
         }
         if flags & LAST_IN_SEQUENCE != 0
             && let Some((id, width, height, data)) = open.take()
+            && width <= MAX_OBJECT_SIDE
+            && height <= MAX_OBJECT_SIDE
             && !out.iter().any(|object| object.id == id)
+            && let Some(total) = total_pixels
+                .checked_add(u64::from(width) * u64::from(height))
+                .filter(|total| *total <= max_pixels)
             && let Ok(pixels) = crate::rle::rle_decode(width, height, &data)
         {
+            total_pixels = total;
             out.push(IgObject {
                 id,
                 width,
@@ -508,5 +528,91 @@ mod tests {
         let mut stream = vec![0x18, 0, 9];
         stream.extend(body);
         assert!(interactive_compositions(&stream).is_err());
+    }
+
+    /// M6.678: an object far wider than any graphics plane is refused before it is decoded. Each of its lines is a
+    /// few long runs of 16 bytes, so 2,000 lines of 65,535 pixels are 32 KB of data that would decode to 131 MB
+    /// (65,535 lines, 4 GB, within the 4 MB a stream's object may hold).
+    #[test]
+    fn an_object_larger_than_a_graphics_plane_is_not_decoded() {
+        use crate::segment::ods;
+        let (width, height) = (65_535u16, 2_000u16);
+        let mut rle = Vec::new();
+        for _ in 0..height {
+            for _ in 0..4 {
+                // A run of 16,383 zeros.
+                rle.extend_from_slice(&[0x00, 0x7F, 0xFF]);
+            }
+            // Three more zeros, then the end of the line.
+            rle.extend_from_slice(&[0x00, 0x03, 0x00, 0x00]);
+        }
+        assert_eq!(
+            crate::rle::rle_decode(width, height, &rle).map(|pixels| pixels.len()),
+            Ok(usize::from(width) * usize::from(height))
+        );
+        let mut stream = Vec::new();
+        for segment in ods(1, 0, width, height, &rle).unwrap() {
+            stream.extend(segment);
+        }
+        assert!(super::objects(&stream).is_empty());
+    }
+
+    /// M6.678: a graphics stream of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or
+    /// a hang, whatever is asked of it.
+    /// M6.705: the objects of a stream hold at most so many pixels together; those past it are left out (before,
+    /// only each object's sides were bounded).
+    #[test]
+    fn objects_hold_at_most_so_many_pixels_together() {
+        use crate::rle::rle_encode;
+        use crate::segment::ods;
+        let rle = rle_encode(100, 100, &[1u8; 100 * 100]).unwrap();
+        let mut stream = Vec::new();
+        for id in 0..10u16 {
+            for segment in ods(id, 0, 100, 100, &rle).unwrap() {
+                stream.extend(segment);
+            }
+        }
+        assert_eq!(super::objects(&stream).len(), 10);
+        let ids: Vec<u16> = super::objects_within(&stream, 35_000)
+            .iter()
+            .map(|object| object.id)
+            .collect();
+        assert_eq!(ids, [0, 1, 2]);
+    }
+
+    #[test]
+    fn hostile_graphics_streams_never_panic() {
+        let composition = InteractiveComposition {
+            width: 1920,
+            height: 1080,
+            frame_rate_id: 6,
+            number: 3,
+            popup: true,
+            out_of_mux: false,
+            pages: vec![IgPage {
+                id: 0,
+                default_selected: 1,
+                palette_id: 0,
+                buttons: vec![button(0, 2), button(1, 1)],
+            }],
+        };
+        let mut stream = Vec::new();
+        for segment in ics(&composition).unwrap() {
+            stream.extend(segment);
+        }
+        let pixels: Vec<u8> = (0..24 * 8).map(|n| (n % 4) as u8).collect();
+        let rle = crate::rle::rle_encode(24, 8, &pixels).unwrap();
+        for segment in crate::segment::ods(2, 0, 24, 8, &rle).unwrap() {
+            stream.extend(segment);
+        }
+        let entries = [crate::segment::rgba_to_entry(1, 200, 30, 30, 255)];
+        stream.extend(crate::segment::pds(0, 0, &entries).unwrap());
+        disccraft_test_support::hostile::for_each_variant(&stream, 4000, |_, variant| {
+            let _ = segments(variant);
+            let _ = super::objects(variant);
+            let _ = super::palettes(variant);
+            let _ = interactive_compositions(variant);
+            let _ = crate::rle::rle_decode(24, 8, variant);
+        });
     }
 }

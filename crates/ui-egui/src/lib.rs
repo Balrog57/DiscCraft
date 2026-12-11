@@ -27,10 +27,12 @@ mod confirm;
 mod context_menus;
 mod control;
 mod craft_timeline;
+mod disc_check;
 mod disc_label;
 mod disc_writer;
 mod doc_capture;
 mod dock;
+mod document_reads;
 mod effects_dialog;
 mod extra_panels;
 mod file_dialogs;
@@ -78,6 +80,7 @@ mod project_panel;
 mod project_preview;
 mod properties;
 mod recovery;
+mod refresh;
 mod route_drag;
 mod sandbox;
 mod scroll_bars;
@@ -113,6 +116,8 @@ pub use updates::UPDATE_APP;
 mod sweep_tests;
 #[cfg(test)]
 mod ui_test;
+#[cfg(test)]
+mod undo_steps_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2006,6 +2006,18 @@ const MAX_CHAPTERS: usize = 99;
 /// there already, past the 99).
 fn source_chapters(session: &mut Session, timeline: TimelineId) -> Result<(u64, u64), String> {
     const TICKS_PER_SECOND: f64 = 254_016_000_000.0;
+    // M6.668: the clips' lengths only when a file carries chapters (a file's chapters are in its header; an MPEG-2
+    // stream's length is its pictures, counted by reading it through, which a new timeline of one waited for).
+    let carries = session.project.timeline(timeline).is_some_and(|found| {
+        found.videos().iter().any(|asset| {
+            session.project.assets.get(asset).is_some_and(|asset| {
+                !disccraft_transcode::file_chapters(&asset.media_file()).is_empty()
+            })
+        })
+    });
+    if !carries {
+        return Ok((0, 0));
+    }
     let spans = clip_spans(session, timeline)?;
     let rate = session.project.settings.frame_rate();
     let (mut added, mut skipped) = (0_u64, 0_u64);

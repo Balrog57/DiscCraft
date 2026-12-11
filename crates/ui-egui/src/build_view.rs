@@ -203,11 +203,11 @@ pub(crate) fn capacity_list(kind: DiscKind, current: Capacity) -> Vec<Capacity> 
 /// bytes when it was changed (on release, not while dragged).
 pub(crate) fn custom_capacity_box(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     kind: DiscKind,
     bytes: u64,
 ) -> Option<u64> {
-    let id = ui.make_persistent_id(salt);
+    let id = ui.make_persistent_id(id_source);
     let range = Capacity::custom_range(kind);
     // In GiB, as every size is shown (M6.494).
     const GIB: f64 = 1_073_741_824.0;
@@ -319,17 +319,24 @@ impl DiscCraftApp {
         });
     }
 
-    /// The Build button: usable whenever no build runs (an empty Location builds next to the project).
+    /// The Build button: usable whenever no build runs (an empty Location builds next to the project), and (M6.686)
+    /// no Transcode Now or Render works in the build's cache, as Transcode Now is not offered during a build.
     fn build_button(&mut self, ui: &mut Ui) {
         // A disc needs a recorder (Encore's Build is unavailable with "Not found").
         let ready = !self.disc.chosen || self.disc.recorder.is_some();
-        if ui
-            .add_enabled(
-                !self.build_job.is_running() && !self.disc.is_busy() && ready,
-                crate::widgets::button(tl!("Build")).min_size(BUTTON_SIZE),
-            )
-            .clicked()
-        {
+        let transcoding = self.transcode_holds_build();
+        let response = ui.add_enabled(
+            !self.build_job.is_running() && !self.disc.is_busy() && ready && !transcoding,
+            crate::widgets::button(tl!("Build")).min_size(BUTTON_SIZE),
+        );
+        let response = if transcoding {
+            response.disabled_tip(tl!(
+                "Transcode Now or Render is running: wait for it, or stop it in the Progress panel"
+            ))
+        } else {
+            response
+        };
+        if response.clicked() {
             self.request_build();
         }
     }
@@ -848,8 +855,8 @@ impl DiscCraftApp {
                 ui.label(summary);
             }
 
-            let can_simulate =
-                self.last_build.is_some() && self.last_output_kind == Some(OutputKind::Folder);
+            // M6.635: a folder, an image or a DDP image (read in place).
+            let can_simulate = self.last_build.is_some();
 
             if ui
                 .add_enabled(can_simulate, crate::widgets::button(tl!("Simulate")))
@@ -861,6 +868,8 @@ impl DiscCraftApp {
             if let Some(summary) = self.simulate.clone() {
                 self.simulate_summary(ui, &summary);
             }
+
+            self.disc_check_result(ui);
         });
     }
 }

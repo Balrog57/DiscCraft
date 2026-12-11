@@ -1,9 +1,15 @@
 use crate::IfoError;
 use crate::attr::{AudioAttr, VideoAttr};
 use crate::bytes::{Reader, SECTOR, Writer, u32_from_usize};
+use crate::menu::{
+    CellAddress, read_c_adt, read_pgci_ut, read_vobu_admap, write_c_adt, write_pgci_ut,
+    write_vobu_admap,
+};
 use crate::pgc::{Pgc, read_pgc, write_pgc};
 
 const FP_PGC_OFFSET: usize = 0x400;
+/// The title type DiscCraft writes (TT_SRPT byte 0): one sequential PGC, Jump/Link/Call commands anywhere (`1111`),
+/// no user operation prohibited.
 const TITLE_TYPE: u8 = 0x3C;
 /// The title type of a title of more than one PGC (a parental block, M13.16): bit 6 "not one sequential PGC".
 const TITLE_TYPE_PGCS: u8 = 0x7C;
@@ -14,7 +20,6 @@ const MAX_VTS: usize = 99;
 const MAX_MENU_PGC: usize = 999;
 const MENU_EXISTENCE: u8 = 0x80;
 const TITLE_MENU_CATEGORY: u32 = 0x8200_0000;
-const VMGM_LU_OFFSET: usize = 16;
 
 /// One title entry in the VMG title search pointer table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,19 +56,6 @@ pub struct MenuPgc {
     pub title_menu: bool,
     /// The PGC itself.
     pub pgc: Pgc,
-}
-
-/// One VMGM cell address entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CellAddress {
-    /// VOB identifier.
-    pub vob_id: u16,
-    /// Cell identifier.
-    pub cell_id: u8,
-    /// First sector of the cell, relative to the VMGM VOBS.
-    pub first_sector: u32,
-    /// Last sector of the cell, relative to the VMGM VOBS.
-    pub last_sector: u32,
 }
 
 /// VMGM menu tables and VMGM VOBS size.
@@ -145,13 +137,16 @@ pub fn write_vmgi(v: &Vmgi) -> Result<Vec<u8>, IfoError> {
         menu_ptrs.pgci = w.len() / SECTOR;
         write_vmgm_pgci_ut(&mut w, menus)?;
         w.pad_to_sector();
-
+    }
+    // Menus with a VOBS: its cell addresses and VOBU map (menus of commands only, as another tool's disc may have
+    // them, M6.717, have neither).
+    if let Some(menus) = v.menus.as_ref().filter(|menus| has_vobs(menus)) {
         menu_ptrs.c_adt = w.len() / SECTOR;
-        write_vmgm_c_adt(&mut w, &menus.cells)?;
+        write_c_adt(&mut w, &menus.cells)?;
         w.pad_to_sector();
 
         menu_ptrs.vobu = w.len() / SECTOR;
-        write_vmgm_vobu_admap(&mut w, &menus.vobu_starts)?;
+        write_vobu_admap(&mut w, &menus.vobu_starts)?;
         w.pad_to_sector();
     }
 
@@ -176,46 +171,38 @@ pub fn read_vmgi(data: &[u8]) -> Result<Vmgi, IfoError> {
     let ifo_sectors = data.len() / SECTOR;
     let header = read_vmgi_header(&r, ifo_sectors)?;
     let pointers = read_vmgi_pointers(&r, ifo_sectors, header.last_set)?;
+    // Each table starts on the sector its pointer gives, inside the IFO after the VMGI_MAT, in any order (DiscCraft
+    // writes TT_SRPT, VMG_PTL_MAIT, VTS_ATRT, then the menu tables; Encore puts the VMGM_PGCI_UT before the
+    // VTS_ATRT); no two of them may overlap.
+    let mut tables = Tables::default();
 
     let titles = read_tt_srpt(&r, pointers.tt, ifo_sectors, usize::from(header.vts_count))?;
-    let tt_len = checked_mul_add(titles.len(), 12, 8)?;
-    let tt_ptr = usize::try_from(pointers.tt)
-        .map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    let vts_ptr = usize::try_from(pointers.vts)
-        .map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    if tt_ptr != 1 {
-        return Err(IfoError("bad VMGI table layout".to_string()));
-    }
-    let after_titles = 1usize
-        .checked_add(ceil_sectors(tt_len))
-        .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-    // M13.16: the parental management table, when there is one, right after the titles.
+    tables.add(
+        "TT_SRPT",
+        pointers.tt,
+        checked_mul_add(titles.len(), 12, 8)?,
+    )?;
+    // M13.16: the parental management table, when there is one.
     let parental = match pointers.ptl {
         0 => None,
-        ptr => Some(read_ptl_mait(&r, ptr, ifo_sectors, header.vts_count)?),
-    };
-    let expected_vts_ptr = match &parental {
-        None => after_titles,
-        Some(table) => {
-            if usize::try_from(pointers.ptl).ok() != Some(after_titles) {
-                return Err(IfoError("bad VMGI table layout".to_string()));
-            }
+        ptr => {
+            let table = read_ptl_mait(&r, ptr, ifo_sectors, header.vts_count)?;
             let masks = usize::from(header.vts_count).saturating_add(1);
             let len = checked_mul_add(table.countries.len(), 8, 8)?
                 .checked_add(checked_mul_add(masks, 16, 0)?)
                 .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-            after_titles
-                .checked_add(ceil_sectors(len))
-                .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?
+            tables.add("VMG_PTL_MAIT", ptr, len)?;
+            Some(table)
         }
     };
-    if vts_ptr != expected_vts_ptr {
-        return Err(IfoError("bad VMGI table layout".to_string()));
-    }
 
     let vts_attrs = read_vts_atrt(&r, pointers.vts, ifo_sectors, usize::from(header.vts_count))?;
-    let vts_len = checked_mul_add(usize::from(header.vts_count), VTS_ATR_SIZE + 4, 8)?;
-    let mut menus = read_optional_menus(&r, &pointers, ifo_sectors, vts_ptr, vts_len)?;
+    tables.add(
+        "VTS_ATRT",
+        pointers.vts,
+        checked_mul_add(usize::from(header.vts_count), VTS_ATR_SIZE + 4, 8)?,
+    )?;
+    let mut menus = read_optional_menus(&r, &pointers, ifo_sectors, &mut tables)?;
     match (&mut menus, header.menu_audio) {
         (Some(menus), audio) => menus.audio = audio,
         (None, Some(_)) => return Err(IfoError("VMGM audio without menus".to_string())),
@@ -223,7 +210,7 @@ pub fn read_vmgi(data: &[u8]) -> Result<Vmgi, IfoError> {
     }
     let first_play = read_fp_pgc(&r)?;
 
-    let v = Vmgi {
+    Ok(Vmgi {
         titles,
         vts_count: header.vts_count,
         region_mask: header.region_mask,
@@ -233,12 +220,34 @@ pub fn read_vmgi(data: &[u8]) -> Result<Vmgi, IfoError> {
         vts_attrs,
         menus,
         parental,
-    };
+    })
+}
 
-    if ifo_sectors != vmgi_sectors(&v)? {
-        return Err(IfoError("VMGI sector count mismatch".to_string()));
+/// The tables of an IFO read so far: where each lies, so that no two overlap.
+#[derive(Default)]
+struct Tables {
+    /// Each table's name, first byte and length.
+    placed: Vec<(&'static str, usize, usize)>,
+}
+
+impl Tables {
+    /// The table `name` of `len` bytes at sector `ptr`: an error when it overlaps one before.
+    fn add(&mut self, name: &'static str, ptr: u32, len: usize) -> Result<(), IfoError> {
+        let start = usize::try_from(ptr)
+            .ok()
+            .and_then(|sector| sector.checked_mul(SECTOR))
+            .ok_or_else(|| IfoError("sector pointer too large".to_string()))?;
+        let end = off(start, len)?;
+        if let Some((other, _, _)) = self
+            .placed
+            .iter()
+            .find(|(_, first, size)| start < first.saturating_add(*size) && *first < end)
+        {
+            return Err(IfoError(format!("the VMGI's {name} overlaps its {other}")));
+        }
+        self.placed.push((name, start, len));
+        Ok(())
     }
-    Ok(v)
 }
 
 #[derive(Default)]
@@ -265,6 +274,8 @@ struct VmgiPointers {
     c_adt: u32,
     vobu: u32,
     has_menus: bool,
+    /// Whether the VMGM has a VOBS (VIDEO_TS.VOB); menus of commands only have none (M6.717).
+    has_vobs: bool,
     vobs_sectors: u32,
 }
 
@@ -310,6 +321,11 @@ fn validate_vmgi(v: &Vmgi) -> Result<(), IfoError> {
             if cell.vob_id == 0 {
                 return Err(IfoError("menu cell VOB id must be non-zero".to_string()));
             }
+        }
+        if !has_vobs(menus) && menus.pgcs.iter().any(|menu| !menu.pgc.cells.is_empty()) {
+            return Err(IfoError(
+                "a VMGM PGC has cells but there is no VMGM VOBS".to_string(),
+            ));
         }
     }
 
@@ -382,21 +398,25 @@ fn finish_vmgi(
     w.put_u32(0x0CC, u32_from_usize(ptl_ptr)?);
     w.put_u32(0x0D0, u32_from_usize(vts_ptr)?);
 
-    if v.menus.is_some() {
+    w.put_u32(0x0C8, u32_from_usize(menu_ptrs.pgci)?);
+    if v.menus.as_ref().is_some_and(has_vobs) {
         w.put_u32(0x0C0, u32_from_usize(ifo_sectors)?);
-        w.put_u32(0x0C8, u32_from_usize(menu_ptrs.pgci)?);
         w.put_u32(0x0D8, u32_from_usize(menu_ptrs.c_adt)?);
         w.put_u32(0x0DC, u32_from_usize(menu_ptrs.vobu)?);
         w.put_u16(0x154, 1);
     } else {
         w.put_u32(0x0C0, 0);
-        w.put_u32(0x0C8, 0);
         w.put_u32(0x0D8, 0);
         w.put_u32(0x0DC, 0);
         w.put_u16(0x154, 0);
     }
 
     Ok(())
+}
+
+/// Whether the VMGM `menus` have a VOBS: menus of commands only (M6.717) have no sectors, cells or VOBUs.
+fn has_vobs(menus: &VmgMenus) -> bool {
+    menus.vobs_sectors > 0 || !menus.cells.is_empty() || !menus.vobu_starts.is_empty()
 }
 
 fn write_provider(w: &mut Writer, provider: &str) {
@@ -500,167 +520,26 @@ fn write_vts_atrt(w: &mut Writer, attrs: &[Vec<u8>]) -> Result<(), IfoError> {
     Ok(())
 }
 
+/// The VMGM_PGCI_UT: one language unit, a title menu's entry PGC with the title menu category and the existence flag.
 fn write_vmgm_pgci_ut(w: &mut Writer, menus: &VmgMenus) -> Result<(), IfoError> {
-    let base = w.len();
-    let pgc_bytes = serialize_menu_pgcs(menus)?;
-    let pgc_total = sum_lengths(&pgc_bytes)?;
-    let entry_table_len = checked_mul_add(menus.pgcs.len(), 8, 8)?;
-    let lu_len = entry_table_len
-        .checked_add(pgc_total)
-        .ok_or_else(|| IfoError("VMGM_PGCI_UT overflow".to_string()))?;
-    let lu_end = lu_len
-        .checked_sub(1)
-        .ok_or_else(|| IfoError("VMGM_PGCI_UT overflow".to_string()))?;
-    let table_end = table_end_address(16, lu_len)?;
-
-    w.put_u16(base, 1);
-    w.put_u16(off(base, 2)?, 0);
-    w.put_u32(off(base, 4)?, u32_from_usize(table_end)?);
-
-    write_lu_entry(w, base, menus)?;
-
-    let lu = off(base, VMGM_LU_OFFSET)?;
-    w.put_u16(
-        lu,
-        u16::try_from(menus.pgcs.len()).map_err(|_| IfoError("too many menu PGCs".to_string()))?,
-    );
-    w.put_u16(off(lu, 2)?, 0);
-    w.put_u32(off(lu, 4)?, u32_from_usize(lu_end)?);
-
-    write_pgc_entries(w, lu, menus, &pgc_bytes)?;
-    write_pgc_data(w, lu, entry_table_len, &pgc_bytes)?;
-    Ok(())
-}
-
-fn serialize_menu_pgcs(menus: &VmgMenus) -> Result<Vec<Vec<u8>>, IfoError> {
-    let mut out = Vec::with_capacity(menus.pgcs.len());
-    for menu in &menus.pgcs {
-        out.push(write_pgc(&menu.pgc)?);
-    }
-    Ok(out)
-}
-
-fn sum_lengths(items: &[Vec<u8>]) -> Result<usize, IfoError> {
-    let mut sum = 0usize;
-    for item in items {
-        sum = sum
-            .checked_add(item.len())
-            .ok_or_else(|| IfoError("VMGM_PGCI_UT overflow".to_string()))?;
-    }
-    Ok(sum)
-}
-
-fn menu_existence_byte(menus: &VmgMenus) -> u8 {
-    if menus.pgcs.iter().any(|m| m.title_menu) {
+    let pgcs: Vec<(u32, &Pgc)> = menus
+        .pgcs
+        .iter()
+        .map(|menu| {
+            let category = if menu.title_menu {
+                TITLE_MENU_CATEGORY
+            } else {
+                0
+            };
+            (category, &menu.pgc)
+        })
+        .collect();
+    let existence = if menus.pgcs.iter().any(|m| m.title_menu) {
         MENU_EXISTENCE
     } else {
         0
-    }
-}
-
-fn write_lu_entry(w: &mut Writer, base: usize, menus: &VmgMenus) -> Result<(), IfoError> {
-    w.put_u16(off(base, 8)?, u16::from_be_bytes(menus.language));
-    w.put_u8(off(base, 10)?, 0);
-    w.put_u8(off(base, 11)?, menu_existence_byte(menus));
-    w.put_u32(off(base, 12)?, u32_from_usize(VMGM_LU_OFFSET)?);
-    Ok(())
-}
-
-fn write_pgc_entries(
-    w: &mut Writer,
-    lu: usize,
-    menus: &VmgMenus,
-    pgc_bytes: &[Vec<u8>],
-) -> Result<(), IfoError> {
-    let mut pgc_off = checked_mul_add(menus.pgcs.len(), 8, 8)?;
-    for (i, (menu, bytes)) in menus.pgcs.iter().zip(pgc_bytes.iter()).enumerate() {
-        let entry = off(lu, checked_mul_add(i, 8, 8)?)?;
-        let category = if menu.title_menu {
-            TITLE_MENU_CATEGORY
-        } else {
-            0
-        };
-        w.put_u32(entry, category);
-        w.put_u32(off(entry, 4)?, u32_from_usize(pgc_off)?);
-        pgc_off = off(pgc_off, bytes.len())?;
-    }
-    Ok(())
-}
-
-fn write_pgc_data(
-    w: &mut Writer,
-    lu: usize,
-    entry_table_len: usize,
-    pgc_bytes: &[Vec<u8>],
-) -> Result<(), IfoError> {
-    let mut pos = off(lu, entry_table_len)?;
-    for bytes in pgc_bytes {
-        w.put_slice(pos, bytes);
-        pos = off(pos, bytes.len())?;
-    }
-    Ok(())
-}
-
-fn write_vmgm_c_adt(w: &mut Writer, cells: &[CellAddress]) -> Result<(), IfoError> {
-    let base = w.len();
-    let sorted = sorted_cells(cells);
-    let n = sorted.len();
-    let n_vob_ids = distinct_vob_ids(&sorted)?;
-    let body = checked_mul_add(n, 12, 0)?;
-    let end = table_end_address(8, body)?;
-
-    w.put_u16(
-        base,
-        u16::try_from(n_vob_ids).map_err(|_| IfoError("too many VOB ids".to_string()))?,
-    );
-    w.put_u16(off(base, 2)?, 0);
-    w.put_u32(off(base, 4)?, u32_from_usize(end)?);
-
-    let mut pos = off(base, 8)?;
-    for cell in &sorted {
-        w.put_u16(pos, cell.vob_id);
-        // C_ADT entry: u16 VOB id, u8 cell id, u8 reserved, u32 first sector, u32 last sector.
-        w.put_u8(off(pos, 2)?, cell.cell_id);
-        w.put_u8(off(pos, 3)?, 0);
-        w.put_u32(off(pos, 4)?, cell.first_sector);
-        w.put_u32(off(pos, 8)?, cell.last_sector);
-        pos = off(pos, 12)?;
-    }
-    Ok(())
-}
-
-fn sorted_cells(cells: &[CellAddress]) -> Vec<CellAddress> {
-    let mut sorted = cells.to_vec();
-    sorted.sort_by(|a, b| a.vob_id.cmp(&b.vob_id).then(a.cell_id.cmp(&b.cell_id)));
-    sorted
-}
-
-fn distinct_vob_ids(cells: &[CellAddress]) -> Result<usize, IfoError> {
-    let mut count = 0usize;
-    let mut prev: Option<u16> = None;
-    for cell in cells {
-        if prev != Some(cell.vob_id) {
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| IfoError("VOB id count overflow".to_string()))?;
-            prev = Some(cell.vob_id);
-        }
-    }
-    Ok(count)
-}
-
-fn write_vmgm_vobu_admap(w: &mut Writer, starts: &[u32]) -> Result<(), IfoError> {
-    let base = w.len();
-    let body = checked_mul_add(starts.len(), 4, 0)?;
-    let end = table_end_address(4, body)?;
-
-    w.put_u32(base, u32_from_usize(end)?);
-    let mut pos = off(base, 4)?;
-    for &start in starts {
-        w.put_u32(pos, start);
-        pos = off(pos, 4)?;
-    }
-    Ok(())
+    };
+    write_pgci_ut(w, menus.language, existence, &pgcs)
 }
 
 fn read_vmgi_header(r: &Reader<'_>, ifo_sectors: usize) -> Result<VmgiHeader, IfoError> {
@@ -681,8 +560,9 @@ fn read_vmgi_header(r: &Reader<'_>, ifo_sectors: usize) -> Result<VmgiHeader, If
     }
 
     let last_set = r.u32(0x00C)?;
+    // The VMG category: its second byte (0x023) is the region mask, the others are reserved.
     let category = r.u32(0x022)?;
-    if category & !0x0000_ff00u32 != 0 {
+    if category & !0x00ff_0000u32 != 0 {
         return Err(IfoError("bad VMG category".to_string()));
     }
     let region_mask = u8::try_from((category >> 16) & 0xff)
@@ -739,31 +619,36 @@ fn read_vmgi_pointers(
     let vobu = r.u32(0x0DC)?;
 
     let ptl = r.u32(0x0CC)?;
-    if r.u32(0x0D4)? != 0 {
-        return Err(IfoError("unexpected VMGM table pointer".to_string()));
-    }
+    // The text data (VMG_TXTDT_MG, M6.717): another tool's disc may have it; DiscCraft does not read it.
+    inside_ifo(r.u32(0x0D4)?, ifo_sectors, "VMG_TXTDT_MG")?;
 
-    let has_menus = pgci != 0 || c_adt != 0 || vobu != 0;
-    if has_menus {
-        if pgci == 0 || c_adt == 0 || vobu == 0 {
-            return Err(IfoError("incomplete VMGM menu pointers".to_string()));
-        }
-        if vobs != u32_from_usize(ifo_sectors)? {
-            return Err(IfoError("bad VMGM VOBS start sector".to_string()));
-        }
-        if r.u16(0x154)? != 1 {
-            return Err(IfoError("bad VMGM subpicture count".to_string()));
-        }
-    } else {
-        if vobs != 0 {
-            return Err(IfoError("unexpected VMGM VOBS start sector".to_string()));
-        }
-        if r.u16(0x154)? != 0 {
-            return Err(IfoError("bad VMGM subpicture count".to_string()));
-        }
+    // The VMGM: its PGCI_UT, and with a menu VOBS (VIDEO_TS.VOB, right after the IFO) the cell addresses and the VOBU
+    // map of it. M6.717: menus of commands only (another tool's title menu that jumps on to a title set's) have no
+    // VOBS; the cell address and VOBU tables are then not read, whether they are there or not.
+    let has_menus = pgci != 0;
+    let has_vobs = match vobs {
+        0 => false,
+        start if start == u32_from_usize(ifo_sectors)? => true,
+        _ => return Err(IfoError("bad VMGM VOBS start sector".to_string())),
+    };
+    if !has_menus && (has_vobs || c_adt != 0 || vobu != 0) {
+        return Err(IfoError(
+            "VMGM menu tables without a VMGM_PGCI_UT".to_string(),
+        ));
     }
-
-    read_zero_bytes(r, 0x156, 6)?;
+    if has_vobs && (c_adt == 0 || vobu == 0) {
+        return Err(IfoError("incomplete VMGM menu pointers".to_string()));
+    }
+    if !has_vobs {
+        inside_ifo(c_adt, ifo_sectors, "VMGM_C_ADT")?;
+        inside_ifo(vobu, ifo_sectors, "VMGM_VOBU_ADMAP")?;
+    }
+    // The menus' subpicture stream: none or one (2-bit run-length coding, the only one there is).
+    match r.u16(0x154)? {
+        0 => {}
+        1 if r.u8(0x156)? >> 5 == 0 => {}
+        _ => return Err(IfoError("bad VMGM subpicture attributes".to_string())),
+    }
 
     let expected_base = (ifo_sectors as u64)
         .checked_mul(2)
@@ -772,14 +657,14 @@ fn read_vmgi_pointers(
         .ok_or_else(|| IfoError("VMG set size overflow".to_string()))?;
     let last_set_u64 = u64::from(last_set);
 
-    if !has_menus && last_set_u64 != expected_base {
+    if !has_vobs && last_set_u64 != expected_base {
         return Err(IfoError("bad VMG set last sector".to_string()));
     }
-    if has_menus && last_set_u64 < expected_base {
+    if has_vobs && last_set_u64 < expected_base {
         return Err(IfoError("bad VMG set last sector".to_string()));
     }
 
-    let vobs_sectors = if has_menus {
+    let vobs_sectors = if has_vobs {
         u32::try_from(
             last_set_u64
                 .checked_sub(expected_base)
@@ -798,56 +683,63 @@ fn read_vmgi_pointers(
         c_adt,
         vobu,
         has_menus,
+        has_vobs,
         vobs_sectors,
     })
+}
+
+/// A sector pointer to a table DiscCraft does not read, `name`: none (0) or inside the IFO.
+fn inside_ifo(ptr: u32, ifo_sectors: usize, name: &str) -> Result<(), IfoError> {
+    let inside = usize::try_from(ptr).is_ok_and(|sector| sector < ifo_sectors);
+    if ptr != 0 && !inside {
+        return Err(IfoError(format!("the {name} pointer is outside the IFO")));
+    }
+    Ok(())
 }
 
 fn read_optional_menus(
     r: &Reader<'_>,
     pointers: &VmgiPointers,
     ifo_sectors: usize,
-    vts_ptr: usize,
-    vts_len: usize,
+    tables: &mut Tables,
 ) -> Result<Option<VmgMenus>, IfoError> {
     if !pointers.has_menus {
         return Ok(None);
     }
 
-    let expected_pgci = vts_ptr
-        .checked_add(ceil_sectors(vts_len))
-        .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-    let pgci_base = table_start_exact(r, pointers.pgci, ifo_sectors, expected_pgci)?;
-    let (language, pgcs, pgci_len) = read_vmgm_pgci_ut(r, pgci_base)?;
-
-    let pgci_ptr = usize::try_from(pointers.pgci)
-        .map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    let expected_c_adt = pgci_ptr
-        .checked_add(ceil_sectors(pgci_len))
-        .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-    let c_adt_base = table_start_exact(r, pointers.c_adt, ifo_sectors, expected_c_adt)?;
-    let (cells, c_adt_len) = read_vmgm_c_adt(r, c_adt_base)?;
-
-    let c_adt_ptr = usize::try_from(pointers.c_adt)
-        .map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    let expected_vobu = c_adt_ptr
-        .checked_add(ceil_sectors(c_adt_len))
-        .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-    let vobu_base = table_start_exact(r, pointers.vobu, ifo_sectors, expected_vobu)?;
-    let (vobu_starts, vobu_len) = read_vmgm_vobu_admap(r, vobu_base)?;
-
-    let vobu_ptr = usize::try_from(pointers.vobu)
-        .map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    let expected_ifo = vobu_ptr
-        .checked_add(ceil_sectors(vobu_len))
-        .ok_or_else(|| IfoError("VMGI layout overflow".to_string()))?;
-    if expected_ifo != ifo_sectors {
-        return Err(IfoError("bad VMGM menu table layout".to_string()));
+    let pgci_base = table_start(r, pointers.pgci, ifo_sectors, 1)?;
+    let (unit, pgci_len) = read_pgci_ut(r, pgci_base, "VMGM_PGCI_UT")?;
+    tables.add("VMGM_PGCI_UT", pointers.pgci, pgci_len)?;
+    let pgcs = vmgm_pgcs(unit.pgcs, unit.existence)?;
+    if !pointers.has_vobs {
+        // M6.717: menus of commands only.
+        if pgcs.iter().any(|menu| !menu.pgc.cells.is_empty()) {
+            return Err(IfoError(
+                "a VMGM PGC has cells but there is no VMGM VOBS".to_string(),
+            ));
+        }
+        return Ok(Some(VmgMenus {
+            audio: None,
+            language: unit.language,
+            pgcs,
+            cells: Vec::new(),
+            vobu_starts: Vec::new(),
+            vobs_sectors: 0,
+        }));
     }
+
+    let c_adt_base = table_start(r, pointers.c_adt, ifo_sectors, 1)?;
+    let (cells, c_adt_len) = read_c_adt(r, c_adt_base, "VMGM_C_ADT")?;
+    tables.add("VMGM_C_ADT", pointers.c_adt, c_adt_len)?;
+
+    let vobu_base = table_start(r, pointers.vobu, ifo_sectors, 1)?;
+    let (vobu_starts, vobu_len) = read_vobu_admap(r, vobu_base, "VMGM_VOBU_ADMAP")?;
+    tables.add("VMGM_VOBU_ADMAP", pointers.vobu, vobu_len)?;
 
     // The audio attributes live in the VMGI_MAT; `read_vmgi` fills them in.
     Ok(Some(VmgMenus {
         audio: None,
-        language,
+        language: unit.language,
         pgcs,
         cells,
         vobu_starts,
@@ -855,284 +747,28 @@ fn read_optional_menus(
     }))
 }
 
-fn read_vmgm_pgci_ut(
-    r: &Reader<'_>,
-    base: usize,
-) -> Result<([u8; 2], Vec<MenuPgc>, usize), IfoError> {
-    let table_len = read_pgci_table_header(r, base)?;
-    let (language, existence, lu_offset) = read_pgci_lu_entry(r, base)?;
-    if lu_offset != VMGM_LU_OFFSET {
-        return Err(IfoError("bad VMGM_PGCI_UT LU offset".to_string()));
+/// The VMGM's menu PGCs from their category words: an entry PGC (bit 31) is the title menu's (menu type 2, the
+/// only menu of the VMGM), at most one; the low 16 bits (the parental management mask) and the reserved bits are
+/// not read. The language unit's existence flag says whether there is a title menu.
+fn vmgm_pgcs(pgcs: Vec<(u32, Pgc)>, existence: u8) -> Result<Vec<MenuPgc>, IfoError> {
+    let mut out = Vec::with_capacity(pgcs.len());
+    for (category, pgc) in pgcs {
+        let title_menu = match category & 0x8F00_0000 {
+            0x8200_0000 => true,
+            0 => false,
+            _ => return Err(IfoError("bad VMGM menu PGC category".to_string())),
+        };
+        out.push(MenuPgc { title_menu, pgc });
     }
-
-    let lu = off(base, lu_offset)?;
-    let (n_pgcs, lu_len) = read_pgci_lu_header(r, lu)?;
-    let expected_table_len = 16usize
-        .checked_add(lu_len)
-        .ok_or_else(|| IfoError("VMGM_PGCI_UT size overflow".to_string()))?;
-    if table_len != expected_table_len {
-        return Err(IfoError("bad VMGM_PGCI_UT end address".to_string()));
-    }
-
-    let entries = read_pgci_entries(r, lu, n_pgcs, lu_len, existence)?;
-    let pgcs = read_pgci_pgcs(r, lu, lu_len, &entries)?;
-    Ok((language, pgcs, table_len))
-}
-
-fn read_pgci_table_header(r: &Reader<'_>, base: usize) -> Result<usize, IfoError> {
-    if usize::from(r.u16(base)?) != 1 {
-        return Err(IfoError("bad VMGM_PGCI_UT language unit count".to_string()));
-    }
-    if r.u16(off(base, 2)?)? != 0 {
-        return Err(IfoError("bad VMGM_PGCI_UT reserved field".to_string()));
-    }
-    read_table_len(r, off(base, 4)?, base)
-}
-
-fn read_pgci_lu_entry(r: &Reader<'_>, base: usize) -> Result<([u8; 2], u8, usize), IfoError> {
-    let language = read_array2(r, off(base, 8)?)?;
-    if r.u8(off(base, 10)?)? != 0 {
-        return Err(IfoError("bad VMGM_PGCI_UT reserved byte".to_string()));
-    }
-    let existence = r.u8(off(base, 11)?)?;
-    if existence != 0 && existence != MENU_EXISTENCE {
-        return Err(IfoError("bad VMGM_PGCI_UT menu existence".to_string()));
-    }
-    let lu_offset = usize::try_from(r.u32(off(base, 12)?)?)
-        .map_err(|_| IfoError("VMGM_PGCI_UT offset too large".to_string()))?;
-    Ok((language, existence, lu_offset))
-}
-
-fn read_pgci_lu_header(r: &Reader<'_>, lu: usize) -> Result<(usize, usize), IfoError> {
-    let n = usize::from(r.u16(lu)?);
-    if n == 0 || n > MAX_MENU_PGC {
-        return Err(IfoError("bad VMGM menu PGC count".to_string()));
-    }
-    if r.u16(off(lu, 2)?)? != 0 {
-        return Err(IfoError("bad VMGM_PGCI_UT LU reserved field".to_string()));
-    }
-    let lu_len = read_table_len(r, off(lu, 4)?, lu)?;
-    Ok((n, lu_len))
-}
-
-fn read_pgci_entries(
-    r: &Reader<'_>,
-    lu: usize,
-    n: usize,
-    lu_len: usize,
-    existence: u8,
-) -> Result<Vec<(bool, usize)>, IfoError> {
-    let entry_table_end = checked_mul_add(n, 8, 8)?;
-    if lu_len < entry_table_end {
-        return Err(IfoError("bad VMGM_PGCI_UT LU length".to_string()));
-    }
-
-    let mut entries = Vec::with_capacity(n);
-    let mut title_count = 0usize;
-    for i in 0..n {
-        let entry = off(lu, checked_mul_add(i, 8, 8)?)?;
-        let category = r.u32(entry)?;
-        if category != 0 && category != TITLE_MENU_CATEGORY {
-            return Err(IfoError("bad VMGM menu PGC category".to_string()));
-        }
-        let is_title = category == TITLE_MENU_CATEGORY;
-        if is_title {
-            title_count = title_count
-                .checked_add(1)
-                .ok_or_else(|| IfoError("title menu count overflow".to_string()))?;
-        }
-
-        let offset = usize::try_from(r.u32(off(entry, 4)?)?)
-            .map_err(|_| IfoError("VMGM menu PGC offset too large".to_string()))?;
-        if offset < entry_table_end || offset >= lu_len {
-            return Err(IfoError("bad VMGM menu PGC offset".to_string()));
-        }
-        entries.push((is_title, offset));
-    }
-
-    if title_count > 1 {
+    let title_menus = out.iter().filter(|menu| menu.title_menu).count();
+    if title_menus > 1 {
         return Err(IfoError("too many title menus".to_string()));
     }
-    let expected_existence = if title_count > 0 { MENU_EXISTENCE } else { 0 };
-    if existence != expected_existence {
+    let expected = if title_menus > 0 { MENU_EXISTENCE } else { 0 };
+    if existence != expected {
         return Err(IfoError("bad VMGM_PGCI_UT menu existence".to_string()));
     }
-
-    Ok(entries)
-}
-
-fn read_pgci_pgcs(
-    r: &Reader<'_>,
-    lu: usize,
-    lu_len: usize,
-    entries: &[(bool, usize)],
-) -> Result<Vec<MenuPgc>, IfoError> {
-    let entry_table_end = checked_mul_add(entries.len(), 8, 8)?;
-    let mut pgcs = Vec::with_capacity(entries.len());
-    let mut iter = entries.iter().peekable();
-    let mut first = true;
-    let mut prev_offset = 0usize;
-
-    while let Some((is_title, offset)) = iter.next() {
-        if first {
-            if *offset != entry_table_end {
-                return Err(IfoError("bad VMGM menu PGC first offset".to_string()));
-            }
-            first = false;
-        } else if *offset <= prev_offset {
-            return Err(IfoError("bad VMGM menu PGC offset order".to_string()));
-        }
-
-        let end = if let Some((_, next)) = iter.peek() {
-            *next
-        } else {
-            lu_len
-        };
-        if *offset >= end {
-            return Err(IfoError("bad VMGM menu PGC length".to_string()));
-        }
-
-        let len = end
-            .checked_sub(*offset)
-            .ok_or_else(|| IfoError("bad VMGM menu PGC length".to_string()))?;
-        let slice = r.slice(off(lu, *offset)?, len)?;
-        let pgc = read_pgc(slice)?;
-        pgcs.push(MenuPgc {
-            title_menu: *is_title,
-            pgc,
-        });
-        prev_offset = *offset;
-    }
-
-    Ok(pgcs)
-}
-
-fn read_vmgm_c_adt(r: &Reader<'_>, base: usize) -> Result<(Vec<CellAddress>, usize), IfoError> {
-    let n_vob_ids = usize::from(r.u16(base)?);
-    if r.u16(off(base, 2)?)? != 0 {
-        return Err(IfoError("bad VMGM_C_ADT reserved field".to_string()));
-    }
-
-    let table_len = read_table_len(r, off(base, 4)?, base)?;
-    let body = table_len
-        .checked_sub(8)
-        .ok_or_else(|| IfoError("bad VMGM_C_ADT length".to_string()))?;
-    if body % 12 != 0 {
-        return Err(IfoError("bad VMGM_C_ADT entry count".to_string()));
-    }
-
-    let n_cells = body / 12;
-    let mut cells = Vec::with_capacity(n_cells);
-    let mut pos = off(base, 8)?;
-    let mut prev_vob: Option<u16> = None;
-    let mut prev_cell: Option<u8> = None;
-    let mut distinct = 0usize;
-
-    for _ in 0..n_cells {
-        let cell = read_cell_address(r, pos)?;
-        if cell.vob_id == 0 {
-            return Err(IfoError("menu cell VOB id must be non-zero".to_string()));
-        }
-        update_sorted_cell(&mut prev_vob, &mut prev_cell, &mut distinct, cell)?;
-        cells.push(cell);
-        pos = off(pos, 12)?;
-    }
-
-    if n_vob_ids != distinct {
-        return Err(IfoError("bad VMGM_C_ADT VOB id count".to_string()));
-    }
-    Ok((cells, table_len))
-}
-
-fn read_cell_address(r: &Reader<'_>, pos: usize) -> Result<CellAddress, IfoError> {
-    let vob_id = r.u16(pos)?;
-    let cell_id = r.u8(off(pos, 2)?)?;
-    if r.u8(off(pos, 3)?)? != 0 {
-        return Err(IfoError("bad VMGM_C_ADT reserved byte".to_string()));
-    }
-    let first_sector = r.u32(off(pos, 4)?)?;
-    let last_sector = r.u32(off(pos, 8)?)?;
-    Ok(CellAddress {
-        vob_id,
-        cell_id,
-        first_sector,
-        last_sector,
-    })
-}
-
-fn update_sorted_cell(
-    prev_vob: &mut Option<u16>,
-    prev_cell: &mut Option<u8>,
-    distinct: &mut usize,
-    cell: CellAddress,
-) -> Result<(), IfoError> {
-    match prev_vob {
-        None => {
-            *distinct = distinct
-                .checked_add(1)
-                .ok_or_else(|| IfoError("VOB id count overflow".to_string()))?;
-        }
-        Some(pv) => {
-            if cell.vob_id < *pv {
-                return Err(IfoError("VMGM_C_ADT cells not sorted".to_string()));
-            }
-            if cell.vob_id == *pv {
-                if let Some(pc) = prev_cell
-                    && cell.cell_id <= *pc
-                {
-                    return Err(IfoError("VMGM_C_ADT cells not sorted".to_string()));
-                }
-            } else {
-                *distinct = distinct
-                    .checked_add(1)
-                    .ok_or_else(|| IfoError("VOB id count overflow".to_string()))?;
-            }
-        }
-    }
-    *prev_vob = Some(cell.vob_id);
-    *prev_cell = Some(cell.cell_id);
-    Ok(())
-}
-
-fn read_vmgm_vobu_admap(r: &Reader<'_>, base: usize) -> Result<(Vec<u32>, usize), IfoError> {
-    let table_len = read_table_len(r, base, base)?;
-    let body = table_len
-        .checked_sub(4)
-        .ok_or_else(|| IfoError("bad VMGM_VOBU_ADMAP length".to_string()))?;
-    if body % 4 != 0 {
-        return Err(IfoError("bad VMGM_VOBU_ADMAP entry count".to_string()));
-    }
-
-    let n = body / 4;
-    let mut starts = Vec::with_capacity(n);
-    let mut pos = off(base, 4)?;
-    for _ in 0..n {
-        starts.push(r.u32(pos)?);
-        pos = off(pos, 4)?;
-    }
-    Ok((starts, table_len))
-}
-
-fn read_table_len(r: &Reader<'_>, end_offset: usize, base: usize) -> Result<usize, IfoError> {
-    let end = r.u32(end_offset)?;
-    let len = usize::try_from(
-        end.checked_add(1)
-            .ok_or_else(|| IfoError("table length overflow".to_string()))?,
-    )
-    .map_err(|_| IfoError("table length too large".to_string()))?;
-    if off(base, len)? > r.len() {
-        return Err(IfoError("table out of bounds".to_string()));
-    }
-    Ok(len)
-}
-
-fn read_zero_bytes(r: &Reader<'_>, offset: usize, len: usize) -> Result<(), IfoError> {
-    for i in 0..len {
-        if r.u8(off(offset, i)?)? != 0 {
-            return Err(IfoError("non-zero reserved bytes".to_string()));
-        }
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// The VMG_PTL_MAIT as [`write_ptl_mait`] writes it: every country pointing at one table.
@@ -1219,12 +855,7 @@ fn read_tt_srpt(
         }
         let chapters = r.u16(off(pos, 2)?)?;
         let parental_mask = r.u16(off(pos, 4)?)?;
-        let expected_type = if parental_mask == 0 {
-            TITLE_TYPE
-        } else {
-            TITLE_TYPE_PGCS
-        };
-        if title_type != expected_type {
+        if !valid_title_type(title_type) {
             return Err(IfoError("bad title type".to_string()));
         }
         let vts = r.u8(off(pos, 6)?)?;
@@ -1245,6 +876,20 @@ fn read_tt_srpt(
         pos = off(pos, 12)?;
     }
     Ok(titles)
+}
+
+/// Whether `title_type` (TT_SRPT byte 0) is one the DVD-Video format allows (MPUCoder's ifo_vmg page): bit 7
+/// reserved (0); bit 6 the title is not one sequential PGC (random, shuffle, stills, loops or more than one PGC);
+/// bits 5 to 2 where Jump/Link/Call commands are, `0000` none, `0101` only in pre/post commands, `1001` only in cell
+/// commands, `1011` in button (and cell) commands, `1111` in all places, every other value invalid; bit 1 the user
+/// operation PTT play or search (UOP1) prohibited, bit 0 time play or search (UOP0). DiscCraft writes `0x3C` (`0x7C`
+/// for a parental block); Encore `0x3D`, its titles prohibiting time play and search.
+fn valid_title_type(title_type: u8) -> bool {
+    title_type & 0x80 == 0
+        && matches!(
+            (title_type >> 2) & 0x0F,
+            0b0000 | 0b0101 | 0b1001 | 0b1011 | 0b1111
+        )
 }
 
 fn read_vts_atrt(
@@ -1290,7 +935,8 @@ fn read_vts_atrt(
         if r.u32(atr)? != 0x307 {
             return Err(IfoError("bad VTS_ATR end address".to_string()));
         }
-        if r.u32(off(atr, 4)?)? != 0 {
+        // The VTS category's copy: 0 unspecified, 1 karaoke (M6.719).
+        if r.u32(off(atr, 4)?)? > 1 {
             return Err(IfoError("bad VTS category".to_string()));
         }
 
@@ -1349,26 +995,6 @@ fn table_start(
     Ok(start)
 }
 
-fn table_start_exact(
-    r: &Reader<'_>,
-    ptr: u32,
-    ifo_sectors: usize,
-    expected: usize,
-) -> Result<usize, IfoError> {
-    let ptr_usize =
-        usize::try_from(ptr).map_err(|_| IfoError("sector pointer too large".to_string()))?;
-    if ptr_usize != expected || ptr_usize >= ifo_sectors {
-        return Err(IfoError("sector pointer outside VMGI".to_string()));
-    }
-    let start = ptr_usize
-        .checked_mul(SECTOR)
-        .ok_or_else(|| IfoError("sector offset overflow".to_string()))?;
-    if start >= r.len() {
-        return Err(IfoError("sector pointer outside file".to_string()));
-    }
-    Ok(start)
-}
-
 fn table_end_address(header: usize, body: usize) -> Result<usize, IfoError> {
     header
         .checked_add(body)
@@ -1385,15 +1011,6 @@ fn checked_mul_add(a: usize, b: usize, c: usize) -> Result<usize, IfoError> {
 fn off(base: usize, delta: usize) -> Result<usize, IfoError> {
     base.checked_add(delta)
         .ok_or_else(|| IfoError("offset overflow".to_string()))
-}
-
-fn ceil_sectors(len: usize) -> usize {
-    let full = len / SECTOR;
-    if len.is_multiple_of(SECTOR) {
-        full
-    } else {
-        full.saturating_add(1)
-    }
 }
 
 #[cfg(test)]
@@ -1470,6 +1087,7 @@ mod tests {
                 last_vobu_start: first,
                 last_sector: last,
                 still_time: 0xFF,
+                command: 0,
             }],
             post: vec![VmCommand::exit()],
             ..Pgc::default()
@@ -1659,6 +1277,207 @@ mod tests {
         Ok(())
     }
 
+    /// M6.714: the region mask is byte 0x023, the second of the VMG category (MPUCoder's ifo page): a disc that
+    /// prohibits regions reads back (the reader had looked for it in byte 0x024 and refused every such disc).
+    #[test]
+    fn a_region_mask_reads_back() -> Result<(), IfoError> {
+        let mut v = sample_vmgi();
+        v.region_mask = 0xFE;
+        let data = write_vmgi(&v)?;
+        assert_eq!(read_vmgi(&data)?, v);
+        // The other bytes of the category are reserved.
+        let mut other = data.clone();
+        if let Some(byte) = other.get_mut(0x24) {
+            *byte = 1;
+        }
+        assert!(read_vmgi(&other).is_err());
+        Ok(())
+    }
+
+    /// `data` with the big-endian `value` at `at`.
+    fn with_u32(data: &[u8], at: usize, value: u32) -> Vec<u8> {
+        let mut out = data.to_vec();
+        if let Some(bytes) = out.get_mut(at..at + 4) {
+            bytes.copy_from_slice(&value.to_be_bytes());
+        }
+        out
+    }
+
+    /// M6.717: a VMGM of commands only (another tool's title menu that jumps on to a title set's) has a PGCI_UT and
+    /// no VOBS, cell addresses or VOBU map: it writes so and reads back.
+    #[test]
+    fn menus_of_commands_only_round_trip() -> Result<(), IfoError> {
+        let mut v = sample_vmgi();
+        v.menus = Some(VmgMenus {
+            language: *b"en",
+            pgcs: vec![MenuPgc {
+                title_menu: true,
+                pgc: hidden_pgc(),
+            }],
+            cells: Vec::new(),
+            vobu_starts: Vec::new(),
+            vobs_sectors: 0,
+            audio: None,
+        });
+        let data = write_vmgi(&v)?;
+        let r = Reader::new(&data);
+        assert_ne!(r.u32(0x0C8)?, 0);
+        for at in [0x0C0, 0x0D8, 0x0DC] {
+            assert_eq!(r.u32(at)?, 0, "pointer {at:#x}");
+        }
+        assert_eq!(r.u16(0x154)?, 0);
+        assert_eq!(read_vmgi(&data)?, v);
+
+        // Such a disc may still point at cell address and VOBU tables, and at its text data: they are not read.
+        let tt = r.u32(0x0C4)?;
+        let mut other = with_u32(&data, 0x0D8, tt);
+        other = with_u32(&other, 0x0DC, tt);
+        other = with_u32(&other, 0x0D4, tt);
+        assert_eq!(read_vmgi(&other)?, v);
+        // Outside the IFO they are wrong.
+        assert!(read_vmgi(&with_u32(&data, 0x0D4, 9999)).is_err());
+        assert!(read_vmgi(&with_u32(&data, 0x0DC, 9999)).is_err());
+
+        // A menu with cells needs the VOBS.
+        if let Some(menu) = v.menus.as_mut().and_then(|menus| menus.pgcs.first_mut()) {
+            menu.pgc = menu_pgc(1, 1, 0, 9);
+        }
+        assert!(write_vmgi(&v).is_err());
+        Ok(())
+    }
+
+    /// M6.719: the VTS_ATRT's copy of a title set's category: 0, or 1 for another tool's karaoke title set.
+    #[test]
+    fn a_karaoke_title_set_category_reads() -> Result<(), IfoError> {
+        let v = sample_vmgi();
+        let data = write_vmgi(&v)?;
+        let r = Reader::new(&data);
+        let base = usize::try_from(r.u32(0x0D0)?)
+            .map_err(|_| IfoError("test overflow".to_string()))?
+            * SECTOR;
+        let first = base
+            + usize::try_from(r.u32(base + 8)?)
+                .map_err(|_| IfoError("test overflow".to_string()))?;
+        assert_eq!(read_vmgi(&with_u32(&data, first + 4, 1))?, v);
+        assert!(read_vmgi(&with_u32(&data, first + 4, 2)).is_err());
+        Ok(())
+    }
+
+    /// M6.717: the VMGM's subpicture stream: none or one, of the one coding there is (2-bit run lengths), with or
+    /// without a language.
+    #[test]
+    fn the_menu_subpicture_attributes_read() -> Result<(), IfoError> {
+        let data = write_vmgi(&sample_vmgi_with_menus())?;
+        let with = |count: u16, attr: [u8; 6]| {
+            let mut out = data.clone();
+            if let Some(bytes) = out.get_mut(0x154..0x15C) {
+                bytes[..2].copy_from_slice(&count.to_be_bytes());
+                bytes[2..].copy_from_slice(&attr);
+            }
+            out
+        };
+        assert!(read_vmgi(&with(1, [0x01, 0, b'e', b'n', 0, 1])).is_ok());
+        assert!(read_vmgi(&with(0, [0; 6])).is_ok());
+        assert!(read_vmgi(&with(1, [0x20, 0, 0, 0, 0, 0])).is_err());
+        assert!(read_vmgi(&with(2, [0; 6])).is_err());
+        Ok(())
+    }
+
+    /// A VMGM VOBS needs its cell addresses and VOBU map, and tables without a PGCI_UT are not menus.
+    #[test]
+    fn incomplete_menu_tables_are_refused() -> Result<(), IfoError> {
+        let data = write_vmgi(&sample_vmgi_with_menus())?;
+        assert!(read_vmgi(&data).is_ok());
+        assert!(read_vmgi(&with_u32(&data, 0x0D8, 0)).is_err());
+        assert!(read_vmgi(&with_u32(&data, 0x0DC, 0)).is_err());
+        assert!(read_vmgi(&with_u32(&data, 0x0C8, 0)).is_err());
+        // The VOBS's sectors (in the set's size) with no VOBS.
+        assert!(read_vmgi(&with_u32(&data, 0x0C0, 0)).is_err());
+        Ok(())
+    }
+
+    /// The byte of `data` at `table`'s sector (its pointer at `pointer`) plus `at`.
+    fn table_byte(data: &mut [u8], pointer: usize, at: usize) -> Result<&mut u8, IfoError> {
+        let sector = Reader::new(data).u32(pointer)?;
+        usize::try_from(sector)
+            .ok()
+            .and_then(|sector| sector.checked_mul(SECTOR))
+            .and_then(|start| start.checked_add(at))
+            .and_then(|at| data.get_mut(at))
+            .ok_or_else(|| IfoError("test: no such byte".to_string()))
+    }
+
+    /// M6.714: a title's type (TT_SRPT byte 0) takes the values the format gives it: where its commands are (`0000`,
+    /// `0101`, `1001`, `1011`, `1111` in bits 5 to 2), whether it is one sequential PGC (bit 6), and the user
+    /// operations it prohibits (bits 1 and 0; Encore's `0x3D`, time play and search). DiscCraft's own are `0x3C` and
+    /// `0x7C` (`the_parental_table_round_trips`).
+    #[test]
+    fn every_valid_title_type_reads() -> Result<(), IfoError> {
+        let v = sample_vmgi();
+        let data = write_vmgi(&v)?;
+        assert_eq!(table_byte(&mut data.clone(), 0x0C4, 8).copied()?, 0x3C);
+        for title_type in [0x3D, 0x3E, 0x3F, 0x00, 0x14, 0x24, 0x2C, 0x7F, 0x43] {
+            let mut other = data.clone();
+            *table_byte(&mut other, 0x0C4, 8)? = title_type;
+            assert_eq!(read_vmgi(&other)?, v, "{title_type:#04x}");
+        }
+        // The reserved bit 7, and the command bits the format calls invalid.
+        for title_type in [0xBC, 0x04, 0x08, 0x10, 0x20, 0x0C, 0x1C, 0x34, 0x38] {
+            let mut other = data.clone();
+            *table_byte(&mut other, 0x0C4, 8)? = title_type;
+            assert!(read_vmgi(&other).is_err(), "{title_type:#04x}");
+        }
+        Ok(())
+    }
+
+    /// DiscCraft lays the VMGI out in one order, each table on the sectors after the one before: the VMGI_MAT, TT_SRPT,
+    /// VMG_PTL_MAIT (with a parental block), VTS_ATRT, VMGM_PGCI_UT, VMGM_C_ADT, VMGM_VOBU_ADMAP. The reader takes
+    /// the tables in any order (below); this keeps the writer's.
+    #[test]
+    fn the_writer_lays_the_tables_out_in_order() -> Result<(), IfoError> {
+        let mut v = sample_vmgi_with_menus();
+        v.parental = Some(super::ParentalTable {
+            countries: vec![*b"JP"],
+            levels: std::array::from_fn(|index| vec![1u16 << index; 3]),
+        });
+        let data = write_vmgi(&v)?;
+        let r = Reader::new(&data);
+        let pointers = [0x0C4, 0x0CC, 0x0D0, 0x0C8, 0x0D8, 0x0DC].map(|at| r.u32(at));
+        assert_eq!(pointers, [1, 2, 3, 4, 5, 6].map(Ok));
+        assert_eq!(data.len(), 7 * SECTOR);
+        assert_eq!(r.u32(0x01C)?, 6);
+        assert_eq!(read_vmgi(&data)?, v);
+        Ok(())
+    }
+
+    /// M6.714: Encore puts the VMGM_PGCI_UT (sector 2) before the VTS_ATRT (sector 3). The tables may come in any
+    /// order; two that overlap are refused.
+    #[test]
+    fn the_tables_may_come_in_another_order() -> Result<(), IfoError> {
+        let v = sample_vmgi_with_menus();
+        let data = write_vmgi(&v)?;
+        let r = Reader::new(&data);
+        let (vts_atrt, pgci_ut) = (r.u32(0x0D0)?, r.u32(0x0C8)?);
+        assert_eq!((vts_atrt, pgci_ut), (2, 3));
+        let mut swapped = data.clone();
+        let sector = |n: u32| (n as usize) * SECTOR..(n as usize + 1) * SECTOR;
+        swapped[sector(2)].copy_from_slice(&data[sector(3)]);
+        swapped[sector(3)].copy_from_slice(&data[sector(2)]);
+        swapped[0x0C8..0x0CC].copy_from_slice(&2u32.to_be_bytes());
+        swapped[0x0D0..0x0D4].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(read_vmgi(&swapped)?, v);
+
+        // The VMGM_PGCI_UT's end address past its sector, into the VTS_ATRT's: they overlap.
+        let mut overlapping = swapped.clone();
+        let end = u32::try_from(SECTOR + 100).map_err(|_| IfoError("test".to_string()))?;
+        overlapping[2 * SECTOR + 4..2 * SECTOR + 8].copy_from_slice(&end.to_be_bytes());
+        match read_vmgi(&overlapping) {
+            Err(error) => assert!(error.0.contains("overlaps"), "{error}"),
+            Ok(_) => panic!("overlapping tables were read"),
+        }
+        Ok(())
+    }
+
     #[test]
     fn hostile_prefixes_and_corruptions() -> Result<(), IfoError> {
         let v = sample_vmgi();
@@ -1692,6 +1511,20 @@ mod tests {
                 *b ^= 0xFF;
             }
             let _ = read_vmgi(&copy);
+        }
+        Ok(())
+    }
+
+    /// M6.678: the full hostile variants (prefixes, every byte, huge words, random changes) of a VMGI with menus.
+    #[test]
+    fn every_hostile_variant_reads_without_a_panic() -> Result<(), IfoError> {
+        for data in [
+            write_vmgi(&sample_vmgi())?,
+            write_vmgi(&sample_vmgi_with_menus())?,
+        ] {
+            disccraft_test_support::hostile::for_each_variant(&data, 3000, |_, variant| {
+                let _ = read_vmgi(variant);
+            });
         }
         Ok(())
     }

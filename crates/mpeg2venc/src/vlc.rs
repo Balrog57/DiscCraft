@@ -318,6 +318,22 @@ pub(crate) fn write_motion_delta(writer: &mut BitWriter, delta: i32, f_code: u8)
     }
 }
 
+/// The bits [`write_motion_delta`] writes for `delta` (wrapped first, as the callers do) with `f_code` (M6.659).
+pub(crate) fn motion_delta_bits(delta: i32, f_code: u8) -> u32 {
+    let Some(r_size) = motion_residual_size(f_code) else {
+        return 0;
+    };
+    let delta = wrap_motion_delta(delta, f_code);
+    if delta == 0 {
+        return 1;
+    }
+    let abs = delta.unsigned_abs().saturating_sub(1);
+    let magnitude = ((abs >> r_size) + 1).min(16);
+    let code = i8::try_from(magnitude).ok().and_then(motion_code);
+    code.map_or(11, |(_, length)| u32::from(length))
+        .saturating_add(r_size)
+}
+
 /// Wrap a motion delta into the MPEG-2 range for `f_code`.
 pub(crate) fn wrap_motion_delta(delta: i32, f_code: u8) -> i32 {
     let Some(f) = motion_factor(f_code) else {
@@ -938,5 +954,33 @@ mod tests {
         assert_eq!(address_increment(32), vec![0x03, 0x00]);
         // 33 skipped: escape "0000 0001 000", then increment 1 "1".
         assert_eq!(address_increment(33), vec![0x01, 0x10]);
+    }
+
+    /// M6.659: the bits the motion searches count for a vector difference are the bits written for it, at every
+    /// f_code and every difference its range holds.
+    #[test]
+    fn motion_delta_bits_are_the_bits_written() {
+        for f_code in 1u8..=5 {
+            let range = 16i32 << (f_code - 1);
+            for delta in -range..range {
+                let mut writer = BitWriter::new();
+                write_motion_delta(&mut writer, delta, f_code);
+                // A marker bit after the code: the last one bit of the padded bytes.
+                writer.write_bits(1, 1);
+                let bytes = writer.finish();
+                let last = bytes
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, byte)| **byte != 0)
+                    .map(|(index, byte)| index * 8 + 7 - byte.trailing_zeros() as usize)
+                    .unwrap();
+                assert_eq!(
+                    super::motion_delta_bits(delta, f_code) as usize,
+                    last,
+                    "f_code {f_code}, delta {delta}"
+                );
+            }
+        }
     }
 }

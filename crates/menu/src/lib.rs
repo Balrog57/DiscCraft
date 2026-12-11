@@ -3295,8 +3295,20 @@ mod tests {
             let index = (y * usize::from(rendered.width) + x) * 3;
             rendered.rgb.get(index..index + 3).map(<[u8]>::to_vec)
         };
-        assert_eq!(at(&rendered, 5, 5), Some(vec![255, 0, 0]));
-        assert_eq!(at(&rendered, 714, 5), Some(vec![0, 255, 0]));
+        // M6.652: enlarged by the Lanczos kernel, a hard edge rings a little (a few levels) far from it.
+        let near = |pixel: Option<Vec<u8>>, colour: [u8; 3]| {
+            pixel.is_some_and(|pixel| pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 10))
+        };
+        assert!(
+            near(at(&rendered, 5, 5), [255, 0, 0]),
+            "{:?}",
+            at(&rendered, 5, 5)
+        );
+        assert!(
+            near(at(&rendered, 714, 5), [0, 255, 0]),
+            "{:?}",
+            at(&rendered, 714, 5)
+        );
 
         // The picture is a whole menu screen (already letterboxed by `asset.frame`), so it fills the frame: a
         // 720 x 480 frame is not letterboxed again.

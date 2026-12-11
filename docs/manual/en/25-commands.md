@@ -84,7 +84,7 @@ prints, made from DiscCraft's commands.
 - `asset.fitsBluray` — Fits the Blu-ray Format As It Is (Assets); not undoable  
   `{"asset": id, "video": "sd" | "1080p23.976" | "1080p24" | "1080i59.94" | "1080i50" | "1440p23.976" | "1440p24" | "1440i59.94" | "1440i50" | "720p59.94" | "720p50" | "720p23.976" | "720p24"} → {"fits": bool (whether this video goes into a title of that format without transcoding)}`
 - `asset.setRendering` — Rendering Settings (Maximum Render Quality, Frame Blending) (Assets)  
-  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling down averages the pixels covered, scaling up interpolates between pixel centres), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
+  `{"asset": id, "maxRenderQuality"?: bool (Use Maximum Render Quality: scaling with a Lanczos filter, stretched by the scale when scaling down), "frameBlend"?: bool (Use Frame Blending: a picture that falls between two frames of the source mixes them by nearness)} (what is left out stays as it is)`
 - `asset.setIgnoreAlpha` — Interpret Footage (Ignore Alpha Channel) (Assets)  
   `{"asset": id, "ignore": bool}`
 - `asset.setPixelAspect` — Interpret Footage (Assets)  
@@ -181,7 +181,7 @@ prints, made from DiscCraft's commands.
 - `timeline.removeAudioTrack` — Delete Audio Track (Timeline)  
   `{"timeline": id, "track": index}`
 - `timeline.importBluray` — Import from Blu-ray (File ▸ Import)  
-  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
+  `{"path": string, "playlist"?: number (default: the longest), "name"?: string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"timeline", "playlist", "clips", "chapters", "audioTracks", "audioLeftOut": [string], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job], "assets": [id], "existing": bool (a timeline of the same clips was there already)}`
 - `timeline.addBluraySubtitle` — Blu-ray Subtitles to Subtitle Tracks (Timeline)  
   `{"job": job (one of subtitleJobs, after it is taken out)} → {"asset", "track", "kind": "subtitle" | "audio"}`
 
@@ -303,7 +303,7 @@ prints, made from DiscCraft's commands.
 ## 25.11 Menus (`menu`)
 
 - `menu.importBluray` — Import Blu-ray Menu (File ▸ Import)  
-  `{"path": string, "subtitlesLater"?: bool (true: the subtitles and DTS sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
+  `{"path": string, "subtitlesLater"?: bool (true: the subtitles, the DTS sound and the Dolby Digital of Dolby TrueHD sound are not taken out but returned as subtitleJobs)} → {"menu", "buttons", "timelines": [id], "leftOut": [string], "assets": [id], "subtitleTracks", "subtitlesLeftOut": [string], "subtitleJobs": [job]}`
 - `menu.setAspect` — Set Menu Aspect Ratio (Menu)  
   `{"menu": id, "aspect": "4:3" | "16:9"}`
 - `menu.setRichHighlights` — Change Rich Color Highlights (Menu)  
@@ -542,8 +542,14 @@ prints, made from DiscCraft's commands.
   `{"aspect": "4:3"|"16:9"}`
 - `disc.setBlurayVideo` — Set Blu-ray Video (Disc)  
   `{"video": "sd"|"1080p23.976"|"1080p24"|"1080i59.94"|"1080i50"|"1440p23.976"|"1440p24"|"1440i59.94"|"1440i50"|"720p59.94"|"720p50"|"720p23.976"|"720p24"}`
+- `disc.matchSourceFrameRate` — Same as Source Frame Rate (Disc)  
+  `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Set Blu-ray Codec (Disc)  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)  
+  `{"on": bool}`
+- `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)  
+  `{"on": bool}`
 - `disc.setCapacity` — Set Capacity (Disc)  
   `{"capacity": "dvd5"|"dvd9"|"bd25"|"bd50"|"bd100"|"bd128"|{"custom":{"bytes":n}}}`
 - `disc.setParentalLevel` — Set Parental Level (Disc)  
@@ -558,7 +564,7 @@ prints, made from DiscCraft's commands.
 ## 25.18 Blu-ray discs (`bluray`)
 
 - `bluray.playlists` — Blu-ray Playlists (File ▸ Import); not undoable  
-  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "error"?}]}`
+  `{"path": string (a drive, a disc folder, BDMV, .mpls)} → {"folder", "title", "main", "playlists": [{"playlist", "seconds", "chapters", "clips", "audio", "subtitles", "missing"?, "hevc"?, "error"?}]}`
 
 ## 25.19 FilmCraft (`filmcraft`)
 

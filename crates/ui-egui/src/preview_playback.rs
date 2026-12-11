@@ -763,9 +763,8 @@ impl DiscCraftApp {
         };
         // 一時停止: 映像は最後のフレームのまま、音も止める（再生で、その位置から再生し直す）。
         if paused {
-            if let Some(mut player) = playback.player.take() {
-                player.stop();
-            }
+            // Dropped: told to stop, without waiting for a worker still opening its file (M6.669).
+            drop(playback.player.take());
             playback._audio = None;
             return;
         }

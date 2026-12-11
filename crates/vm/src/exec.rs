@@ -1,12 +1,20 @@
 //! VM instruction semantics.
+//!
+//! The VM keeps the domains a DVD player has (docs/formats/dvd-video.md §8): the first play PGC, the VMGM menus, the
+//! titles, and (M6.715) each title set's menus (VTSM), which DiscCraft does not write but another tool's disc may
+//! use. The instructions themselves are in [`instructions`].
 
 use crate::VmError;
 use crate::invalid;
 use crate::model::ButtonModel;
+use crate::model::CellCommand;
 use crate::model::Cmd;
 use crate::model::DiscModel;
 use crate::model::MenuPgcModel;
 use crate::model::TitleModel;
+use crate::model::TitleSetModel;
+
+mod instructions;
 
 const STEP_LIMIT: u32 = 10_000;
 
@@ -36,6 +44,15 @@ pub enum Location {
     },
     /// Playback has stopped.
     Stopped,
+    /// M6.715: a title set's menu (VTSM) is displayed (another tool's menus: DiscCraft keeps its own in the VMGM).
+    VtsMenu {
+        /// Title set number, 1-based.
+        vts: u8,
+        /// PGC number in the title set's menus, 1-based.
+        pgcn: u16,
+        /// Selected button, 1-based.
+        button: u8,
+    },
 }
 
 /// Remote-control key.
@@ -53,9 +70,49 @@ pub enum Key {
     Enter,
 }
 
+/// A menu PGC: of the VMGM (`vts` 0) or of title set `vts`'s menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MenuRef {
+    vts: u8,
+    pgcn: u16,
+}
+
+impl MenuRef {
+    const fn vmgm(pgcn: u16) -> Self {
+        Self { vts: 0, pgcn }
+    }
+
+    /// The location of this menu shown with `button` selected.
+    const fn location(self, button: u8) -> Location {
+        if self.vts == 0 {
+            Location::Menu {
+                pgcn: self.pgcn,
+                button,
+            }
+        } else {
+            Location::VtsMenu {
+                vts: self.vts,
+                pgcn: self.pgcn,
+                button,
+            }
+        }
+    }
+
+    /// The menu `location` shows, with its selected button.
+    const fn shown(location: Location) -> Option<(Self, u8)> {
+        match location {
+            Location::Menu { pgcn, button } => Some((Self::vmgm(pgcn), button)),
+            Location::VtsMenu { vts, pgcn, button } => Some((Self { vts, pgcn }, button)),
+            Location::Title { .. } | Location::Stopped => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Pre,
+    /// M6.718: the cell command at this index of the PGC's [`crate::CellCommand`]s, which runs as its cell ends.
+    Cell(usize),
     Post,
 }
 
@@ -63,7 +120,7 @@ enum Phase {
 enum Context {
     FirstPlay,
     Menu {
-        pgcn: u16,
+        menu: MenuRef,
         phase: Phase,
     },
     Title {
@@ -71,10 +128,11 @@ enum Context {
         phase: Phase,
     },
     Button {
-        pgcn: u16,
+        menu: MenuRef,
         button: u8,
     },
-    /// The root menu of the title set of `title` (the MENU key during the title).
+    /// The root menu of the title set of `title` (the MENU key during the title), as DiscCraft writes it: the
+    /// title's [`TitleModel::menu_remote`].
     RootMenu {
         title: u8,
     },
@@ -137,6 +195,8 @@ pub struct Vm<'a> {
     resume: Option<(u8, u16)>,
     /// Whether the viewer lets the disc raise the parental level when it asks (`SetTmpPML`).
     parental_accept: bool,
+    /// The chapter a title entered by `JumpVTS_PTT` starts at, once its pre commands have run.
+    start_chapter: Option<u16>,
 }
 
 impl<'a> Vm<'a> {
@@ -156,11 +216,18 @@ impl<'a> Vm<'a> {
         level: u8,
         accept: bool,
     ) -> Result<Self, VmError> {
-        let mut registers = Registers::default();
-        if let Some(slot) = registers.sprm.get_mut(13) {
+        let mut vm = Self::stopped(model, Registers::default());
+        if let Some(slot) = vm.sprm.get_mut(13) {
             *slot = u16::from(level);
         }
-        let mut vm = Vm {
+        vm.parental_accept = accept;
+        vm.run()?;
+        Ok(vm)
+    }
+
+    /// A VM at `Stopped` with `registers`, about to run the first play PGC.
+    fn stopped(model: &'a DiscModel, registers: Registers) -> Self {
+        Vm {
             model,
             gprm: registers.gprm,
             sprm: registers.sprm,
@@ -169,11 +236,10 @@ impl<'a> Vm<'a> {
             highlight: None,
             context: Context::FirstPlay,
             ip: 0,
-            resume: None,
-            parental_accept: accept,
-        };
-        vm.run()?;
-        Ok(vm)
+            resume: registers.resume,
+            parental_accept: true,
+            start_chapter: None,
+        }
     }
 
     /// Sets the player's country (SPRM12: two ASCII letters, ISO 3166 alpha-2), which a parental block's choice
@@ -206,20 +272,8 @@ impl<'a> Vm<'a> {
     /// Returns an error when the location refers to a menu, button, title, or
     /// chapter that the disc does not have.
     pub fn restore(model: &'a DiscModel, location: Location) -> Result<Self, VmError> {
-        let registers = Registers::default();
-        let mut vm = Vm {
-            model,
-            gprm: registers.gprm,
-            sprm: registers.sprm,
-            location,
-            steps: 0,
-            highlight: None,
-            context: Context::FirstPlay,
-            ip: 0,
-            resume: None,
-            parental_accept: true,
-        };
-
+        let mut vm = Self::stopped(model, Registers::default());
+        vm.location = location;
         vm.validate_location()?;
         Ok(vm)
     }
@@ -324,50 +378,44 @@ impl<'a> Vm<'a> {
     }
 
     fn validate_location(&mut self) -> Result<(), VmError> {
-        match self.location {
-            Location::Stopped => Ok(()),
-            Location::Menu { pgcn, button } => {
-                let menu = self.menu_model(pgcn)?;
+        if let Some((menu_ref, button)) = MenuRef::shown(self.location) {
+            let menu = self.menu_model(menu_ref)?;
 
-                if menu.buttons.is_empty() {
-                    self.location = Location::Menu { pgcn, button: 0 };
-                    return Ok(());
-                }
-
-                let wanted = if button == 0 {
-                    self.selected_button(menu)
-                } else {
-                    button
-                };
-
-                if usize::from(wanted) > menu.buttons.len() {
-                    return Err(invalid("restored button out of range"));
-                }
-
-                self.location = Location::Menu {
-                    pgcn,
-                    button: wanted,
-                };
-                self.context = Context::Menu {
-                    pgcn,
-                    phase: Phase::Post,
-                };
-                Ok(())
+            if menu.buttons.is_empty() {
+                self.location = menu_ref.location(0);
+                return Ok(());
             }
-            Location::Title { title, chapter } => {
-                let model = self.title_model(title)?;
 
-                if chapter == 0 || chapter > model.chapters {
-                    return Err(invalid("restored chapter out of range"));
-                }
+            let wanted = if button == 0 {
+                self.selected_button(menu)
+            } else {
+                button
+            };
 
-                self.context = Context::Title {
-                    title,
-                    phase: Phase::Post,
-                };
-                Ok(())
+            if usize::from(wanted) > menu.buttons.len() {
+                return Err(invalid("restored button out of range"));
             }
+
+            self.location = menu_ref.location(wanted);
+            self.context = Context::Menu {
+                menu: menu_ref,
+                phase: Phase::Post,
+            };
+            return Ok(());
         }
+        if let Location::Title { title, chapter } = self.location {
+            let model = self.title_model(title)?;
+
+            if chapter == 0 || chapter > model.chapters {
+                return Err(invalid("restored chapter out of range"));
+            }
+
+            self.context = Context::Title {
+                title,
+                phase: Phase::Post,
+            };
+        }
+        Ok(())
     }
 
     /// Current location.
@@ -384,30 +432,36 @@ impl<'a> Vm<'a> {
         self.gprm
     }
 
+    /// The menu PGC on screen, if a menu is.
+    pub(crate) fn shown_menu(&self) -> Option<&'a MenuPgcModel> {
+        let (menu, _) = MenuRef::shown(self.location)?;
+        self.menu_model(menu).ok()
+    }
+
     /// Press a remote-control key.
     ///
     /// Arrow keys move the menu selection by the adjacency table. Enter runs the
     /// selected button command.
     pub fn press(&mut self, key: Key) -> Result<&Location, VmError> {
-        let Location::Menu { pgcn, button } = self.location else {
+        let Some((menu, button)) = MenuRef::shown(self.location) else {
             return Err(invalid("not in a menu"));
         };
         // A menu that prohibits selecting buttons ignores the arrows and Enter.
-        if self.menu_model(pgcn)?.prohibited_ops & UOP_BUTTON_SELECT != 0 {
+        if self.menu_model(menu)?.prohibited_ops & UOP_BUTTON_SELECT != 0 {
             return Ok(&self.location);
         }
 
         if key == Key::Enter {
-            self.button_model(pgcn, button)?;
+            self.button_model(menu, button)?;
             self.steps = 0;
             self.highlight = None;
-            self.context = Context::Button { pgcn, button };
+            self.context = Context::Button { menu, button };
             self.ip = 0;
             self.run()?;
             return Ok(&self.location);
         }
 
-        let btn = self.button_model(pgcn, button)?;
+        let btn = self.button_model(menu, button)?;
         let target = match key {
             Key::Up => btn.up,
             Key::Down => btn.down,
@@ -416,25 +470,27 @@ impl<'a> Vm<'a> {
             Key::Enter => 0,
         };
 
-        self.set_button(pgcn, target)?;
+        self.set_button(menu, target)?;
         // An auto-action button runs its command as soon as it is highlighted.
-        if let Location::Menu { pgcn, button } = self.location
+        if let Some((menu, button)) = MenuRef::shown(self.location)
             && button == target
-            && self.button_model(pgcn, button)?.auto_action
+            && self.button_model(menu, button)?.auto_action
         {
             return self.press(Key::Enter);
         }
         Ok(&self.location)
     }
 
-    /// Press the remote's MENU key. During a title this runs the title set's root menu, which jumps to the
-    /// timeline's menu remote; when the title has none, or no title is playing, nothing happens.
+    /// Press the remote's MENU key. During a title this runs the title set's root menu: DiscCraft's jumps to the
+    /// timeline's menu remote; another tool's (M6.715) is a menu of the title set. When the title has none, or no
+    /// title is playing, nothing happens.
     pub fn menu_key(&mut self) -> Result<&Location, VmError> {
         let Location::Title { title, chapter } = self.location else {
             // In a menu the key goes back to the title it was pressed in (Encore CS6's preview and players:
             // resume). Nothing to go back to: nothing happens.
-            if let (Location::Menu { .. }, Some((title, chapter))) =
-                (self.location, self.resume.take())
+            let resume = self.resume.take();
+            if MenuRef::shown(self.location).is_some()
+                && let Some((title, chapter)) = resume
             {
                 self.highlight = None;
                 self.location = Location::Title { title, chapter };
@@ -442,15 +498,34 @@ impl<'a> Vm<'a> {
             return Ok(&self.location);
         };
         let model = self.title_model(title)?;
-        if model.menu_remote.is_empty() || model.prohibited_ops & UOP_ROOT_MENU != 0 {
+        if model.prohibited_ops & UOP_ROOT_MENU != 0 {
+            return Ok(&self.location);
+        }
+        let root = if self.model.title_sets.is_empty() {
+            None
+        } else {
+            let Some((vts, root)) = self
+                .vts_of_title(title)
+                .and_then(|vts| Some((vts, self.title_set(vts).ok()?.root()?)))
+            else {
+                return Ok(&self.location);
+            };
+            Some(MenuRef { vts, pgcn: root })
+        };
+        if root.is_none() && model.menu_remote.is_empty() {
             return Ok(&self.location);
         }
         self.resume = Some((title, chapter));
 
         self.steps = 0;
         self.highlight = None;
-        self.context = Context::RootMenu { title };
-        self.ip = 0;
+        match root {
+            Some(menu) => self.enter_menu(menu)?,
+            None => {
+                self.context = Context::RootMenu { title };
+                self.ip = 0;
+            }
+        }
         self.run()?;
         Ok(&self.location)
     }
@@ -463,9 +538,9 @@ impl<'a> Vm<'a> {
             return Ok(&self.location);
         };
         // The title or menu on screen can prohibit the Title key.
-        let prohibited = match self.location {
-            Location::Title { title, .. } => self.title_model(title)?.prohibited_ops,
-            Location::Menu { pgcn, .. } => self.menu_model(pgcn)?.prohibited_ops,
+        let prohibited = match (self.location, MenuRef::shown(self.location)) {
+            (Location::Title { title, .. }, _) => self.title_model(title)?.prohibited_ops,
+            (_, Some((menu, _))) => self.menu_model(menu)?.prohibited_ops,
             _ => 0,
         };
         if prohibited & UOP_TITLE_MENU != 0 {
@@ -476,7 +551,7 @@ impl<'a> Vm<'a> {
         }
         self.steps = 0;
         self.highlight = None;
-        self.enter_menu(pgcn)?;
+        self.enter_menu(MenuRef::vmgm(pgcn))?;
         self.run()?;
         Ok(&self.location)
     }
@@ -484,19 +559,23 @@ impl<'a> Vm<'a> {
     /// Let the shown menu run out: a still menu's duration is over or a motion menu has played once, so its post
     /// commands (the end action) run. A menu without post commands stays on screen.
     pub fn time_out_menu(&mut self) -> Result<&Location, VmError> {
-        let Location::Menu { pgcn, .. } = self.location else {
+        let Some((menu, _)) = MenuRef::shown(self.location) else {
             return Err(invalid("not in a menu"));
         };
-        if self.menu_model(pgcn)?.post.is_empty() {
+        let model = self.menu_model(menu)?;
+        if model.post.is_empty() && model.cell_commands.is_empty() {
             return Ok(&self.location);
         }
+        // M6.718: the cells' commands first, each as its cell ends.
+        let phase = if model.cell_commands.is_empty() {
+            Phase::Post
+        } else {
+            Phase::Cell(0)
+        };
 
         self.steps = 0;
         self.highlight = None;
-        self.context = Context::Menu {
-            pgcn,
-            phase: Phase::Post,
-        };
+        self.context = Context::Menu { menu, phase };
         self.ip = 0;
         self.run()?;
         Ok(&self.location)
@@ -510,13 +589,20 @@ impl<'a> Vm<'a> {
         // A title that has played to its end is not resumed.
         self.resume = None;
 
-        self.title_model(title)?;
+        // M6.718: the commands of the cells still to play (from the current chapter's), each as its cell ends.
+        let chapter = match self.location {
+            Location::Title { chapter, .. } => chapter,
+            _ => 1,
+        };
+        let phase = self
+            .title_model(title)?
+            .cell_commands
+            .iter()
+            .position(|cell| cell.chapter >= chapter)
+            .map_or(Phase::Post, Phase::Cell);
         self.steps = 0;
         self.highlight = None;
-        self.context = Context::Title {
-            title,
-            phase: Phase::Post,
-        };
+        self.context = Context::Title { title, phase };
         self.ip = 0;
         self.run()?;
         Ok(&self.location)
@@ -558,8 +644,8 @@ impl<'a> Vm<'a> {
 
     fn command_count(&self, context: Context) -> Result<usize, VmError> {
         match context {
-            Context::Button { pgcn, button } => {
-                self.button_model(pgcn, button)?;
+            Context::Button { menu, button } => {
+                self.button_model(menu, button)?;
                 Ok(1)
             }
             _ => Ok(self.command_slice(context)?.len()),
@@ -568,9 +654,9 @@ impl<'a> Vm<'a> {
 
     fn command_at(&self, context: Context, index: usize) -> Result<Option<Cmd>, VmError> {
         match context {
-            Context::Button { pgcn, button } => {
+            Context::Button { menu, button } => {
                 if index == 0 {
-                    let btn = self.button_model(pgcn, button)?;
+                    let btn = self.button_model(menu, button)?;
                     Ok(Some(btn.command))
                 } else {
                     Ok(None)
@@ -583,10 +669,11 @@ impl<'a> Vm<'a> {
     fn command_slice(&self, context: Context) -> Result<&'a [Cmd], VmError> {
         match context {
             Context::FirstPlay => Ok(&self.model.first_play),
-            Context::Menu { pgcn, phase } => {
-                let menu = self.menu_model(pgcn)?;
+            Context::Menu { menu, phase } => {
+                let menu = self.menu_model(menu)?;
                 Ok(match phase {
                     Phase::Pre => &menu.pre,
+                    Phase::Cell(index) => cell_command(&menu.cell_commands, index)?,
                     Phase::Post => &menu.post,
                 })
             }
@@ -594,6 +681,7 @@ impl<'a> Vm<'a> {
                 let title = self.title_model(title)?;
                 Ok(match phase {
                     Phase::Pre => &title.pre,
+                    Phase::Cell(index) => cell_command(&title.cell_commands, index)?,
                     Phase::Post => &title.post,
                 })
             }
@@ -606,21 +694,53 @@ impl<'a> Vm<'a> {
         match self.context {
             Context::FirstPlay => Err(VmError::DeadEnd),
             Context::Menu {
-                pgcn,
+                menu,
                 phase: Phase::Pre,
             } => {
-                let menu = self.menu_model(pgcn)?;
-                if menu.has_cells {
-                    self.display_menu(pgcn)?;
+                if self.menu_model(menu)?.has_cells {
+                    self.display_menu(menu)?;
                     Ok(FallOff::Stop)
                 } else {
                     self.context = Context::Menu {
-                        pgcn,
+                        menu,
                         phase: Phase::Post,
                     };
                     self.ip = 0;
                     Ok(FallOff::Continue)
                 }
+            }
+            // M6.718: a cell's command that did not jump: the next cell's, then the post commands. A menu whose post
+            // commands are empty stays on screen, as when it runs out without cell commands.
+            Context::Menu {
+                menu,
+                phase: Phase::Cell(index),
+            } => {
+                let model = self.menu_model(menu)?;
+                let next = index.saturating_add(1);
+                let phase = if next < model.cell_commands.len() {
+                    Phase::Cell(next)
+                } else if model.post.is_empty() {
+                    return Ok(FallOff::Stop);
+                } else {
+                    Phase::Post
+                };
+                self.context = Context::Menu { menu, phase };
+                self.ip = 0;
+                Ok(FallOff::Continue)
+            }
+            Context::Title {
+                title,
+                phase: Phase::Cell(index),
+            } => {
+                let next = index.saturating_add(1);
+                let phase = if next < self.title_model(title)?.cell_commands.len() {
+                    Phase::Cell(next)
+                } else {
+                    Phase::Post
+                };
+                self.context = Context::Title { title, phase };
+                self.ip = 0;
+                Ok(FallOff::Continue)
             }
             Context::Menu {
                 phase: Phase::Post, ..
@@ -629,33 +749,53 @@ impl<'a> Vm<'a> {
                 title,
                 phase: Phase::Pre,
             } => {
-                self.location = Location::Title { title, chapter: 1 };
+                let chapter = match self.start_chapter.take() {
+                    Some(chapter) if chapter > self.title_model(title)?.chapters => {
+                        return Err(invalid("chapter out of range"));
+                    }
+                    Some(chapter) => chapter,
+                    None => 1,
+                };
+                self.location = Location::Title { title, chapter };
                 Ok(FallOff::Stop)
             }
+            // A title without post commands (and, as the VM keeps no PGC links, no next PGC) ends playback when it
+            // ends (M6.715: another tool's title with no end action). DiscCraft's titles always end in a jump or
+            // Exit, so a command list that runs out is reported.
             Context::Title {
-                phase: Phase::Post, ..
-            } => Err(VmError::DeadEnd),
+                title,
+                phase: Phase::Post,
+            } => {
+                if self.title_model(title)?.post.is_empty() {
+                    self.location = Location::Stopped;
+                    Ok(FallOff::Stop)
+                } else {
+                    Err(VmError::DeadEnd)
+                }
+            }
             Context::Button { .. } | Context::RootMenu { .. } => Err(VmError::DeadEnd),
         }
     }
 
-    fn display_menu(&mut self, pgcn: u16) -> Result<(), VmError> {
-        let menu = self.menu_model(pgcn)?;
+    fn display_menu(&mut self, menu_ref: MenuRef) -> Result<(), VmError> {
+        let menu = self.menu_model(menu_ref)?;
         let selected = self.selected_button(menu);
 
         if !menu.buttons.is_empty() && usize::from(selected) > menu.buttons.len() {
             return Err(invalid("selected button out of range"));
         }
 
-        self.location = Location::Menu {
-            pgcn,
-            button: selected,
-        };
+        self.location = menu_ref.location(selected);
         Ok(())
     }
 
+    /// The button a menu shows selected: the one the commands highlighted (SPRM8, which a link keeps from the PGC
+    /// before when it names one of this menu's buttons), else the menu's forced-select button, else the first.
     fn selected_button(&self, menu: &MenuPgcModel) -> u8 {
-        if let Some(button) = self.highlight.filter(|button| *button != 0) {
+        if let Some(button) = self
+            .highlight
+            .filter(|button| *button != 0 && usize::from(*button) <= menu.buttons.len())
+        {
             return button;
         }
         if menu.default_button != 0 {
@@ -664,14 +804,16 @@ impl<'a> Vm<'a> {
         1
     }
 
-    fn menu_model(&self, pgcn: u16) -> Result<&'a MenuPgcModel, VmError> {
-        let index = usize::from(pgcn)
+    fn menu_model(&self, menu: MenuRef) -> Result<&'a MenuPgcModel, VmError> {
+        let index = usize::from(menu.pgcn)
             .checked_sub(1)
             .ok_or_else(|| invalid("PGCN is zero"))?;
-        self.model
-            .vmgm
-            .get(index)
-            .ok_or_else(|| invalid("PGCN out of range"))
+        let pgcs = if menu.vts == 0 {
+            &self.model.vmgm
+        } else {
+            &self.title_set(menu.vts)?.menus
+        };
+        pgcs.get(index).ok_or_else(|| invalid("PGCN out of range"))
     }
 
     fn title_model(&self, title: u8) -> Result<&'a TitleModel, VmError> {
@@ -684,8 +826,34 @@ impl<'a> Vm<'a> {
             .ok_or_else(|| invalid("title out of range"))
     }
 
-    fn button_model(&self, pgcn: u16, button: u8) -> Result<&'a ButtonModel, VmError> {
-        let menu = self.menu_model(pgcn)?;
+    /// Title set `vts`'s titles and menus, on a disc whose title sets have menus of their own.
+    fn title_set(&self, vts: u8) -> Result<&'a TitleSetModel, VmError> {
+        usize::from(vts)
+            .checked_sub(1)
+            .and_then(|index| self.model.title_sets.get(index))
+            .ok_or_else(|| invalid("no such title set menus"))
+    }
+
+    /// The title set title `title` is in, on a disc whose title sets have menus of their own.
+    fn vts_of_title(&self, title: u8) -> Option<u8> {
+        let index = self
+            .model
+            .title_sets
+            .iter()
+            .position(|set| set.titles.contains(&title))?;
+        u8::try_from(index.checked_add(1)?).ok()
+    }
+
+    /// The disc's title number of VTS title `ttn` of title set `vts`.
+    fn title_in_set(&self, vts: u8, ttn: u8) -> Result<u8, VmError> {
+        usize::from(ttn)
+            .checked_sub(1)
+            .and_then(|index| self.title_set(vts).ok()?.titles.get(index).copied())
+            .ok_or_else(|| invalid("VTS title out of range"))
+    }
+
+    fn button_model(&self, menu: MenuRef, button: u8) -> Result<&'a ButtonModel, VmError> {
+        let menu = self.menu_model(menu)?;
         let index = usize::from(button)
             .checked_sub(1)
             .ok_or_else(|| invalid("button is zero"))?;
@@ -694,28 +862,35 @@ impl<'a> Vm<'a> {
             .ok_or_else(|| invalid("button out of range"))
     }
 
-    fn set_button(&mut self, pgcn: u16, button: u8) -> Result<(), VmError> {
+    fn set_button(&mut self, menu_ref: MenuRef, button: u8) -> Result<(), VmError> {
         if button == 0 {
             return Ok(());
         }
 
-        let menu = self.menu_model(pgcn)?;
+        let menu = self.menu_model(menu_ref)?;
         if usize::from(button) > menu.buttons.len() {
             return Err(invalid("adjacent button out of range"));
         }
 
-        self.location = Location::Menu { pgcn, button };
+        self.location = menu_ref.location(button);
         Ok(())
     }
 
-    fn enter_menu(&mut self, pgcn: u16) -> Result<(), VmError> {
-        self.menu_model(pgcn)?;
+    /// Run `menu`'s PGC from its pre commands, with no button highlighted (a jump or call into a menu domain).
+    fn enter_menu(&mut self, menu: MenuRef) -> Result<(), VmError> {
+        self.link_menu(menu)?;
+        self.highlight = None;
+        Ok(())
+    }
+
+    /// Run `menu`'s PGC from its pre commands, keeping the highlighted button (a link within the domain: SPRM8 stays).
+    fn link_menu(&mut self, menu: MenuRef) -> Result<(), VmError> {
+        self.menu_model(menu)?;
         self.context = Context::Menu {
-            pgcn,
+            menu,
             phase: Phase::Pre,
         };
         self.ip = 0;
-        self.highlight = None;
         Ok(())
     }
 
@@ -727,6 +902,19 @@ impl<'a> Vm<'a> {
         };
         self.ip = 0;
         self.highlight = None;
+        self.start_chapter = None;
+        // SPRM4: the title number in the volume; SPRM5: in its title set, when the VM knows it.
+        if let Some(slot) = self.sprm.get_mut(4) {
+            *slot = u16::from(title);
+        }
+        if let Some(ttn) = self.vts_of_title(title).and_then(|vts| {
+            let set = self.title_set(vts).ok()?;
+            let index = set.titles.iter().position(|t| *t == title)?;
+            u16::try_from(index.checked_add(1)?).ok()
+        }) && let Some(slot) = self.sprm.get_mut(5)
+        {
+            *slot = ttn;
+        }
         Ok(())
     }
 
@@ -740,20 +928,34 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    /// The title whose pre commands, or (M6.718) a cell's command, link to one of its chapters.
     fn require_title_pre(&self) -> Result<u8, VmError> {
         match self.context {
             Context::Title {
                 title,
-                phase: Phase::Pre,
+                phase: Phase::Pre | Phase::Cell(_),
             } => Ok(title),
-            _ => Err(invalid("LinkPGN outside title pre commands")),
+            _ => Err(invalid("LinkPGN outside title pre or cell commands")),
         }
     }
 
-    fn require_menu(&self) -> Result<u16, VmError> {
+    /// The menu whose commands (pre, post or a button's) run.
+    fn require_menu(&self) -> Result<MenuRef, VmError> {
         match self.context {
-            Context::Menu { pgcn, .. } | Context::Button { pgcn, .. } => Ok(pgcn),
+            Context::Menu { menu, .. } | Context::Button { menu, .. } => Ok(menu),
             _ => Err(invalid("SetHL_BTNN outside menu context")),
+        }
+    }
+
+    /// The title set whose menu or title runs the commands: a VTSM menu's, or a title's (on a disc whose title
+    /// sets have menus of their own).
+    fn current_vts(&self) -> Option<u8> {
+        match self.context {
+            Context::Menu { menu, .. } | Context::Button { menu, .. } if menu.vts != 0 => {
+                Some(menu.vts)
+            }
+            Context::Title { title, .. } | Context::RootMenu { title } => self.vts_of_title(title),
+            _ => None,
         }
     }
 
@@ -779,301 +981,26 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    fn execute(&mut self, cmd: Cmd) -> Result<Exec, VmError> {
-        let op0 = byte(&cmd, 0)?;
-        let op1 = byte(&cmd, 1)?;
-
-        // Jumps with a register compare: byte 1 = cmp << 4 | cmd, registers in bytes 6 / 7 (§8.1).
-        if op0 == 0x30 && op1 & 0x80 == 0 && op1 & 0x70 != 0 {
-            let holds = self.compare_registers(op1 >> 4, byte(&cmd, 6)?, byte(&cmd, 7)?)?;
-            if !holds {
-                return Ok(Exec::Continue);
+    /// The value of register `r` as an instruction names one: GPRM 0 to 15, SPRM 0 to 23 as `0x80 + n` (SPRM8, the
+    /// highlighted button, from the menu on screen).
+    fn register(&self, r: u8) -> Result<u16, VmError> {
+        match r {
+            0..=15 => self.gprm_value(r),
+            0x88 => {
+                let button = self
+                    .highlight
+                    .or_else(|| MenuRef::shown(self.location).map(|(_, button)| button))
+                    .filter(|button| *button != 0)
+                    .unwrap_or(1);
+                Ok(u16::from(button & 0x3F) << 10)
             }
-            let mut plain = cmd;
-            plain[1] = op1 & 0x0F;
-            plain[6] = 0;
-            plain[7] = 0;
-            return self.execute(plain);
-        }
-
-        match (op0, op1) {
-            (0x30, 0x01) => self.exec_exit(),
-            (0x30, 0x02) => self.exec_jump_tt(&cmd),
-            (0x30, 0x06) => self.exec_jump_ss(&cmd),
-            (0x30, 0x08) => self.exec_call_ss(&cmd),
-            (0x20, 0x01) => self.exec_link_sins(&cmd),
-            (0x20, 0x04) => self.exec_link_pgcn(&cmd),
-            (0x20, 0x06) => self.exec_link_pgn(&cmd),
-            (0x20, 0xA6) => self.exec_cond_link_pgn(&cmd),
-            (0x20, 0xA4) => self.exec_cond_link_pgcn(&cmd),
-            (0x00, 0xA1) => self.exec_goto_line(&cmd),
-            (0x00, 0xC1) => self.exec_goto_if_at_least(&cmd),
-            (0x00, 0x03) => self.exec_set_tmp_pml(&cmd),
-            (0x00, 0x00) => Ok(Exec::Continue),
-            (0x71, 0x00) => self.exec_mov_imm(&cmd),
-            (0x73, 0x00) => self.exec_add_imm(&cmd),
-            (0x61, 0x00) => self.exec_mov_reg(&cmd),
-            (0x56, 0x00) => self.exec_set_hl(&cmd),
-            (0x46, 0x00) => self.exec_set_hl_gprm(&cmd),
-            (0x51, 0x01) => self.exec_set_stn(&cmd),
-            _ => Err(unsupported(&cmd)),
-        }
-    }
-
-    /// `GPRM[a] <op> GPRM[b]` for compare ops 1 (`&`, non-zero) … 7 (`<`).
-    fn compare_registers(&self, op: u8, a: u8, b: u8) -> Result<bool, VmError> {
-        let (x, y) = (self.gprm_value(a)?, self.gprm_value(b)?);
-        Ok(match op {
-            1 => x & y != 0,
-            2 => x == y,
-            3 => x != y,
-            4 => x >= y,
-            5 => x > y,
-            6 => x <= y,
-            7 => x < y,
-            _ => return Err(invalid("unknown compare operator")),
-        })
-    }
-
-    /// `SetSTN`: each of bytes 3 (audio), 4 (subpicture with its display flag in bit 6) and 5 (angle) replaces its
-    /// register when its top bit is set.
-    fn exec_set_stn(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let audio = byte(cmd, 3)?;
-        let subpicture = byte(cmd, 4)?;
-        let angle = byte(cmd, 5)?;
-        if audio & 0x80 != 0
-            && let Some(slot) = self.sprm.get_mut(1)
-        {
-            *slot = u16::from(audio & 0x07);
-        }
-        if subpicture & 0x80 != 0
-            && let Some(slot) = self.sprm.get_mut(2)
-        {
-            *slot = u16::from(subpicture & 0x7F);
-        }
-        if angle & 0x80 != 0
-            && let Some(slot) = self.sprm.get_mut(3)
-        {
-            *slot = u16::from(angle & 0x7F);
-        }
-        Ok(Exec::Continue)
-    }
-
-    fn exec_exit(&mut self) -> Result<Exec, VmError> {
-        self.location = Location::Stopped;
-        Ok(Exec::Stop)
-    }
-
-    fn exec_jump_tt(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let title = byte(cmd, 5)?;
-        self.enter_title(title)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_jump_ss(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let pgcn = u16_be(cmd, 2)?;
-        self.enter_menu(pgcn)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_call_ss(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let pgcn = u16_be(cmd, 2)?;
-        self.enter_menu(pgcn)?;
-        Ok(Exec::Continue)
-    }
-
-    /// A Link instruction with a sub-instruction. Only `RSM` (16, M6.528): back to the title at the point the menu
-    /// was called from it with the MENU key; with nowhere to go back to, nothing happens and the menu stays.
-    fn exec_link_sins(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        if byte(cmd, 7)? & 0x1F != 0x10 {
-            return Err(unsupported(cmd));
-        }
-        if matches!(self.context, Context::Title { .. }) {
-            return Err(invalid("RSM outside a menu"));
-        }
-        if let Some((title, chapter)) = self.resume.take() {
-            self.highlight = None;
-            self.location = Location::Title { title, chapter };
-        }
-        Ok(Exec::Stop)
-    }
-
-    fn exec_link_pgcn(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let pgcn = u16_be(cmd, 6)?;
-        self.enter_menu(pgcn)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_link_pgn(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        // Inside a menu PGC (a motion menu looping from its loop point): playback goes on at that program and
-        // the menu stays on screen, without its pre commands.
-        if matches!(self.context, Context::Menu { .. }) {
-            return Ok(Exec::Stop);
-        }
-        let title = self.require_title_pre()?;
-        let chapter = u16::from(byte(cmd, 7)?);
-        self.link_pgn(title, chapter)?;
-        Ok(Exec::Stop)
-    }
-
-    fn exec_cond_link_pgn(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r = byte(cmd, 3)?;
-        let value = self.gprm_value(r)?;
-        let compare = u16_be(cmd, 4)?;
-
-        if value != compare {
-            return Ok(Exec::Continue);
-        }
-
-        let title = self.require_title_pre()?;
-        let chapter = u16::from(byte(cmd, 7)?);
-        self.link_pgn(title, chapter)?;
-        Ok(Exec::Stop)
-    }
-
-    fn exec_cond_link_pgcn(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r = byte(cmd, 3)?;
-        let value = self.gprm_value(r)?;
-        let compare = u16_be(cmd, 4)?;
-
-        if value != compare {
-            return Ok(Exec::Continue);
-        }
-
-        let pgcn = u16_be(cmd, 6)?;
-        self.enter_menu(pgcn)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_goto_line(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r = byte(cmd, 3)?;
-        let value = self.gprm_value(r)?;
-        let compare = u16_be(cmd, 4)?;
-
-        if value != compare {
-            return Ok(Exec::Continue);
-        }
-
-        self.goto_line(byte(cmd, 7)?)
-    }
-
-    /// `if (reg >= value) Goto line`; the register is a GPRM (0 to 15) or an SPRM (0x80 + its number).
-    fn exec_goto_if_at_least(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r = byte(cmd, 3)?;
-        let value = if r & 0x80 != 0 {
-            self.sprm
-                .get(usize::from(r & 0x7F))
+            0x80..=0x97 => self
+                .sprm
+                .get(usize::from(r & 0x1F))
                 .copied()
-                .ok_or_else(|| invalid("SPRM out of range"))?
-        } else {
-            self.gprm_value(r)?
-        };
-        if value < u16_be(cmd, 4)? {
-            return Ok(Exec::Continue);
+                .ok_or_else(|| invalid("SPRM out of range")),
+            _ => Err(invalid("register out of range")),
         }
-        self.goto_line(byte(cmd, 7)?)
-    }
-
-    /// `SetTmpPML level, line`: when the viewer agrees, the player's parental level becomes `level` and the
-    /// commands go on at `line`; else they go on at the next command.
-    fn exec_set_tmp_pml(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        if !self.parental_accept {
-            return Ok(Exec::Continue);
-        }
-        let level = byte(cmd, 6)? & 0x0F;
-        if let Some(slot) = self.sprm.get_mut(13) {
-            *slot = u16::from(level);
-        }
-        self.goto_line(byte(cmd, 7)?)
-    }
-
-    /// Goes on at `line` (from 1) of the commands being run.
-    fn goto_line(&mut self, line: u8) -> Result<Exec, VmError> {
-        if line == 0 {
-            return Err(invalid("Goto line is zero"));
-        }
-
-        let count = self.command_count(self.context)?;
-        let line_index = usize::from(line);
-        if line_index > count {
-            return Err(invalid("Goto line out of range"));
-        }
-
-        self.ip = line_index
-            .checked_sub(1)
-            .ok_or_else(|| invalid("Goto line underflow"))?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_mov_imm(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r_byte = byte(cmd, 3)?;
-        if r_byte & 0xF0 != 0 {
-            return Err(invalid("GPRM destination out of range"));
-        }
-
-        let value = u16_be(cmd, 4)?;
-        self.set_gprm(r_byte & 0x0F, value)?;
-        Ok(Exec::Continue)
-    }
-
-    /// `GPRM r += v` (wrapping, as 16-bit registers do).
-    fn exec_add_imm(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let r_byte = byte(cmd, 3)?;
-        if r_byte & 0xF0 != 0 {
-            return Err(invalid("GPRM destination out of range"));
-        }
-        let value = self
-            .gprm_value(r_byte & 0x0F)?
-            .wrapping_add(u16_be(cmd, 4)?);
-        self.set_gprm(r_byte & 0x0F, value)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_mov_reg(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let d_byte = byte(cmd, 3)?;
-        let s = byte(cmd, 5)?;
-
-        if d_byte & 0xF0 != 0 || s >= 16 {
-            return Err(invalid("GPRM register out of range"));
-        }
-
-        let value = self.gprm_value(s)?;
-        self.set_gprm(d_byte & 0x0F, value)?;
-        Ok(Exec::Continue)
-    }
-
-    fn exec_set_hl(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let raw = byte(cmd, 4)?;
-        if raw & 0x03 != 0 {
-            return Err(invalid("bad SetHL_BTNN encoding"));
-        }
-
-        self.highlight_button(raw >> 2)
-    }
-
-    /// `SetHL_BTNN GPRM r`: the register holds the button as SPRM8 does (button number × 1024).
-    fn exec_set_hl_gprm(&mut self, cmd: &Cmd) -> Result<Exec, VmError> {
-        let register = byte(cmd, 5)?;
-        if register >= 16 {
-            return Err(invalid("GPRM out of range"));
-        }
-        let value = self.gprm_value(register)?;
-        let button = u8::try_from(value >> 10).map_err(|_| invalid("bad SetHL_BTNN value"))?;
-        self.highlight_button(button)
-    }
-
-    fn highlight_button(&mut self, button: u8) -> Result<Exec, VmError> {
-        let pgcn = self.require_menu()?;
-
-        if button != 0 {
-            let menu = self.menu_model(pgcn)?;
-            if usize::from(button) > menu.buttons.len() {
-                return Err(invalid("highlight button out of range"));
-            }
-        }
-
-        self.highlight = if button == 0 { None } else { Some(button) };
-        Ok(Exec::Continue)
     }
 }
 
@@ -1094,6 +1021,14 @@ fn u16_be(cmd: &Cmd, index: usize) -> Result<u16, VmError> {
 
 fn unsupported(cmd: &Cmd) -> VmError {
     VmError::Unsupported(hex_cmd(cmd))
+}
+
+/// The cell command at `index` of `cells`, as a command list of one.
+fn cell_command(cells: &[CellCommand], index: usize) -> Result<&[Cmd], VmError> {
+    cells
+        .get(index)
+        .map(|cell| std::slice::from_ref(&cell.command))
+        .ok_or_else(|| invalid("cell command out of range"))
 }
 
 fn hex_cmd(cmd: &Cmd) -> String {
@@ -1187,6 +1122,7 @@ mod tests {
                 has_cells: true,
                 buttons: menu_buttons,
                 default_button: 0,
+                cell_commands: Vec::new(),
             },
             MenuPgcModel {
                 prohibited_ops: 0,
@@ -1198,6 +1134,7 @@ mod tests {
                 has_cells: false,
                 buttons: Vec::new(),
                 default_button: 0,
+                cell_commands: Vec::new(),
             },
             MenuPgcModel {
                 prohibited_ops: 0,
@@ -1209,6 +1146,7 @@ mod tests {
                 has_cells: false,
                 buttons: Vec::new(),
                 default_button: 0,
+                cell_commands: Vec::new(),
             },
             MenuPgcModel {
                 prohibited_ops: 0,
@@ -1220,6 +1158,7 @@ mod tests {
                 has_cells: false,
                 buttons: Vec::new(),
                 default_button: 0,
+                cell_commands: Vec::new(),
             },
         ];
 
@@ -1235,10 +1174,12 @@ mod tests {
             chapters: 3,
             // MENU: JumpSS VMGM pgcn 1.
             menu_remote: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
+            cell_commands: Vec::new(),
         }];
 
         DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play,
             vmgm,
@@ -1558,6 +1499,7 @@ mod tests {
         ];
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]],
             vmgm: vec![
@@ -1568,6 +1510,7 @@ mod tests {
                     has_cells: true,
                     buttons: vec![],
                     default_button: 0,
+                    cell_commands: Vec::new(),
                 },
                 MenuPgcModel {
                     prohibited_ops: 0,
@@ -1576,6 +1519,7 @@ mod tests {
                     has_cells: false,
                     buttons: vec![],
                     default_button: 0,
+                    cell_commands: Vec::new(),
                 },
             ],
             titles: vec![TitleModel {
@@ -1584,6 +1528,7 @@ mod tests {
                 post,
                 chapters: 1,
                 menu_remote: Vec::new(),
+                cell_commands: Vec::new(),
             }],
         };
         let mut vm = Vm::start(&model)?;
@@ -1612,6 +1557,7 @@ mod tests {
         first_play.push([0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play,
             vmgm: vec![],
@@ -1621,6 +1567,7 @@ mod tests {
                 post: vec![],
                 chapters: 1,
                 menu_remote: Vec::new(),
+                cell_commands: Vec::new(),
             }],
         };
         let playing = Location::Title {
@@ -1718,6 +1665,7 @@ mod tests {
     fn self_link_loops() -> Result<(), VmError> {
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
             vmgm: vec![MenuPgcModel {
@@ -1727,6 +1675,7 @@ mod tests {
                 has_cells: false,
                 buttons: Vec::new(),
                 default_button: 0,
+                cell_commands: Vec::new(),
             }],
             titles: Vec::new(),
         };
@@ -1742,6 +1691,7 @@ mod tests {
     fn hidden_pgc_without_jump_is_dead_end() -> Result<(), VmError> {
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
             vmgm: vec![MenuPgcModel {
@@ -1751,6 +1701,7 @@ mod tests {
                 has_cells: false,
                 buttons: Vec::new(),
                 default_button: 0,
+                cell_commands: Vec::new(),
             }],
             titles: Vec::new(),
         };
@@ -1781,6 +1732,7 @@ mod tests {
         // A disc whose title returns to the menu when it ends.
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
             vmgm: vec![MenuPgcModel {
@@ -1796,6 +1748,7 @@ mod tests {
                     1,
                 )],
                 default_button: 0,
+                cell_commands: Vec::new(),
             }],
             titles: vec![TitleModel {
                 prohibited_ops: 0,
@@ -1803,6 +1756,7 @@ mod tests {
                 post: vec![[0x30, 0x08, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
                 chapters: 4,
                 menu_remote: Vec::new(),
+                cell_commands: Vec::new(),
             }],
         };
 
@@ -1857,6 +1811,7 @@ mod tests {
     fn unknown_command_is_unsupported() -> Result<(), VmError> {
         let model = DiscModel {
             parental: None,
+            title_sets: Vec::new(),
             title_menu: None,
             first_play: vec![[0xFF; 8]],
             vmgm: Vec::new(),
@@ -1916,6 +1871,466 @@ mod tests {
         }
         let vm = Vm::restore_with_registers(&model, playing, registers)?;
         assert_eq!(vm.title_variant(), Some(1));
+        Ok(())
+    }
+
+    fn menu(pre: Vec<Cmd>, post: Vec<Cmd>, buttons: Vec<ButtonModel>) -> MenuPgcModel {
+        MenuPgcModel {
+            pre,
+            post,
+            has_cells: true,
+            buttons,
+            default_button: 0,
+            prohibited_ops: 0,
+            cell_commands: Vec::new(),
+        }
+    }
+
+    fn title(chapters: u16, post: Vec<Cmd>) -> TitleModel {
+        TitleModel {
+            pre: Vec::new(),
+            post,
+            chapters,
+            menu_remote: Vec::new(),
+            prohibited_ops: 0,
+            cell_commands: Vec::new(),
+        }
+    }
+
+    /// M6.715: a disc whose menus are in its title set (as Encore CS6 lays them out): the first play jumps to a VMGM
+    /// PGC that jumps to title set 1's root menu, whose entry PGC links on through a PGC that highlights a button to
+    /// the menu with the buttons.
+    fn title_set_disc() -> DiscModel {
+        let root = menu(
+            vec![
+                // if (GPRM15 >= 1) LinkPGCN 2; GPRM15 = SPRM4 (the title).
+                [0x20, 0xC4, 0x00, 0x0F, 0x00, 0x01, 0x00, 0x02],
+                [0x61, 0x00, 0x00, 0x0F, 0x00, 0x84, 0x00, 0x00],
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let hub = menu(
+            vec![
+                // GPRM15 = 0; SetHL_BTNN 2; LinkPGCN 3.
+                [0x71, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00, 0x00],
+                [0x56, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00],
+                [0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03],
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let buttons = menu(
+            Vec::new(),
+            vec![[0x30, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]],
+            vec![
+                // JumpVTS_TT 1.
+                button([0x30, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00], 3, 2, 1, 1),
+                // SetHL_BTNN 2, LinkPGCN 3 (Encore's button that links nowhere).
+                button([0x56, 0x04, 0x00, 0x00, 0x08, 0x00, 0x00, 0x03], 1, 3, 2, 2),
+                // JumpVTS_PTT 2, chapter 2.
+                button([0x30, 0x05, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00], 2, 1, 3, 3),
+            ],
+        );
+        DiscModel {
+            parental: None,
+            title_menu: None,
+            // JumpSS VMGM pgcn 1.
+            first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
+            vmgm: vec![MenuPgcModel {
+                has_cells: false,
+                ..menu(
+                    vec![
+                        // GPRM15 = 1; JumpSS VTSM vts 1, ttn 1, root menu.
+                        [0x71, 0x00, 0x00, 0x0F, 0x00, 0x01, 0x00, 0x00],
+                        [0x30, 0x06, 0x00, 0x01, 0x01, 0x83, 0x00, 0x00],
+                    ],
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }],
+            // Title 1 has no end action; title 2 calls its title set's root menu.
+            titles: vec![
+                title(2, Vec::new()),
+                title(3, vec![[0x30, 0x08, 0x00, 0x00, 0x00, 0x83, 0x00, 0x00]]),
+            ],
+            title_sets: vec![crate::model::TitleSetModel {
+                titles: vec![1, 2],
+                menus: vec![root, hub, buttons],
+                entries: vec![(3, 1)],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_title_sets_menus_play_like_a_players() -> Result<(), VmError> {
+        let model = title_set_disc();
+        let mut vm = Vm::start(&model)?;
+        // The highlight the PGC before set stays over the link.
+        let menu = |button| Location::VtsMenu {
+            vts: 1,
+            pgcn: 3,
+            button,
+        };
+        assert_eq!(*vm.location(), menu(2));
+        assert_eq!(vm.gprm(15), Some(0));
+        assert_eq!(*vm.press(Key::Enter)?, menu(2));
+        assert_eq!(*vm.press(Key::Up)?, menu(1));
+        assert_eq!(
+            *vm.press(Key::Enter)?,
+            Location::Title {
+                title: 1,
+                chapter: 1
+            }
+        );
+        assert_eq!((vm.registers().sprm[4], vm.registers().sprm[5]), (1, 1));
+        // No end action: playback stops.
+        assert_eq!(*vm.finish_title()?, Location::Stopped);
+
+        let mut vm = Vm::restore(&model, menu(3))?;
+        let playing = Location::Title {
+            title: 2,
+            chapter: 2,
+        };
+        assert_eq!(*vm.press(Key::Enter)?, playing);
+        assert_eq!(vm.registers().sprm[5], 2);
+        // The MENU key calls the title set's root menu; GPRM15 is 0, so the root menu shows itself.
+        assert!(matches!(
+            *vm.menu_key()?,
+            Location::VtsMenu {
+                vts: 1,
+                pgcn: 1,
+                ..
+            }
+        ));
+        assert_eq!(vm.gprm(15), Some(2));
+        // The TITLE key: the disc has no title menu.
+        assert!(matches!(
+            *vm.title_key()?,
+            Location::VtsMenu { pgcn: 1, .. }
+        ));
+        assert_eq!(*vm.menu_key()?, playing);
+        // The end of title 2 calls the root menu, which now links on to the menu with the buttons.
+        assert_eq!(*vm.finish_title()?, menu(2));
+        assert!(
+            Vm::restore(
+                &model,
+                Location::VtsMenu {
+                    vts: 2,
+                    pgcn: 1,
+                    button: 1
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            Vm::restore(
+                &model,
+                Location::VtsMenu {
+                    vts: 1,
+                    pgcn: 4,
+                    button: 1
+                }
+            )
+            .is_err()
+        );
+
+        // The walk: title 2's end reaches the root menu while GPRM15 is 0, which shows its own picture without
+        // buttons or an end action: stuck (as the disc says).
+        let report = explore(&model);
+        assert!(report.loops.is_empty(), "{report:?}");
+        assert_eq!(
+            report.dead_ends,
+            ["Down>Enter>Finish: a menu without buttons or an end action"]
+        );
+        assert_eq!(report.vts_menus_seen, BTreeSet::from([(1, 1), (1, 3)]));
+        assert_eq!(report.chapters_reached, BTreeSet::from([(1, 1), (2, 2)]));
+        assert!(report.menus_seen.is_empty());
+        Ok(())
+    }
+
+    /// M6.715: a jump to title set menus the disc does not have, or from where no title set is, is an error (not a
+    /// jump to some VMGM PGC).
+    #[test]
+    fn jumps_to_title_set_menus_the_disc_lacks_are_errors() {
+        let starting = |first_play: Cmd, sets: bool| {
+            let mut model = title_set_disc();
+            model.first_play = vec![first_play];
+            if !sets {
+                model.title_sets.clear();
+            }
+            matches!(Vm::start(&model), Err(VmError::Invalid(_)))
+        };
+        // JumpSS VTSM vts 1 root menu, on a disc whose title sets have no menus of their own.
+        assert!(starting(
+            [0x30, 0x06, 0x00, 0x01, 0x01, 0x83, 0x00, 0x00],
+            false
+        ));
+        // Title set 2, which the disc does not have; title set 1's PTT menu, which it does not have.
+        assert!(starting(
+            [0x30, 0x06, 0x00, 0x01, 0x02, 0x83, 0x00, 0x00],
+            true
+        ));
+        assert!(starting(
+            [0x30, 0x06, 0x00, 0x01, 0x01, 0x87, 0x00, 0x00],
+            true
+        ));
+        // JumpVTS_TT and CallSS VTSM from the first play: in no title set.
+        assert!(starting(
+            [0x30, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],
+            true
+        ));
+        assert!(starting(
+            [0x30, 0x08, 0x00, 0x00, 0x00, 0x83, 0x00, 0x00],
+            true
+        ));
+        // JumpSS VMGM title menu, on a disc without one.
+        assert!(starting(
+            [0x30, 0x06, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00],
+            true
+        ));
+    }
+
+    /// M6.718: another tool's cell commands. When a title plays to its end, the commands of the cells from the current
+    /// chapter on run in turn, then the post commands; one that jumps or links ends it there. A menu that runs out
+    /// runs its cells' commands before its post commands, and stays on screen when nothing jumps.
+    #[test]
+    fn cell_commands_run_as_their_cells_end() -> Result<(), VmError> {
+        use crate::model::CellCommand;
+        const SET_0: Cmd = [0x71, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00]; // GPRM0 = 5
+        const SET_1: Cmd = [0x71, 0x00, 0x00, 0x01, 0x00, 0x07, 0x00, 0x00]; // GPRM1 = 7
+        const SET_2: Cmd = [0x71, 0x00, 0x00, 0x02, 0x00, 0x09, 0x00, 0x00]; // GPRM2 = 9
+        const TO_MENU_1: Cmd = [0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]; // JumpSS VMGM pgcn 1
+        const TO_MENU_2: Cmd = [0x30, 0x06, 0x00, 0x02, 0x00, 0xC0, 0x00, 0x00]; // JumpSS VMGM pgcn 2
+        const CHAPTER_1: Cmd = [0x20, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]; // LinkPTTN 1
+        const TOP_CELL: Cmd = [0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]; // LinkTopCell
+        const PLAY_1: Cmd = [0x30, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]; // JumpTT 1
+        let cells = |commands: &[(u16, Cmd)]| -> Vec<CellCommand> {
+            commands
+                .iter()
+                .map(|&(chapter, command)| CellCommand { chapter, command })
+                .collect()
+        };
+        let stay = button([0x00; 8], 1, 1, 1, 1);
+        let with_cells = |post: Vec<Cmd>, commands: &[(u16, Cmd)]| {
+            let mut menu = menu(Vec::new(), post, vec![stay.clone()]);
+            menu.cell_commands = cells(commands);
+            menu
+        };
+        let titled = |post: Vec<Cmd>, commands: &[(u16, Cmd)]| {
+            let mut title = title(2, post);
+            title.cell_commands = cells(commands);
+            title
+        };
+        let disc = |titles: Vec<TitleModel>| DiscModel {
+            parental: None,
+            title_menu: None,
+            first_play: vec![PLAY_1],
+            vmgm: vec![
+                with_cells(Vec::new(), &[(1, TOP_CELL)]),
+                with_cells(vec![PLAY_1], &[(1, SET_2)]),
+                with_cells(Vec::new(), &[(1, SET_2)]),
+            ],
+            titles,
+            title_sets: Vec::new(),
+        };
+        let at = |chapter| Location::Title { title: 1, chapter };
+
+        // Both cells' commands, then the post commands.
+        let model = disc(vec![titled(vec![TO_MENU_1], &[(1, SET_0), (2, SET_1)])]);
+        let mut vm = Vm::restore(&model, at(1))?;
+        assert_eq!(*vm.finish_title()?, Location::Menu { pgcn: 1, button: 1 });
+        assert_eq!((vm.gprm(0), vm.gprm(1)), (Some(5), Some(7)));
+        // From chapter 2, only the cells still to play.
+        let mut vm = Vm::restore(&model, at(2))?;
+        vm.finish_title()?;
+        assert_eq!((vm.gprm(0), vm.gprm(1)), (Some(0), Some(7)));
+        // A cell's jump ends the title there: the later cells' commands and the post commands do not run.
+        let model = disc(vec![titled(vec![TO_MENU_1], &[(1, TO_MENU_2), (2, SET_1)])]);
+        let mut vm = Vm::restore(&model, at(1))?;
+        assert_eq!(*vm.finish_title()?, Location::Menu { pgcn: 2, button: 1 });
+        assert_eq!(vm.gprm(1), Some(0));
+        // A link to a chapter plays the title again from there.
+        let model = disc(vec![titled(vec![TO_MENU_1], &[(2, CHAPTER_1)])]);
+        let mut vm = Vm::restore(&model, at(2))?;
+        assert_eq!(*vm.finish_title()?, at(1));
+        // Nothing jumps and there are no post commands: playback stops.
+        let model = disc(vec![titled(Vec::new(), &[(2, SET_1)])]);
+        let mut vm = Vm::restore(&model, at(1))?;
+        assert_eq!(*vm.finish_title()?, Location::Stopped);
+
+        // Menus: a cell that loops keeps the menu; a cell's set, then the post commands; a set and no post commands.
+        let model = disc(vec![title(2, Vec::new())]);
+        let mut vm = Vm::restore(&model, Location::Menu { pgcn: 1, button: 1 })?;
+        assert_eq!(*vm.time_out_menu()?, Location::Menu { pgcn: 1, button: 1 });
+        let mut vm = Vm::restore(&model, Location::Menu { pgcn: 2, button: 1 })?;
+        assert_eq!(*vm.time_out_menu()?, at(1));
+        assert_eq!(vm.gprm(2), Some(9));
+        let mut vm = Vm::restore(&model, Location::Menu { pgcn: 3, button: 1 })?;
+        assert_eq!(*vm.time_out_menu()?, Location::Menu { pgcn: 3, button: 1 });
+        assert_eq!(vm.gprm(2), Some(9));
+        Ok(())
+    }
+
+    /// M6.715: the set operations, a register compare in each instruction type, SPRM sources, Goto and Break, and a
+    /// set with a link after it.
+    #[test]
+    fn the_instructions_compute_compare_and_link() -> Result<(), VmError> {
+        let pre = vec![
+            [0x71, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00], // GPRM0 = 7
+            [0x71, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00], // GPRM1 = 3
+            [0x62, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00], // swp GPRM0, GPRM1: 3, 7
+            [0x74, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00], // GPRM1 -= 2: 5
+            [0x75, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x00], // GPRM1 *= 4: 20
+            [0x66, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00], // GPRM1 /= GPRM2 (0): stays 20
+            [0x77, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00], // GPRM1 %= 6: 2
+            [0x7A, 0x00, 0x00, 0x01, 0x00, 0x0C, 0x00, 0x00], // GPRM1 |= 12: 14
+            [0x7B, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00], // GPRM1 ^= 6: 8
+            [0x78, 0x00, 0x00, 0x02, 0x00, 0x09, 0x00, 0x00], // GPRM2 = rnd 9: 1
+            [0x61, 0x00, 0x00, 0x03, 0x00, 0x81, 0x00, 0x00], // GPRM3 = SPRM1 (15)
+            [0x71, 0xA0, 0x05, 0x05, 0x00, 0x2A, 0x00, 0x07], // if (GPRM5 == 7) GPRM5 = 42: no
+            [0x71, 0xA0, 0x00, 0x04, 0x00, 0x2A, 0x00, 0x03], // if (GPRM0 == 3) GPRM4 = 42
+            [0x00, 0x31, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10], // if (GPRM0 != GPRM1) Goto 16
+            [0x71, 0x00, 0x00, 0x06, 0x00, 0x63, 0x00, 0x00], // GPRM6 = 99: skipped
+            [0x53, 0x00, 0x00, 0x2A, 0x00, 0x08, 0x00, 0x00], // SetGPRMMD GPRM8 = 42
+            [0x71, 0x04, 0x00, 0x09, 0x00, 0x05, 0x00, 0x02], // GPRM9 = 5, LinkPGCN 2
+        ];
+        let second = vec![
+            [0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // Break
+            [0x71, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00, 0x00], // GPRM10 = 1: skipped
+        ];
+        let stay = button([0x00; 8], 1, 1, 1, 1);
+        let model = DiscModel {
+            parental: None,
+            title_menu: None,
+            first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
+            vmgm: vec![
+                menu(pre, Vec::new(), vec![stay.clone()]),
+                menu(second, Vec::new(), vec![stay]),
+            ],
+            titles: Vec::new(),
+            title_sets: Vec::new(),
+        };
+        let vm = Vm::start(&model)?;
+        assert_eq!(*vm.location(), Location::Menu { pgcn: 2, button: 1 });
+        let gprm: Vec<u16> = (0..11).filter_map(|r| vm.gprm(r)).collect();
+        assert_eq!(gprm, [3, 8, 1, 15, 42, 0, 0, 0, 42, 5, 0]);
+        Ok(())
+    }
+
+    /// M6.715: every first and second byte, with operands of zeros, ones and pseudo-random bytes, run as another
+    /// tool's disc could have it (the first play's command, a title set menu's button, a title's end) gives a
+    /// location or an error, never a panic.
+    #[test]
+    fn every_instruction_runs_without_a_panic() {
+        let mut model = title_set_disc();
+        let mut seed: u32 = 0x2545_F491;
+        let mut ran = 0_u32;
+        for op in 0..=u16::MAX {
+            let [b0, b1] = op.to_be_bytes();
+            for tail in 0..3 {
+                let mut cmd = [b0, b1, 0, 0, 0, 0, 0, 0];
+                for slot in cmd.iter_mut().skip(2) {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *slot = match tail {
+                        0 => 0,
+                        1 => 0xFF,
+                        _ => seed.to_be_bytes()[0],
+                    };
+                }
+                model.first_play = vec![cmd];
+                let _ = Vm::start(&model);
+                model.first_play = vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]];
+                if let Some(menu) = model
+                    .title_sets
+                    .get_mut(0)
+                    .and_then(|set| set.menus.get_mut(2))
+                    && let Some(button) = menu.buttons.get_mut(0)
+                {
+                    button.command = cmd;
+                }
+                if let Ok(mut vm) = Vm::restore(
+                    &model,
+                    Location::VtsMenu {
+                        vts: 1,
+                        pgcn: 3,
+                        button: 1,
+                    },
+                ) {
+                    let _ = vm.press(Key::Enter);
+                }
+                if let Some(title) = model.titles.get_mut(1) {
+                    title.post = vec![cmd];
+                }
+                if let Ok(mut vm) = Vm::restore(
+                    &model,
+                    Location::Title {
+                        title: 2,
+                        chapter: 1,
+                    },
+                ) {
+                    let _ = vm.finish_title();
+                    ran += 1;
+                }
+            }
+        }
+        assert_eq!(ran, 3 * 65_536);
+    }
+
+    /// M6.715: in a menu, a link within its PGC keeps it on screen (with the button it names highlighted),
+    /// LinkTailPGC runs its end and LinkTopPGC its start; the links the VM does not keep are unsupported.
+    #[test]
+    fn links_within_a_menu() -> Result<(), VmError> {
+        let buttons = vec![
+            button([0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D], 3, 2, 1, 1), // LinkTailPGC
+            button([0x20, 0x07, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01], 1, 3, 2, 2), // LinkCN 1, button 1
+            button([0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09], 2, 1, 3, 3), // LinkTopPGC
+            button([0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A], 4, 4, 4, 4), // LinkNextPGC
+        ];
+        let model = DiscModel {
+            parental: None,
+            title_menu: None,
+            first_play: vec![[0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00]],
+            vmgm: vec![menu(
+                vec![[0x73, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]], // GPRM1 += 1
+                vec![
+                    [0x71, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00], // GPRM0 = 5
+                    [0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x05], // LinkTopPG, button 2
+                ],
+                buttons,
+            )],
+            titles: vec![title(
+                1,
+                vec![[0x20, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]],
+            )],
+            title_sets: Vec::new(),
+        };
+        let at = |button| Location::Menu { pgcn: 1, button };
+        let mut vm = Vm::start(&model)?;
+        assert_eq!((*vm.location(), vm.gprm(1)), (at(1), Some(1)));
+        assert_eq!(*vm.press(Key::Enter)?, at(2));
+        assert_eq!(vm.gprm(0), Some(5));
+        assert_eq!(*vm.press(Key::Enter)?, at(1));
+        vm.press(Key::Up)?;
+        assert_eq!(*vm.press(Key::Enter)?, at(1));
+        assert_eq!(vm.gprm(1), Some(2));
+        let mut next = Vm::restore(&model, at(4))?;
+        assert!(matches!(
+            next.press(Key::Enter),
+            Err(VmError::Unsupported(_))
+        ));
+        // LinkPGCN in a title: the VM keeps only each title's entry PGC.
+        let mut playing = Vm::restore(
+            &model,
+            Location::Title {
+                title: 1,
+                chapter: 1,
+            },
+        )?;
+        assert!(matches!(
+            playing.finish_title(),
+            Err(VmError::Unsupported(_))
+        ));
         Ok(())
     }
 }

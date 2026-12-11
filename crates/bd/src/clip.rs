@@ -110,7 +110,7 @@ pub(crate) fn prepare_clip(
         Some(hd) => hd_presentation_times(title, hd)?,
         None => presentation_times(title)?,
     };
-    let (inputs, streams) = build_inputs(title, hd)?;
+    let (inputs, streams) = build_inputs(title, hd, number, settings.bd_reject_audio_tail)?;
     let video_stream = Stream {
         pid: VIDEO_PID,
         coding: match hd {
@@ -216,6 +216,8 @@ pub(crate) fn write_prepared(
 fn build_inputs(
     title: &TitleStreams,
     hd: Option<&HdTitle>,
+    number: u16,
+    reject_audio_tail: bool,
 ) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
     let video = match hd {
         Some(hd) => EsInput {
@@ -236,9 +238,7 @@ fn build_inputs(
         && let Some(last) = video.units.iter().map(|unit| unit.pts).max()
     {
         let end = last.saturating_add(u64::try_from(hd.frame_90k()).unwrap_or(0));
-        for input in &mut audio_inputs {
-            input.units.retain(|unit| unit.pts < end);
-        }
+        finish_hd_audio(&mut audio_inputs, end, number, reject_audio_tail)?;
     }
     let (pg_inputs, pg_streams) = match hd {
         Some(hd) => pg_inputs(&hd.subtitles, (hd.width, hd.height))?,
@@ -253,6 +253,33 @@ fn build_inputs(
     inputs.extend(pg_inputs);
     streams.extend(pg_streams);
     Ok((inputs, streams))
+}
+
+/// Preserve Encore's default behavior, but never silently remove a unit in strict mode.
+fn finish_hd_audio(
+    inputs: &mut [EsInput],
+    end_90k: u64,
+    title: u16,
+    reject_audio_tail: bool,
+) -> Result<(), BdError> {
+    for (index, input) in inputs.iter_mut().enumerate() {
+        if reject_audio_tail {
+            let count = input
+                .units
+                .iter()
+                .filter(|unit| unit.pts >= end_90k)
+                .count();
+            if count > 0 {
+                let track = index.saturating_add(1);
+                return Err(BdError::Prepare(format!(
+                    "title {title}, audio track {track}: {count} audio units would be dropped at or beyond the end of the video; adjust the timeline or disable Reject Blu-ray Audio Truncation"
+                )));
+            }
+        } else {
+            input.units.retain(|unit| unit.pts < end_90k);
+        }
+    }
+    Ok(())
 }
 
 /// Encode every subtitle track as a presentation graphics stream (PID `PG_PID + i`) for a `width` x `height`
@@ -871,6 +898,53 @@ fn duration_90k(start: u32, end: u32) -> Result<u64, BdError> {
     u64::from(delta)
         .checked_mul(2)
         .ok_or_else(|| invalid("duration overflow"))
+}
+
+#[cfg(test)]
+mod audio_tail_tests {
+    use super::{AUDIO_PID, EsInput, EsUnit, StreamKind, finish_hd_audio};
+
+    fn track(times: &[u64]) -> EsInput {
+        EsInput {
+            pid: AUDIO_PID,
+            kind: StreamKind::Ac3,
+            units: times
+                .iter()
+                .map(|&pts| EsUnit {
+                    pts,
+                    dts: pts,
+                    data: vec![0x0b, 0x77],
+                    random_access: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn strict_audio_rejects_units_on_or_after_end() {
+        let mut tracks = [track(&[0, 900]), track(&[0, 1000, 1100])];
+        let result = finish_hd_audio(&mut tracks, 1000, 7, true);
+        let message = result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(
+            message.contains("title 7, audio track 2: 2 audio units"),
+            "{message}"
+        );
+        assert_eq!(tracks[1].units.len(), 3);
+    }
+
+    #[test]
+    fn strict_audio_leaves_valid_units_and_normal_mode_keeps_existing_trim() {
+        let mut good = [track(&[0, 999])];
+        assert!(finish_hd_audio(&mut good, 1000, 1, true).is_ok());
+        assert_eq!(good[0].units.len(), 2);
+
+        let mut normal = [track(&[0, 999, 1000])];
+        assert!(finish_hd_audio(&mut normal, 1000, 1, false).is_ok());
+        assert_eq!(normal[0].units.len(), 2);
+    }
 }
 
 #[cfg(test)]

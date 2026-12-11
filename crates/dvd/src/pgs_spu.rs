@@ -38,6 +38,9 @@ const MAX_OBJECT_DATA: usize = 4 << 20;
 const MAX_PICTURES: usize = 100_000;
 /// The most pixels of one object (a 4096 × 4096 plane).
 const MAX_OBJECT_PIXELS: usize = 4096 * 4096;
+/// The most pixels of an epoch's objects together (M6.705: one 4096 × 4096 plane's worth, eight 1920 × 1080 screens;
+/// before, 64 objects of the size above could take 1 GiB).
+const MAX_EPOCH_PIXELS: u64 = 4096 * 4096;
 /// Pixels less opaque than this are the background.
 const SOLID: u8 = 64;
 /// The most pixels the track's colours are found from.
@@ -127,7 +130,7 @@ fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Pictur
                 pending = Some(composition);
             }
             PDS => parse_pds(body, &mut palettes),
-            ODS => parse_ods(body, &mut objects, &mut partial),
+            ODS => parse_ods(body, &mut objects, &mut partial, MAX_EPOCH_PIXELS),
             END => {
                 if let Some(composition) = pending.take() {
                     let colours = palettes
@@ -220,11 +223,13 @@ fn parse_pds(body: &[u8], palettes: &mut BTreeMap<u8, BTreeMap<u8, [u8; 4]>>) {
 
 /// An ODS body: object id (2), version, sequence flags and, in the first fragment, the data's length (3), width (2)
 /// and height (2) before the run-length data; later fragments carry more data. An object whose data is complete is
-/// decoded to palette indices (left out when it does not decode).
+/// decoded to palette indices (left out when it does not decode, or when the epoch's objects would hold more than
+/// `max_pixels` with it).
 fn parse_ods(
     body: &[u8],
     objects: &mut BTreeMap<u16, (u16, u16, Vec<u8>)>,
     partial: &mut BTreeMap<u16, Partial>,
+    max_pixels: u64,
 ) {
     let (Some(id), Some(&flags)) = (be16(body, 0), body.get(3)) else {
         return;
@@ -261,6 +266,15 @@ fn parse_ods(
             return;
         }
         if objects.len() >= MAX_OBJECTS && !objects.contains_key(&id) {
+            return;
+        }
+        // The other objects of the epoch (one with the same id is replaced).
+        let others: u64 = objects
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .map(|(_, (width, height, _))| u64::from(*width) * u64::from(*height))
+            .sum();
+        if others.saturating_add(u64::try_from(pixels).unwrap_or(u64::MAX)) > max_pixels {
             return;
         }
         if let Ok(indices) = disccraft_pgs::rle_decode(object.width, object.height, &object.data) {
@@ -348,10 +362,8 @@ fn draw(
                     continue;
                 };
                 let to = usize::try_from((into_y - top) * source_width + (into_x - left)).ok()?;
-                if let Some(pixel) = canvas.get_mut(to)
-                    && colour[3] > 0
-                {
-                    *pixel = *colour;
+                if let Some(pixel) = canvas.get_mut(to) {
+                    *pixel = over(*colour, *pixel);
                 }
             }
         }
@@ -362,6 +374,32 @@ fn draw(
         composition,
         frame,
     )
+}
+
+/// `top` drawn over `under` (straight RGBA, source-over): where objects overlap, a later object's translucent pixels
+/// let the earlier one show through (M6.705; before, a later pixel that was not fully transparent replaced the
+/// earlier one).
+fn over(top: [u8; 4], under: [u8; 4]) -> [u8; 4] {
+    let (a_top, a_under) = (u32::from(top[3]), u32::from(under[3]));
+    if a_top == 255 || a_under == 0 {
+        return top;
+    }
+    if a_top == 0 {
+        return under;
+    }
+    // In 255ths of 255ths: the result's alpha is top + under × (1 - top).
+    let under_weight = a_under * (255 - a_top);
+    let total = a_top * 255 + under_weight;
+    let byte = |value: u32| u8::try_from(value).unwrap_or(u8::MAX);
+    let channel = |t: u8, u: u8| {
+        byte((u32::from(t) * a_top * 255 + u32::from(u) * under_weight + total / 2) / total)
+    };
+    [
+        channel(top[0], under[0]),
+        channel(top[1], under[1]),
+        channel(top[2], under[2]),
+        byte((total + 127) / 255),
+    ]
 }
 
 /// `canvas` (the part `left`, `top`, `width` × `height` of the composition's video) scaled to `frame`, each pixel the
@@ -610,8 +648,9 @@ fn units(pictures: &[Picture]) -> Result<PgsUnits, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{PgsUnits, pictures, units};
+    use super::{Composition, PgsUnits, Shown, draw, over, parse_ods, pictures, rgba, units};
     use crate::sup::PgSegment;
+    use std::collections::BTreeMap;
 
     /// A 1920 × 1080 PGS track of `subtitles` (as `disccraft-pgs` writes a Blu-ray's), read back as segments.
     fn segments(subtitles: &[disccraft_pgs::Subtitle]) -> Vec<PgSegment> {
@@ -697,6 +736,65 @@ mod tests {
         );
         assert_eq!(decoded.params.alpha[usize::from(white)], 15);
         assert!(decoded.params.stop_delay.is_some());
+    }
+
+    /// M6.705: a translucent object drawn over another lets it show through (source-over), where before it replaced
+    /// it: a half-transparent blue over a solid red is purple and solid, not a half-transparent blue.
+    #[test]
+    fn overlapping_objects_are_blended() {
+        assert_eq!(over([0, 0, 255, 128], [255, 0, 0, 255]), [127, 0, 128, 255]);
+        assert_eq!(over([1, 2, 3, 0], [9, 9, 9, 200]), [9, 9, 9, 200]);
+        assert_eq!(over([1, 2, 3, 255], [9, 9, 9, 200]), [1, 2, 3, 255]);
+        assert_eq!(over([1, 2, 3, 40], [0, 0, 0, 0]), [1, 2, 3, 40]);
+        let shown = |object: u16| Shown {
+            object,
+            x: 10,
+            y: 10,
+            crop: None,
+            forced: false,
+        };
+        let composition = Composition {
+            pts: 0,
+            video: (720, 480),
+            palette: 0,
+            objects: vec![shown(1), shown(2)],
+        };
+        let objects = BTreeMap::from([(1, (4, 4, vec![1; 16])), (2, (4, 4, vec![2; 16]))]);
+        // Red, solid; blue, half transparent (BT.601, video range).
+        let (red, blue) = ([81, 240, 90, 255], [41, 110, 240, 128]);
+        let colours = BTreeMap::from([(1, red), (2, blue)]);
+        let picture = draw(&composition, &objects, &colours, false, (720, 480)).unwrap();
+        assert_eq!((picture.width, picture.height), (4, 4));
+        let expected = over(rgba(blue, false), rgba(red, false));
+        assert_eq!(expected[3], 255);
+        assert!(
+            picture.rgba.iter().all(|pixel| *pixel == expected),
+            "{:?}",
+            picture.rgba[0]
+        );
+    }
+
+    /// M6.705: an epoch's objects hold at most so many pixels together; an object past that is left out, and one that
+    /// replaces an object of the same id counts only once.
+    #[test]
+    fn an_epochs_objects_are_bounded_together() {
+        let ods = |id: u16| {
+            let rle = disccraft_pgs::rle_encode(100, 100, &[1; 100 * 100]).unwrap();
+            let mut body = id.to_be_bytes().to_vec();
+            body.extend_from_slice(&[0, 0xC0]);
+            body.extend_from_slice(&u32::try_from(rle.len() + 4).unwrap().to_be_bytes()[1..]);
+            body.extend_from_slice(&[0, 100, 0, 100]);
+            body.extend_from_slice(&rle);
+            body
+        };
+        let mut objects = BTreeMap::new();
+        let mut partial = BTreeMap::new();
+        for id in 0..5 {
+            parse_ods(&ods(id), &mut objects, &mut partial, 35_000);
+        }
+        assert_eq!(objects.keys().copied().collect::<Vec<u16>>(), [0, 1, 2]);
+        parse_ods(&ods(2), &mut objects, &mut partial, 35_000);
+        assert_eq!(objects.len(), 3);
     }
 
     /// A track that shows nothing gives no units; segments cut off are read past.

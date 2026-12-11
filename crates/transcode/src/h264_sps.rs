@@ -28,6 +28,10 @@ pub struct Sps {
     pub full_range: bool,
     /// M6.556: `matrix_coefficients` (Table E-5: 1 BT.709, 2 unspecified, 5 and 6 BT.601), when the stream says it.
     pub matrix: Option<u8>,
+    /// M6.645: the pictures say how they are shown (`pic_struct_present_flag`, E.2.1): the bits of the two delays
+    /// a picture timing SEI message has before its `pic_struct` (`cpb_removal_delay` and `dpb_output_delay`, D.1.3;
+    /// 0 without HRD parameters).
+    pub pic_timing: Option<(u8, u8)>,
 }
 
 /// The fields of a sequence parameter set that a slice header's first fields depend on (7.3.3).
@@ -61,6 +65,7 @@ struct Extras {
     timing: Option<(u32, u32)>,
     full_range: bool,
     matrix: Option<u8>,
+    pic_timing: Option<(u8, u8)>,
 }
 
 /// The pixel shapes of `aspect_ratio_idc` 1 to 16 (Table E-1).
@@ -124,8 +129,51 @@ fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -
     }
     if bits.read(1)? == 1 {
         extras.timing = Some((bits.read(32)?, bits.read(32)?));
+        let _fixed_frame_rate = bits.read(1)?;
     }
+    extras.pic_timing = read_pic_timing(bits)?;
     Some(())
+}
+
+/// M6.645: reads on from the VUI's timing: the HRD parameters (their delays' bits) and whether pictures say how
+/// they are shown ([`Sps::pic_timing`]).
+fn read_pic_timing(bits: &mut Bits<'_>) -> Option<Option<(u8, u8)>> {
+    let nal = if bits.read(1)? == 1 {
+        Some(hrd_delays(bits)?)
+    } else {
+        None
+    };
+    let vcl = if bits.read(1)? == 1 {
+        Some(hrd_delays(bits)?)
+    } else {
+        None
+    };
+    if nal.is_some() || vcl.is_some() {
+        let _low_delay = bits.read(1)?;
+    }
+    Some((bits.read(1)? == 1).then(|| nal.or(vcl).unwrap_or((0, 0))))
+}
+
+/// The most coded picture buffer specifications HRD parameters have (`cpb_cnt_minus1` up to 31, E.2.2).
+const MAX_CPB_COUNT: u32 = 32;
+
+/// Reads HRD parameters (E.1.2): the bits of `cpb_removal_delay` and of `dpb_output_delay`.
+fn hrd_delays(bits: &mut Bits<'_>) -> Option<(u8, u8)> {
+    let count = bits.ue()?.checked_add(1)?;
+    if count > MAX_CPB_COUNT {
+        return None;
+    }
+    let _scales = bits.read(8)?;
+    for _ in 0..count {
+        let _bit_rate = bits.ue()?;
+        let _cpb_size = bits.ue()?;
+        let _cbr = bits.read(1)?;
+    }
+    let _initial_delay = bits.read(5)?;
+    let removal = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
+    let output = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
+    let _time_offset = bits.read(5)?;
+    Some((removal, output))
 }
 
 /// The first sequence parameter set (NAL type 7) in Annex B `data`.
@@ -203,6 +251,7 @@ pub fn parse(payload: &[u8]) -> Option<Sps> {
         },
         full_range: extras.full_range,
         matrix: extras.matrix,
+        pic_timing: extras.pic_timing,
     })
 }
 
@@ -271,7 +320,9 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> + '_ {
 }
 
 /// Whether the first picture of interlaced Annex B `data` (with its sequence parameter set `sps`) shows its top
-/// field first (M12.42): a field picture's `bottom_field_flag` (the field coded first), or a frame's
+/// field first: M6.645, first by its picture timing SEI message's `pic_struct` when the stream has them (how it is
+/// shown, Table D-1; ffmpeg's libx264 writes the order there and can leave the order counts the other way); else
+/// (M12.42) a field picture's `bottom_field_flag` (the field coded first), or a frame's
 /// `delta_pic_order_cnt_bottom` (7.3.3; 8.2.1: the bottom field's order count less the top field's, negative when
 /// the bottom field comes first), the picture parameter set saying whether frames carry it (7.3.2.2). `None` when
 /// the stream does not say so this way (no picture parameter set or slice in `data`, a picture order count of type
@@ -279,8 +330,14 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> + '_ {
 pub fn top_field_first_in_annex_b(data: &[u8], sps: &Sps) -> Option<bool> {
     // Each picture parameter set's id and whether frames say their bottom field's order count.
     let mut parameter_sets: Vec<(u32, bool)> = Vec::new();
+    let mut shown = None;
     for (kind, payload) in nal_units(data) {
         match kind {
+            6 => {
+                if let Some(delays) = sps.pic_timing {
+                    shown = shown.or_else(|| shown_top_field_first(payload, delays));
+                }
+            }
             8 => {
                 let mut bits = Bits::new(payload);
                 let id = bits.ue()?;
@@ -289,11 +346,50 @@ pub fn top_field_first_in_annex_b(data: &[u8], sps: &Sps) -> Option<bool> {
                 let bottom_present = bits.read(1)? == 1;
                 parameter_sets.push((id, bottom_present));
             }
-            1 | 5 => return slice_top_field_first(payload, kind == 5, sps, &parameter_sets),
+            1 | 5 => {
+                return shown
+                    .or_else(|| slice_top_field_first(payload, kind == 5, sps, &parameter_sets));
+            }
             _ => {}
         }
     }
     None
+}
+
+/// M6.645: the field an SEI NAL unit's picture timing message (payload type 1, D.1.3) shows first: its `pic_struct`
+/// after the two delays (`delays`, their bits; 0 when the stream has no HRD parameters). Table D-1: 1, 3 and 5 the
+/// top field first, 2, 4 and 6 the bottom one; a frame (0, 7, 8) says nothing.
+fn shown_top_field_first(payload: &[u8], (removal, output): (u8, u8)) -> Option<bool> {
+    let mut bits = Bits::new(payload);
+    loop {
+        let kind = sei_number(&mut bits)?;
+        let size = sei_number(&mut bits)?;
+        if kind == 1 {
+            break;
+        }
+        for _ in 0..size {
+            let _ = bits.read(8)?;
+        }
+    }
+    let _removal = bits.read(removal)?;
+    let _output = bits.read(output)?;
+    match bits.read(4)? {
+        1 | 3 | 5 => Some(true),
+        2 | 4 | 6 => Some(false),
+        _ => None,
+    }
+}
+
+/// An SEI message's type or size: bytes of 255 and the byte after them, added up (7.3.2.3.1).
+fn sei_number(bits: &mut Bits<'_>) -> Option<u32> {
+    let mut value = 0u32;
+    loop {
+        let byte = bits.read(8)?;
+        value = value.checked_add(byte)?;
+        if byte != 0xFF {
+            return Some(value);
+        }
+    }
 }
 
 /// [`top_field_first_in_annex_b`] from a slice header's first fields (7.3.3).
@@ -450,6 +546,8 @@ mod tests {
                 },
                 full_range: false,
                 matrix: Some(1),
+                // HRD parameters with 13- and 7-bit delays, then pic_struct_present_flag (as ffmpeg's trace reads it).
+                pic_timing: Some((13, 7)),
             })
         );
         let rate = sps.and_then(|sps| sps.frame_rate()).unwrap_or_default();
@@ -512,6 +610,81 @@ mod tests {
         data.extend_from_slice(&[0, 0, 0, 1, 0x65]);
         data.extend(bits(&format!("1 0001000 1 0000 {slice_rest} 1")));
         data
+    }
+
+    /// `bytes` with emulation prevention (7.4.1): a 3 after two zeros before a byte of 3 or less.
+    fn escaped(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut zeros = 0;
+        for &byte in bytes {
+            if zeros >= 2 && byte <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(byte);
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// [`stream`] with an SEI NAL unit before the slice: a user data message (type 5, two bytes), then a picture
+    /// timing message whose 13- and 7-bit delays (the 1080i SPS's) are zero and whose `pic_struct` is given.
+    fn stream_with_timing(pic_struct: u8, slice_rest: &str) -> Vec<u8> {
+        let plain = stream(true, slice_rest);
+        let slice = plain
+            .windows(5)
+            .position(|window| window == [0, 0, 0, 1, 0x65])
+            .unwrap_or(plain.len());
+        let mut sei = vec![5, 2, 0xAB, 0xCD, 1, 4];
+        sei.extend(bits(&format!(
+            "{} {} {pic_struct:04b} 00 1",
+            "0".repeat(13),
+            "0".repeat(7)
+        )));
+        let mut data = plain.get(..slice).unwrap_or_default().to_vec();
+        data.extend_from_slice(&[0, 0, 0, 1, 0x06]);
+        data.extend(escaped(&sei));
+        data.extend_from_slice(plain.get(slice..).unwrap_or_default());
+        data
+    }
+
+    /// M6.645: a picture timing message's `pic_struct` says which field is shown first before the order counts do
+    /// (ffmpeg's libx264 can write the top field first there and the bottom one in the counts); a frame's
+    /// `pic_struct` (0) leaves it to the counts, and a stream whose SPS says its pictures have none is read by them.
+    #[test]
+    fn the_shown_order_comes_before_the_order_counts() {
+        let sps = parse(&SPS_1080I).expect("the 1080i SPS");
+        // Counts: the bottom field first (-1), or the top (+1).
+        let (bottom, top) = ("0 1 00000 011", "0 1 00000 010");
+        assert_eq!(
+            top_field_first_in_annex_b(&stream_with_timing(3, bottom), &sps),
+            Some(true)
+        );
+        assert_eq!(
+            top_field_first_in_annex_b(&stream_with_timing(4, top), &sps),
+            Some(false)
+        );
+        assert_eq!(
+            top_field_first_in_annex_b(&stream_with_timing(6, top), &sps),
+            Some(false)
+        );
+        assert_eq!(
+            top_field_first_in_annex_b(&stream_with_timing(0, bottom), &sps),
+            Some(false)
+        );
+        let untimed = Sps {
+            pic_timing: None,
+            ..sps
+        };
+        assert_eq!(
+            top_field_first_in_annex_b(&stream_with_timing(3, bottom), &untimed),
+            Some(false)
+        );
+        // Cut anywhere: no panic.
+        let whole = stream_with_timing(4, top);
+        for len in 0..whole.len() {
+            let _ = top_field_first_in_annex_b(whole.get(..len).unwrap_or_default(), &sps);
+        }
     }
 
     /// M12.42: the first picture says which field comes first: a frame by the sign of `delta_pic_order_cnt_bottom`

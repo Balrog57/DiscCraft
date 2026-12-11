@@ -40,7 +40,20 @@ pub(crate) fn interval_choices() -> impl Iterator<Item = u32> {
 /// The folder of the recovery copies: `Recovery` beside DiscCraft's settings, so a run with a settings folder of its
 /// own (the manual's captures, a test) keeps its copies there too.
 fn recovery_dir() -> Option<PathBuf> {
-    crate::workspace::settings_dir().map(|dir| dir.join(craft_platform::autosave::RECOVERY_DIR))
+    let dir = crate::workspace::settings_dir()?.join(craft_platform::autosave::RECOVERY_DIR);
+    // M6.727: the windows of the tests of a process share its settings folder. A window that ends a test with unsaved
+    // changes leaves its copy (as a crash does), and a sweep's window recovered the undo test's (autosaved every
+    // millisecond) and went on in that project, in that test's folder: it made `Saved.menus` there after the test
+    // had removed the folder. Each window of a test has a folder of its own.
+    #[cfg(test)]
+    let dir = {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        dir.join(
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .to_string(),
+        )
+    };
+    Some(dir)
 }
 
 /// The autosave, its copies and the questions about the copies an earlier run left.
@@ -338,6 +351,32 @@ mod tests {
             true,
         );
         app
+    }
+
+    /// M6.727: the windows of the tests of a process share its settings folder; one does not ask about the copy
+    /// another left (the sweep took over the undo test's copy and went on in its project, in its folder).
+    #[test]
+    fn a_tests_window_is_not_asked_about_another_windows_copy() {
+        let ctx = egui::Context::default();
+        let mut first = DiscCraftApp::new(&ctx);
+        frame(&mut first, &ctx);
+        let _ = first
+            .session
+            .execute("disc.setBlurayCodec", &json!({"codec": "h264"}))
+            .unwrap();
+        first.recovery.timer.autosave_now();
+        frame(&mut first, &ctx);
+        assert_eq!(first.recovery.copies.len(), 1, "{}", first.status);
+        // The test ends with unsaved changes: the window goes without quitting, and its copy stays.
+        drop(first);
+        let second = DiscCraftApp::new(&ctx);
+        let waiting = second.recovery.waiting.len();
+        if let Some(store) = &second.recovery.store {
+            for entry in &second.recovery.waiting {
+                let _ = store.remove(entry);
+            }
+        }
+        assert_eq!(waiting, 0);
     }
 
     /// A project with unsaved changes gets a copy; saving it removes the copy, and so does quitting.

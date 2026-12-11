@@ -11,6 +11,13 @@ const PALETTE_OFFSET: usize = 0xA4;
 const PALETTE_ENTRIES: usize = 16;
 const MAX_COMMANDS: usize = 8191;
 const DEFAULT_PALETTE_ENTRY: u32 = 0x0010_8080;
+/// C_CAT byte 0: the STC discontinuity flag.
+const CELL_STC_DISCONTINUITY: u8 = 0x02;
+/// C_CAT byte 0: the seamless playback flag.
+const CELL_SEAMLESS: u8 = 0x08;
+/// C_CAT byte 0: the cell block mode and type and the interleaved flag, which only the cells of an angle block (or
+/// of interleaved units of several angles) have.
+const CELL_ANGLES: u8 = 0xF4;
 
 /// One PGC cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +42,10 @@ pub struct Cell {
     pub last_sector: u32,
     /// Cell still time; `0xFF` means infinite.
     pub still_time: u8,
+    /// M6.718: the cell command (C_PBI byte 3): 0 for none, else the number (from 1) of the PGC's cell command that
+    /// runs when the cell has played (after its still time). DiscCraft's own cells have none; another tool's may
+    /// (MPUCoder's pgc.html: "cell command #").
+    pub command: u8,
 }
 
 /// Program chain.
@@ -236,6 +247,15 @@ fn validate_pgc(pgc: &Pgc) -> Result<(), IfoError> {
 
     if command_total(pgc)? > MAX_COMMANDS {
         return Err(IfoError("too many VM commands".to_string()));
+    }
+    if pgc
+        .cells
+        .iter()
+        .any(|cell| usize::from(cell.command) > pgc.cell_commands.len())
+    {
+        return Err(IfoError(
+            "a cell's command past the cell commands".to_string(),
+        ));
     }
     if pgc.playback_mode != 0 {
         let count = usize::from(pgc.playback_mode & 0x3F).saturating_add(1);
@@ -443,16 +463,16 @@ fn write_cell_playback(w: &mut Writer, offset: usize, pgc: &Pgc) -> Result<(), I
         // C_CAT byte 0: STC discontinuity (bit 1) at a new stream, else the seamless playback flag (bit 3) when the
         // cell goes on from the one before in the same stream without a pause; neither at a layer break.
         let category = if cell.stc_discontinuity {
-            0x02
+            CELL_STC_DISCONTINUITY
         } else if cell.seamless {
-            0x08
+            CELL_SEAMLESS
         } else {
             0x00
         };
         w.put_u8(pos, category);
         w.put_u8(off(pos, 1)?, 0);
         w.put_u8(off(pos, 2)?, cell.still_time);
-        w.put_u8(off(pos, 3)?, 0);
+        w.put_u8(off(pos, 3)?, cell.command);
         write_bcd(w, off(pos, 4)?, cell.playback_time);
         w.put_u32(off(pos, 8)?, cell.first_sector);
         w.put_u32(off(pos, 12)?, 0);
@@ -511,10 +531,17 @@ fn read_audio_streams(r: &Reader<'_>) -> Result<u8, IfoError> {
 }
 
 /// The number of subpicture streams and whether each has a letterbox stream after them all.
+///
+/// Each entry (PGC_SPST_CTL) is the availability flag (bit 7 of byte 0), then the decoding stream number of each
+/// display, 4:3, wide, letterbox and pan&scan (bits 4 to 0 of bytes 0 to 3); the other bits are reserved. DiscCraft
+/// writes stream `n`'s own number for every display, or a letterbox stream after them all; another tool may number
+/// them otherwise (Encore's 16:9 menu: `80 01 02 00`, a stream for each display). Those read as the count of
+/// streams, without the letterbox flag.
 fn read_subpicture_streams(r: &Reader<'_>) -> Result<(u8, bool), IfoError> {
     let mut mask = 0u32;
-    // The letterbox stream of each, as an offset from its own (0: the same stream).
+    // The letterbox stream of each, as an offset from its own (0: the same stream), in DiscCraft's layouts.
     let mut boxed = Vec::new();
+    let mut own_layout = true;
     for i in 0..SUBPICTURE_ENTRIES {
         let delta = i
             .checked_mul(4)
@@ -529,12 +556,13 @@ fn read_subpicture_streams(r: &Reader<'_>) -> Result<(u8, bool), IfoError> {
         }
         let stream = u8::try_from(i)
             .map_err(|_| IfoError("subpicture stream index too large".to_string()))?;
-        let gap = b2.checked_sub(stream);
-        if let (true, Some(gap)) = (b0 == (0x80 | stream) && b1 == stream && b3 == stream, gap) {
-            mask |= 1u32 << i;
-            boxed.push(gap);
-        } else {
+        if b0 & 0xE0 != 0x80 || (b1 | b2 | b3) & 0xE0 != 0 {
             return Err(IfoError("invalid subpicture stream control".to_string()));
+        }
+        mask |= 1u32 << i;
+        match b2.checked_sub(stream) {
+            Some(gap) if b0 == (0x80 | stream) && b1 == stream && b3 == stream => boxed.push(gap),
+            _ => own_layout = false,
         }
     }
 
@@ -554,11 +582,8 @@ fn read_subpicture_streams(r: &Reader<'_>) -> Result<(u8, bool), IfoError> {
     }
     let count = u8::try_from(count)
         .map_err(|_| IfoError("subpicture stream count too large".to_string()))?;
-    let letterbox = boxed.first().is_some_and(|&first| first != 0);
-    let offset = if letterbox { count } else { 0 };
-    if boxed.iter().any(|&each| each != offset) {
-        return Err(IfoError("invalid subpicture stream control".to_string()));
-    }
+    // DiscCraft's letterbox layout: every stream's letterbox one `count` after it.
+    let letterbox = own_layout && count > 0 && boxed.iter().all(|&each| each == count);
     Ok((count, letterbox))
 }
 
@@ -718,17 +743,22 @@ fn read_cells(
 }
 
 fn read_cell_at(r: &Reader<'_>, p: usize, q: usize) -> Result<Cell, IfoError> {
+    // C_CAT byte 0, from the top: the cell block mode (2 bits) and block type (2: an angle block), the seamless
+    // playback flag, the interleaved flag, the STC discontinuity flag and the seamless angle change flag. DiscCraft
+    // writes 0x02, 0x08 or 0x00; another tool may add the seamless angle change flag (Encore: 0x03), which only an
+    // angle block uses. Angle blocks and interleaved cells (several angles) are not read.
     let category = r.u8(p)?;
-    if category != 0x00 && category != 0x02 && category != 0x08 {
-        return Err(IfoError("invalid cell category".to_string()));
-    }
-    if r.u8(off(p, 1)?)? != 0 || r.u8(off(p, 3)?)? != 0 {
+    if category & CELL_ANGLES != 0 {
         return Err(IfoError(
-            "non-zero cell playback reserved bytes".to_string(),
+            "a cell of an angle block or of interleaved units (several angles) is not supported"
+                .to_string(),
         ));
     }
-
+    // Byte 1 (M6.718): the restricted flag (no trick play) and other flags of another tool's cell, not read.
+    // Byte 3: the cell command's number (0 for none); [`crate::Pgc`]'s cell commands hold it, and a number past them
+    // is for the disc check to report.
     let still_time = r.u8(off(p, 2)?)?;
+    let command = r.u8(off(p, 3)?)?;
     let playback_time = read_bcd(r, off(p, 4)?)?;
     let first_sector = r.u32(off(p, 8)?)?;
     let ilvu = r.u32(off(p, 12)?)?;
@@ -747,13 +777,14 @@ fn read_cell_at(r: &Reader<'_>, p: usize, q: usize) -> Result<Cell, IfoError> {
     Ok(Cell {
         vob_id,
         cell_id,
-        stc_discontinuity: category == 0x02,
-        seamless: category == 0x08,
+        stc_discontinuity: category & CELL_STC_DISCONTINUITY != 0,
+        seamless: category & CELL_SEAMLESS != 0,
         playback_time,
         first_sector,
         last_vobu_start,
         last_sector,
         still_time,
+        command,
     })
 }
 
@@ -855,6 +886,7 @@ mod tests {
             last_vobu_start: 0,
             last_sector: 9,
             still_time: 0xFF,
+            command: 0,
         };
 
         let pgc = Pgc {
@@ -867,6 +899,126 @@ mod tests {
         let data = write_pgc(&pgc)?;
         let back = read_pgc(&data)?;
         assert_eq!(back, pgc);
+        Ok(())
+    }
+
+    fn one_cell_pgc(stc_discontinuity: bool, seamless: bool) -> Pgc {
+        Pgc {
+            subpicture_streams: 1,
+            program_entry_cells: vec![1],
+            cells: vec![Cell {
+                vob_id: 1,
+                cell_id: 1,
+                stc_discontinuity,
+                seamless,
+                playback_time: BcdTime([0, 0, 1, 0xC0]),
+                first_sector: 0,
+                last_vobu_start: 0,
+                last_sector: 3,
+                still_time: 0,
+                command: 0,
+            }],
+            ..Pgc::default()
+        }
+    }
+
+    /// DiscCraft's cell category (C_CAT byte 0): 0x02 for an STC discontinuity, else 0x08 for a seamless cell, else 0.
+    #[test]
+    fn the_writer_s_cell_categories() -> Result<(), IfoError> {
+        for (stc, seamless, category) in [
+            (true, false, 0x02),
+            (true, true, 0x02),
+            (false, true, 0x08),
+            (false, false, 0x00),
+        ] {
+            let data = write_pgc(&one_cell_pgc(stc, seamless))?;
+            let at = usize::from(u16::from_be_bytes([data[0xE8], data[0xE9]]));
+            assert_eq!(data.get(at), Some(&category), "{stc} {seamless}");
+        }
+        Ok(())
+    }
+
+    /// M6.714: a cell category of another tool: Encore adds the seamless angle change flag (bit 0) to the STC
+    /// discontinuity (0x03); the seamless playback flag may come with it. Angle blocks (bits 7 to 4) and interleaved
+    /// cells (bit 2) are not read.
+    #[test]
+    fn other_cell_categories() -> Result<(), IfoError> {
+        let pgc = one_cell_pgc(true, false);
+        let data = write_pgc(&pgc)?;
+        let at = usize::from(u16::from_be_bytes([data[0xE8], data[0xE9]]));
+        for (category, stc, seamless) in [
+            (0x03, true, false),
+            (0x01, false, false),
+            (0x09, false, true),
+            (0x0A, true, true),
+        ] {
+            let mut other = data.clone();
+            other[at] = category;
+            let cell = read_pgc(&other)?.cells[0];
+            assert_eq!(
+                (cell.stc_discontinuity, cell.seamless),
+                (stc, seamless),
+                "{category:#04x}"
+            );
+        }
+        for category in [0x52, 0x92, 0xD2, 0x06, 0x12] {
+            let mut other = data.clone();
+            other[at] = category;
+            assert!(read_pgc(&other).is_err(), "{category:#04x}");
+        }
+        Ok(())
+    }
+
+    /// M6.714: a subpicture stream's display streams numbered otherwise than DiscCraft does (Encore's 16:9 menu:
+    /// 4:3 stream 0, wide 1, letterbox 2, `80 01 02 00`): one stream, without DiscCraft's letterbox layout. Reserved
+    /// bits and a stream that is not available are refused.
+    #[test]
+    fn other_subpicture_stream_numbers() -> Result<(), IfoError> {
+        let data = write_pgc(&one_cell_pgc(true, false))?;
+        assert_eq!(data.get(0x1C..0x20), Some(&[0x80, 0, 0, 0][..]));
+        let mut encore = data.clone();
+        encore[0x1C..0x20].copy_from_slice(&[0x80, 0x01, 0x02, 0x00]);
+        let read = read_pgc(&encore)?;
+        assert_eq!(
+            (read.subpicture_streams, read.letterbox_subpictures),
+            (1, false)
+        );
+        for entry in [[0xA0, 1, 2, 0], [0x80, 0x21, 2, 0], [0x00, 1, 2, 0]] {
+            let mut other = data.clone();
+            other[0x1C..0x20].copy_from_slice(&entry);
+            assert!(read_pgc(&other).is_err(), "{entry:02x?}");
+        }
+        Ok(())
+    }
+
+    /// M6.678: a PGC of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or a hang.
+    #[test]
+    fn hostile_pgcs_never_panic() -> Result<(), IfoError> {
+        let cell = |id: u8, first: u32| Cell {
+            vob_id: 1,
+            cell_id: id,
+            stc_discontinuity: id == 1,
+            seamless: id != 1,
+            playback_time: BcdTime([0, 0, 1, 0xC0]),
+            first_sector: first,
+            last_vobu_start: first + 10,
+            last_sector: first + 20,
+            still_time: 0,
+            command: 0,
+        };
+        let pgc = Pgc {
+            subpicture_streams: 1,
+            program_entry_cells: vec![1, 2],
+            cells: vec![cell(1, 0), cell(2, 21)],
+            pre: vec![crate::attr::VmCommand([0x71, 0, 0, 1, 0, 2, 0, 0])],
+            post: vec![crate::attr::VmCommand([0x30, 0x02, 0, 0, 0, 1, 0, 0])],
+            cell_commands: vec![crate::attr::VmCommand([0, 0, 0, 0, 0, 0, 0, 0])],
+            ..Pgc::default()
+        };
+        let data = write_pgc(&pgc)?;
+        disccraft_test_support::hostile::for_each_variant(&data, 4000, |_, variant| {
+            let _ = read_pgc(variant);
+        });
         Ok(())
     }
 }

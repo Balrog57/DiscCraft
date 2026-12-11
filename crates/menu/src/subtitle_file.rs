@@ -783,4 +783,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// M6.678: subtitle files from outside are hostile (AGENTS.md rule 1): variants of each format DiscCraft reads
+    /// itself (SRT, WebVTT, Encore's text, image and FAB image scripts, with their text decoding) read without a
+    /// panic or a hang, and timecodes past any time are refused or kept within the time type.
+    #[test]
+    fn hostile_subtitle_files_never_panic() {
+        let ntsc = DiscSettings::default();
+        let pal = DiscSettings {
+            standard: VideoStandard::Pal,
+            ..DiscSettings::default()
+        };
+        let samples = [
+            "1
+00:00:01,000 --> 00:00:02,500
+Hello
+world
+
+2
+00:00:03,000 --> 00:00:04,000
+<i>Two</i>
+",
+            "WEBVTT - demo
+
+NOTE x
+
+intro
+00:01.000 --> 00:03.500 align:start
+こんにちは
+
+00:00:04.000 --> 00:00:05.000
+B
+",
+            "# c
+00:00:01:00 00:00:02:12 First line
+second line
+00;00;03;00	00;00;04;00	Next
+",
+            "Display_Area (000 000 720 480)
+Directory sub
+1 00;00;02;02 00;00;03;15 A.TIF
+2 0;0;5;18	00;00;09;20	B.TIF
+",
+            "RACE001.TIF 00;00;02;02 00;00;03;15 000 000 720 480
+RACE002.TIF 00:00:04:00 00:00:05:00 10 20 300 400
+",
+        ];
+        let read_all = |text: &str| {
+            for settings in [&ntsc, &pal] {
+                let _ = crate::subtitle::parse_srt(text);
+                let _ = parse_vtt(text);
+                let _ = parse_text_script(text, settings);
+                let _ = parse_image_script(text, settings, Path::new("base"));
+                let _ = parse_fab_script(text, settings, Path::new("base"));
+            }
+        };
+        let mut read = 0usize;
+        for sample in samples {
+            disccraft_test_support::hostile::for_each_variant(
+                sample.as_bytes(),
+                1500,
+                |_, variant| {
+                    read_all(&decode_text(variant));
+                    read += 1;
+                },
+            );
+        }
+        assert!(read > 5 * 2_000, "{read} variants");
+        // Numbers past any time, negative ones and very long lines.
+        for text in [
+            "99999999999999999999:00:00,000 --> 99999999999999999999:00:00,001
+A
+",
+            "1
+9223372036854775807:59:59,999 --> 9223372036854775807:59:59,999
+A
+",
+            "WEBVTT
+
+9223372036854775807:00:00.000 --> 9223372036854775807:00:01.000
+A
+",
+            "-1:-1:-1:-1 -1:-1:-1:-1 A
+",
+            "4294967295:4294967295:4294967295:4294967295 4294967295;0;0;0 A
+",
+            "Display_Area (4294967295 4294967295 -1 -1)
+1 0;0;0;0 0;0;0;1 a.png
+",
+            "a.png 0;0;0;0 0;0;0;1 99999999999 99999999999 -99999999999 0
+",
+        ] {
+            read_all(text);
+        }
+        read_all(&"0".repeat(1 << 20));
+        read_all(&format!(
+            "00:00:01:00 00:00:02:00 {}
+",
+            "あ".repeat(100_000)
+        ));
+    }
 }

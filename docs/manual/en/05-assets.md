@@ -23,7 +23,10 @@
   > - Clips are cut to the played range and arranged in order, with chapter points and audio tracks for each audio
   >   format (LPCM, AC-3). Languages match those on the disc. DTS sound (of DTS-HD, its core) is taken out of the disc
   >   with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (DiscCraft does not play
-  >   it in the monitor). Dolby TrueHD and DTS-HD LBR are not imported; their names appear in the status bar.
+  >   it in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the Dolby Digital (AC-3) it
+  >   carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD stream without Dolby Digital
+  >   in it is not imported, and the status bar says so. DTS-HD LBR is not imported; its name appears in the status
+  >   bar.
   > - Subtitles (PG) are imported as subtitle tracks. They are extracted in the background after the timeline is
   >   created and while you continue working (this can take a few minutes for discs in a drive). In a DVD project the
   >   build turns them into DVD subtitles (four-color pictures).
@@ -67,12 +70,18 @@ original.
 > - H.264 can be decoded as field pictures or MBAFF frames, and images appear in thumbnails and the monitor.
 > - Video with the same frame rate (NTSC: 1080i 59.94 or 480i; PAL: 1080i 50 or 576i) is scaled field by field and
 >   recorded as interlaced in the original field order. Encoding predicts the two fields separately for moving parts
->   (even with **Use Maximum Render Quality**, such video is scaled using standard methods).
+>   (with **Use Maximum Render Quality**, when the height changes, each field's moment is first made a whole picture,
+>   with the frames before and after it, then scaled with the filter and woven back into fields: still parts take the
+>   lines of both fields, so fine detail stays).
 > - The same applies when converting to Blu-ray interlaced formats (1080i 59.94 / 50 and SD). Video where the bottom
 >   field comes first remains as bottom-field-first.
 > - 1080i Blu-ray can accept video directly without conversion if conditions are met (see "H.264 for Direct Inclusion in
 >   HD Blu-ray" below).
 > - Film (23.976) and video with other frame rates are scaled as frames.
+> - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD, another
+>   frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after show no
+>   motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments appear
+>   (720p 59.94 gets each field's motion).
 
 ### Video That Cannot Decode Pictures
 
@@ -100,7 +109,8 @@ all the following conditions (preserving picture quality and speeding up builds)
 
 - Matches the Blu-ray video settings in the disc properties for size, frame rate, and scanning (1080i 59.94 / 50
   requires interlaced 1920×1080 at 29.97 / 25 fps; 1080p 23.976 / 24 and 720p require progressive). For 1080-line
-  formats, camcorder (HDV / AVCHD) 1440×1080 also matches.
+  formats, camcorder (HDV / AVCHD) 1440×1080 also matches. The frame rate must be exactly the same (24 fps does not
+  match 23.976, 30 fps not 29.97, 60 fps not 59.94: it would play 0.1 % fast, so it is converted).
 - High or Main profile, up to Level 4.1, 4:2:0 chroma subsampling at 8 bits, and an average bitrate of 40 Mbps or less
 - The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
   for the entire file.
@@ -155,7 +165,13 @@ extension decides.
 
 ### Audio
 
-WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion.
+WAV files at 16-bit / 48 kHz go in directly as LPCM; others (such as 44.1 kHz) are converted before inclusion. Sound
+not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-limited interpolation). Converted sound
+with five to eight channels stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s (5.0 gets a silent LFE; the side and
+back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back center of 6.1 into both at −3 dB). Other
+converted sound becomes stereo at 192 kbit/s. Menu and slideshow sound stays stereo, with the surrounds mixed into their
+sides too (the center and the surrounds at −3 dB; the LFE is left out). Sound that an older version converted to stereo
+stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next build convert it again.
 
 > **Details**
 >
@@ -187,12 +203,14 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 > **Details**
 >
 > - Supported formats: NTSC (4:1:1), PAL (4:2:0), DVCPRO PAL (4:1:1), DVCPRO50 (4:2:2, 50 Mb/s). Aspect ratios 4:3 and
->   16:9. DVCPRO HD is not supported.
+>   16:9. DVCPRO HD (100 Mb/s) is read too, as 1080/60i, 1080/50i, 720/60p and 720/50p: its horizontally squeezed
+>   picture (1280 × 1080, 1440 × 1080, 960 × 720) is shown 16:9, scaled down for a DVD and kept HD on a Blu-ray.
 > - For discs, conversion preserves the field order, read from the DV frames' own flag (usually bottom-field-first;
 >   a top-field-first or progressive flag is followed).
 > - Audio: Type 2 AVI uses its PCM stream. Audio within DV frames (Type 1 AVI, raw DV files) reads 16-bit (48, 44.1, 32
 >   kHz) and 12-bit / 32 kHz. The second 12-bit audio channel (for dubbing), if recorded, becomes the file's second
->   audio stream. For DVCPRO50, CH3 / CH4 is the second stream.
+>   audio stream. For DVCPRO50, CH3 / CH4 is the second stream. For DVCPRO HD, the pairs CH1 / CH2 to CH7 / CH8 are
+>   the first to fourth streams.
 
 ### Other Files
 
@@ -205,6 +223,11 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
   different compositions for each asset.
 - DTS files (`.dts`) go directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps). They
   do not play in the monitor or preview.
+- SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) is read as BT.601, as its file
+  description says.
+- A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
+  Matroska file (sound alone too), an MP4 or MOV (to the last picture it holds; a fragmented one too, even when it is
+  cut inside a fragment), an AVI (up to its last whole frame) and a FLAC file.
 
 ## 5.3 About Assets
 
@@ -212,7 +235,7 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 
 - The Project panel rows show dimensions, frame rate, length, and whether conversion is needed.
 - Assets that do not match standards are automatically converted during the build. Audio becomes Dolby Digital (AC-3) at
-  192 kbps; video bitrate is determined by capacity (default up to 9.8 Mbps).
+  192 kbps (448 kbps for 5.1); video bitrate is determined by capacity (default up to 9.8 Mbps).
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
 - The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
@@ -240,8 +263,9 @@ Conversion runs in the background, allowing you to continue editing. When finish
 
 > **Details**
 >
-> - Conversions are placed in the output location specified in the Build panel. They cannot be selected for assets that
->   do not need conversion or those with undecodable pictures.
+> - Conversions are kept in `<Project Name>.cache` beside a saved project, or in the output location specified in the
+>   Build panel for a project not saved yet ([14.6](14-build.md#146-about-output)). Transcode Now cannot be selected for
+>   assets that do not need conversion or those with undecodable pictures.
 > - **Revert to Original**: Discards completed conversions and returns status to **Untranscoded** (recreated by the next
 >   build or Transcode Now).
 > - **File ▸ Transcode ▸ Transcode All**: Pre-completes all conversions required for the project's build.
@@ -282,15 +306,36 @@ Properties panel.
 > - **Use Project Settings**: Returns to the project's format, codec, and automatic rate. Videos that go directly into
 >   the selected format show **Don't Transcode**. For SD Blu-ray, all titles use the project format, so this is grayed
 >   out (format is chosen in Project Settings opened via **Transcode Defaults…** on the right).
-> - **Use Maximum Render Quality**: Resizes using filters. When shrinking, it averages covered pixels to prevent
->   flickering of thin lines or fine patterns. When enlarging, it interpolates between pixel centers. This takes longer.
+> - **Use Maximum Render Quality**: Resizes with a sharp filter (Lanczos). When shrinking, thin lines and fine patterns
+>   do not flicker and the picture stays crisp (an interlaced video whose height changes is first made into pictures at
+>   its fields' moments, as under "Interlaced Video" above). When enlarging, it
+>   interpolates with the same filter. On unless you
+>   turn it off (unlike Encore, where it is off): HD video made into a DVD comes out much clearer, for a few percent more
+>   time.
 > - **Use Frame Blending**: When the disc frame rate differs from the video (e.g., 24 fps video on a 29.97 DVD), blends
 >   pictures falling between two frames based on proximity to each.
-> - Both checkboxes are initially unchecked; changing them requires recreating the conversion. They appear grayed out in
+> - **Use Maximum Render Quality** starts checked and **Use Frame Blending** unchecked; changing them requires
+>   recreating the conversion. They appear grayed out in
 >   the Properties panel.
 > - The **Blu-ray Transcode** list in the Properties panel shows all options (Blu-ray presets for both codecs, DVD
 >   presets, SD items, **Automatic: <Format>** for each format/codec, and finally **Automatic**). Items not creatable in
 >   the project are grayed out with a reason.
+
+### Matching the Disc's Frame Rate to a Video
+
+On an HD Blu-ray, right-click a video asset in the **Project** panel and choose **Same as Source Frame Rate**: the
+disc's Blu-ray video takes the format at its current size whose frame rate is the video's, and the status bar says
+**Blu-ray video set to ‹format›**. One **Edit ▸ Undo** takes it back.
+
+> **Details**
+>
+> - Only the frame rate changes; the size (1920×1080, 1440×1080 or 1280×720) stays as chosen in the **Disc** panel.
+> - At 1080 lines a 29.97 or 25 frames/s video takes 1080i59.94 or 1080i50: the Blu-ray formats at those rates are
+>   interlaced, and the video's progressive frames go on the disc as two fields each.
+> - A rate no format has at that size (50 or 59.94 at 1080 lines, 30) is refused: choose a format in the Disc panel.
+> - The rate the video declares is used. A video whose pictures are not evenly timed (MPEG-2 with soft pulldown) is
+>   refused; a variable-frame-rate file is taken at the rate it declares, so use a fixed-rate video as the reference.
+> - The clips themselves are imported and transcoded as before.
 
 ### Quality Presets
 
@@ -300,12 +345,12 @@ remainder.
 
 | Rate Control | Description |
 |---|---|
-| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. |
+| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). |
 | VBR, 2 Pass | First analyzes the entire video, then converts allocating more bits to complex scenes. Takes twice as long. |
 | CBR, 1 Pass | Constant bitrate (maximum equals target). |
 
-DVD audio is **Dolby Digital** (stereo at 192 kbit/s) or **PCM** (stereo at 48 kHz / 16-bit; uses 1.536 Mbit/s, reducing
-the rate available for video in that title).
+DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PCM** (48 kHz / 16-bit; stereo uses
+1.536 Mbit/s and 5.1 uses 4.608 Mbit/s, reducing the rate available for video in that title).
 
 > **Details**
 >
@@ -335,7 +380,8 @@ horizontally.
 
 > **Details**
 >
-> - **Use the asset's pixel aspect ratio** (default) follows the file's report. **Specify pixel aspect ratio** offers: Square
+> - **Use the asset's pixel aspect ratio** (default) follows the file's report (a 4:3 or 16:9 SD AVI, Motion JPEG,
+>   uncompressed or DV, gives it in its OpenDML header). **Specify pixel aspect ratio** offers: Square
 >   Pixels (1.0), D1/DV NTSC (0.9091), D1/DV NTSC Widescreen 16:9 (1.2121), D1/DV PAL (1.0940), D1/DV PAL Widescreen
 >   16:9 (1.4587), Anamorphic 2:1 (2.0), HD Anamorphic 1080 (1.333), DVCPRO HD (1.5).
 > - Thumbnails, monitor, and conversions all follow the selected shape; completed conversions are recreated. New

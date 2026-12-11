@@ -1221,7 +1221,7 @@ impl DiscCraftApp {
     pub(crate) fn font_row(
         &mut self,
         ui: &mut Ui,
-        salt: &str,
+        id_source: &str,
         current: Option<&str>,
     ) -> Option<Option<String>> {
         let families = self.font_families();
@@ -1231,7 +1231,7 @@ impl DiscCraftApp {
             let shown = current.map_or_else(|| tl!("Default font").to_owned(), str::to_owned);
             // Fonts are hundreds: the list's own filter narrows them by name.
             chosen = crate::select::Choice::new(tl!("Font:"), current.map(str::to_owned))
-                .salt(salt)
+                .id_source(id_source)
                 .option(None, tl!("Default font"))
                 .options(
                     families
@@ -1350,7 +1350,7 @@ impl DiscCraftApp {
 
 /// The font style list under the font (Encore's second font list: R, B, ...). Lists the family's styles when it
 /// is opened; `Some(None)` chooses the regular face.
-/// The salt of the field text `index` of `menu` is typed in (one per text, so that a selection in it stays with
+/// The id source of the field text `index` of `menu` is typed in (one per text, so that a selection in it stays with
 /// its text).
 fn text_field_salt(menu: MenuId, index: usize) -> String {
     format!("menu_text_value_{}_{index}", menu.0)
@@ -1360,8 +1360,8 @@ fn text_field_salt(menu: MenuId, index: usize) -> String {
 /// and craft-ui's text field keeps its selection to itself. What is typed stays in the field until it loses the
 /// keyboard, which commits it; `focus` gives it the keyboard (Edit ▸ Rename…).
 #[allow(clippy::disallowed_types)]
-fn selectable_text(ui: &mut Ui, salt: &str, current: &str, focus: bool) -> Option<String> {
-    let id = egui::Id::unique(salt);
+fn selectable_text(ui: &mut Ui, id_source: &str, current: &str, focus: bool) -> Option<String> {
+    let id = egui::Id::unique(id_source);
     let buffer_id = id.with("buffer");
     let mut buffer = ui
         .data(|data| data.get_temp::<String>(buffer_id))
@@ -1448,7 +1448,7 @@ fn with_chars(text: &MenuText, chars: Option<&std::ops::Range<usize>>) -> MenuTe
 
 pub(crate) fn font_style_row(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     family: Option<&str>,
     current: Option<&str>,
 ) -> Option<Option<String>> {
@@ -1460,7 +1460,7 @@ pub(crate) fn font_style_row(
         // The family's styles, Regular standing for none of its own.
         chosen =
             crate::select::Choice::new(tl!("Font style:"), current.unwrap_or(REGULAR).to_owned())
-                .salt(salt)
+                .id_source(id_source)
                 .options(styles.iter().map(|style| (style.clone(), style.clone())))
                 .unlisted(current.unwrap_or(REGULAR))
                 .width(200.0)

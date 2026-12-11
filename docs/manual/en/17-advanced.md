@@ -326,7 +326,7 @@ can be adjusted.
 - If it does not fit, there are only three traditional options: reduce content, lower the rate, or use a larger disc
   (DVD9, BD50…). DVD-9 adds a Layer Break, so placing it at a scene change is most natural. Set the timeline and
   timecode for **Layer Break** ([Chapter 14](14-build.md#14-building)).
-- Count audio properly too. Conversion defaults to Dolby Digital 192 kbps, but Dolby Digital, WAV, and DTS pass through
+- Count audio properly too. Conversion defaults to Dolby Digital 192 kbps (448 kbps for 5.1), but Dolby Digital, WAV, and DTS pass through
   unchanged, so 1.5 Mbps WAV or DTS tracks reduce the video budget by that amount.
 - Rough guide for DVD5: just under 1 hour at maximum rate, about 2 hours at a rate most people do not complain about.
   Putting 2 hours of high-motion footage on one disc makes quality degradation noticeable.

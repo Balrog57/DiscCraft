@@ -72,7 +72,7 @@ p stands for progressive. These go directly onto Blu-ray discs; when placed on a
 ### AC-3 (Dolby Digital)
 
 The standard compressed audio format for DVDs and Blu-rays. Audio that does not match the disc specifications is
-converted to 192 kbps stereo AC-3 during the build. Existing AC-3 files are included without conversion.
+converted to AC-3 during the build: 448 kbps 5.1 for sound of five to eight channels, 192 kbps stereo for the rest. Existing AC-3 files are included without conversion.
 
 → [5.3 About Assets](05-assets.md#53-about-assets), [22. Limits and Rules](22-limits.md#22-limits-and-rules) · Related:
 [LPCM](#lpcm), [DTS](#dts), [Transcode](#transcode)
@@ -840,7 +840,8 @@ scenes. This is used, for example, to prevent skipping warning videos.
 
 Methods for setting the bitrate. VBR (Variable Bitrate) adjusts the data amount based on scene complexity, while CBR
 (Constant Bitrate) keeps the data amount constant. Two-pass VBR analyzes the entire video once before conversion; it
-takes twice as long but allocates more data to complex scenes.
+takes twice as long but allocates more data to complex scenes. One-pass VBR of MPEG-2 also looks quickly over the whole
+clip first (about 1.5 times as long as without that look).
 
 → [5.3 About Assets](05-assets.md#53-about-assets) · Related: [Bitrate](#bitrate), [Transcode](#transcode)
 

@@ -193,8 +193,12 @@ fn frames_coded_as_field_pictures_decode_as_reconstructed() {
         .map(|picture| &picture[..w * h])
         .collect();
     assert_eq!(frames.len(), sources.len());
-    // The two decoders' inverse DCTs round a little differently (13818-2 annex A allows it): a sample or two in a
-    // hundred one or two apart, never a picture of its own.
+    // The two decoders' inverse DCTs round a little differently (13818-2 annex A allows it), and a P or B picture
+    // carries what its references differed by: samples one or two apart, never a picture of its own. M6.646: with
+    // the trellis quantiser this smooth pan leaves more blocks of a lone DC level, whose samples sit on a rounding
+    // edge, and 5 % of the samples differ by the end of a GOP (1.6 to 2.8 % before), still 60 dB apart (64 dB
+    // before); a natural DVD's pictures in ffmpeg and in a graphics card's decoder are 58 dB or more apart with and
+    // without it.
     for (index, (theirs, ours)) in frames.iter().zip(&decoded).enumerate() {
         let differ = theirs.iter().zip(&ours.y).filter(|(a, b)| a != b).count();
         let most = theirs
@@ -203,9 +207,10 @@ fn frames_coded_as_field_pictures_decode_as_reconstructed() {
             .map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs())
             .max()
             .unwrap_or(0);
+        let apart = psnr(theirs, &ours.y);
         assert!(
-            differ * 20 < w * h && most <= 3,
-            "picture {index}: {differ} samples differ, by up to {most}"
+            apart > 55.0 && most <= 3,
+            "picture {index}: {differ} samples differ, by up to {most} ({apart:.1} dB)"
         );
     }
 }

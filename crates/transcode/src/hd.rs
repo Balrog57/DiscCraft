@@ -250,6 +250,9 @@ pub struct GpuSource {
     pub turn: [i32; 4],
     /// M12.58: the table that converts its colours (HDR, BT.2020), or none (already BT.709 at 16–235).
     pub colours: Option<GpuColours>,
+    /// M12.60: an interlaced source whose two fields stay apart in the frames coded as fields (the same lines, the
+    /// same rate, [`kept_fields`]): decoded woven and scaled across only.
+    pub fields: bool,
 }
 
 /// Makes a [`GpuVideo`] for a source and an HD stream (H.264, as frames or, M12.56, as fields), or says why it
@@ -259,7 +262,7 @@ pub type GpuFactory = fn(&GpuSource, &HardwareConfig) -> Result<Box<dyn GpuVideo
 static GPU: std::sync::RwLock<Option<GpuFactory>> = std::sync::RwLock::new(None);
 
 /// M12.55: makes the HD H.264 of the sources it takes on the graphics card with `factory`, or not (`None`, the
-/// default): H.264 or HEVC in an MP4 / QuickTime or Matroska file, progressive, its pictures BT.709 at 16–235
+/// default): H.264 or HEVC in an MP4 / QuickTime or Matroska file or (M12.59) a transport stream, progressive, its pictures BT.709 at 16–235
 /// ([`gpu_pass`]); M12.56: at another frame rate too, of another shape (with black bands), into an interlaced format
 /// (each frame as its two fields). Any other source, or one whose transcode there cannot start or fails, goes the
 /// hardware encoder's way ([`set_hardware_encoder`]) or the CPU's.
@@ -651,11 +654,28 @@ impl HdEncoder {
                 if let Some(top_first) = fields {
                     encoder.set_interlaced(top_first);
                 }
-                if let HdPass::Second(HdStats::Mpeg2(first)) = &pass {
-                    encoder.plan_second_pass(first);
+                match &pass {
+                    HdPass::Second(HdStats::Mpeg2(first)) => encoder.plan_second_pass(first),
+                    // M6.740: the first pass measures with Test Model 5's rate control, as before.
+                    HdPass::First => encoder.set_first_pass(),
+                    HdPass::Single | HdPass::Second(_) => {}
                 }
                 Ok(Self::Mpeg2(Box::new(encoder), Vec::new()))
             }
+        }
+    }
+
+    /// Says how many frames the video has (M6.740): MPEG-2's one-pass VBR then ends on its target.
+    fn set_frame_count(&mut self, frames: u64) {
+        if let Self::Mpeg2(encoder, _) = self {
+            encoder.set_frame_count(frames);
+        }
+    }
+
+    /// Gives MPEG-2's one-pass VBR what every frame costs (M6.741, [`scan_range`]).
+    fn set_scan(&mut self, scan: disccraft_mpeg2venc::encoder::Scan) {
+        if let Self::Mpeg2(encoder, _) = self {
+            encoder.set_scan(scan);
         }
     }
 
@@ -1135,7 +1155,8 @@ pub fn transcode_h264_range(
     let hardware_two_pass =
         options.mode == crate::RateMode::Vbr2Pass && options.codec == HdCodec::H264 && frames > 1;
     // M12.55: on the graphics card first, for the sources it takes; one that it cannot make (but for a stop) goes on.
-    if (options.mode != crate::RateMode::Vbr2Pass || hardware_two_pass) && kept.is_none() {
+    // M12.60: an interlaced source whose fields stay apart too ([`gpu_pass`] takes it at its own height).
+    if options.mode != crate::RateMode::Vbr2Pass || hardware_two_pass {
         let first_span = if hardware_two_pass { 0.5 } else { 1.0 };
         match gpu_pass(
             (&source, range_start, frames),
@@ -1216,11 +1237,37 @@ pub fn transcode_h264_range(
     } else {
         HdPass::Single
     };
-    let (from, span) = if two_pass { (0.5, 0.5) } else { (0.0, 1.0) };
+    // M6.741: MPEG-2's one-pass VBR sees what every frame costs before it codes them (a target at the peak is a
+    // constant rate).
+    let scanned = !two_pass
+        && options.codec == HdCodec::Mpeg2
+        && options.mode == crate::RateMode::Vbr
+        && frames > 1
+        && mpeg2_config(options).is_ok_and(|(config, _)| config.bitrate < config.max_bitrate);
+    let scan = if scanned {
+        Some(scan_range(
+            (&source, range_start, frames),
+            (options, fields),
+            &mut |fraction| progress(fraction * crate::picture::SCAN_SHARE),
+        )?)
+    } else {
+        None
+    };
+    let (from, span) = if two_pass {
+        (0.5, 0.5)
+    } else if scanned {
+        (crate::picture::SCAN_SHARE, 1.0 - crate::picture::SCAN_SHARE)
+    } else {
+        (0.0, 1.0)
+    };
 
     let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
     let mut writer = BufWriter::new(file);
     let mut encoder = HdEncoder::with_pass(options, pass, kept)?;
+    encoder.set_frame_count(frames);
+    if let Some(scan) = scan {
+        encoder.set_scan(scan);
+    }
     let mut packets = PacketWriter::new(&mut writer, es_out);
     encode_range(
         (&source, range_start, frames),
@@ -1318,8 +1365,8 @@ fn second_hardware_pass(
 
 /// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or the
 /// second pass's `mean`.
-fn gpu_config(options: &HdOptions, mean: Option<u32>) -> HardwareConfig {
-    let mut config = hardware_config(options, HardwareCodec::H264, None);
+fn gpu_config(options: &HdOptions, mean: Option<u32>, kept: Option<bool>) -> HardwareConfig {
+    let mut config = hardware_config(options, HardwareCodec::H264, kept);
     if options.mode != crate::RateMode::Cbr {
         config.bitrate = mean.unwrap_or_else(|| options.target_kbps.saturating_mul(1000));
     }
@@ -1396,7 +1443,7 @@ impl GpuFrames {
 }
 
 /// M12.55: `frames` pictures of `source` from `range_start` made on the graphics card ([`set_gpu_transcoder`]) into
-/// `es_out` and its index, when the source goes there: H.264 or HEVC in an MP4 / QuickTime or Matroska file
+/// `es_out` and its index, when the source goes there: H.264 or HEVC in an MP4 / QuickTime or Matroska file or (M12.59) a transport stream
 /// ([`crate::coded_video`]; M12.57: turned as its file says, by the card), progressive, its first picture BT.709 at
 /// 16–235 (the decoder scales, nothing else is done to the pictures; M12.58: or in colours the processor's path
 /// renders through RGB, converted by a table of that conversion). M12.56: scaled into its place in the frame, the
@@ -1470,17 +1517,34 @@ fn gpu_pass(
     let Some(mut coded) = crate::coded_video::CodedVideo::open(source.path()) else {
         return Ok(None);
     };
+    // M12.60: an interlaced source whose fields stay apart goes as it is high (scaled across only), upright.
+    let kept = kept_fields(source, options);
+    // M6.655: one whose fields do not stay apart is made one moment a picture on the processor
+    // ([`crate::deinterlace::Woven`]).
+    if kept.is_none() && crate::deinterlace::field_order(source).is_some() {
+        return Ok(None);
+    }
+    let area = gpu_area(geometry, options.width, options.height);
+    if kept.is_some()
+        && (area[1] != 0
+            || area[3] != options.height
+            || first.height != options.height
+            || coded.turn != [1, 0, 0, 1])
+    {
+        return Ok(None);
+    }
     let place = GpuSource {
         codec: match coded.codec {
             crate::coded_video::CodedCodec::H264 => GpuSourceCodec::H264,
             crate::coded_video::CodedCodec::Hevc => GpuSourceCodec::Hevc,
         },
         shown: (first.width, first.height),
-        area: gpu_area(geometry, options.width, options.height),
+        area,
         turn: coded.turn,
         colours,
+        fields: kept.is_some(),
     };
-    let Ok(mut gpu) = factory(&place, &gpu_config(options, mean)) else {
+    let Ok(mut gpu) = factory(&place, &gpu_config(options, mean, kept)) else {
         return Ok(None);
     };
     let frame =
@@ -1562,7 +1626,7 @@ fn second_gpu_pass(
         u128::from(frames) * u128::from(options.target_kbps) * 1000 * u128::from(options.fps_den)
             / u128::from(options.fps_num.max(1))
             / 8;
-    let first = gpu_config(options, None);
+    let first = gpu_config(options, None, None);
     let Some(mean) = second_pass_mean(
         first.bitrate,
         first.max_bitrate,
@@ -1637,20 +1701,77 @@ fn encode_range<W: Write>(
     packets: &mut PacketWriter<'_, W>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
+    // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
+    let packing = encoder.packing(options);
+    each_planes(
+        (source, range_start, frames),
+        (options, fields),
+        packing,
+        &mut |frame_index, planes, packed| {
+            encode_planes(
+                encoder,
+                (&planes, packed.as_deref()),
+                frame_index,
+                options,
+                packets,
+            )?;
+            report_progress(progress, frame_index, frames);
+            crate::check_stop()
+        },
+    )?;
+    finish_encoder(encoder, options, packets)
+}
+
+/// M6.741: MPEG-2's one-pass VBR scan ([`disccraft_mpeg2venc::encoder::Scan`]): the pictures [`encode_range`] will
+/// code, made the same way, measured on the encoder's small copies before it codes them.
+fn scan_range(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, bool),
+    progress: &mut dyn FnMut(f32),
+) -> Result<disccraft_mpeg2venc::encoder::Scan, TranscodeError> {
+    let (config, _) = mpeg2_config(options)?;
+    let coded = config.format.coded_size(config.standard);
+    let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
+    each_planes(
+        (source, range_start, frames),
+        (options, fields),
+        None,
+        &mut |frame_index, planes, _| {
+            scan.push(&mpeg2_frame(&planes, coded)?);
+            report_progress(progress, frame_index, frames);
+            crate::check_stop()
+        },
+    )?;
+    Ok(scan)
+}
+
+/// `frames` pictures of `source` from `range_start` to `picture`, in display order with their numbers: each decoded,
+/// scaled and converted on a thread of its own, a few ahead of `picture`, and packed as `packing` asks (the hardware
+/// encoder's NV12).
+fn each_planes(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, bool),
+    packing: Option<(usize, usize)>,
+    picture: &mut dyn FnMut(u64, YuvPlanes, Option<Vec<u8>>) -> Result<(), TranscodeError>,
+) -> Result<(), TranscodeError> {
     // The pictures are decoded, scaled and converted on a thread of their own, a few ahead of the encoder, so the
     // two overlap.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
         Result<(YuvPlanes, Option<Vec<u8>>), TranscodeError>,
     >(PIPELINE_DEPTH);
-    // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
-    let packing = encoder.packing(options);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         let _ = scope.spawn(move || {
+            // M6.655: an interlaced source whose fields do not stay apart: each picture one field's moment. M6.662: one
+            // whose fields stay apart, under "Use Maximum Render Quality": each frame with the frames around it, for
+            // the moments of its two fields.
+            let mut woven = (!fields || options.rendering.max_quality)
+                .then(|| crate::deinterlace::Woven::of(source))
+                .flatten();
             for frame_index in 0..frames {
                 let planes = (|| {
                     let time = frame_tick(frame_index, options)?;
                     let time = Tick(time.0.saturating_add(range_start.0));
-                    let planes = picture_planes(source, time, options, fields)?;
+                    let planes = picture_planes(source, time, options, (fields, woven.as_mut()))?;
                     let packed = packing.map(|size| nv12_of(&planes, size)).transpose()?;
                     Ok((planes, packed))
                 })();
@@ -1669,20 +1790,10 @@ fn encode_range<W: Write>(
             let (planes, packed) = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            encode_planes(
-                encoder,
-                (&planes, packed.as_deref()),
-                frame_index,
-                options,
-                packets,
-            )?;
-            report_progress(progress, frame_index, frames);
-            crate::check_stop()?;
+            picture(frame_index, planes, packed)?;
         }
         Ok(())
-    })?;
-
-    finish_encoder(encoder, options, packets)
+    })
 }
 
 /// The stream's picture at `time` of `source`: made from the decoded frame's own planes when it is not mixed with
@@ -1692,11 +1803,38 @@ fn picture_planes(
     source: &Source,
     time: Tick,
     options: &HdOptions,
-    fields: bool,
+    (fields, mut woven): (bool, Option<&mut crate::deinterlace::Woven>),
 ) -> Result<YuvPlanes, TranscodeError> {
     let mixed = options.rendering.frame_blend && source.between(time).is_some();
+    // M6.653: an interlaced picture whose fields stay apart, scaled in its planes field by field; M6.662: through its
+    // two fields' moments where its height changes.
+    if fields && !mixed && options.rendering.max_quality {
+        let frame = match woven.as_deref_mut() {
+            Some(woven) => {
+                let top_first = woven.top_first();
+                let (frame, around) = woven.around(source, time)?;
+                if let Some(planes) = moment_planes(
+                    &frame,
+                    [around[0].as_deref(), around[1].as_deref()],
+                    top_first,
+                    options,
+                ) {
+                    return Ok(planes);
+                }
+                frame
+            }
+            None => source.video_frame(time)?,
+        };
+        if let Some(planes) = plane_planes_as(&frame, options, true) {
+            return Ok(planes);
+        }
+    }
     if !fields && !mixed {
-        let frame = source.video_frame(time)?;
+        // M6.655: an interlaced picture whose fields do not stay apart, made the moment of the field shown at `time`.
+        let frame = match woven {
+            Some(woven) => woven.picture(source, time)?,
+            None => source.video_frame(time)?,
+        };
         if let Some(planes) = plane_planes(&frame, options) {
             return Ok(planes);
         }
@@ -1714,6 +1852,46 @@ fn picture_planes(
         }
     })?;
     rgb_to_yuv_as(&rgb, options, fields)
+}
+
+/// M6.662: an interlaced `frame` whose fields stay apart, made the stream's picture of another height through its two
+/// fields' moments ([`crate::deinterlace::both_moments`]): each made the stream's planes as a progressive picture
+/// ([`plane_planes`], "Use Maximum Render Quality"'s filter), the output's top field from the top field's moment and its
+/// bottom field from the other's. `None` (scaled a field at a time instead): the picture keeps its height in the frame,
+/// or its planes are not taken.
+fn moment_planes(
+    frame: &VideoFrame,
+    around: [Option<&VideoFrame>; 2],
+    top_first: bool,
+    options: &HdOptions,
+) -> Option<YuvPlanes> {
+    let geometry = target_geometry(
+        frame.width,
+        frame.height,
+        frame.par,
+        options.width,
+        (options.height, options.wide),
+    )?;
+    if geometry.height == frame.height {
+        return None;
+    }
+    let [top, bottom] = crate::deinterlace::both_moments(frame, around, top_first)?;
+    let (top, bottom) = rayon::join(
+        || plane_planes(&top, options),
+        || plane_planes(&bottom, options),
+    );
+    let (top, bottom) = (top?, bottom?);
+    if (top.y_stride, top.uv_stride) != (bottom.y_stride, bottom.uv_stride) {
+        return None;
+    }
+    let lines = usize::try_from(options.height).ok()?;
+    Some(YuvPlanes {
+        y: crate::deinterlace::weave_lines(&top.y, &bottom.y, top.y_stride, lines)?,
+        u: crate::deinterlace::weave_lines(&top.u, &bottom.u, top.uv_stride, lines / 2)?,
+        v: crate::deinterlace::weave_lines(&top.v, &bottom.v, top.uv_stride, lines / 2)?,
+        y_stride: top.y_stride,
+        uv_stride: top.uv_stride,
+    })
 }
 
 /// The most black pictures one stream holds (three hours at 60 frames a second).
@@ -2173,6 +2351,15 @@ pub(crate) fn render_fit(
 /// ([`crate::plane_colour::ColourMap`], M12.50) where there are fewer pixels: before a picture is made larger, after one is made smaller.
 /// `None`: the picture is rendered through RGB (RGB, 4:4:4, alpha, BT.2020 or HDR colours, odd sizes or places).
 fn plane_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
+    plane_planes_as(frame, options, false)
+}
+
+/// [`plane_planes`]; with `fields` (M6.653, under "Use Maximum Render Quality" only) an interlaced picture whose
+/// fields stay apart, each scaled from its own lines ([`crate::resample::scale_plane_fields_filtered`]).
+fn plane_planes_as(frame: &VideoFrame, options: &HdOptions, fields: bool) -> Option<YuvPlanes> {
+    if fields && !options.rendering.max_quality {
+        return None;
+    }
     let map = colour_map(frame.color)?;
     let mut picture = plane_picture(frame)?;
     let output = usize::try_from(options.width)
@@ -2196,7 +2383,12 @@ fn plane_planes(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
     let after = map.filter(|_| before.is_none());
     let mut planes = match direct_planes(picture, frame, options) {
         Ok(planes) => planes,
-        Err(picture) => scaled_planes(&picture, frame, options, after.map_or(16, |map| map.black))?,
+        Err(picture) => scaled_planes(
+            &picture,
+            frame,
+            options,
+            (after.map_or(16, |map| map.black), fields),
+        )?,
     };
     if let Some(map) = after {
         let size = (
@@ -2257,7 +2449,7 @@ fn scaled_planes(
     picture: &PlanePicture<'_>,
     frame: &VideoFrame,
     options: &HdOptions,
-    black: u8,
+    (black, fields): (u8, bool),
 ) -> Option<YuvPlanes> {
     let geometry = target_geometry(
         frame.width,
@@ -2296,8 +2488,35 @@ fn scaled_planes(
     let mut out_y = vec![black; ow.checked_mul(oh)?];
     let mut out_u = vec![128_u8; (ow / 2).checked_mul(oh / 2)?];
     let mut out_v = out_u.clone();
+    if fields {
+        // M6.653: each field from its own lines (its chroma lines too, which alternate as the luma's do).
+        crate::resample::scale_plane_fields_filtered(y, (sw, sh), &mut out_y, ow, place)?;
+        for (source, out) in [(u, &mut out_u), (v, &mut out_v)] {
+            crate::resample::scale_plane_fields_filtered(
+                source,
+                (sw / 2, sh / 2),
+                out,
+                ow / 2,
+                half(place),
+            )?;
+        }
+        return Some(YuvPlanes {
+            y: out_y,
+            u: out_u,
+            v: out_v,
+            y_stride: ow,
+            uv_stride: ow / 2,
+        });
+    }
     if options.rendering.max_quality {
-        crate::resample::scale_plane_filtered(y, (sw, sh), &mut out_y, ow, place)?;
+        crate::resample::scale_plane_filtered(
+            y,
+            (sw, sh),
+            &mut out_y,
+            ow,
+            place,
+            crate::resample::Enlarge::Lanczos,
+        )?;
     } else {
         scale_plane_bilinear(y, (sw, sh), &mut out_y, ow, place)?;
     }
@@ -2307,9 +2526,22 @@ fn scaled_planes(
     // (M12.50): the bilinear sampling's ends meet the luma's ends, which at the chroma's spacing puts each chroma
     // sample off its pixels; an SD picture's chroma made HD came out 2 dB further from a filtered reference (720p:
     // 1.4 dB) than with sample centres, and 1.3 dB nearer than through RGB.
+    // M6.648: made larger with the luma's Lanczos kernel under "Use Maximum Render Quality".
     let chroma_from = (sw / 2, sh / 2);
+    let enlarge = if options.rendering.max_quality {
+        crate::resample::Enlarge::Lanczos
+    } else {
+        crate::resample::Enlarge::Linear
+    };
     for (source, out) in [(u, &mut out_u), (v, &mut out_v)] {
-        crate::resample::scale_plane_filtered(source, chroma_from, out, ow / 2, half(place))?;
+        crate::resample::scale_plane_filtered(
+            source,
+            chroma_from,
+            out,
+            ow / 2,
+            half(place),
+            enlarge,
+        )?;
     }
     Some(YuvPlanes {
         y: out_y,
@@ -3505,9 +3737,9 @@ mod tests {
 
     use super::{
         AccessUnit, HdOptions, VideoFrame, YuvPlanes, chroma_u8, direct_planes, fill_chroma_on,
-        fill_chroma_reference, fill_luma_on, fill_luma_reference, frame_count, plane_picture,
-        plane_planes, read_h264_index, render_rgb_frame, rgb_to_yuv, rgb_to_yuv_as, scaled_planes,
-        second_pass_mean, target_geometry, write_h264_index,
+        fill_chroma_reference, fill_luma_on, fill_luma_reference, frame_count, moment_planes,
+        plane_picture, plane_planes, read_h264_index, render_rgb_frame, rgb_to_yuv, rgb_to_yuv_as,
+        scaled_planes, second_pass_mean, target_geometry, write_h264_index,
     };
 
     /// [`direct_planes`] of `frame`'s own planes (`None`: not taken, or not filling the stream's frame).
@@ -3517,7 +3749,7 @@ mod tests {
 
     /// [`scaled_planes`] of `frame`'s own planes, the bars black at 16.
     fn scaled(frame: &VideoFrame, options: &HdOptions) -> Option<YuvPlanes> {
-        scaled_planes(&plane_picture(frame)?, frame, options, 16)
+        scaled_planes(&plane_picture(frame)?, frame, options, (16, false))
     }
 
     /// A decoded 8-bit Y'CbCr picture of `width` x `height` with chroma `chroma`, its samples counting up.
@@ -3688,6 +3920,36 @@ mod tests {
         assert!(plane_planes(&sd, &options_of(32, 18)).is_some());
         assert!(scaled(&flat((62, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
         assert!(plane_planes(&flat((62, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
+    }
+
+    /// M6.662: a still interlaced SD picture made a 1080i stream's picture through its fields' moments is the picture
+    /// scaled whole ([`plane_planes`]); one that keeps its height is left to the field-wise scaling.
+    #[test]
+    fn a_still_interlaced_picture_is_enlarged_whole() {
+        use filmcraft_color::{ColorInfo, Matrix, Range};
+        use filmcraft_frame::Chroma;
+        let sd = ColorInfo {
+            matrix: Matrix::Bt601,
+            range: Range::Limited,
+            ..ColorInfo::default()
+        };
+        let frame = yuv_frame((720, 480), Chroma::C420, sd, (8, 9));
+        let options = HdOptions {
+            wide: false,
+            interlaced: true,
+            ..options_of(1920, 1080)
+        };
+        for top_first in [true, false] {
+            let out = moment_planes(&frame, [Some(&frame), Some(&frame)], top_first, &options)
+                .expect("the planes take it");
+            let whole = plane_planes(&frame, &options).expect("the planes take it");
+            assert!(
+                out.y == whole.y && out.u == whole.u && out.v == whole.v,
+                "top first {top_first}"
+            );
+        }
+        let hd = yuv_frame((1920, 1080), Chroma::C420, ColorInfo::default(), (1, 1));
+        assert!(moment_planes(&hd, [Some(&hd), Some(&hd)], true, &options).is_none());
     }
 
     /// M12.46: a decoded picture that already is the stream's size and colours goes to the encoder as it was decoded
@@ -4361,8 +4623,11 @@ mod tests {
             let rgb = vec![90_u8; options.width as usize * options.height as usize * 3];
             let data = super::encode_h264_still(&rgb, &options).unwrap();
             assert_eq!(data[7] & 0x0F, code, "{options:?}");
-            // The sequence extension: progressive_sequence.
-            assert_eq!(data[17] & 0x08, 0x08, "{options:?}");
+            // The sequence extension (after the sequence header and, since M6.739, its non-intra matrix):
+            // progressive_sequence.
+            let extension = data.windows(4).position(|w| w == [0, 0, 1, 0xB5]).unwrap();
+            assert_eq!(extension, 76, "{options:?}");
+            assert_eq!(data[extension + 5] & 0x08, 0x08, "{options:?}");
         }
         for options in [
             HdOptions {

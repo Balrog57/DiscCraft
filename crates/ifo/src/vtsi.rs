@@ -1,10 +1,14 @@
 use crate::IfoError;
 use crate::attr::{AudioAttr, VideoAttr};
 use crate::bytes::{Reader, SECTOR, Writer, u32_from_usize};
+use crate::menu;
 use crate::pgc::{self, Cell, Pgc};
-use crate::vtsm::{VtsRootMenu, read_vtsm_pgci_ut, write_vtsm_pgci_ut};
+use crate::vtsm::{VtsMenus, read_vtsm_pgci_ut, write_vtsm_pgci_ut};
 
+/// Where the VTSI_MAT DiscCraft writes ends (its end address 0x3FF): after its last field.
 const VTSI_MAT_END: usize = 0x400;
+/// The largest end address of a VTSI_MAT: the end of its sector (Encore's, 0x7FF), where the first table may start.
+const VTSI_MAT_MAX_END: u32 = 0x7FF;
 /// The most titles (entry PGCs) in one title set.
 const MAX_VTS_TITLES: usize = 99;
 
@@ -30,14 +34,15 @@ pub struct Vtsi {
     pub vobu_starts: Vec<u32>,
     /// Subpicture (subtitle) streams: optional ISO 639-1 language each (max 32).
     pub subpictures: Vec<Option<[u8; 2]>>,
-    /// The root menu the remote's MENU key calls during the title (command-only, in the VTSM_PGCI_UT).
-    pub root_menu: Option<VtsRootMenu>,
+    /// The title set's menus (VTSM): DiscCraft's one command-only root menu, which the remote's MENU key calls during
+    /// the title ([`VtsMenus::command_root`]), or another tool's menus with their menu VOBS (M6.714).
+    pub menus: Option<VtsMenus>,
 }
 
 /// One VTS_TMAP: the VOBU that contains every multiple of `unit` seconds of a PGC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeMap {
-    /// Time unit in seconds (at least 1).
+    /// Time unit in seconds (at least 1; 0 only in a map without entries, as another tool may write one).
     pub unit: u8,
     /// Relative start sector of the VOBU at `(i + 1) * unit` seconds.
     pub entries: Vec<u32>,
@@ -288,9 +293,9 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
     write_pgciti(&mut w, v)?;
     w.pad_to_sector();
 
-    if let Some(menu) = &v.root_menu {
+    if let Some(menus) = &v.menus {
         let pgci_ut_ptr = w.len() / SECTOR;
-        write_vtsm_pgci_ut(&mut w, menu)?;
+        write_vtsm_pgci_ut(&mut w, menus)?;
         w.pad_to_sector();
         w.put_u32(0x0D0, u32_from_usize(pgci_ut_ptr)?);
     }
@@ -298,6 +303,23 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
     let tmapti_ptr = w.len() / SECTOR;
     write_tmapti(&mut w, v)?;
     w.pad_to_sector();
+
+    // A menu VOBS's cell addresses and VOBU map (another tool's menus; DiscCraft's root menu has none), where Encore
+    // puts them: after the time maps.
+    let menu_vobs = match &v.menus {
+        Some(menus) if menus.vobs_sectors > 0 => {
+            let c_adt_ptr = w.len() / SECTOR;
+            menu::write_c_adt(&mut w, &menus.cells)?;
+            w.pad_to_sector();
+            let vobu_ptr = w.len() / SECTOR;
+            menu::write_vobu_admap(&mut w, &menus.vobu_starts)?;
+            w.pad_to_sector();
+            w.put_u32(0x0D8, u32_from_usize(c_adt_ptr)?);
+            w.put_u32(0x0DC, u32_from_usize(vobu_ptr)?);
+            menus.vobs_sectors
+        }
+        _ => 0,
+    };
 
     let cadt_ptr = w.len() / SECTOR;
     write_c_adt(&mut w, v)?;
@@ -310,13 +332,22 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
     let ifo_sectors = w.len() / SECTOR;
     let title_vobs = usize::try_from(v.title_vobs_sectors)
         .map_err(|_| IfoError("title VOBS sector count too large".to_string()))?;
-    let last_title_set = ifo_sectors
-        .checked_mul(2)
-        .and_then(|x| x.checked_add(title_vobs))
+    let menu_vobs = usize::try_from(menu_vobs)
+        .map_err(|_| IfoError("menu VOBS sector count too large".to_string()))?;
+    // The title VOBS starts after the IFO and the menu VOBS; the set ends with the BUP after the gap.
+    let title_start = ifo_sectors
+        .checked_add(menu_vobs)
+        .ok_or_else(|| IfoError("title set size overflow".to_string()))?;
+    let last_title_set = title_start
+        .checked_add(title_vobs)
+        .and_then(|x| x.checked_add(ifo_sectors))
         .and_then(|x| x.checked_add(crate::BUP_GAP_SECTORS as usize))
         .and_then(|x| x.checked_sub(1))
         .ok_or_else(|| IfoError("title set size overflow".to_string()))?;
 
+    if menu_vobs > 0 {
+        w.put_u32(0x0C0, u32_from_usize(ifo_sectors)?);
+    }
     w.put_u32(0x00C, u32_from_usize(last_title_set)?);
     w.put_u32(
         0x01C,
@@ -326,7 +357,7 @@ pub fn write_vtsi(v: &Vtsi) -> Result<Vec<u8>, IfoError> {
                 .ok_or_else(|| IfoError("empty IFO".to_string()))?,
         )?,
     );
-    w.put_u32(0x0C4, u32_from_usize(ifo_sectors)?);
+    w.put_u32(0x0C4, u32_from_usize(title_start)?);
     w.put_u32(0x0C8, u32_from_usize(ptt_ptr)?);
     w.put_u32(0x0CC, u32_from_usize(pgciti_ptr)?);
     w.put_u32(0x0D4, u32_from_usize(tmapti_ptr)?);
@@ -348,15 +379,15 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
     if r.u16(0x020)? != 0x0011 {
         return Err(IfoError("bad VTSI version".to_string()));
     }
-    if r.u32(0x080)? != u32_from_usize(VTSI_MAT_END - 1)? {
+    // The VTSI_MAT's end address: after its last field (0x3FF, as DiscCraft writes it) up to the end of its sector
+    // (Encore: 0x7FF), where the first table may start.
+    let mat_end = r.u32(0x080)?;
+    if !(u32_from_usize(VTSI_MAT_END - 1)?..=VTSI_MAT_MAX_END).contains(&mat_end) {
         return Err(IfoError("bad VTSI_MAT end address".to_string()));
     }
-    if r.u32(0x022)? != 0 {
+    // The VTS category: 0 unspecified, 1 karaoke (M6.719: another tool's karaoke title set reads).
+    if r.u32(0x022)? > 1 {
         return Err(IfoError("bad VTS category".to_string()));
-    }
-    // Only a command-only root menu: no menu VOBS, cell addresses or VOBU map.
-    if r.u32(0x0C0)? != 0 || r.u32(0x0D8)? != 0 || r.u32(0x0DC)? != 0 {
-        return Err(IfoError("unexpected VTSM table pointer".to_string()));
     }
 
     let ifo_sectors = data.len() / SECTOR;
@@ -369,10 +400,8 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
         return Err(IfoError("bad VTSI last sector".to_string()));
     }
 
-    let title_vobs_sectors = derive_title_vobs(r.u32(0x00C)?, ifo_sectors)?;
-    if r.u32(0x0C4)? != u32_from_usize(ifo_sectors)? {
-        return Err(IfoError("bad VTST_VOBS start sector".to_string()));
-    }
+    let (menu_vobs, title_start) = read_vobs_starts(&r, ifo_sectors)?;
+    let title_vobs_sectors = derive_title_vobs(r.u32(0x00C)?, ifo_sectors, title_start)?;
 
     let video = read_video(&r)?;
     let audio = read_audio(&r)?;
@@ -385,10 +414,7 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
     let vobu_ptr = r.u32(0x0E4)?;
 
     let (pgcs, categories) = read_pgciti(&r, pgciti_ptr, ifo_sectors)?;
-    let root_menu = match r.u32(0x0D0)? {
-        0 => None,
-        ptr => Some(read_vtsm_pgci_ut(&r, table_start(&r, ptr, ifo_sectors)?)?),
-    };
+    let menus = read_menus(&r, ifo_sectors, menu_vobs)?;
     for pgc in &pgcs {
         if pgc.cells.is_empty() {
             return Err(IfoError("no cells".to_string()));
@@ -406,7 +432,7 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
         tmaps: Vec::new(),
         vobu_starts: Vec::new(),
         subpictures,
-        root_menu,
+        menus,
     };
     read_ptt_srpt(&r, ptt_ptr, ifo_sectors, &probe.ptt_titles()?)?;
     let Vtsi {
@@ -415,7 +441,7 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
         pgcs,
         categories,
         subpictures,
-        root_menu,
+        menus,
         ..
     } = probe;
     let tmaps = read_tmapti(&r, tmapti_ptr, ifo_sectors)?;
@@ -436,8 +462,71 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
         tmaps,
         vobu_starts,
         subpictures,
-        root_menu,
+        menus,
     })
+}
+
+/// The menu VOBS's sectors and where the title VOBS starts (VTSI_MAT 0x0C0 and 0x0C4, sectors from the IFO's first):
+/// without a menu VOBS (0x0C0 0, as DiscCraft writes it) the title VOBS right after the IFO; with one, the menu VOBS
+/// there and the title VOBS after it (another tool's menus, `VTS_xx_0.VOB`).
+fn read_vobs_starts(r: &Reader<'_>, ifo_sectors: usize) -> Result<(u32, u32), IfoError> {
+    let ifo = u32_from_usize(ifo_sectors)?;
+    let title_start = r.u32(0x0C4)?;
+    match r.u32(0x0C0)? {
+        0 => {
+            // No menu VOBS: the cell address and VOBU tables are not read (M6.719: another tool may still point at
+            // them, inside the IFO).
+            for at in [0x0D8, 0x0DC] {
+                let ptr = r.u32(at)?;
+                if ptr != 0 && ptr >= ifo {
+                    return Err(IfoError("unexpected VTSM table pointer".to_string()));
+                }
+            }
+            if title_start != ifo {
+                return Err(IfoError("bad VTST_VOBS start sector".to_string()));
+            }
+            Ok((0, title_start))
+        }
+        menu_start if menu_start == ifo => {
+            if r.u32(0x0D0)? == 0 || r.u32(0x0D8)? == 0 || r.u32(0x0DC)? == 0 {
+                return Err(IfoError("incomplete VTSM menu pointers".to_string()));
+            }
+            let menu_vobs = title_start
+                .checked_sub(menu_start)
+                .filter(|sectors| *sectors > 0)
+                .ok_or_else(|| IfoError("bad VTST_VOBS start sector".to_string()))?;
+            Ok((menu_vobs, title_start))
+        }
+        _ => Err(IfoError("bad VTSM_VOBS start sector".to_string())),
+    }
+}
+
+/// The title set's menus: the VTSM_PGCI_UT, and with a menu VOBS of `menu_vobs` sectors its VTSM_C_ADT and
+/// VTSM_VOBU_ADMAP. Without a menu VOBS no menu PGC may have cells.
+fn read_menus(
+    r: &Reader<'_>,
+    ifo_sectors: usize,
+    menu_vobs: u32,
+) -> Result<Option<VtsMenus>, IfoError> {
+    let ptr = r.u32(0x0D0)?;
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let (mut menus, _) = read_vtsm_pgci_ut(r, table_start(r, ptr, ifo_sectors)?)?;
+    if menu_vobs == 0 {
+        if menus.pgcs.iter().any(|menu| !menu.pgc.cells.is_empty()) {
+            return Err(IfoError(
+                "a title set menu PGC has cells but the set has no menu VOBS".to_string(),
+            ));
+        }
+        return Ok(Some(menus));
+    }
+    let c_adt = table_start(r, r.u32(0x0D8)?, ifo_sectors)?;
+    menus.cells = menu::read_c_adt(r, c_adt, "VTSM_C_ADT")?.0;
+    let vobu = table_start(r, r.u32(0x0DC)?, ifo_sectors)?;
+    menus.vobu_starts = menu::read_vobu_admap(r, vobu, "VTSM_VOBU_ADMAP")?.0;
+    menus.vobs_sectors = menu_vobs;
+    Ok(Some(menus))
 }
 
 /// Return the 0x300-byte VTSI_MAT attribute block used by VMG VTS_ATRT.
@@ -741,34 +830,33 @@ fn write_vobu_admap(w: &mut Writer, v: &Vtsi) -> Result<(), IfoError> {
     Ok(())
 }
 
-fn derive_title_vobs(last_title_set: u32, ifo_sectors: usize) -> Result<u32, IfoError> {
-    let two_ifo = u64::try_from(ifo_sectors)
+/// The title VOBS's sectors from the title set's last sector (VTSI_MAT 0x00C): the set is the IFO, the menu VOBS
+/// (when there is one) and the title VOBS (from `title_start`), the gap of [`crate::BUP_GAP_SECTORS`] and the BUP.
+fn derive_title_vobs(
+    last_title_set: u32,
+    ifo_sectors: usize,
+    title_start: u32,
+) -> Result<u32, IfoError> {
+    let after_vobs = u64::try_from(ifo_sectors)
         .map_err(|_| IfoError("IFO too large".to_string()))?
-        .checked_mul(2)
+        .checked_add(u64::from(title_start))
         .and_then(|x| x.checked_add(u64::from(crate::BUP_GAP_SECTORS)))
         .ok_or_else(|| IfoError("VTS size overflow".to_string()))?;
     let total = u64::from(last_title_set)
         .checked_add(1)
         .ok_or_else(|| IfoError("VTS size overflow".to_string()))?;
     let vobs = total
-        .checked_sub(two_ifo)
+        .checked_sub(after_vobs)
         .ok_or_else(|| IfoError("bad title set last sector".to_string()))?;
     u32::try_from(vobs).map_err(|_| IfoError("title VOBS too large".to_string()))
 }
 
+/// The title's video attributes (VTSI_MAT 0x200). The menus' (0x100) must be valid too, but they are the menus' own:
+/// DiscCraft writes the title's (at full size, MPEG-2), another tool what its menus are (Encore: 16:9 menus for a
+/// 4:3 title).
 fn read_video(r: &Reader<'_>) -> Result<VideoAttr, IfoError> {
-    let vmgm = VideoAttr::from_bytes(read_array2(r, 0x100)?)?;
-    let vts = VideoAttr::from_bytes(read_array2(r, 0x200)?)?;
-    // The menus are at full size; the title may have one of the smaller picture sizes.
-    let same = VideoAttr {
-        resolution: vmgm.resolution,
-        mpeg1: vmgm.mpeg1,
-        ..vts
-    };
-    if vmgm != same {
-        return Err(IfoError("video attributes mismatch".to_string()));
-    }
-    Ok(vts)
+    VideoAttr::from_bytes(read_array2(r, 0x100)?)?;
+    VideoAttr::from_bytes(read_array2(r, 0x200)?)
 }
 
 fn read_subpicture_attrs(r: &Reader<'_>) -> Result<Vec<Option<[u8; 2]>>, IfoError> {
@@ -1024,14 +1112,16 @@ fn read_tmapti(r: &Reader<'_>, ptr: u32, ifo_sectors: usize) -> Result<Vec<TimeM
             return Err(IfoError("TMAP header out of bounds".to_string()));
         }
 
+        // The time unit is at least a second; a map without entries (a PGC shorter than its unit) has no use for it,
+        // and another tool may leave it 0 (Encore, for a title of a few frames).
         let unit = r.u8(tpos)?;
-        if unit == 0 {
-            return Err(IfoError("TMAP unit must be at least 1".to_string()));
-        }
         if r.u8(off(tpos, 1)?)? != 0 {
             return Err(IfoError("bad TMAP reserved byte".to_string()));
         }
         let entries = usize::from(r.u16(off(tpos, 2)?)?);
+        if unit == 0 && entries > 0 {
+            return Err(IfoError("TMAP unit must be at least 1".to_string()));
+        }
         let mut map = Vec::with_capacity(entries.min(4096));
         let mut epos = off(tpos, 4)?;
         for _ in 0..entries {
@@ -1223,7 +1313,9 @@ mod tests {
     use crate::IfoError;
     use crate::attr::{AudioAttr, AudioCoding, BcdTime, Standard, VideoAttr, VmCommand};
     use crate::bytes::{Reader, SECTOR};
+    use crate::menu::CellAddress;
     use crate::pgc::{Cell, Pgc};
+    use crate::vtsm::{VtsMenuPgc, VtsMenus};
 
     fn sample_vtsi() -> Vtsi {
         Vtsi {
@@ -1257,6 +1349,7 @@ mod tests {
                         first_sector: 0,
                         last_vobu_start: 0,
                         last_sector: 9,
+                        command: 0,
                     },
                     Cell {
                         vob_id: 1,
@@ -1268,6 +1361,7 @@ mod tests {
                         first_sector: 10,
                         last_vobu_start: 10,
                         last_sector: 19,
+                        command: 0,
                     },
                 ],
                 pre: Vec::new(),
@@ -1286,26 +1380,213 @@ mod tests {
             }],
             vobu_starts: vec![0, 10],
             subpictures: Vec::new(),
-            root_menu: None,
+            menus: None,
         }
     }
 
     #[test]
     fn root_menu_round_trips_and_sets_the_vtsm_pointer() -> Result<(), IfoError> {
         let mut v = sample_vtsi();
-        v.root_menu = Some(crate::vtsm::VtsRootMenu {
-            language: *b"en",
-            pgc: Pgc {
+        v.menus = Some(crate::vtsm::VtsMenus::command_root(
+            *b"en",
+            Pgc {
                 prohibited_ops: 0,
                 pre: vec![VmCommand([0x30, 0x06, 0x00, 0x03, 0x00, 0xC0, 0x00, 0x00])],
                 ..Pgc::default()
             },
-        });
+        ));
         let data = write_vtsi(&v)?;
         let r = Reader::new(&data);
         assert_ne!(r.u32(0x0D0)?, 0);
         assert_eq!(r.u32(0x0C0)?, 0);
         assert_eq!(read_vtsi(&data)?, v);
+
+        // M6.719: another tool's title set may still point at cell address and VOBU tables without a menu VOBS (they
+        // are not read), and may be a karaoke title set (category 1); a pointer outside the IFO or another category is
+        // refused.
+        let tables = r.u32(0x0D0)?;
+        let mut other = data.clone();
+        patch_u32(&mut other, 0x0D8, tables);
+        patch_u32(&mut other, 0x0DC, tables);
+        patch_u32(&mut other, 0x022, 1);
+        assert_eq!(read_vtsi(&other)?, v);
+        let mut outside = data.clone();
+        patch_u32(&mut outside, 0x0DC, sectors(&data)?);
+        assert!(read_vtsi(&outside).is_err());
+        let mut category = data.clone();
+        patch_u32(&mut category, 0x022, 2);
+        assert!(read_vtsi(&category).is_err());
+        Ok(())
+    }
+
+    /// A title set with menus in a menu VOBS (`VTS_xx_0.VOB`), as another tool writes it: a root menu with a cell
+    /// and a PGC that is no menu's entry.
+    fn vtsi_with_menu_vobs() -> Vtsi {
+        let mut v = sample_vtsi();
+        let menu_cell = Cell {
+            vob_id: 1,
+            cell_id: 1,
+            stc_discontinuity: true,
+            seamless: false,
+            still_time: 0xFF,
+            playback_time: BcdTime([0, 0, 0, 0xC1]),
+            first_sector: 0,
+            last_vobu_start: 0,
+            last_sector: 29,
+            command: 0,
+        };
+        v.menus = Some(VtsMenus {
+            language: *b"en",
+            pgcs: vec![
+                VtsMenuPgc {
+                    entry: Some(crate::ROOT_MENU),
+                    pgc: Pgc {
+                        program_entry_cells: vec![1],
+                        cells: vec![menu_cell],
+                        ..Pgc::default()
+                    },
+                },
+                VtsMenuPgc {
+                    entry: None,
+                    pgc: Pgc {
+                        pre: vec![VmCommand([0x30, 0x06, 0x00, 0x01, 0x01, 0x83, 0x00, 0x00])],
+                        ..Pgc::default()
+                    },
+                },
+            ],
+            cells: vec![CellAddress {
+                vob_id: 1,
+                cell_id: 1,
+                first_sector: 0,
+                last_sector: 29,
+            }],
+            vobu_starts: vec![0],
+            vobs_sectors: 30,
+        });
+        v
+    }
+
+    fn sectors(data: &[u8]) -> Result<u32, IfoError> {
+        u32::try_from(data.len() / SECTOR).map_err(|_| IfoError("test overflow".to_string()))
+    }
+
+    fn patch_u32(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// M6.714: the menu VOBS starts right after the IFO (0x0C0) and the title VOBS after it (0x0C4); its tables come
+    /// after the time maps (where Encore puts them), and the title set's last sector counts the menu VOBS.
+    #[test]
+    fn menus_with_a_menu_vobs_round_trip() -> Result<(), IfoError> {
+        let v = vtsi_with_menu_vobs();
+        let data = write_vtsi(&v)?;
+        let r = Reader::new(&data);
+        let ifo = sectors(&data)?;
+        assert_eq!(r.u32(0x0C0)?, ifo);
+        assert_eq!(r.u32(0x0C4)?, ifo + 30);
+        assert_eq!(r.u32(0x00C)?, ifo + 30 + 20 + ifo + 16 - 1);
+        let pointers = [0x0C8, 0x0CC, 0x0D0, 0x0D4, 0x0D8, 0x0DC, 0x0E0, 0x0E4]
+            .map(|at| r.u32(at).unwrap_or(0));
+        assert_eq!(pointers, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(read_vtsi(&data)?, v);
+        Ok(())
+    }
+
+    /// The menu VOBS's pointers must agree: all of its tables with a menu VOBS, none without, the title VOBS after it.
+    #[test]
+    fn inconsistent_menu_vobs_pointers_are_refused() -> Result<(), IfoError> {
+        let data = write_vtsi(&vtsi_with_menu_vobs())?;
+        let ifo = sectors(&data)?;
+        let changes: [&[(usize, u32)]; 6] = [
+            &[(0x0D8, 0)],
+            &[(0x0DC, 0)],
+            &[(0x0C0, ifo + 1)],
+            &[(0x0C4, ifo)],
+            &[(0x0C0, 0)],
+            // No menu VOBS, but a menu PGC with cells.
+            &[(0x0C0, 0), (0x0D8, 0), (0x0DC, 0), (0x0C4, ifo)],
+        ];
+        for change in changes {
+            let mut bad = data.clone();
+            for &(at, value) in change {
+                patch_u32(&mut bad, at, value);
+            }
+            assert!(read_vtsi(&bad).is_err(), "{change:x?}");
+        }
+        // Without a menu VOBS the title VOBS starts right after the IFO.
+        let mut bad = write_vtsi(&sample_vtsi())?;
+        let ifo = sectors(&bad)?;
+        patch_u32(&mut bad, 0x0C4, ifo + 1);
+        assert!(read_vtsi(&bad).is_err());
+        Ok(())
+    }
+
+    /// M6.714: the VTSI_MAT's end address (0x080) is the last byte of the MAT: DiscCraft writes 0x3FF, after its
+    /// last field; another tool the end of its sector (Encore: 0x7FF). Both are read, nothing outside them.
+    #[test]
+    fn the_mat_may_end_at_its_sector_s_end() -> Result<(), IfoError> {
+        let v = sample_vtsi();
+        let data = write_vtsi(&v)?;
+        assert_eq!(Reader::new(&data).u32(0x080)?, 0x3FF);
+        for (end, ok) in [
+            (0x3FF, true),
+            (0x5FF, true),
+            (0x7FF, true),
+            (0x3FE, false),
+            (0x800, false),
+        ] {
+            let mut changed = data.clone();
+            patch_u32(&mut changed, 0x080, end);
+            assert_eq!(read_vtsi(&changed).ok(), ok.then(|| v.clone()), "{end:#x}");
+        }
+        Ok(())
+    }
+
+    /// M6.714: the menus' video attributes (0x100) are the menus' own: a 16:9 menu for a 4:3 title (Encore) reads, the
+    /// title keeps its own; attributes that are not valid still are not.
+    #[test]
+    fn the_menus_may_have_their_own_video_attributes() -> Result<(), IfoError> {
+        let v = sample_vtsi();
+        let data = write_vtsi(&v)?;
+        let wide = VideoAttr {
+            wide: true,
+            ..v.video
+        }
+        .to_bytes();
+        let mut changed = data.clone();
+        changed[0x100..0x102].copy_from_slice(&wide);
+        assert_eq!(read_vtsi(&changed)?, v);
+        changed[0x100..0x102].copy_from_slice(&[0xF0, 0x00]);
+        assert!(read_vtsi(&changed).is_err());
+        Ok(())
+    }
+
+    /// M6.714: a time map without entries (a title shorter than its time unit) may leave the unit 0 (Encore); a map
+    /// with entries needs one. The writer writes a unit of at least 1.
+    #[test]
+    fn an_empty_time_map_may_have_no_unit() -> Result<(), IfoError> {
+        let mut v = sample_vtsi();
+        v.tmaps[0].entries.clear();
+        let data = write_vtsi(&v)?;
+        let unit_at = |data: &[u8]| -> Result<usize, IfoError> {
+            let tmapti = usize::try_from(Reader::new(data).u32(0x0D4)?)
+                .map_err(|_| IfoError("test overflow".to_string()))?;
+            // The table header (8 bytes) and one search pointer, then the map: its unit first.
+            Ok(tmapti * SECTOR + 8 + 4)
+        };
+        let at = unit_at(&data)?;
+        assert_eq!(data[at], 1);
+        let mut changed = data.clone();
+        changed[at] = 0;
+        let back = read_vtsi(&changed)?;
+        assert_eq!(back.tmaps[0].unit, 0);
+        assert!(back.tmaps[0].entries.is_empty());
+        assert!(write_vtsi(&back).is_err());
+
+        let mut with_entries = write_vtsi(&sample_vtsi())?;
+        let at = unit_at(&with_entries)?;
+        with_entries[at] = 0;
+        assert!(read_vtsi(&with_entries).is_err());
         Ok(())
     }
 
@@ -1533,6 +1814,26 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// M6.678: the full hostile variants (prefixes, every byte, huge words, random changes) of a VTSI.
+    #[test]
+    fn every_hostile_variant_reads_without_a_panic() -> Result<(), IfoError> {
+        let data = write_vtsi(&sample_vtsi())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 3000, |_, variant| {
+            let _ = read_vtsi(variant);
+        });
+        Ok(())
+    }
+
+    /// M6.714: the same for a title set with menus in a menu VOBS.
+    #[test]
+    fn every_hostile_variant_with_menus_reads_without_a_panic() -> Result<(), IfoError> {
+        let data = write_vtsi(&vtsi_with_menu_vobs())?;
+        disccraft_test_support::hostile::for_each_variant(&data, 3000, |_, variant| {
+            let _ = read_vtsi(variant);
+        });
         Ok(())
     }
 }

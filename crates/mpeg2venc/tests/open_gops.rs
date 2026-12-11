@@ -1,0 +1,284 @@
+//! Open GOPs (M6.658): with [`Encoder::set_open_gops`], a regular GOP start ([`GopStart::Open`]) codes the frames
+//! that wait for it as the GOP's leading B pictures, after its I picture and predicted from the GOP before's last
+//! reference picture and it. The stream decodes in display order in craft-video's decoder, the GOP header says the
+//! GOP is open and its time code is of the first leading B picture, a forced start ([`GopStart::Closed`]) stays
+//! closed, and at the same rate the pictures are closer to the source than with closed GOPs.
+
+use craft_video::mpeg2::{Decoder, Picture};
+use disccraft_mpeg2venc::encoder::{
+    CodedPicture, Encoder, EncoderConfig, Format, GopStart, pulldown_flags,
+};
+use disccraft_mpeg2venc::{Frame420, Standard};
+
+/// A textured scene panning by (2.5, 1.25) px a frame, its grain moving with it.
+fn panning(w: usize, h: usize, t: usize) -> Frame420 {
+    let grain = |x: i64, y: i64| {
+        let mut seed = (x as u32).wrapping_mul(0x9E37_79B9) ^ (y as u32).wrapping_mul(0x85EB_CA6B);
+        seed ^= seed >> 15;
+        seed = seed.wrapping_mul(0x2C1B_3C6D);
+        f64::from((seed >> 28) as u8) - 7.5
+    };
+    let mut y = vec![0u8; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            let fx = col as f64 + 2.5 * t as f64;
+            let fy = row as f64 + 1.25 * t as f64;
+            let v = 128.0
+                + 50.0 * (fx / 13.0).sin() * (fy / 17.0).cos()
+                + 30.0 * ((fx + fy) / 7.0).sin()
+                + grain(fx.floor() as i64, fy.floor() as i64);
+            y[row * w + col] = v.round().clamp(16.0, 235.0) as u8;
+        }
+    }
+    let (cw, ch) = (w / 2, h / 2);
+    let cb = (0..cw * ch)
+        .map(|i| (110 + ((i % cw + t) * 40 / cw) % 40) as u8)
+        .collect();
+    let cr = (0..cw * ch)
+        .map(|i| (140 - ((i / cw + t) * 30 / ch) % 30) as u8)
+        .collect();
+    Frame420 {
+        width: w as u16,
+        height: h as u16,
+        y,
+        cb,
+        cr,
+    }
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let mse: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }
+}
+
+/// Codes `sources` with two B pictures, a regular GOP every 15 frames (open when `open`) and a forced (closed) one
+/// at each of `forced`, at `bitrate`, with 3:2 pulldown when `film`: the elementary stream and the pictures in
+/// decoding order.
+fn encode(
+    sources: &[Frame420],
+    (open, film): (bool, bool),
+    forced: &[usize],
+    bitrate: u32,
+) -> (Vec<u8>, Vec<CodedPicture>) {
+    let mut encoder = Encoder::new(EncoderConfig {
+        standard: Standard::Ntsc,
+        gop_size: 15,
+        bitrate,
+        max_bitrate: 9_800_000,
+        wide: false,
+        format: Format::Sd,
+        pulldown: film,
+    })
+    .unwrap();
+    encoder.set_b_frames(2);
+    encoder.set_open_gops(open);
+    let mut pictures = Vec::new();
+    let mut since = 0;
+    for (index, frame) in sources.iter().enumerate() {
+        let start = if index == 0 || forced.contains(&index) {
+            since = 0;
+            GopStart::Closed
+        } else if since >= 15 {
+            since = 0;
+            GopStart::Open
+        } else {
+            GopStart::Continue
+        };
+        since += 1;
+        pictures.extend(encoder.push(frame, start).unwrap());
+    }
+    pictures.extend(encoder.flush().unwrap());
+    let mut es: Vec<u8> = pictures
+        .iter()
+        .flat_map(|picture| picture.data.clone())
+        .collect();
+    es.extend_from_slice(&encoder.finish());
+    (es, pictures)
+}
+
+/// Decodes `es` with craft-video's decoder: the pictures in display order (no decoder errors).
+fn decode(es: &[u8]) -> Vec<Picture> {
+    let mut decoder = Decoder::new();
+    let mut pictures = Vec::new();
+    for (index, range) in craft_video::mpeg2::access_units(es).into_iter().enumerate() {
+        pictures.extend(decoder.decode(&es[range], index as i64).unwrap());
+    }
+    pictures.extend(decoder.flush());
+    assert_eq!(
+        decoder.errors(),
+        0,
+        "decoder errors: {:?}",
+        decoder.last_error()
+    );
+    pictures
+}
+
+/// The GOP header of an access unit: (time code's pictures counted at 30 a second, closed_gop, broken_link).
+fn gop_header(data: &[u8]) -> Option<(u32, bool, bool)> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0xB8])? + 4;
+    let bits = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?);
+    // drop_frame(1) hours(5) minutes(6) marker(1) seconds(6) pictures(6) closed(1) broken(1).
+    let hours = (bits >> 26) & 0x1F;
+    let minutes = (bits >> 20) & 0x3F;
+    let seconds = (bits >> 13) & 0x3F;
+    let pictures = (bits >> 7) & 0x3F;
+    let frames = ((hours * 60 + minutes) * 60 + seconds) * 30 + pictures;
+    Some((frames, bits & 0x40 != 0, bits & 0x20 != 0))
+}
+
+/// The temporal_reference of an access unit's picture.
+fn temporal_reference(data: &[u8]) -> Option<u32> {
+    let at = data.windows(4).position(|w| w == [0, 0, 1, 0])? + 4;
+    let (high, low) = (*data.get(at)?, *data.get(at + 1)?);
+    Some((u32::from(high) << 2) | u32::from(low >> 6))
+}
+
+#[test]
+fn an_open_gop_codes_its_leading_b_pictures_after_its_i_picture() {
+    let sources: Vec<Frame420> = (0..48).map(|t| panning(720, 480, t)).collect();
+    let (es, pictures) = encode(&sources, (true, false), &[], 5_000_000);
+
+    // Every frame once.
+    let mut shown: Vec<u64> = pictures.iter().map(|picture| picture.display).collect();
+    shown.sort_unstable();
+    assert_eq!(shown, (0..48).collect::<Vec<u64>>());
+
+    // The GOPs: the first closed, the regular ones (15, 30, 45) open, each I picture followed in decoding order by
+    // the B pictures shown before it, whose temporal references count from the first of them; the GOP's time code
+    // is that first picture's.
+    let starts: Vec<usize> = (0..pictures.len())
+        .filter(|&index| pictures[index].gop_start)
+        .collect();
+    assert_eq!(starts.len(), 4);
+    for (number, &index) in starts.iter().enumerate() {
+        let picture = &pictures[index];
+        let (time, closed, broken) = gop_header(&picture.data).unwrap();
+        assert!(!broken);
+        let leading: Vec<&CodedPicture> = pictures[index + 1..]
+            .iter()
+            .take_while(|next| next.display < picture.display)
+            .collect();
+        if number == 0 {
+            assert!(closed && leading.is_empty());
+            assert_eq!(time, 0);
+            continue;
+        }
+        assert!(!closed, "GOP at {} is open", picture.display);
+        assert!(!leading.is_empty(), "GOP at {}", picture.display);
+        assert!(leading.iter().all(|next| next.stats.bidirectional));
+        let first = picture.display - leading.len() as u64;
+        assert_eq!(u64::from(time), first);
+        assert_eq!(
+            temporal_reference(&picture.data),
+            Some(leading.len() as u32)
+        );
+        for (offset, next) in leading.iter().enumerate() {
+            assert_eq!(next.display, first + offset as u64);
+            assert_eq!(temporal_reference(&next.data), Some(offset as u32));
+        }
+    }
+
+    let decoded = decode(&es);
+    assert_eq!(decoded.len(), sources.len());
+    for (index, (picture, source)) in decoded.iter().zip(&sources).enumerate() {
+        let quality = psnr(&picture.y, &source.y);
+        assert!(quality > 30.0, "frame {index}: PSNR {quality:.1} dB");
+    }
+}
+
+#[test]
+fn a_forced_start_stays_closed() {
+    let sources: Vec<Frame420> = (0..40).map(|t| panning(720, 480, t)).collect();
+    let (es, pictures) = encode(&sources, (true, false), &[22], 5_000_000);
+    let start = pictures
+        .iter()
+        .position(|picture| picture.gop_start && picture.display == 22)
+        .unwrap();
+    let (_, closed, _) = gop_header(&pictures[start].data).unwrap();
+    assert!(closed);
+    // The frame before it ends its GOP as a reference picture, coded before the forced start.
+    let before = pictures
+        .iter()
+        .position(|picture| picture.display == 21)
+        .unwrap();
+    assert!(before < start && pictures[before].reference);
+    assert!(
+        pictures[start + 1..]
+            .iter()
+            .all(|picture| picture.display > 22)
+    );
+    assert_eq!(decode(&es).len(), sources.len());
+}
+
+#[test]
+fn open_gops_look_better_at_the_same_rate() {
+    let sources: Vec<Frame420> = (0..60).map(|t| panning(720, 480, t)).collect();
+    let measure = |open: bool| {
+        let (es, _) = encode(&sources, (open, false), &[], 3_000_000);
+        let decoded = decode(&es);
+        let mean = decoded
+            .iter()
+            .zip(&sources)
+            .map(|(picture, source)| psnr(&picture.y, &source.y))
+            .sum::<f64>()
+            / sources.len() as f64;
+        (es.len(), mean)
+    };
+    let (bytes_closed, psnr_closed) = measure(false);
+    let (bytes_open, psnr_open) = measure(true);
+    eprintln!(
+        "closed: {bytes_closed} bytes, {psnr_closed:.2} dB; open: {bytes_open} bytes, {psnr_open:.2} dB"
+    );
+    assert!(
+        (bytes_open as f64) < bytes_closed as f64 * 1.05,
+        "{bytes_open} vs {bytes_closed}"
+    );
+    assert!(
+        psnr_open > psnr_closed,
+        "{psnr_open:.2} vs {psnr_closed:.2} dB"
+    );
+}
+
+#[test]
+fn open_gops_with_3_2_pulldown_decode_in_order() {
+    let sources: Vec<Frame420> = (0..40).map(|t| panning(720, 480, t)).collect();
+    let (es, pictures) = encode(&sources, (true, true), &[], 4_000_000);
+    // The second GOP's time code counts the fields shown before its first leading picture (ten every four
+    // pictures), as frames of 29.97.
+    let at = pictures
+        .iter()
+        .enumerate()
+        .filter(|(_, picture)| picture.gop_start)
+        .nth(1)
+        .unwrap()
+        .0;
+    let start = &pictures[at];
+    // The first of its leading B pictures: coded after it, shown before it.
+    let first = pictures[at + 1..]
+        .iter()
+        .take_while(|picture| picture.display < start.display)
+        .map(|picture| picture.display)
+        .min()
+        .unwrap();
+    let (time, closed, _) = gop_header(&start.data).unwrap();
+    assert!(!closed);
+    let fields: u64 = (0..first)
+        .map(|index| 2 + u64::from(pulldown_flags(index).1))
+        .sum();
+    assert_eq!(u64::from(time), fields / 2);
+    let decoded = decode(&es);
+    assert_eq!(decoded.len(), sources.len());
+    for (index, (picture, source)) in decoded.iter().zip(&sources).enumerate() {
+        let quality = psnr(&picture.y, &source.y);
+        assert!(quality > 30.0, "frame {index}: PSNR {quality:.1} dB");
+    }
+}

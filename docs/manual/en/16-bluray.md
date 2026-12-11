@@ -20,7 +20,7 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 
   > **Details**
   >
-  > - If you set the disc's **Blu-ray Codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames,
+  > - If you set the disc's **Blu-ray codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames,
   >   with the top field first. The bitrate follows H.264 standards).
   > - For SD, you can use MPEG-2 like DVD, or if you choose **H.264 (every format)**, it uses 720×480 / 720×576 H.264
   >   (as interlaced frames. Pixel shape matches the title's 4:3 / 16:9 aspect ratio. The bitrate is determined
@@ -37,8 +37,9 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   > - If titles are too long to fit on the disc, the bitrate is automatically lowered until it fits (down to 3 Mbps for
   >   H.264 and 8 Mbps for MPEG-2. If it still does not fit, the build fails).
   > - The capacity meter and the project check also estimate based on this bitrate.
-  > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray are recorded
-  >   without conversion (see [5.1](05-assets.md#51-how-to-import)).
+  > - `.m2ts` / `.mkv` / `.mp4` / `.mov` files containing H.264 that can be placed directly on Blu-ray, at exactly the
+  >   disc's frame rate, are recorded without conversion (see [5.1](05-assets.md#51-how-to-import)). 24 fps on a 23.976
+  >   disc is converted.
 - Blu-ray supports only HDMV (no BD-J), and menu creation is the same as for DVD.
 - **Pop-up Menu** is a Blu-ray menu shown over the video while it plays ([16.1](#161-pop-up-menus)).
 - HD (1080p, 720p) uses H.264, and clips are connected by IDR frames, so they appear exactly at the trimmed position
@@ -48,6 +49,23 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
   The project check flags this (**Subtitle Spacing**).
 - The build process is the same (**File ▸ Build ▸ Folder…** / **Image…**). The folder becomes `BDMV` instead of
   `VIDEO_TS`. Project Preview and Monitor play back the built Blu-ray, including pop-up menus.
+
+### HD Blu-ray safeguards
+
+Two check boxes below **Blu-ray codec** in the **Disc** panel. Both are off at first, and they can be turned on only
+for an HD Blu-ray.
+
+- **Keep source video**: stops the build when a title's clip cannot go on as it is at its exact source frame rate,
+  instead of converting it. Its tip: **Stop if a title clip cannot be copied at its exact source frame rate. A clip's
+  own transcode preset still applies.** A transcode setting chosen for the asset is still used. Menus and the video
+  that fills gaps between clips are not covered
+- **Reject audio truncation**: stops the build when sound that starts at or after the end of a title's video would be
+  left off (when it is off, a title is as long as its video, and that sound does not go on). Its tip: **Stop if the
+  build would drop audio units at or beyond the end of the video.** It does not add sound formats, prevent
+  re-encoding, or check that all of the source's sound survived editing
+
+A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
+its check box before building (in SD neither can be turned on).
 
 ## 16.1 Pop-up Menus
 

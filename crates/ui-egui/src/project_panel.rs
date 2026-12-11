@@ -853,7 +853,7 @@ impl DiscCraftApp {
                         let response = crate::widgets::Text::singleline(text)
                             .label(tl!("Name:"))
                             .desired_width(160.0)
-                            .id_salt(("folder_rename", folder))
+                            .id_source(("folder_rename", folder))
                             .focus_when_none()
                             .show(ui);
                         if response.lost_focus() || response.escaped() {
@@ -1036,9 +1036,8 @@ impl DiscCraftApp {
         self.table_sorts.get(table).copied().unwrap_or_default()
     }
 
-    /// `asset.transcodeStatus` を問い合わせ直す。ビルドの出力先が決まっていれば、そのキャッシュにある
-    /// トランスコードを「トランスコード済み」にする。
-    pub(crate) fn refresh_transcode(&mut self) {
+    /// What `asset.transcodeStatus` is asked with now; notes the build target it is for and that it is asked.
+    pub(crate) fn transcode_params(&mut self) -> Value {
         self.transcode_dirty = false;
         let path = self.build_path.trim().to_owned();
         let output = match self.build_output {
@@ -1054,12 +1053,11 @@ impl DiscCraftApp {
             &self.session.project.settings.name,
         )
         .map_or(path, |target| target.to_string_lossy().into_owned());
-        let Some(value) = self.run_query(
-            "asset.transcodeStatus",
-            json!({ "output": output, "path": path }),
-        ) else {
-            return;
-        };
+        json!({ "output": output, "path": path })
+    }
+
+    /// Takes the answer of `asset.transcodeStatus`.
+    pub(crate) fn apply_transcode(&mut self, value: &Value) {
         self.transcode_fits = value
             .get("assets")
             .and_then(Value::as_array)
@@ -1466,11 +1464,17 @@ impl DiscCraftApp {
         // A picture of the menu while one of its videos is still opening would lack it (a motion menu's background
         // came out black and stayed so): drawn again once the files are open, not kept until then.
         let pending_before = std::mem::replace(&mut self.media_pending, false);
+        let misses = disccraft_photo::misses();
         let rendered = self.render_menu_picture_checked(&menu, cell);
         let pending = self.media_pending;
         self.media_pending = pending || pending_before;
         if pending {
             ctx.request_repaint();
+            return None;
+        }
+        // M6.694: a PSD of the menu still being read on a thread of its own: not kept, drawn when it is read (the
+        // window looks again while it is being read).
+        if disccraft_photo::misses() != misses {
             return None;
         }
         let texture = rendered.ok().and_then(|rendered| {

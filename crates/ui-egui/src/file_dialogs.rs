@@ -135,7 +135,10 @@ impl DiscCraftApp {
             self.dialogs.ask(dialog, then);
         }
         for (then, answer) in self.dialogs.take_answers() {
+            // M6.697: what a dialog's answer does is one Edit ▸ Undo (each file of an import was a step).
+            self.session.begin_undo_group();
             self.dialog_answered(ctx, then, answer);
+            self.session.end_undo_group();
         }
     }
 
@@ -172,9 +175,12 @@ impl DiscCraftApp {
                 self.save_project_to(ctx, &first, save_as, after);
             }
             Then::ImportAssets => {
-                for path in paths {
-                    let _ = self.import_asset_id(&path);
-                }
+                // M6.694: the layered documents among them read first, on threads of their own.
+                self.after_reading(paths.clone(), move |app| {
+                    for path in paths {
+                        let _ = app.import_asset_id(&path);
+                    }
+                });
             }
             Then::ImportTimelines => self.import_timeline_paths(&paths),
             Then::ImportSlideshow => self.import_slideshow_paths(&paths),
@@ -203,8 +209,13 @@ impl DiscCraftApp {
             Then::LibraryFiles => self.library_add_paths(paths),
             Then::LibraryFolder => self.library_import_from(&first),
             Then::SaveMenuPsd(menu) => self.save_menu_psd_to(menu, &first),
-            Then::ImportMenu(kind) => self.import_menu_path(kind, &first),
-            Then::ReplaceMenu(menu) => self.replace_menu_with(menu, &first),
+            Then::ImportMenu(kind) => self.import_menu_path_after_read(kind, &first),
+            Then::ReplaceMenu(menu) => {
+                // M6.694: the PSD read first, on a thread of its own.
+                self.after_reading(vec![first.clone()], move |app| {
+                    app.replace_menu_with(menu, &first);
+                });
+            }
             Then::NewProjectLocation => self.welcome.set_location(first.display().to_string()),
             Then::SaveFrame { asset, seconds } => self.save_frame_to(asset, seconds, &first),
             Then::LibraryContentFolder => self.move_library(Some(&first)),

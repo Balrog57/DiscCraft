@@ -234,7 +234,7 @@ pub fn write_dvd_iso_with_gaps(
     let fid_sizes = compute_fid_sizes(&metas, &rom)?;
     let plan = allocate_plan(&iso_sizes, &mut metas, &fid_sizes, &mut rom)?;
     let iso_bytes = build_iso_bytes(
-        &iso_volume_label(label, out),
+        &iso_volume_label(label, out, unix_time),
         &plan,
         (&metas, &rom),
         &iso_sizes,
@@ -1146,17 +1146,28 @@ fn fid_sector_count(len: usize) -> Result<u32, UdfError> {
 }
 
 /// The ISO 9660 volume identifier: d-characters made from the label (which the UDF side keeps as it is), or from
-/// the image's file name when the label has no letter or digit ISO 9660 can hold (a Japanese disc name).
-fn iso_volume_label(label: &str, out: &Path) -> String {
-    let from_label = iso9660::sanitize_volume_id(label);
-    if from_label.chars().any(|ch| ch.is_ascii_alphanumeric()) {
-        return from_label;
-    }
+/// the image's file name when the label has no letter or digit ISO 9660 can hold (a Japanese disc name), or
+/// (M6.690) `DISC_` and the image's date when neither has (`運動会.iso`: it was a row of `_`).
+fn iso_volume_label(label: &str, out: &Path, unix_time: i64) -> String {
+    let readable = |text: &str| {
+        let ids = iso9660::sanitize_a_d_chars(text, 32);
+        ids.chars()
+            .any(|ch| ch.is_ascii_alphanumeric())
+            .then_some(ids)
+    };
     let stem = out
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    iso9660::sanitize_volume_id(&stem)
+    readable(label)
+        .or_else(|| readable(&stem))
+        .unwrap_or_else(|| {
+            let [year, month, day, ..] = iso9660::ecma_date(unix_time);
+            format!(
+                "DISC_{:04}{month:02}{day:02}",
+                1900_u32.saturating_add(u32::from(year))
+            )
+        })
 }
 
 /// The volume set identifier (UDF 2.2.2.5): unique in its first 16 characters, the first 8 of them the hex digits
@@ -1279,19 +1290,30 @@ mod tests {
     #[test]
     fn the_iso9660_label_falls_back_to_the_file_name() {
         use super::iso_volume_label;
+        // 2026-12-06 12:00 UTC.
+        let time = 1_796_558_400;
         assert_eq!(
-            iso_volume_label("Summer Trip", Path::new("x.iso")),
+            iso_volume_label("Summer Trip", Path::new("x.iso"), time),
             "SUMMER_TRIP"
         );
         assert_eq!(
-            iso_volume_label("夏の旅行", Path::new("out/trip-2026.iso")),
+            iso_volume_label("夏の旅行", Path::new("out/trip-2026.iso"), time),
             "TRIP_2026"
         );
+        // M6.690: what ISO 9660 can hold of the name, not a `_` for each Japanese character; full-width digits as
+        // digits; and the date when nothing is left of the name or the file's.
         assert_eq!(
-            iso_volume_label("夏の旅行 2026", Path::new("a.iso")),
-            "_____2026"
+            iso_volume_label("夏の旅行 2026", Path::new("a.iso"), time),
+            "2026"
         );
-        assert_eq!(iso_volume_label("夏", Path::new("夏.iso")), "_");
+        assert_eq!(
+            iso_volume_label("運動会２０２６　秋", Path::new("a.iso"), time),
+            "2026"
+        );
+        assert_eq!(
+            iso_volume_label("夏", Path::new("夏.iso"), time),
+            "DISC_20261206"
+        );
     }
 
     #[test]
@@ -1708,11 +1730,12 @@ mod tests {
         let plain_udf = list_udf(&plain)?;
         assert_eq!(video, plain_udf.iter().collect::<Vec<_>>());
 
-        // UDF has the names as they are; ISO 9660 has them as 8.3 names at the same sectors.
+        // UDF has the names as they are; ISO 9660 has them as 8.3 names at the same sectors (M6.690: a Japanese
+        // name, which keeps nothing ISO 9660 can hold, is `FILE`, not a `_` for each character).
         for ((path, bytes), iso_path) in content.iter().zip([
             "README.TXT",
             "EXTRAS/MANUAL_O.PDF",
-            "EXTRAS/___.TXT",
+            "EXTRAS/FILE.TXT",
             "EXTRAS/PICTURES/EMPTY.DAT",
         ]) {
             let in_udf = udf

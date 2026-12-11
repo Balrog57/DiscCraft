@@ -692,6 +692,9 @@ impl DiscCraftApp {
             self.status = tlf!("Preview opened: {path}", path = path);
             self.preview = parse_preview_state(&state);
             self.note_parental_stop();
+            // M6.716 (GitHub issue #47): that the preview opens the disc does not make its structure right. Its
+            // check runs on a thread of its own; the status bar says when it finds an error.
+            self.check_built_disc(std::path::Path::new(&path), true);
         }
     }
 
@@ -906,7 +909,7 @@ pub(crate) fn zoom_combo_of(
 ) {
     let shown = crate::select::Choice::new(tl!("Magnification"), *zoom)
         .tooltip(tl!("Magnification"))
-        .salt(id)
+        .id_source(id)
         .options(choices.iter().map(|choice| (*choice, choice.label())))
         .unlisted(zoom.label())
         .width(80.0)

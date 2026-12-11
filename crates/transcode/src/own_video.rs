@@ -19,6 +19,8 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_media::VideoStreamInfo;
 use filmcraft_time::{FrameRate, Tick};
 
+use crate::container_colour::ContainerColour;
+
 /// The most pixels a frame of these formats may have (8192 x 4320): a hostile header asks for no more memory.
 const MOST_PIXELS: u64 = 8192 * 4320;
 
@@ -111,8 +113,10 @@ pub(crate) trait FrameDecoder: Send {
     fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String>;
 }
 
-/// A decoder of `format`, with the codec's own setup data `extra` (empty when the container has none) and the
-/// container's picture size (FFV1 takes it from there).
+/// A decoder of `format`, with the codec's own setup data `extra` (empty when the container has none), the
+/// container's picture size (FFV1 takes it from there) and the colours the container says the video is in (M6.664:
+/// put over the decoder's own choice where the bitstream says nothing of them: FFV1, H.263, Theora with an undefined
+/// colour space).
 ///
 /// # Errors
 ///
@@ -121,15 +125,16 @@ pub(crate) fn decoder(
     format: Format,
     extra: &[u8],
     (width, height): (u32, u32),
+    colour: ContainerColour,
 ) -> Result<Box<dyn FrameDecoder>, String> {
     match format {
         Format::Png => Ok(Box::new(PngFrames)),
         Format::Ffv1 => {
             disccraft_ffv1::Decoder::new(width, height, (!extra.is_empty()).then_some(extra))
-                .map(|decoder| Box::new(Ffv1Frames(decoder)) as Box<dyn FrameDecoder>)
+                .map(|decoder| Box::new(Ffv1Frames(decoder, colour)) as Box<dyn FrameDecoder>)
                 .map_err(|error| error.to_string())
         }
-        Format::H263 => Ok(Box::new(H263Frames(disccraft_h263::Decoder::new()))),
+        Format::H263 => Ok(Box::new(H263Frames(disccraft_h263::Decoder::new(), colour))),
         Format::Hap => {
             check_size(width, height)?;
             craft_video::hap::Decoder::new(width, height)
@@ -153,7 +158,7 @@ pub(crate) fn decoder(
             let [identification, comment, setup] = xiph_unlace(extra)
                 .ok_or_else(|| "Theora: the stream's three headers are missing".to_string())?;
             craft_video::theora::Decoder::from_headers(&identification, &comment, &setup)
-                .map(|decoder| Box::new(TheoraFrames(decoder)) as Box<dyn FrameDecoder>)
+                .map(|decoder| Box::new(TheoraFrames(decoder, colour)) as Box<dyn FrameDecoder>)
                 .map_err(|error| format!("Theora: {error}"))
         }
     }
@@ -260,8 +265,9 @@ impl FrameDecoder for RgbFrames {
     }
 }
 
-/// Theora frames: the picture region of each decoded frame.
-struct TheoraFrames(craft_video::theora::Decoder);
+/// Theora frames: the picture region of each decoded frame, in the colours the container says when the stream's own
+/// colour space is undefined.
+struct TheoraFrames(craft_video::theora::Decoder, ContainerColour);
 
 impl FrameDecoder for TheoraFrames {
     fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String> {
@@ -275,7 +281,11 @@ impl FrameDecoder for TheoraFrames {
         } else {
             (info.par_num, info.par_den)
         };
-        theora_frame(&picture, par, pts)
+        let mut frame = theora_frame(&picture, par, pts)?;
+        if picture.color_space == craft_video::theora::ColorSpace::Undefined {
+            self.1.apply(&mut frame);
+        }
+        Ok(frame)
     }
 }
 
@@ -331,15 +341,15 @@ fn theora_frame(
     })
 }
 
-/// H.263 pictures.
-struct H263Frames(disccraft_h263::Decoder);
+/// H.263 pictures, in the colours the container says (H.263 has no colour description of its own).
+struct H263Frames(disccraft_h263::Decoder, ContainerColour);
 
 impl FrameDecoder for H263Frames {
     fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String> {
         let picture = self.0.decode(frame).map_err(|error| error.to_string())?;
         // ITU-R BT.601 (H.263 §4.1), the 625-line primaries for the formats of 288 and 576 lines.
         let lines_625 = picture.height % 288 == 0;
-        Ok(VideoFrame {
+        let mut frame = VideoFrame {
             width: picture.width,
             height: picture.height,
             data: PixelData::Yuv8 {
@@ -363,23 +373,29 @@ impl FrameDecoder for H263Frames {
             },
             par: picture.pixel_aspect,
             pts,
-        })
+        };
+        self.1.apply(&mut frame);
+        Ok(frame)
     }
 }
 
-/// FFV1 frames.
-struct Ffv1Frames(disccraft_ffv1::Decoder);
+/// FFV1 frames, in the colours the container says (FFV1 has no colour description of its own; its RGB frames keep
+/// theirs).
+struct Ffv1Frames(disccraft_ffv1::Decoder, ContainerColour);
 
 impl FrameDecoder for Ffv1Frames {
     fn decode(&mut self, frame: &[u8], pts: Tick) -> Result<VideoFrame, String> {
         let picture = self.0.decode(frame).map_err(|error| error.to_string())?;
-        Ok(ffv1_frame(picture, pts))
+        let mut frame = ffv1_frame(picture, pts);
+        self.1.apply(&mut frame);
+        Ok(frame)
     }
 }
 
 /// An FFV1 picture as a media frame: Y'CbCr as 8-bit or (above 8 bits) 16-bit planes, its chroma at 4:2:0, 4:2:2 or
 /// 4:4:4 (other subsamplings widened to 4:4:4, grey given neutral chroma), transparency kept; RGB as 8-bit RGBA. The
-/// stream does not say its colours: BT.601 up to 576 lines, BT.709 above, in the studio range (sRGB for RGB).
+/// stream does not say its colours: BT.601 up to 576 lines, BT.709 above, in the studio range (sRGB for RGB), unless
+/// the container says (M6.664, [`ContainerColour`]).
 fn ffv1_frame(picture: disccraft_ffv1::Picture, pts: Tick) -> VideoFrame {
     let width = picture.width as usize;
     let height = picture.height as usize;
@@ -644,8 +660,15 @@ fn factory(entry: &SampleEntry) -> Option<CodecResult<Box<dyn VideoDecoder>>> {
     let size = entry.video.as_ref().map_or((0, 0), |video| {
         (u32::from(video.width), u32::from(video.height))
     });
+    // M6.664: the sample entry's `colr` box, for the formats that say nothing of their colours themselves.
+    let colour = entry
+        .video
+        .as_ref()
+        .and_then(|video| video.color.as_ref())
+        .map(ContainerColour::of_colr)
+        .unwrap_or_default();
     Some(
-        decoder(format, &extra, size)
+        decoder(format, &extra, size, colour)
             .map(|inner| Box::new(ForReader { inner, format }) as Box<dyn VideoDecoder>)
             .map_err(CodecError::Decode),
     )

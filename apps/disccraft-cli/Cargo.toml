@@ -18,8 +18,14 @@ disccraft-engine.workspace = true
 # M6.506: the disc label (`disc-label`).
 disccraft-menu.workspace = true
 disccraft-platform.workspace = true
+# M6.710: the structural check of a built disc (`check-disc`).
+disccraft-vm.workspace = true
 serde_json.workspace = true
 clap.workspace = true
+
+[dev-dependencies]
+# M6.710: the check-disc test's temporary folder.
+disccraft-test-support.workspace = true
 
 [lints]
 workspace = true

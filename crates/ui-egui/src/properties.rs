@@ -212,6 +212,45 @@ impl DiscCraftApp {
         }
     }
 
+    /// These two guards only apply to HD. A project changed to SD can still clear an active guard.
+    fn bluray_guard_rows(&mut self, ui: &mut Ui, settings: &disccraft_project::DiscSettings) {
+        let hd = settings.bd_video.hd().is_some();
+        let mut source = settings.bd_source_video_only;
+        let mut audio = settings.bd_reject_audio_tail;
+        // M6.738: craft-ui's check box (the design system's), greyed where it cannot be turned on.
+        let source_changed = ui
+            .add_enabled_ui(hd || source, |ui| {
+                ui.check(&mut source, tl!("Keep source video")).tip(tl!(
+                    "Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies."
+                ))
+            })
+            .inner
+            .changed();
+        if source_changed {
+            let _ = self.run_command(
+                "disc.setBluraySourceVideoOnly",
+                serde_json::json!({ "on": source }),
+            );
+        }
+        let audio_changed = ui
+            .add_enabled_ui(hd || audio, |ui| {
+                ui.check(&mut audio, tl!("Reject audio truncation")).tip(tl!(
+                    "Stop if the build would drop audio units at or beyond the end of the video."
+                ))
+            })
+            .inner
+            .changed();
+        if audio_changed {
+            let _ = self.run_command(
+                "disc.setBlurayRejectAudioTail",
+                serde_json::json!({ "on": audio }),
+            );
+        }
+        if !hd && (source || audio) {
+            ui.label(tl!("Turn off the active HD-only options to build in SD."));
+        }
+    }
+
     /// オーサリングモード、テレビ方式、縦横比、容量。
     fn disc_format_rows(&mut self, ui: &mut Ui) {
         let settings = self.session.project.settings.clone();
@@ -280,6 +319,7 @@ impl DiscCraftApp {
                     serde_json::json!({ "codec": codec.id() }),
                 );
             }
+            self.bluray_guard_rows(ui, &settings);
         }
 
         let capacities: Vec<(Capacity, &str)> =
@@ -767,7 +807,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Name:"));
             let response = crate::widgets::Text::singleline(&mut self.chapter_name_value)
                 .label(tl!("Name:"))
-                .id_salt(name_id)
+                .id_source(name_id)
                 .edit_target((id.0, index))
                 .desired_width(200.0)
                 .show(ui);
@@ -794,7 +834,7 @@ impl DiscCraftApp {
                 prop_label(ui, tl!("In:"));
                 let response = crate::widgets::Text::singleline(&mut self.chapter_in_value)
                     .label(tl!("In:"))
-                    .id_salt(in_id)
+                    .id_source(in_id)
                     .edit_target((id.0, index))
                     .desired_width(FIELD_WIDTH)
                     .show(ui);
@@ -822,7 +862,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Poster Frame:"));
             let response = crate::widgets::Text::singleline(&mut self.chapter_poster_value)
                 .label(tl!("Poster Frame:"))
-                .id_salt(poster_id)
+                .id_source(poster_id)
                 .edit_target((id.0, index))
                 .desired_width(FIELD_WIDTH)
                 .hint_text(in_point.as_str())
@@ -3269,7 +3309,7 @@ impl DiscCraftApp {
     fn title_parental_level_row(
         &mut self,
         ui: &mut Ui,
-        salt: &str,
+        id_source: &str,
         current: Option<u8>,
     ) -> Option<Option<u8>> {
         let disc = self.session.project.settings.parental_level;
@@ -3284,7 +3324,7 @@ impl DiscCraftApp {
             .horizontal(|ui| {
                 prop_label(ui, tl!("Parental level:"));
                 let width = field_width(ui, 0.0);
-                if let Some(choice) = crate::select::Choice::new(tl!("Parental level:"), current).salt(salt)
+                if let Some(choice) = crate::select::Choice::new(tl!("Parental level:"), current).id_source(id_source)
                     .options(
                         [None, Some(0)]
                             .into_iter()
@@ -3348,7 +3388,7 @@ impl DiscCraftApp {
             self.pick_whip(ui, port);
             // The targets under a heading for each kind; a long list has the list's filter field (M6.519).
             let mut choice = crate::select::Choice::new(label, current.clone())
-                .salt(("link_row", format!("{port:?}")))
+                .id_source(("link_row", format!("{port:?}")))
                 .unlisted(current_label.clone())
                 .width(field_width(ui, LINK_BUTTON));
             if targets.len() > LINK_FILTER_FROM {
@@ -3644,17 +3684,17 @@ pub(crate) fn link_kept(name: &str, filter: &str) -> bool {
 /// その文字を返す。フォーカスがないときは `current` を映す。
 pub(crate) fn committed_text(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     current: &str,
     multiline: bool,
 ) -> (egui::Response, Option<String>) {
-    committed_text_focused(ui, salt, current, multiline, false)
+    committed_text_focused(ui, id_source, current, multiline, false)
 }
 
 /// [`committed_text`] that takes the keyboard in this pass when `focus` (Edit ▸ Rename… brings a person there).
 pub(crate) fn committed_text_focused(
     ui: &mut Ui,
-    salt: &str,
+    id_source: &str,
     current: &str,
     multiline: bool,
     focus: bool,
@@ -3671,7 +3711,7 @@ pub(crate) fn committed_text_focused(
     // Encore と同じく、パネルの右端まで広げる。
     let width = (ui.available_width() - 8.0).max(FIELD_WIDTH);
     let shown = edit
-        .id_salt(salt)
+        .id_source(id_source)
         .desired_width(width)
         .request_focus(focus)
         .show(ui);
@@ -3928,7 +3968,7 @@ fn asset_choice(
         prop_label(ui, label);
         let width = field_width(ui, 0.0);
         chosen = crate::select::Choice::new(label, current)
-            .salt(id)
+            .id_source(id)
             .options(
                 assets
                     .iter()
@@ -4054,7 +4094,7 @@ fn choice_row<T: Copy + PartialEq>(
         prop_label(ui, label);
         let width = field_width(ui, 0.0);
         selected = crate::select::Choice::new(label, at)
-            .salt(id)
+            .id_source(id)
             .options(
                 choices
                     .iter()
@@ -4099,6 +4139,64 @@ pub(crate) fn fps_text(fps: f64) -> String {
 mod tests {
     use super::{frame_rate_text, frame_size};
     use disccraft_project::VideoStandard;
+
+    #[test]
+    fn bluray_guards_can_be_saved_undone_and_cleared_on_sd() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tl;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use disccraft_project::BdVideo;
+        use serde_json::json;
+
+        let dir = disccraft_test_support::TempDir::new("disc-guards").unwrap();
+        let path = dir.join("test.dcproj");
+        let mut window = crate::ui_test::Window::new();
+        window.run("file.new", json!({ "kind": "bluRay" }));
+        window.run("disc.setBlurayVideo", json!({ "video": "1080p24" }));
+        // Maximise the Disc panel so the test need not depend on the default dock's scroll offset.
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Disc], 0)),
+            Vec::new(),
+        ));
+        let _ = window.settle();
+
+        let flags = |window: &crate::ui_test::Window| {
+            let s = &window.app.session.project.settings;
+            (s.bd_source_video_only, s.bd_reject_audio_tail)
+        };
+        let undo_depth = window.app.session.undo_depth();
+        assert_eq!(flags(&window), (false, false));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (true, true));
+        assert_eq!(window.app.session.undo_depth(), undo_depth + 2);
+        window.app.undo();
+        assert_eq!(flags(&window), (true, false));
+        let _ = window.settle();
+        let _ = window.click(tl!("Reject audio truncation"));
+        window.run("file.saveAs", json!({ "path": path }));
+        window.app.open_path(&path).unwrap();
+        assert_eq!(flags(&window), (true, true));
+
+        window.app.show_panel(Panel::Disc);
+        let _ = window.settle();
+        let _ = window.click("1920x1080 24p");
+        let _ = window.click(tl!("SD (MPEG-2)"));
+        assert_eq!(window.app.session.project.settings.bd_video, BdVideo::Sd);
+        assert_eq!(flags(&window), (true, true));
+        assert!(window.shows(tl!("Turn off the active HD-only options to build in SD.")));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (false, false));
+        let _ = window.click(tl!("Keep source video"));
+        let _ = window.click(tl!("Reject audio truncation"));
+        assert_eq!(flags(&window), (false, false));
+        window.run("file.save", json!({}));
+        window.app.open_path(&path).unwrap();
+        assert_eq!(flags(&window), (false, false));
+        assert_eq!(window.app.session.project.settings.bd_video, BdVideo::Sd);
+    }
 
     /// M6.527: "Link Back to Here" goes back to the field's own item: a button's menu with that button, a timeline
     /// from its start, a menu or a list itself; the disc's fields have none.

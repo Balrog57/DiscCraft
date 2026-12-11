@@ -338,6 +338,34 @@ mod tests {
         Ok(())
     }
 
+    /// M6.636: Save As to another name or folder takes the project's transcodes along.
+    #[test]
+    fn save_as_takes_the_cache_along() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("engine-cache-along")?;
+        let mut session = Session::new();
+        session.execute("file.saveAs", &json!({ "path": dir.join("Trip.dcproj") }))?;
+        let kept = dir.join("Trip.cache").join("DVD").join("aaaa.m2v");
+        std::fs::create_dir_all(kept.parent().ok_or("parent")?)?;
+        std::fs::write(&kept, b"m2v")?;
+        let new = dir.join("later").join("Journey.dcproj");
+        std::fs::create_dir_all(new.parent().ok_or("parent")?)?;
+        session.execute("file.saveAs", &json!({ "path": new }))?;
+        assert!(!kept.exists());
+        assert!(
+            dir.join("later")
+                .join("Journey.cache")
+                .join("DVD")
+                .join("aaaa.m2v")
+                .is_file()
+        );
+        assert_eq!(
+            super::project_cache(&session),
+            Some(dir.join("later").join("Journey.cache").join("DVD"))
+        );
+        Ok(())
+    }
+
     /// M6.633: a saved project's build keeps its transcodes beside the project file, so the output gets only the
     /// disc image; a project not saved yet keeps them beside the output. Uses the video the Blu-ray tests make, when
     /// it is there.

@@ -816,9 +816,26 @@ impl Player {
     }
 }
 
+/// How long dropping a player waits for its workers to see the stop before it leaves them to end on their own
+/// (M6.669). A worker sees it within a frame; one still opening a long file or seeking far into it does not.
+const DROP_WAIT: Duration = Duration::from_millis(300);
+
 impl Drop for Player {
+    /// Tells the workers to stop and waits [`DROP_WAIT`] at most (M6.669): waiting for them to end held the window
+    /// for as long as a worker was opening a long file or seeking into it, when the playback was stopped or the
+    /// playhead moved just after it started. A worker left running ends at its next look at the stop.
     fn drop(&mut self) {
-        self.stop();
+        self.stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + DROP_WAIT;
+        let audio = self.audio.as_mut().and_then(|(_, worker)| worker.take());
+        for worker in self.worker.take().into_iter().chain(audio) {
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
@@ -1081,6 +1098,8 @@ fn play(
     stop: &AtomicBool,
     clock: &OnceLock<Instant>,
 ) -> Result<PlayerStatus, String> {
+    #[cfg(test)]
+    tests::slow_open(path);
     let reader = match FrameReader::open(path) {
         Ok(reader) => reader,
         Err(error) if sound => {
@@ -1183,6 +1202,35 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
+
+    /// The name of a file the player's worker takes [`SLOW_OPEN`] to open (a long file, or one a camera wrote without
+    /// an index, read through first).
+    const SLOW_FILE: &str = "slow-to-open.mpg";
+    const SLOW_OPEN: Duration = Duration::from_secs(4);
+
+    /// Holds the worker as a long file's opening does (tests only; other files open as they are).
+    pub(super) fn slow_open(path: &std::path::Path) {
+        if path.file_name().is_some_and(|name| name == SLOW_FILE) {
+            std::thread::sleep(SLOW_OPEN);
+        }
+    }
+
+    /// M6.669: a player stopped while its worker is still opening a long file lets go at once (the window waited
+    /// for the opening to end: seconds, more for a file of hours), and the worker ends on its own afterwards.
+    #[test]
+    fn a_player_stopped_while_opening_lets_go_at_once() {
+        let dir = disccraft_test_support::TempDir::new("player-slow-open").unwrap();
+        let path = dir.path().join(SLOW_FILE);
+        std::fs::write(&path, b"not a video").unwrap();
+        let player = Player::start_sized(path, None, 0.0, 30.0, Some((64, 48)));
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(player);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "the drop took {took:?}");
+        // The worker ends by itself (here: its file is not a video) before the folder goes.
+        std::thread::sleep(SLOW_OPEN);
+    }
 
     /// The Timeline viewer's pictures kept on disk (M6.486): named with letters and digits only (what the cache
     /// accepts), read back as they were written, and a file cut short, padded or claiming a larger picture is not

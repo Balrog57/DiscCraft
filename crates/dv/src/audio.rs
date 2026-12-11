@@ -1,5 +1,6 @@
-//! The sound of a DV frame (ITU-R BT.1618-1 Annex 1 §1.6; SMPTE 314M-2005 §4.6): each sample's bytes are shuffled
-//! over the audio DIF blocks of half the frame's DIF sequences (§1.6.2.2).
+//! The sound of a DV frame (ITU-R BT.1618-1 Annex 1 §1.6; SMPTE 314M-2005 §4.6; SMPTE ST 370:2013 §3.6 for
+//! DVCPRO HD, the same in each of its channels): each sample's bytes are shuffled over the audio DIF blocks of half a
+//! channel's DIF sequences (§1.6.2.2).
 //!
 //! - 16 bits linear at 48 kHz (the recommendation), 44.1 kHz and 32 kHz (IEC 61834): channel 1 in the first half of
 //!   the DIF sequences, channel 2 in the second, two bytes a sample (most significant first).
@@ -14,7 +15,7 @@
 //! ffmpeg, as an outside oracle, reads from them (AGENTS.md rule 9); ffmpeg's own DV files at 44.1 / 32 kHz (625/50)
 //! agree.
 
-use crate::{DIF_BLOCK, DvError, SEQUENCE, System};
+use crate::{DIF_BLOCK, DvError, Hd, SEQUENCE, System};
 
 /// The sound of a frame: one list of samples a channel (two: left and right).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +58,10 @@ pub fn decode_audio(frame: &[u8]) -> Result<Option<Audio>, DvError> {
 
 /// Decodes stereo pair `pair` of the sound of the DV frame `frame` (M6.418): 0 as [`decode_audio`]; 1 the second
 /// pair, where a frame has one: a camcorder's 12-bit sound 2 (the second half of the DIF sequences, kept for audio
-/// dubbing), or DVCPRO50's CH3 and CH4 (its second channel). `None` when there is no such pair, or its source pack
-/// says its audio is not valid (audio mode 1111).
+/// dubbing), or DVCPRO50's CH3 and CH4 (its second channel). DVCPRO HD (M6.712, ST 370 §3.6.2.2) has a pair in each
+/// of its DIF frame's four channels, CH1 / CH2 to CH7 / CH8 (pair 0 to 3); a 720-line picture holds two of them, its
+/// DIF frame's first picture pairs 0 and 1 and its second 2 and 3, for the time of both pictures. `None` when there
+/// is no such pair, or its source pack says its audio is not valid (audio mode 1111).
 ///
 /// # Errors
 /// As [`decode_audio`].
@@ -75,9 +78,13 @@ pub fn decode_audio_pair(frame: &[u8], pair: usize) -> Result<Option<Audio>, DvE
     let group = sequences / 2;
     // The first DIF sequence of the pair's channel (the second at 50 Mb/s for pair 1), and which half of it holds
     // the pair's 12-bit samples.
-    let (base, half) = match (header.channels(), pair) {
-        (2, 0 | 1) => (pair * sequences, 0),
-        (1, 0 | 1) => (0, pair),
+    let channel = match header.hd {
+        Some(Hd::Lines720 { second, .. }) => pair.checked_sub(if second { 2 } else { 0 }),
+        _ => Some(pair),
+    };
+    let (base, half) = match (header.channels(), channel) {
+        (channels @ (2 | 4), Some(channel)) if channel < channels => (channel * sequences, 0),
+        (1, Some(0 | 1)) => (0, pair),
         _ => return Ok(None),
     };
     // The AAUX source pack of the pair (pack 3 of the even DIF sequences, 0 of the odd ones).
@@ -90,7 +97,7 @@ pub fn decode_audio_pair(frame: &[u8], pair: usize) -> Result<Option<Audio>, DvE
     }) else {
         return Ok(None);
     };
-    if pair > 0 && source[2] & 0x0F == 0x0F {
+    if (pair > 0 || header.hd.is_some()) && source[2] & 0x0F == 0x0F {
         return Ok(None);
     }
     let samples_code = usize::from(source[1] & 0x3F);

@@ -320,6 +320,18 @@ const BD_MAX_H264_LEVEL: u8 = 41;
 /// The fastest video a Blu-ray carries, bit/s.
 pub(crate) const BD_MAX_VIDEO_BITRATE: f64 = 40_000_000.0;
 
+/// How far a file's frame rate may be from a Blu-ray format's and its pictures still go on as they are, as a part of
+/// the format's rate (M6.737): 0.05 %, half the step between 24 and 23.976 (and 30 and 29.97, 60 and 59.94), so a
+/// 24 frame/s file is not taken for 23.976 (it was, at 0.5 %: its pictures went on a 23.976 disc as they were,
+/// 0.1 % faster than the format says), while a rate written rounded (23.98) still is.
+pub(crate) const BD_RATE_TOLERANCE: f64 = 0.0005;
+
+/// Whether `fps` is the frame rate `rate` (a fraction) of a Blu-ray format, within 0.05 % (M6.737).
+pub fn same_rate(fps: f64, rate: (u32, u32)) -> bool {
+    let wanted = f64::from(rate.0) / f64::from(rate.1.max(1));
+    (fps - wanted).abs() <= wanted * BD_RATE_TOLERANCE
+}
+
 /// The video of a Blu-ray HD title.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BdVideoFormat {
@@ -461,6 +473,10 @@ pub fn h264_fits_bd(path: &Path, format: BdVideoFormat) -> bool {
 }
 
 fn h264_fits_bd_now(path: &Path, format: BdVideoFormat) -> bool {
+    // M6.732: a file cut short is converted, as long as it holds.
+    if disccraft_transcode::is_cut_short(path) {
+        return false;
+    }
     if crate::demux_mkv::is_matroska(path) {
         return crate::demux_mkv::fits(path, format);
     }
@@ -941,9 +957,7 @@ pub fn bd_mismatch(path: &Path, format: BdVideoFormat) -> Option<BdMismatch> {
         return Some(BdMismatch::Scan(!sps.frame_mbs_only));
     }
     let probe = disccraft_transcode::probe_video(path).ok()?;
-    let (num, den) = format.rate;
-    let rate = f64::from(num) / f64::from(den.max(1));
-    if (probe.fps - rate).abs() > rate * 0.005 {
+    if !same_rate(probe.fps, format.rate) {
         return Some(BdMismatch::Rate(probe.fps));
     }
     let bytes = fs::metadata(path).ok()?.len();
@@ -1073,6 +1087,9 @@ pub fn demux_h264_for_bd(
     format: BdVideoFormat,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Passthrough>, DvdError> {
+    if disccraft_transcode::is_cut_short(path) {
+        return Ok(None);
+    }
     if crate::demux_mkv::is_matroska(path) {
         let samples = crate::demux_mkv::demux_h264(path, cache_dir, format, progress)?;
         return Ok(samples.map(Passthrough::Samples));
@@ -1235,19 +1252,81 @@ fn h264_fits(
     let Ok(probe) = disccraft_transcode::probe_video(path) else {
         return false;
     };
-    let rate = f64::from(format.rate.0) / f64::from(format.rate.1.max(1));
     let bytes: u64 = stream.units.iter().map(|unit| u64::from(unit.size)).sum();
     width_fits(probe.width, format)
         && probe.height == format.height
-        && (probe.fps - rate).abs() <= rate * 0.005
+        && same_rate(probe.fps, format.rate)
         && probe.seconds > 0.0
         && bytes as f64 * 8.0 / probe.seconds <= BD_MAX_VIDEO_BITRATE
 }
 
 #[cfg(test)]
 mod direct_tests {
-    use super::{BdVideoFormat, Passthrough, copy_h264_for_bd, demux_h264_for_bd, sps_fits};
+    use super::{
+        BdVideoFormat, Passthrough, copy_h264_for_bd, demux_h264_for_bd, same_rate, sps_fits,
+    };
     use std::path::PathBuf;
+
+    /// M6.737: a file's frame rate is a Blu-ray format's only when it is that rate: 24 is not 23.976, 30 not 29.97,
+    /// 60 not 59.94 (they are 0.1 % apart), and 25 not 24; a rate written rounded is still its format's.
+    #[test]
+    fn a_rate_a_tenth_of_a_percent_off_is_another_rate() {
+        assert!(!same_rate(24.0, (24000, 1001)));
+        assert!(!same_rate(24000.0 / 1001.0, (24, 1)));
+        assert!(!same_rate(30.0, (30000, 1001)));
+        assert!(!same_rate(60.0, (60000, 1001)));
+        assert!(!same_rate(60000.0 / 1001.0, (60, 1)));
+        assert!(!same_rate(25.0, (24, 1)));
+        assert!(same_rate(24000.0 / 1001.0, (24000, 1001)));
+        assert!(same_rate(23.98, (24000, 1001)));
+        assert!(same_rate(29.97, (30000, 1001)));
+        assert!(same_rate(59.94, (60000, 1001)));
+        assert!(same_rate(24.0, (24, 1)));
+        assert!(same_rate(25.0, (25, 1)));
+    }
+
+    /// M6.737: 1080p H.264 at 24 frames a second, made by ffmpeg (the oracle) in a transport stream, a Matroska
+    /// and an MP4 file, goes on a 1080p24 Blu-ray as it is and not on a 1080p23.976 one (it did: 0.1 % off was
+    /// within 0.5 %), and 23.976's the reverse.
+    #[test]
+    fn h264_of_24_frames_a_second_is_not_taken_for_23_976() {
+        #![allow(clippy::unwrap_used)]
+        use disccraft_project::BdVideo;
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("skipped: ffmpeg not found");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("bd-rate").unwrap();
+        let p24 = BdVideoFormat::of_video(BdVideo::Hd1080p24).unwrap();
+        let p23 = BdVideoFormat::of_video(BdVideo::Hd1080p23).unwrap();
+        for (rate, name) in [("24", "24"), ("24000/1001", "23")] {
+            for extension in ["m2ts", "mkv", "mp4"] {
+                let path = dir.join(format!("{name}.{extension}"));
+                let made = std::process::Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg(format!("testsrc2=s=1920x1080:r={rate}:d=1"))
+                    .args([
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-profile:v",
+                        "high",
+                    ])
+                    .args(["-level:v", "4.1", "-pix_fmt", "yuv420p", "-g", "24"])
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                if !made.success() {
+                    eprintln!("skipped: ffmpeg could not make {}", path.display());
+                    return;
+                }
+                let (right, wrong) = if name == "24" { (p24, p23) } else { (p23, p24) };
+                assert!(super::h264_fits_bd(&path, right), "{name}.{extension}");
+                assert!(!super::h264_fits_bd(&path, wrong), "{name}.{extension}");
+            }
+        }
+    }
 
     /// M6.556: H.264 goes on a Blu-ray as it is only in the disc's colours: a full-range stream, or an HD one that
     /// says the BT.601 matrix, is converted; BT.709 and an unsaid matrix go as they are (the sequence parameter set

@@ -1307,16 +1307,21 @@ mod imp {
             });
         }
         let mut format = format;
+        // Written over from the start: a rewritable disc with something on it that is not erased first.
+        let mut written_over = !blank;
         if !blank {
             if !physical.rewritable() || !request.erase_rewritable {
                 return Err(BurnError::NotBlank);
             }
-            if physical.erased_first() {
+            // M6.654: a disc IMAPI2 can erase is erased first (a BD-RE with something on it, written over, stopped with
+            // "not enough space"); one it cannot is written over.
+            if physical.erased_first() || erasable(&recorder) {
                 progress(BurnStep::Erasing, 0.0);
                 erase(&recorder)?;
                 progress(BurnStep::Erasing, 1.0);
                 // A fresh writer sees the erased disc.
                 format = writer(&recorder)?;
+                written_over = false;
             } else {
                 // DVD+RW, DVD-RAM and BD-RE are written over from the start.
                 // SAFETY: a plain COM call on the live writer.
@@ -1327,18 +1332,7 @@ mod imp {
         if cancel.load(Ordering::Relaxed) {
             return Err(BurnError::Cancelled);
         }
-        // SAFETY: a plain COM call on the live writer.
-        let free = unsafe { format.FreeSectorsOnMedia() }
-            .ok()
-            .and_then(|sectors| u64::try_from(sectors).ok())
-            .map_or(0, |sectors| sectors.saturating_mul(SECTOR_BYTES));
-        // Written over: the whole disc is free.
-        // SAFETY: a plain COM call on the live writer.
-        let total = unsafe { format.TotalSectorsOnMedia() }
-            .ok()
-            .and_then(|sectors| u64::try_from(sectors).ok())
-            .map_or(0, |sectors| sectors.saturating_mul(SECTOR_BYTES));
-        let room = if blank { free } else { free.max(total) };
+        let room = room_on(&format, &recorder, written_over);
         if room < size {
             return Err(BurnError::TooLarge {
                 needed: size,
@@ -2045,6 +2039,51 @@ mod imp {
             .seek(SeekFrom::Start(0))
             .map_err(|failure| BurnError::VerifyRead(format!("{letter}: {failure}")))?;
         Ok(disc)
+    }
+
+    /// What the disc in `recorder` holds for the image, in bytes: a blank (or just erased) disc its free sectors; one
+    /// with something on it that is `written_over` from the start, the most of IMAPI2's free and total sectors and the
+    /// drive's own READ CAPACITY (the formatted area such a disc offers, M6.654).
+    fn room_on(format: &IDiscFormat2Data, recorder: &IDiscRecorder2, written_over: bool) -> u64 {
+        let bytes = |sectors: Option<u64>| {
+            sectors.map_or(0, |sectors| sectors.saturating_mul(SECTOR_BYTES))
+        };
+        // SAFETY: a plain COM call on the live writer.
+        let free = bytes(
+            unsafe { format.FreeSectorsOnMedia() }
+                .ok()
+                .and_then(|sectors| u64::try_from(sectors).ok()),
+        );
+        if !written_over {
+            return free;
+        }
+        // SAFETY: a plain COM call on the live writer.
+        let total = bytes(
+            unsafe { format.TotalSectorsOnMedia() }
+                .ok()
+                .and_then(|sectors| u64::try_from(sectors).ok()),
+        );
+        let capacity = bytes(
+            get_data(
+                recorder,
+                &crate::mmc::read_capacity(),
+                crate::mmc::CAPACITY_BYTES,
+            )
+            .ok()
+            .and_then(|data| crate::mmc::capacity_blocks(&data)),
+        );
+        free.max(total).max(capacity)
+    }
+
+    /// Whether IMAPI2's eraser takes the disc in `recorder` (M6.654).
+    fn erasable(recorder: &IDiscRecorder2) -> bool {
+        let Ok(eraser) = create::<IDiscFormat2Erase>(&MsftDiscFormat2Erase) else {
+            return false;
+        };
+        // SAFETY: a plain COM call on live objects.
+        unsafe { eraser.IsCurrentMediaSupported(recorder) }
+            .map(truthy)
+            .unwrap_or(false)
     }
 
     /// Quickly erases the rewritable disc in `recorder`.

@@ -1,7 +1,9 @@
 //! DV in a MOV / MP4 or a Matroska file (M6.413): the media readers open those containers themselves and ask the
 //! registered decoder factories for a decoder of each video track's sample entry; this one answers for DV (a
-//! QuickTime `dvc ` / `dvcp` / `dvpp` entry, or a Matroska track whose VFW codec is `dvsd`) with disccraft-dv.
-//! Every DV sample is one whole frame, coded on its own. Raw DV files and AVIs of DV are read by [`crate::dv_source`].
+//! QuickTime `dvc ` / `dvcp` / `dvpp` entry, DVCPRO50's `dv5n` / `dv5p`, DVCPRO HD's `dvh6` / `dvh5` / `dvhp` / …
+//! (M6.712), or a Matroska track whose VFW codec is `dvsd`) with disccraft-dv. Every DV sample is one whole frame,
+//! coded on its own (a DVCPRO HD 720-line sample one picture: of a sample holding a whole DIF frame, two pictures,
+//! the first is decoded). Raw DV files and AVIs of DV are read by [`crate::dv_source`].
 
 use std::sync::Once;
 

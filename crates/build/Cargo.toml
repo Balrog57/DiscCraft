@@ -21,6 +21,11 @@ disccraft-test-support.workspace = true
 disccraft-spu.workspace = true
 # The tests ask the media reader what a build's sources are (their pixel aspect ratio, whether they are wide).
 disccraft-transcode.workspace = true
+# M6.710: the structural check of the discs the tests build, the slides it builds them from, and the BDMV files it
+# changes in their copies.
+disccraft-vm.workspace = true
+disccraft-bdmv.workspace = true
+png.workspace = true
 
 [lints]
 workspace = true

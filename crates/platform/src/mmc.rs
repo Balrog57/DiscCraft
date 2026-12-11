@@ -49,7 +49,26 @@ pub fn read_track_information(track: u32, length: u16) -> [u8; 10] {
     [0x52, 0b01, t0, t1, t2, t3, 0, high, low, 0]
 }
 
-/// TEST UNIT READY.
+/// The bytes READ CAPACITY returns: the last logical block address and the block length, 4 bytes each.
+pub const CAPACITY_BYTES: u16 = 8;
+
+/// READ CAPACITY (operation code 25h, MMC-5): the disc's last logical block address and block length. On a
+/// rewritable disc that is written over (DVD+RW, DVD-RAM, BD-RE) the last block of its formatted user data area, so
+/// what a disc written over from the start holds (M6.654).
+#[must_use]
+pub fn read_capacity() -> [u8; 10] {
+    [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// The blocks READ CAPACITY's data says the disc has (its last block address plus one), or none when the data is
+/// short or says no blocks.
+#[must_use]
+pub fn capacity_blocks(data: &[u8]) -> Option<u64> {
+    let last = be32(data, 0)?;
+    let length = be32(data, 4)?;
+    (length > 0 && last != u32::MAX).then(|| u64::from(last) + 1)
+}
+
 #[must_use]
 pub fn test_unit_ready() -> [u8; 6] {
     [0; 6]
@@ -420,6 +439,22 @@ mod tests {
     };
 
     /// M9.47: REQUEST SENSE asks for the fixed format's 18 bytes.
+    /// M6.654: READ CAPACITY is 25h with no fields; its data is the last block address and the block length (a 25 GB
+    /// BD-RE: 12,219,392 blocks of 2048 bytes); short data or no blocks are none.
+    #[test]
+    fn the_capacity_is_the_last_block_plus_one() {
+        assert_eq!(super::read_capacity(), [0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let last = 12_219_391u32.to_be_bytes();
+        let data = [last[0], last[1], last[2], last[3], 0, 0, 0x08, 0];
+        assert_eq!(super::capacity_blocks(&data), Some(12_219_392));
+        assert_eq!(super::capacity_blocks(&data[..6]), None);
+        assert_eq!(super::capacity_blocks(&[0, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            super::capacity_blocks(&[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0x08, 0]),
+            None
+        );
+    }
+
     #[test]
     fn request_sense_asks_for_the_fixed_format() {
         assert_eq!(request_sense(), [0x03, 0, 0, 0, 18, 0]);

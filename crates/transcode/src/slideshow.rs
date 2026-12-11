@@ -953,12 +953,80 @@ fn render_rgb(
     placement: Placement,
     output: (u32, u32),
 ) -> Option<Vec<u8>> {
-    crate::hd::render_rgb_placed(
-        rgba,
-        (source_width, source_height),
-        (placement.x, placement.y, placement.width, placement.height),
-        output,
-    )
+    render_rgb_filtered(rgba, (source_width, source_height), placement, output).or_else(|| {
+        crate::hd::render_rgb_placed(
+            rgba,
+            (source_width, source_height),
+            (placement.x, placement.y, placement.width, placement.height),
+            output,
+        )
+    })
+}
+
+/// The most samples a slide is scaled to before it is cut to the frame: four frames' worth (a picture filling a
+/// frame of another shape reaches past it by far less).
+const MOST_SCALED_FRAMES: u64 = 4;
+
+/// M6.650: a slide scaled with the filtered scaler (a photo made smaller averaged over the pixels each new one
+/// covers, made larger by the Lanczos kernel), not sampled two by two: a 4000-pixel photo on a DVD is made more
+/// than five times smaller, and its fine detail shimmered as aliasing. A placement reaching past the frame is
+/// scaled whole and cut. `None` (the two-by-two sampling then) when the placement is too large.
+fn render_rgb_filtered(
+    rgba: &[u8],
+    source: (u32, u32),
+    placement: Placement,
+    (output_width, output_height): (u32, u32),
+) -> Option<Vec<u8>> {
+    let (x, y) = (placement.x, placement.y);
+    let (width, height) = (placement.width, placement.height);
+    let inside = x >= 0
+        && y >= 0
+        && x.checked_add(i64::from(width))? <= i64::from(output_width)
+        && y.checked_add(i64::from(height))? <= i64::from(output_height);
+    if inside {
+        let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+        return crate::resample::render_rgb_filtered(
+            rgba,
+            source,
+            (x, y, width, height),
+            (output_width, output_height),
+        );
+    }
+    let frame = u64::from(output_width).checked_mul(u64::from(output_height))?;
+    if u64::from(width).checked_mul(u64::from(height))? > frame.checked_mul(MOST_SCALED_FRAMES)? {
+        return None;
+    }
+    let whole =
+        crate::resample::render_rgb_filtered(rgba, source, (0, 0, width, height), (width, height))?;
+    let (ow, oh) = (
+        usize::try_from(output_width).ok()?,
+        usize::try_from(output_height).ok()?,
+    );
+    let mut rgb = vec![0u8; ow.checked_mul(oh)?.checked_mul(3)?];
+    let pw = usize::try_from(width).ok()?;
+    let left_at = usize::try_from(x.max(0)).ok()?;
+    let (left, top) = (x.max(0), y.max(0));
+    let right = x
+        .checked_add(i64::from(width))?
+        .min(i64::from(output_width));
+    let bottom = y
+        .checked_add(i64::from(height))?
+        .min(i64::from(output_height));
+    if left >= right || top >= bottom {
+        return Some(rgb);
+    }
+    let columns = usize::try_from(right - left).ok()?;
+    let from_x = usize::try_from(left - x).ok()?;
+    for row in top..bottom {
+        let from_y = usize::try_from(row - y).ok()?;
+        let to_y = usize::try_from(row).ok()?;
+        let from = (from_y.checked_mul(pw)?.checked_add(from_x)?).checked_mul(3)?;
+        let to = to_y.checked_mul(ow)?.checked_add(left_at)?.checked_mul(3)?;
+        let line = whole.get(from..from.checked_add(columns * 3)?)?;
+        rgb.get_mut(to..to.checked_add(columns * 3)?)?
+            .copy_from_slice(line);
+    }
+    Some(rgb)
 }
 
 /// [`render_rgb`] a pixel at a time, as it was before M6.365: what its result is checked against.
@@ -1223,8 +1291,10 @@ fn write_u16_le<W: Write>(path: &Path, writer: &mut W, value: u16) -> Result<(),
 mod tests {
     use super::{FOUR_THREE, Placement, SIXTEEN_NINE, SlideFit, placement, slide_rgb};
 
-    /// M6.365: the slideshow's scaler gives, byte for byte, what the pixel-at-a-time one gave: inside the frame,
+    /// M6.365: the two-by-two scaler gives, byte for byte, what the pixel-at-a-time one gave: inside the frame,
     /// reaching past each edge (pan and zoom), enlarged and reduced, with see-through pixels, and wholly outside.
+    /// (M6.650: the slideshow scales with the filtered scaler; this one is what is left when a placement is too
+    /// large for it.)
     #[test]
     fn the_slide_scaler_gives_the_pixel_at_a_time_bytes() {
         let (sw, sh) = (37u32, 23u32);
@@ -1259,12 +1329,79 @@ mod tests {
                     height,
                 };
                 assert_eq!(
-                    super::render_rgb(picture, sw, sh, placement, (720, 480)),
+                    crate::hd::render_rgb_placed(
+                        picture,
+                        (sw, sh),
+                        (x, y, width, height),
+                        (720, 480)
+                    ),
                     super::render_rgb_one_by_one(picture, sw, sh, placement, (720, 480)),
                     "{x} {y} {width} {height}"
                 );
             }
         }
+    }
+
+    /// M6.650: a slide is scaled with the filtered scaler: a fine checkerboard photo made smaller averages to grey
+    /// (sampled two by two it showed a pattern), inside the frame and reaching past it (cut to the frame, black
+    /// around a letterboxed one); a placement too large for it falls back to the two-by-two scaler.
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn a_slide_is_scaled_with_the_filter() {
+        let (sw, sh) = (2000u32, 1500u32);
+        let rgba: Vec<u8> = (0..sh)
+            .flat_map(|y| {
+                (0..sw).flat_map(move |x| {
+                    let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+                    [value, value, value, 255]
+                })
+            })
+            .collect();
+        let range = |rgb: &[u8]| {
+            rgb.iter()
+                .fold((255u8, 0u8), |(low, high), v| (low.min(*v), high.max(*v)))
+        };
+        // Letterboxed inside the frame.
+        let fit = Placement {
+            x: 40,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        let rgb = super::render_rgb(&rgba, sw, sh, fit, (720, 480)).unwrap();
+        let picture: Vec<u8> = rgb
+            .chunks(720 * 3)
+            .flat_map(|row| row[40 * 3..680 * 3].to_vec())
+            .collect();
+        let (low, high) = range(&picture);
+        assert!(low >= 100 && high <= 155, "{low}..{high}");
+        assert_eq!(&rgb[..3], [0, 0, 0]);
+        let bilinear =
+            crate::hd::render_rgb_placed(&rgba, (sw, sh), (40, 0, 640, 480), (720, 480)).unwrap();
+        let (low, high) = range(&bilinear[40 * 3..680 * 3]);
+        assert!(high - low > 150, "{low}..{high}");
+        // Filling the frame, reaching past its top and bottom: cut, every pixel grey.
+        let fill = Placement {
+            x: 0,
+            y: -30,
+            width: 720,
+            height: 540,
+        };
+        let rgb = super::render_rgb(&rgba, sw, sh, fill, (720, 480)).unwrap();
+        assert_eq!(rgb.len(), 720 * 480 * 3);
+        let (low, high) = range(&rgb);
+        assert!(low >= 100 && high <= 155, "{low}..{high}");
+        // Far larger than the frame: the two-by-two scaler.
+        let huge = Placement {
+            x: -2000,
+            y: -2000,
+            width: 6000,
+            height: 4500,
+        };
+        assert_eq!(
+            super::render_rgb(&rgba, sw, sh, huge, (720, 480)),
+            crate::hd::render_rgb_placed(&rgba, (sw, sh), (-2000, -2000, 6000, 4500), (720, 480))
+        );
     }
 
     /// M6.294: a slide whose alpha channel is ignored keeps its colours, every pixel opaque.

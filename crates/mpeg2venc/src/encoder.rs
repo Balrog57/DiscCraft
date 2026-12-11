@@ -2,8 +2,10 @@
 
 use crate::bitwriter::BitWriter;
 use crate::dct;
+use crate::lookahead;
 use crate::motion;
 use crate::quant;
+use crate::trellis;
 use crate::vlc;
 use crate::{EncodeError, Frame420, Standard};
 use std::sync::OnceLock;
@@ -308,14 +310,26 @@ pub struct Encoder {
     /// Frames given to [`Encoder::push_frame`] that wait for the reference picture after them, with their display
     /// numbers.
     pending: Vec<(Frame420, u64)>,
+    /// M6.647: small copies of the last reference picture's source and of the [`Encoder::pending`] frames', which
+    /// decide how many B pictures the next P picture comes after ([`lookahead`]); `None` keeps `b_frames` always.
+    lookahead: Option<Lookahead>,
+    /// How many frames the P picture being coded is from its reference (B pictures: at most one fewer).
+    span: u8,
     /// Frames given to [`Encoder::push_frame`] so far.
     pushed: u64,
-    /// The display number of the current GOP's I picture ([`Encoder::push_frame`]).
+    /// The display number of the current GOP's first picture in display order ([`Encoder::push`]): its I picture's,
+    /// or an open GOP's first leading B picture's (temporal_reference 0).
     gop_first: u64,
     quant_b: u8,
-    /// The temporal references of [`Encoder::reference`] and [`Encoder::older_reference`].
-    reference_tr: u32,
-    older_reference_tr: u32,
+    /// The display numbers of [`Encoder::reference`] and [`Encoder::older_reference`]: a B picture's place between
+    /// them (M6.658: an open GOP's leading B pictures lie between the GOP before's last reference picture and the
+    /// GOP's I picture, whose temporal references count from different GOPs).
+    reference_display: u64,
+    older_reference_display: u64,
+    /// M6.658: regular GOPs ([`GopStart::Open`]) are open ([`Encoder::set_open_gops`]).
+    open_gops: bool,
+    /// The GOP header of the picture being coded: its closed_gop, and the display number its time code is of.
+    gop_header: (bool, u64),
     /// The display number of the picture being coded (3:2 pulldown's fields and the GOP's time code go by it).
     coding_display: u64,
     /// The display number of the picture coded before it (the VBV buffer fills while that one is shown).
@@ -323,6 +337,77 @@ pub struct Encoder {
     /// A progressive sequence at this rate ([`Encoder::set_progressive`]); `None`: the standard's 29.97 or 25 frames
     /// a second, a sequence that may be interlaced.
     progressive: Option<FrameRate>,
+    /// M6.740: how many frames the sequence has ([`Encoder::set_frame_count`]), when known.
+    frame_count: Option<u64>,
+    /// M6.740: the first pass of two ([`Encoder::set_first_pass`]).
+    first_pass: bool,
+    /// M6.741: each frame's costs on the small copies, by display number ([`Encoder::set_scan`]); empty without a
+    /// scan.
+    scan: Vec<(f32, f32)>,
+}
+
+/// M6.741: the most frames a [`Scan`] keeps (ten hours at 60 frames a second, 8 bytes a frame): a longer sequence is
+/// coded without it.
+const MAX_SCAN_FRAMES: usize = 10 * 60 * 60 * 60;
+
+/// M6.741: what each frame of a sequence costs on the look-ahead's small copies, gathered over the whole sequence
+/// before it is coded, so one-pass VBR foretells the pictures ahead by what they are ([`Encoder::set_scan`]) instead of
+/// by the pictures coded so far: each frame's cost coded on its own and predicted from the frame before it.
+#[derive(Debug, Clone, Default)]
+pub struct Scan {
+    costs: Vec<(f32, f32)>,
+    previous: Option<lookahead::Small>,
+    /// More frames than [`MAX_SCAN_FRAMES`] were given: the scan is not used.
+    too_long: bool,
+}
+
+impl Scan {
+    /// An empty scan.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Measures the next frame, in display order: the frames the encoder is to be given, one by one.
+    pub fn push(&mut self, frame: &Frame420) {
+        if self.too_long {
+            return;
+        }
+        if self.costs.len() >= MAX_SCAN_FRAMES {
+            *self = Self {
+                too_long: true,
+                ..Self::default()
+            };
+            return;
+        }
+        let small = lookahead::Small::of(frame);
+        let intra = small.intra_cost();
+        let inter = self
+            .previous
+            .as_ref()
+            .map_or(intra, |previous| small.inter_cost(previous));
+        // `as` keeps a cost's first digits, all the forecast needs.
+        self.costs.push((intra as f32, inter as f32));
+        self.previous = Some(small);
+    }
+
+    /// How many frames were measured (none once there were too many).
+    #[must_use]
+    pub fn frames(&self) -> usize {
+        self.costs.len()
+    }
+}
+
+/// M6.647: the small copies [`lookahead::plan`] decides on.
+#[derive(Debug, Clone, Default)]
+struct Lookahead {
+    /// The last reference picture's (in display order).
+    reference: Option<lookahead::Small>,
+    /// The frames' that wait, as [`Encoder::pending`].
+    pending: Vec<lookahead::Small>,
+    /// M6.740: what the frames about to be coded cost on the small copies, as the pictures they are coded as (their
+    /// display numbers): how much harder or easier a picture is than the last ones of its type, before it is coded.
+    costs: Vec<(u64, f64)>,
 }
 
 /// The largest f_code: main profile's vertical vectors (13818-2 table 8-8).
@@ -340,10 +425,23 @@ pub struct CodedPicture {
     pub display: u64,
     /// What it took.
     pub stats: PictureStats,
-    /// Whether it starts a (closed) GOP: an I picture after the sequence header.
+    /// Whether it starts a GOP: an I picture after the sequence header (an open GOP's leading B pictures come
+    /// after it in decoding order, M6.658).
     pub gop_start: bool,
     /// Whether it is an I or P picture, a reference of the pictures after it; `false` for a B picture.
     pub reference: bool,
+}
+
+/// How a frame given to [`Encoder::push`] starts a GOP (M6.658).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GopStart {
+    /// The frame goes on in the GOP (the sequence's first frame starts one anyway, closed, and so does a frame that
+    /// would make the GOP longer than a DVD allows, as a regular one).
+    Continue,
+    /// A regular GOP starts with it: open with [`Encoder::set_open_gops`], closed otherwise.
+    Open,
+    /// A closed GOP starts with it (a chapter or a layer break, where a DVD cell must begin).
+    Closed,
 }
 
 /// The best quality (Encore's presets' 5, its "High quality"): the whole search range, to half a pixel.
@@ -355,13 +453,48 @@ pub const MIN_QUALITY: u8 = 1;
 /// The fewest pixels a lower quality still searches either way.
 const LEAST_SEARCH: i32 = 4;
 
+/// The quantiser scale of each quantiser_scale_code 1 to 31 with q_scale_type 1 (13818-2 Table 7-6), which the video
+/// pictures use (M6.643): steps of 1 up to 8, then 2, 4 and 8, from 1 to 112 (the linear scale, twice the code,
+/// goes from 2 to 62 in steps of 2, too coarse at the fine end for an easy picture at a high rate).
+const NON_LINEAR_SCALE: [u16; 31] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72,
+    80, 88, 96, 104, 112,
+];
+
+/// The finest and the coarsest quantiser scale.
+const SCALE_RANGE: (f64, f64) = (1.0, 112.0);
+
+/// The quantiser scale of quantiser_scale_code `code` (1 to 31; out of range, the nearest) on the non-linear scale the
+/// video pictures use.
+pub fn scale_of(code: u8) -> u16 {
+    let index = usize::from(code.clamp(1, 31)) - 1;
+    NON_LINEAR_SCALE.get(index).copied().unwrap_or(112)
+}
+
+/// The quantiser_scale_code whose scale is nearest `scale` (by ratio).
+pub(crate) fn code_of_scale(scale: f64) -> u8 {
+    let scale = if scale.is_finite() {
+        scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
+    } else {
+        SCALE_RANGE.1
+    };
+    let mut best = (1_u8, f64::MAX);
+    for (index, entry) in NON_LINEAR_SCALE.iter().enumerate() {
+        let distance = (f64::from(*entry) / scale).ln().abs();
+        if distance < best.1 {
+            best = (u8::try_from(index + 1).unwrap_or(31), distance);
+        }
+    }
+    best.0
+}
+
 /// What one coded picture took: its bits, its quantiser_scale_code and whether it was an I picture. A first pass
 /// of two records these for the second ([`Encoder::plan_second_pass`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PictureStats {
     /// The picture's bits.
     pub bits: u64,
-    /// Its quantiser_scale_code (2–31).
+    /// Its quantiser_scale_code (1–31, on the non-linear scale: [`scale_of`]).
     pub code: u8,
     /// An I picture.
     pub intra: bool,
@@ -369,9 +502,9 @@ pub struct PictureStats {
     pub bidirectional: bool,
 }
 
-/// How much of a picture's complexity its bits follow in a second pass (0: the same bits for every picture, 1:
-/// the same quantiser): between the two, so a hard scene gets more bits and an easy one gives some up, as
-/// two-pass encoders commonly do.
+/// How much of a picture's complexity its bits follow in a second pass (0: the same bits for every picture of a type,
+/// 1: the same quantiser, up to the types' steps): between the two, so a hard scene gets more bits and an easy one
+/// gives some up, as two-pass encoders commonly do.
 const PLAN_COMPRESSION: f64 = 0.6;
 
 /// How many pictures either side a first-pass picture's complexity is averaged with (those of its own type): one
@@ -381,26 +514,47 @@ const PLAN_BLUR: usize = 7;
 /// How much of the correction ([`TwoPassPlan::scale`]) the newest picture moves.
 const SCALE_STEP: f64 = 0.2;
 
-/// A second pass's bits for each picture (VBR 2 pass): the sequence's bits shared in proportion to each picture's
-/// complexity (first-pass bits × quantiser, averaged with its neighbours of the same type) raised to
-/// [`PLAN_COMPRESSION`], none more than it takes at the finest quantiser (the rest goes to the others); the bits
-/// spent beyond the plan so far are paid back over the next two GOPs.
+/// A second pass's bits for each picture (VBR 2 pass): the sequence's bits shared so that each picture's quantiser
+/// follows how hard its scene is (its complexity, first-pass bits × quantiser averaged with its neighbours of the same
+/// type, over its type's mean) to the power 1 − [`PLAN_COMPRESSION`], times its type's step as one pass has it (an I
+/// picture finest, a P picture [`P_TO_I_CODE`] times coarser, a B picture [`B_TO_I_CODE`] times: M6.642, the plan
+/// had shared the bits by complexity alone, which quantised the I pictures, the most complex, coarsest and the B
+/// pictures finest); none more than it takes at the finest quantiser (the rest goes to the others); the bits spent
+/// beyond the plan so far are paid back over the next two GOPs.
 #[derive(Debug, Clone, PartialEq)]
 struct TwoPassPlan {
     complexity: Vec<f64>,
     target: Vec<f64>,
+    /// Each picture's type ([`picture_kind`]).
+    kinds: Vec<usize>,
     debt: f64,
     /// How many times its foretold bits (complexity over quantiser) a picture of this pass took, lately: coded
     /// finer than in the first pass, a picture takes more than its complexity says. Pictures at the finest
-    /// quantiser are left out (their bits do not follow it).
-    scale: f64,
+    /// quantiser are left out (their bits do not follow it). One for each picture type (M6.660: I, P and B pictures
+    /// stray from their complexities differently, and one shared by all swung with each I picture).
+    scale: [f64; 3],
 }
+
+/// A picture's type as an index: 0 an I picture, 1 a P picture, 2 a B picture.
+fn picture_kind(picture: &PictureStats) -> usize {
+    match (picture.intra, picture.bidirectional) {
+        (true, _) => 0,
+        (false, false) => 1,
+        (false, true) => 2,
+    }
+}
+
+/// The steps of a second pass's plan between the picture types' quantisers (I, P, B): P [`P_TO_I_CODE`] times the I
+/// picture's, as one pass has it, and B (M6.660) 1.2 times the P picture's rather than one pass's 1.4. With the plan
+/// followed closely (M6.660), finer B pictures measured better on DVDs (VMAF 0.05 to 0.35 at 4 and 7 Mbit/s; 1.1 alike,
+/// 1.3 and 1.4 lower, 1.6 lower still though its PSNR was higher).
+const PLAN_STEPS: [f64; 3] = [1.0, P_TO_I_CODE, P_TO_I_CODE * 1.2];
 
 impl TwoPassPlan {
     fn new(first: &[PictureStats], frame_bits: f64) -> Self {
         let raw: Vec<f64> = first
             .iter()
-            .map(|picture| (picture.bits as f64 * f64::from(picture.code)).max(1.0))
+            .map(|picture| (picture.bits as f64 * f64::from(scale_of(picture.code))).max(1.0))
             .collect();
         let complexity: Vec<f64> = first
             .iter()
@@ -422,14 +576,36 @@ impl TwoPassPlan {
                 if count > 0.0 { sum / count } else { 1.0 }
             })
             .collect();
-        let weights: Vec<f64> = complexity
+        // Each type's mean complexity: a picture's scene is hard or easy against the pictures of its own type.
+        let type_of = picture_kind;
+        let mut sums = [(0.0_f64, 0.0_f64); 3];
+        for (picture, complexity) in first.iter().zip(&complexity) {
+            if let Some((sum, count)) = sums.get_mut(type_of(picture)) {
+                *sum += complexity;
+                *count += 1.0;
+            }
+        }
+        let steps = PLAN_STEPS;
+        // A picture's bits at the quantiser its type's step times its scene's hardness to 1 − PLAN_COMPRESSION asks
+        // (the common factor, the sequence's quantiser, is what the shares below leave out).
+        let weights: Vec<f64> = first
             .iter()
-            .map(|complexity| complexity.powf(PLAN_COMPRESSION))
+            .zip(&complexity)
+            .map(|(picture, complexity)| {
+                let kind = type_of(picture);
+                let mean = sums
+                    .get(kind)
+                    .filter(|(_, count)| *count > 0.0)
+                    .map_or(*complexity, |(sum, count)| sum / count)
+                    .max(1.0);
+                let step = steps.get(kind).copied().unwrap_or(1.0);
+                complexity / (step * (complexity / mean).powf(1.0 - PLAN_COMPRESSION))
+            })
             .collect();
-        // At most what a picture takes at the finest quantiser (2); what that leaves goes to the others.
+        // At most what a picture takes at the finest quantiser; what that leaves goes to the others.
         let caps: Vec<f64> = complexity
             .iter()
-            .map(|complexity| complexity / 2.0)
+            .map(|complexity| complexity / SCALE_RANGE.0)
             .collect();
         // `as` is exact for a sequence's count of pictures.
         let total = frame_bits * first.len() as f64;
@@ -476,22 +652,39 @@ impl TwoPassPlan {
         Self {
             complexity,
             target,
+            kinds: first.iter().map(picture_kind).collect(),
             debt: 0.0,
-            scale: 1.0,
+            scale: [1.0; 3],
         }
     }
 
     /// The quantiser_scale_code for picture `index`, aiming at its planned bits less its share of the debt and
-    /// leaving the VBV margin free of the `available` bits; `None` past the plan.
+    /// leaving the VBV margin free of the `available` bits; `None` past the plan. The debt is paid back over the
+    /// next two GOPs' pictures (or those left), each picture in proportion to its planned bits (M6.660: an equal
+    /// share for every picture took a large part of a B picture's bits and little of an I picture's, and the last
+    /// GOPs' debt was left: 2 % over the target).
     fn code(&self, index: usize, budget: Budget, available: u64) -> Option<u8> {
         let complexity = *self.complexity.get(index)?;
         let target = *self.target.get(index)?;
-        let payback = self.debt / (2.0 * budget.gop_frames.max(1.0));
-        let aimed = (target - payback).max(target * MIN_TARGET_SHARE);
+        // `as` is exact for a GOP's few frames.
+        let window = ((2.0 * budget.gop_frames).round() as usize).max(1);
+        let ahead: f64 = self.target.iter().skip(index).take(window).sum();
+        let factor = if ahead > 0.0 {
+            1.0 - self.debt / ahead
+        } else {
+            1.0
+        };
+        let aimed = target * factor.clamp(MIN_TARGET_SHARE, MAX_TARGET_SHARE);
         let available = available as f64;
         let room = (available - VBV_MARGIN * budget.vbv_bits).max(available / 2.0);
         let aimed = aimed.min(room).max(1.0);
-        Some((complexity * self.scale / aimed).round().clamp(2.0, 31.0) as u8)
+        let scale = self
+            .kinds
+            .get(index)
+            .and_then(|kind| self.scale.get(*kind))
+            .copied()
+            .unwrap_or(1.0);
+        Some(code_of_scale(complexity * scale / aimed))
     }
 
     /// Notes that picture `index` took `bits` at `code`.
@@ -499,37 +692,121 @@ impl TwoPassPlan {
         if let Some(target) = self.target.get(index) {
             self.debt += bits as f64 - target;
         }
-        if let Some(complexity) = self.complexity.get(index).filter(|_| code > 2) {
-            let foretold = complexity / f64::from(code);
+        if let Some(complexity) = self.complexity.get(index).filter(|_| code > 1) {
+            let foretold = complexity / f64::from(scale_of(code));
             if foretold > 0.0 {
                 let ratio = (bits as f64 / foretold).clamp(0.25, 4.0);
-                self.scale =
-                    (self.scale * (1.0 - SCALE_STEP) + ratio * SCALE_STEP).clamp(0.25, 4.0);
+                let kind = self.kinds.get(index).copied().unwrap_or(0);
+                if let Some(scale) = self.scale.get_mut(kind) {
+                    *scale = (*scale * (1.0 - SCALE_STEP) + ratio * SCALE_STEP).clamp(0.25, 4.0);
+                }
             }
         }
     }
 }
 
-/// Picture-level rate control in the manner of MPEG-2 Test Model 5: each picture type has a complexity
-/// (bits × quantiser_scale_code, so a picture coded at code `q` is expected to take `complexity / q` bits); a nominal
-/// GOP's bits are shared between its I picture and its P pictures in proportion to their complexities; and the bits
-/// spent beyond the average so far are paid back over the next two GOPs, so the average converges on the target.
+/// Picture-level rate control. Each picture type has a complexity (bits × quantiser scale, so a picture coded at scale
+/// `q` is expected to take `complexity / q` bits). At a constant bit rate (CBR), in the manner of MPEG-2 Test Model 5:
+/// a nominal GOP's bits are shared between its I, P and B pictures in proportion to their complexities, and the bits
+/// spent beyond the average so far are paid back over the next two GOPs. In one-pass VBR (M6.740), as a second pass
+/// shares them ([`RateControl::shared_code`]).
 #[derive(Debug, Clone, Default)]
 struct RateControl {
     complexity_i: Option<f64>,
     complexity_p: Option<f64>,
     complexity_b: Option<f64>,
-    /// Bits spent beyond the average budget so far (negative when under it).
+    /// Bits spent beyond the average budget so far (negative when under it), savings kept for two GOPs: CBR's.
     debt: f64,
+    /// M6.740: the pictures coded so far of each type (I, P, B, as [`picture_kind`]): how many, the sum of their
+    /// complexities, and the sum of their complexities to the power [`PLAN_COMPRESSION`] (their bits at one
+    /// quantiser of the shared ones).
+    coded: [f64; 3],
+    complexities: [f64; 3],
+    powered: [f64; 3],
+    /// M6.740: bits spent beyond the average budget so far, all of them (one-pass VBR's).
+    owed: f64,
+    /// M6.740: what the last pictures of each type cost on the look-ahead's small copies, averaged as the
+    /// complexities are: a picture that costs more than them is foretold that much more complex.
+    estimates: [Option<f64>; 3],
+    /// M6.741: the scan's sums ([`Encoder::set_scan`]), when there is one.
+    scan: Option<ScanTotals>,
 }
 
-/// The quantiser_scale_code of the first picture, before any complexity is known.
-const FIRST_CODE: u8 = 6;
+/// M6.741: a [`Scan`]'s costs summed for the rate control, each as [`ScanTotals::powered`] has it (as the
+/// complexities are summed in [`RateControl::powered`]).
+#[derive(Debug, Clone, Copy, Default)]
+struct ScanTotals {
+    /// The frames not coded yet: how many, the sum of their costs on their own and the sum of their costs from the
+    /// frame before.
+    left: [f64; 3],
+    /// The pictures coded so far of each type (I, P, B): the sum of their costs, an I picture's on its own and a P or
+    /// B picture's from the frame before.
+    coded: [f64; 3],
+}
+
+impl ScanTotals {
+    fn of(costs: &[(f32, f32)]) -> Self {
+        let mut left = [0.0; 3];
+        for &(intra, inter) in costs {
+            let (intra, inter) = Self::powered((intra, inter));
+            left[0] += 1.0;
+            left[1] += intra;
+            left[2] += inter;
+        }
+        Self {
+            left,
+            coded: [0.0; 3],
+        }
+    }
+
+    /// A frame's two costs (at least [`SCAN_FLOOR`]) to the power [`SCAN_POWER`] × [`PLAN_COMPRESSION`]: as a
+    /// complexity to the power [`PLAN_COMPRESSION`].
+    fn powered((intra, inter): (f32, f32)) -> (f64, f64) {
+        let power = |cost: f32| {
+            f64::from(cost)
+                .max(SCAN_FLOOR)
+                .powf(SCAN_POWER * PLAN_COMPRESSION)
+        };
+        (power(intra), power(inter))
+    }
+
+    /// Notes that a picture of type `kind` was coded, whose frame cost `costs`.
+    fn coded(&mut self, kind: usize, costs: (f32, f32)) {
+        let (intra, inter) = Self::powered(costs);
+        for (left, cost) in self.left.iter_mut().zip([1.0, intra, inter]) {
+            *left = (*left - cost).max(0.0);
+        }
+        if let Some(coded) = self.coded.get_mut(kind) {
+            *coded += if kind == 0 { intra } else { inter };
+        }
+    }
+}
+
+/// M6.741: a picture's complexity goes as its frame's scan cost to about this power (fitted for each picture type over
+/// 23 encodes, 5,760 pictures: 1.0 to 1.3; the I pictures of a clip joined from six scenes 1.5). As a forecast of the
+/// pictures left, the error (|log| on average) was 0.43 as the pictures so far, and 0.13, 0.11, 0.09 and 0.08 with 1.0,
+/// 1.1, 1.2 and 1.3 (on the joined clip 0.50, and 0.15, 0.17, 0.19 and 0.23). In the encodes 1.2 measured 0.05 VMAF
+/// better than 1.1 over 20 clips; 1.3 0.03 better still, but 0.05 to 0.08 worse on the joined clip.
+const SCAN_POWER: f64 = 1.2;
+/// M6.741: the least a frame's scan cost counts as (about one for each 8 x 8 block of the small copies): a still or
+/// black frame costs nothing on them, but its pictures still take their headers and macroblocks' bits.
+const SCAN_FLOOR: f64 = 1000.0;
+/// M6.741: how far (a ratio either way) the scan may move one-pass VBR's forecast of the pictures ahead from the one
+/// without it ([`Budget::near`]): a scan that misjudges does not take the sequence far from its target. Still pictures
+/// are all overhead, which their scan (nothing to code) does not show: with the costs to the power 1.3 and no bound, a
+/// synthetic still scene and then a hard one ended at 0.12 of the target. The 20 clips measured stay within 2; a
+/// bound of 2 lowered the clip joined from six scenes by 0.03 to 0.04 VMAF, 3 left it within 0.01 of unbounded.
+const SCAN_RANGE: f64 = 3.0;
+
+/// The quantiser_scale_code of the first picture, before any complexity is known (scale 12; M6.643: the first I
+/// picture is coded again at its share when this misses it by far).
+const FIRST_CODE: u8 = 10;
 /// A P picture takes about this share of an I picture's bits at the same quantiser, until one has been coded.
 const P_TO_I_COMPLEXITY: f64 = 0.35;
-/// How far the quantiser of a picture type may fall from the last one of its type (it may rise any amount), so one
-/// nearly empty picture (a still, a repeated frame) does not make the next real one far too large.
-const MAX_CODE_FALL: u8 = 3;
+/// How far the quantiser scale of a picture type may fall from the last one of its type, as a share of it (it may rise
+/// any amount), so one nearly empty picture (a still, a repeated frame) does not make the next real one far too
+/// large.
+const MAX_SCALE_FALL: f64 = 0.6;
 /// How much coarser a P picture is quantised than an I picture (Test Model 5's K_p): the I picture is the
 /// reference the GOP's P pictures are predicted from, so its quality carries.
 const P_TO_I_CODE: f64 = 1.25;
@@ -538,15 +815,212 @@ const B_TO_I_COMPLEXITY: f64 = 0.2;
 /// How much coarser a B picture is quantised than an I picture (Test Model 5's K_b of 1.4 over a P picture's): no
 /// picture is predicted from it.
 const B_TO_I_CODE: f64 = P_TO_I_CODE * 1.4;
+/// How far (as a ratio of quantiser scales) the first I picture's quantiser may be from the one its measured
+/// complexity asks for and still be kept (M6.643).
+const FIRST_KEPT: (f64, f64) = (0.8, 1.25);
 /// The smallest share of its nominal budget a picture gets however large the debt.
 const MIN_TARGET_SHARE: f64 = 0.25;
+/// The most of its planned bits a second pass's picture is aimed at while it pays back bits spent short (M6.660).
+const MAX_TARGET_SHARE: f64 = 2.0;
 /// The VBV buffer a picture's target leaves free, as a share of the buffer.
 const VBV_MARGIN: f64 = 0.1;
+/// M6.740: over how many seconds of pictures one-pass VBR pays back the bits it spent beyond the average (or saved),
+/// at most: the pictures left when the encoder knows how many there are ([`Encoder::set_frame_count`]) and they are
+/// fewer, so the sequence ends on its target.
+const ONE_PASS_HORIZON_SECONDS: f64 = 30.0;
+/// M6.740: how long a scene is taken to last, seconds: the pictures ahead within about this are foretold like the scene
+/// now, the ones after them like the pictures so far on average.
+const SCENE_SECONDS: f64 = 5.0;
+/// M6.740: the most of its average bits one-pass VBR aims a picture at while it spends what it saved.
+const ONE_PASS_MOST_SHARE: f64 = 4.0;
+/// M6.740: how far a picture's look-ahead cost may move its foretold complexity from its type's last ones.
+const ESTIMATE_RANGE: (f64, f64) = (0.25, 4.0);
+/// M6.740: the finest a P or B picture is quantised in one-pass VBR, as a ratio to the last I picture's scale.
+const ONE_PASS_FLOOR_TO_I: f64 = 0.8;
+/// M6.740: how many pictures before the one being coded the look-ahead's costs are kept for.
+const COSTS_KEPT: u64 = 64;
+
+/// A picture type's index, as [`picture_kind`].
+fn kind_of(picture_type: PictureType) -> usize {
+    match picture_type {
+        PictureType::I => 0,
+        PictureType::P => 1,
+        PictureType::B => 2,
+    }
+}
 
 impl RateControl {
-    /// The quantiser_scale_code (2–31) for the next picture of `picture_type`, aiming at its share of the budget
-    /// and leaving the VBV margin free of the `available` bits. `codes` are the last I, P and B pictures' codes.
+    /// The quantiser_scale_code (1–31) for the next picture of `picture_type`, leaving the VBV margin free of the
+    /// `available` bits. `codes` are the last I, P and B pictures' codes. At a constant bit rate Test Model 5's
+    /// ([`RateControl::nominal_code`]); else one-pass VBR's ([`RateControl::shared_code`]).
     fn code(
+        &self,
+        picture_type: PictureType,
+        budget: Budget,
+        available: u64,
+        (codes, estimate): ((u8, u8, u8), Option<f64>),
+    ) -> u8 {
+        if budget.constant {
+            self.nominal_code(picture_type, budget, available, codes)
+        } else {
+            self.shared_code(picture_type, budget, available, (codes, estimate))
+        }
+    }
+
+    /// M6.740: one-pass VBR's quantiser, as a second pass's plan ([`TwoPassPlan`]) has it but with what is known so
+    /// far: each picture's quantiser scale is its type's step ([`PLAN_STEPS`]) times its complexity over the mean
+    /// complexity of its type so far to the power 1 − [`PLAN_COMPRESSION`], times one factor for the sequence. The
+    /// factor makes the pictures ahead take the bits a picture has on average, less what was spent beyond it so far
+    /// over [`Budget::horizon`] pictures; the pictures ahead are foretold as the scene now for the [`Budget::near`]
+    /// share of them and as the pictures so far (with one nominal GOP of the complexities first measured, so that
+    /// the first GOP's few pictures do not decide it alone) for the rest. A picture's complexity is its type's last
+    /// ones' times how much more its look-ahead cost is than theirs ([`ESTIMATE_RANGE`]). A hard scene takes more
+    /// bits than an easy one, as in a second pass, instead of every GOP taking its nominal bits (Test Model 5's way,
+    /// which one pass had used). M6.741: with a scan of the sequence ([`Encoder::set_scan`]), the pictures ahead are
+    /// foretold by it instead ([`RateControl::scanned_ahead`]), within [`SCAN_RANGE`] of that forecast.
+    fn shared_code(
+        &self,
+        picture_type: PictureType,
+        budget: Budget,
+        available: u64,
+        (codes, estimate): ((u8, u8, u8), Option<f64>),
+    ) -> u8 {
+        let Some(complexity_i) = self.complexity_i else {
+            return FIRST_CODE;
+        };
+        let newest = [
+            complexity_i,
+            self.complexity_p
+                .unwrap_or(complexity_i * P_TO_I_COMPLEXITY),
+            self.complexity_b
+                .unwrap_or(complexity_i * B_TO_I_COMPLEXITY),
+        ];
+        let mean = |kind: usize| -> f64 {
+            let count = self.coded.get(kind).copied().unwrap_or(0.0);
+            let value = if count > 0.0 {
+                self.complexities.get(kind).copied().unwrap_or(0.0) / count
+            } else {
+                newest.get(kind).copied().unwrap_or(1.0)
+            };
+            value.max(1.0)
+        };
+        let step = |kind: usize| PLAN_STEPS.get(kind).copied().unwrap_or(1.0);
+        let spread = 1.0 - PLAN_COMPRESSION;
+        // A picture's bits at a factor of 1: its complexity^0.6 × its type's mean^0.4 / its type's step.
+        let at_one = |kind: usize, complexity: f64| {
+            complexity.max(1.0).powf(PLAN_COMPRESSION) * mean(kind).powf(spread) / step(kind)
+        };
+        let (count_p, count_b) = budget.inter_counts();
+        let gop = budget.gop_frames.max(1.0);
+        let nominal =
+            (at_one(0, mean(0)) + count_p * at_one(1, mean(1)) + count_b * at_one(2, mean(2)))
+                / gop;
+        let coded: f64 = (0..3)
+            .map(|kind| {
+                self.powered.get(kind).copied().unwrap_or(0.0) * mean(kind).powf(spread)
+                    / step(kind)
+            })
+            .sum();
+        let pictures: f64 = self.coded.iter().sum();
+        let long = (coded + gop * nominal) / (pictures + gop);
+        // The scene now: each type's newest complexity in a nominal GOP's mix.
+        let recent = (at_one(0, newest[0])
+            + count_p * at_one(1, newest[1])
+            + count_b * at_one(2, newest[2]))
+            / gop;
+        let weight = |kind: usize| mean(kind).powf(spread) / step(kind);
+        let foretold = budget.near * recent + (1.0 - budget.near) * long;
+        // M6.741: with a scan, the pictures ahead as the scan foretells them, within SCAN_RANGE of the above.
+        let per_picture = match self.scanned_ahead(&weight, &newest, budget) {
+            Some(ahead) => ahead.clamp(foretold / SCAN_RANGE, foretold * SCAN_RANGE),
+            None => foretold,
+        };
+        let frame_bits = budget.frame_bits.max(1.0);
+        let aimed = (frame_bits - self.owed / budget.horizon.max(1.0)).clamp(
+            MIN_TARGET_SHARE * frame_bits,
+            ONE_PASS_MOST_SHARE * frame_bits,
+        );
+        let factor = per_picture / aimed;
+        let kind = kind_of(picture_type);
+        let complexity = newest.get(kind).copied().unwrap_or(1.0).max(1.0);
+        // The look-ahead's measure of this picture against the last ones of its type (M6.740).
+        let complexity = match (estimate, self.estimates.get(kind).copied().flatten()) {
+            (Some(estimate), Some(before)) => {
+                complexity
+                    * (estimate.max(1.0) / before.max(1.0))
+                        .clamp(ESTIMATE_RANGE.0, ESTIMATE_RANGE.1)
+            }
+            _ => complexity,
+        };
+        let scale = factor * step(kind) * (complexity / mean(kind)).powf(spread);
+        let available = available as f64;
+        let room = (available - VBV_MARGIN * budget.vbv_bits)
+            .max(available / 2.0)
+            .max(1.0);
+        let last = match picture_type {
+            PictureType::I => codes.0,
+            PictureType::P => codes.1,
+            PictureType::B => codes.2,
+        };
+        // A P or B picture no finer than the I picture its GOP is predicted from: the finer steps would code its
+        // quantising error over again.
+        let floor = match picture_type {
+            PictureType::I => SCALE_RANGE.0,
+            PictureType::P | PictureType::B => f64::from(scale_of(codes.0)) * ONE_PASS_FLOOR_TO_I,
+        };
+        let scale = scale
+            .max(complexity / room)
+            .max(f64::from(scale_of(last)) * MAX_SCALE_FALL)
+            .max(floor);
+        code_of_scale(scale)
+    }
+
+    /// M6.741: with a scan ([`Encoder::set_scan`]), the bits at a factor of 1 of the pictures not coded yet, on
+    /// average, in a nominal GOP's mix: each type's from the frames' costs ([`ScanTotals::powered`]), an I picture's on
+    /// its own and a P or B picture's from the frame before, times what its type's pictures so far took for theirs
+    /// (the sum of their complexities to the power [`PLAN_COMPRESSION`] over the sum of their costs); a type none of
+    /// whose pictures has been coded yet, its newest complexity ([`P_TO_I_COMPLEXITY`], [`B_TO_I_COMPLEXITY`]) times
+    /// how much more the frames ahead cost on their own than the I pictures so far. `None` without a scan, before the
+    /// first I picture or when no frame is left.
+    fn scanned_ahead(
+        &self,
+        weight: &dyn Fn(usize) -> f64,
+        newest: &[f64; 3],
+        budget: Budget,
+    ) -> Option<f64> {
+        let scan = self.scan?;
+        let [left, left_intra, left_inter] = scan.left;
+        let count_i = self.coded.first().copied().unwrap_or(0.0);
+        let scanned_i = scan.coded.first().copied().unwrap_or(0.0);
+        if left < 1.0 || count_i <= 0.0 || scanned_i <= 0.0 {
+            return None;
+        }
+        let ahead = [left_intra / left, left_inter / left, left_inter / left];
+        let harder = ahead[0] / (scanned_i / count_i);
+        let (count_p, count_b) = budget.inter_counts();
+        let mut sum = 0.0;
+        for (kind, share) in [(0, 1.0), (1, count_p), (2, count_b)] {
+            if share <= 0.0 {
+                continue;
+            }
+            let powered = self.powered.get(kind).copied().unwrap_or(0.0);
+            let scanned = scan.coded.get(kind).copied().unwrap_or(0.0);
+            let cost = ahead.get(kind).copied().unwrap_or(0.0);
+            let powered = if powered > 0.0 && scanned > 0.0 {
+                powered / scanned * cost
+            } else {
+                let newest = newest.get(kind).copied().unwrap_or(1.0);
+                newest.max(1.0).powf(PLAN_COMPRESSION) * harder
+            };
+            sum += share * powered * weight(kind);
+        }
+        let per_picture = sum / budget.gop_frames.max(1.0);
+        (per_picture.is_finite() && per_picture > 0.0).then_some(per_picture)
+    }
+
+    /// Test Model 5's quantiser (CBR's): the next picture of `picture_type` aims at its share of a nominal GOP's
+    /// bits, less its share of the debt.
+    fn nominal_code(
         &self,
         picture_type: PictureType,
         budget: Budget,
@@ -570,9 +1044,9 @@ impl RateControl {
         );
         let (count_p, count_b) = budget.inter_counts();
         let total = weight_i + count_p * weight_p + count_b * weight_b;
-        let floor_of = |ratio: f64| (f64::from(codes.0) * ratio).round().clamp(2.0, 31.0) as u8;
+        let floor_of = |ratio: f64| f64::from(scale_of(codes.0)) * ratio;
         let (complexity, share, last, floor) = match picture_type {
-            PictureType::I => (complexity_i, weight_i / total, codes.0, 2),
+            PictureType::I => (complexity_i, weight_i / total, codes.0, SCALE_RANGE.0),
             PictureType::P => (
                 complexity_p,
                 weight_p / total,
@@ -591,13 +1065,22 @@ impl RateControl {
         let available = available as f64;
         let room = (available - VBV_MARGIN * budget.vbv_bits).max(available / 2.0);
         let target = target.min(room).max(1.0);
-        let code = (complexity / target).round().clamp(2.0, 31.0) as u8;
-        code.max(last.saturating_sub(MAX_CODE_FALL)).max(floor)
+        let scale = (complexity / target)
+            .max(f64::from(scale_of(last)) * MAX_SCALE_FALL)
+            .max(floor);
+        code_of_scale(scale)
     }
 
-    /// Learns from a picture of `picture_type` coded in `bits` at `code`.
-    fn update(&mut self, picture_type: PictureType, bits: u64, code: u8, budget: Budget) {
-        let measured = bits as f64 * f64::from(code);
+    /// Learns from a picture of `picture_type` coded in `bits` at `code`, whose cost on the look-ahead's small copies
+    /// was `estimate` and, M6.741, whose frame's costs in the scan were `scanned`.
+    fn update(
+        &mut self,
+        picture_type: PictureType,
+        (bits, code): (u64, u8),
+        (estimate, scanned): (Option<f64>, Option<(f32, f32)>),
+        budget: Budget,
+    ) {
+        let measured = bits as f64 * f64::from(scale_of(code));
         let slot = match picture_type {
             PictureType::I => &mut self.complexity_i,
             PictureType::P => &mut self.complexity_p,
@@ -607,6 +1090,23 @@ impl RateControl {
         // Savings are kept for at most two GOPs, so a long still does not buy one burst much later.
         let gop_bits = budget.frame_bits * budget.gop_frames;
         self.debt = (self.debt + bits as f64 - budget.frame_bits).max(-2.0 * gop_bits);
+        let kind = kind_of(picture_type);
+        if let (Some(coded), Some(complexities), Some(powered)) = (
+            self.coded.get_mut(kind),
+            self.complexities.get_mut(kind),
+            self.powered.get_mut(kind),
+        ) {
+            *coded += 1.0;
+            *complexities += measured;
+            *powered += measured.max(1.0).powf(PLAN_COMPRESSION);
+        }
+        self.owed += bits as f64 - budget.frame_bits;
+        if let (Some(estimate), Some(slot)) = (estimate, self.estimates.get_mut(kind)) {
+            *slot = Some(slot.map_or(estimate, |previous| (previous + estimate) / 2.0));
+        }
+        if let (Some(scan), Some(costs)) = (self.scan.as_mut(), scanned) {
+            scan.coded(kind, costs);
+        }
     }
 }
 
@@ -619,6 +1119,14 @@ struct Budget {
     vbv_bits: f64,
     /// B pictures between reference pictures.
     b_frames: u8,
+    /// M6.740: a constant bit rate (the target is the peak) or a first pass of two: Test Model 5's rate control.
+    constant: bool,
+    /// M6.740: over how many pictures one-pass VBR pays back what it spent beyond the average
+    /// ([`ONE_PASS_HORIZON_SECONDS`]).
+    horizon: f64,
+    /// M6.740: the share of the pictures left (when the encoder knows how many) that are near enough to be like the
+    /// scene now ([`SCENE_SECONDS`]): the rest are foretold like the pictures so far on average.
+    near: f64,
 }
 
 impl Budget {
@@ -682,15 +1190,51 @@ impl Encoder {
             older_reference: None,
             b_frames: 0,
             pending: Vec::new(),
+            lookahead: Some(Lookahead::default()),
+            span: 1,
             pushed: 0,
             gop_first: 0,
             quant_b: FIRST_CODE,
-            reference_tr: 0,
-            older_reference_tr: 0,
+            reference_display: 0,
+            older_reference_display: 0,
+            open_gops: false,
+            gop_header: (true, 0),
             coding_display: 0,
             coded_display: None,
             progressive: None,
+            frame_count: None,
+            first_pass: false,
+            scan: Vec::new(),
         })
+    }
+
+    /// Gives one-pass VBR what every frame of the sequence costs (M6.741), measured before the encode over the same
+    /// frames ([`Scan`]): the pictures ahead are then foretold by their costs, at what the pictures coded so far took
+    /// for theirs, instead of as the pictures so far, so an easy part leaves bits for a harder one after it and a hard
+    /// part takes the bits an easier one after it will not need, as in a second pass. A scan of too many frames is
+    /// not used; frames past it end the forecast by it. It changes nothing at a constant bit rate, in a first pass
+    /// or in a second pass's planned pictures.
+    pub fn set_scan(&mut self, scan: Scan) {
+        if scan.too_long || scan.costs.is_empty() {
+            return;
+        }
+        self.rate.scan = Some(ScanTotals::of(&scan.costs));
+        self.scan = scan.costs;
+    }
+
+    /// Says how many frames the sequence will have (M6.740): one-pass VBR then pays back what it spent beyond its
+    /// average (or saved) by the last picture, so the sequence ends on its target. Without it, over half a minute of
+    /// pictures at most.
+    pub fn set_frame_count(&mut self, frames: u64) {
+        self.frame_count = Some(frames);
+    }
+
+    /// Makes this the first pass of two (M6.740): its quantisers come from Test Model 5's rate control (CBR's), as
+    /// one-pass VBR's had before, which the second pass's plan ([`Encoder::plan_second_pass`]) is made for. A
+    /// first pass with one-pass VBR's own rate control made the second pass 0.4 to 0.5 VMAF worse on a clip joined
+    /// from six scenes.
+    pub fn set_first_pass(&mut self) {
+        self.first_pass = true;
     }
 
     /// Makes the sequence progressive at `rate` (M12.35: a Blu-ray's 1080p, 1440 x 1080p and 720p): progressive_sequence
@@ -732,9 +1276,10 @@ impl Encoder {
 
     /// Codes the pictures as interlaced (M6.371): frames whose two fields were taken at different times, the top
     /// one first when `top_first`, and the pictures say they are not progressive. Each macroblock is transformed as
-    /// a frame or as two fields, whichever its levels are cheaper (dct_type), and (M12.36) a P or B picture's
+    /// a frame or as two fields, whichever codes it better (dct_type), and (M12.36) a P or B picture's
     /// macroblock is predicted as a frame or each of its fields from either field of a reference (field
-    /// prediction), whichever is clearly closer. A P or B picture keeps these tools while enough macroblocks of the
+    /// prediction), whichever codes it better (M6.663: the residual's squared error and bits and the vectors' bits,
+    /// by the trellis's measure). A P or B picture keeps these tools while enough macroblocks of the
     /// last picture of its type took them (they cost bits on every macroblock); each GOP measures again. Not with
     /// 3:2 pulldown (its pictures are progressive frames). The DVD transcodes use it for an interlaced source.
     pub fn set_interlaced(&mut self, top_first: bool) {
@@ -767,14 +1312,14 @@ impl Encoder {
     }
 
     /// The f_code and search range (pixels, from `search` for one picture's distance) of a picture of
-    /// `picture_type`: with B pictures a P picture is `b_frames + 1` pictures from its reference and a B picture up
-    /// to `b_frames`, so motion reaches that much further. The f_code is at most 5 (the vertical vectors of main
+    /// `picture_type`: with B pictures a P picture is up to `b_frames + 1` pictures from its reference (M6.647: as
+    /// many as its group's frames) and a B picture one fewer, so motion reaches that much further. The f_code is at most 5 (the vertical vectors of main
     /// profile, 13818-2 table 8-8), the search inside its range.
     fn reach(&self, picture_type: PictureType, search: i32) -> (u8, i32) {
         let distance: i32 = match (picture_type, self.b_frames) {
             (_, 0) | (PictureType::I, _) => 1,
-            (PictureType::P, b) => i32::from(b) + 1,
-            (PictureType::B, b) => i32::from(b),
+            (PictureType::P, _) => i32::from(self.span.max(1)),
+            (PictureType::B, _) => i32::from(self.span.saturating_sub(1).max(1)),
         };
         // f_code f reaches 8 << (f - 1) pixels; one step more for each doubling of the distance.
         let steps = u8::try_from(32 - (distance - 1).max(0).leading_zeros()).unwrap_or(0);
@@ -829,6 +1374,7 @@ impl Encoder {
             start_gop || self.frames_encoded == 0 || self.frames_in_gop >= self.max_gop();
         if is_gop_start {
             self.frames_in_gop = 0;
+            self.gop_header = (true, self.frames_encoded);
         }
         let picture_type = if is_gop_start {
             PictureType::I
@@ -870,10 +1416,33 @@ impl Encoder {
         frame: &Frame420,
         start_gop: bool,
     ) -> Result<Vec<CodedPicture>, EncodeError> {
+        let start = if start_gop {
+            GopStart::Closed
+        } else {
+            GopStart::Continue
+        };
+        self.push(frame, start)
+    }
+
+    /// [`Encoder::push_frame`], saying how the frame starts a GOP (M6.658). With B pictures and
+    /// [`Encoder::set_open_gops`], a regular GOP ([`GopStart::Open`]) is open: the frames that wait for it become
+    /// its leading B pictures, coded after its I picture from the GOP before's last reference picture and it,
+    /// instead of ending the GOP before with a P picture. A [`GopStart::Closed`] one (a chapter, a layer break, the
+    /// first frame) is closed; a GOP that would grow longer than a DVD allows ends at a regular start.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::encode_frame_gop`].
+    pub fn push(
+        &mut self,
+        frame: &Frame420,
+        start: GopStart,
+    ) -> Result<Vec<CodedPicture>, EncodeError> {
         validate_frame(frame, self.params.coded)?;
         let display = self.pushed;
         self.pushed = self.pushed.saturating_add(1);
         if self.b_frames == 0 {
+            let start_gop = start != GopStart::Continue;
             let gop_start =
                 start_gop || self.frames_encoded == 0 || self.frames_in_gop >= self.max_gop();
             let data = self.encode_frame_gop(frame, start_gop)?;
@@ -891,20 +1460,129 @@ impl Encoder {
                 reference: true,
             }]);
         }
+        // The GOP so far, from its first picture shown.
         let in_gop = display.saturating_sub(self.gop_first);
-        if start_gop || display == 0 || in_gop >= self.max_gop() {
+        let start = match start {
+            _ if display == 0 => GopStart::Closed,
+            GopStart::Continue if in_gop >= self.max_gop() => GopStart::Open,
+            start => start,
+        };
+        let open = start == GopStart::Open
+            && self.open_gops
+            && !self.field_pictures
+            && !self.pending.is_empty()
+            && self.reference.is_some();
+        if open {
+            return self.open_gop(frame, display);
+        }
+        if start != GopStart::Continue {
             let mut out = self.flush()?;
             self.gop_first = display;
             self.frames_in_gop = 0;
+            self.gop_header = (true, display);
+            let small = self.lookahead.as_mut().map(|lookahead| {
+                let small = lookahead::Small::of(frame);
+                lookahead.costs.push((display, small.intra_cost()));
+                small
+            });
             let data = self.code_picture(frame, PictureType::I, true, 0, display)?;
             out.push(self.coded(data, display, PictureType::I, true));
+            if let Some(lookahead) = &mut self.lookahead {
+                lookahead.reference = small;
+                lookahead.pending.clear();
+            }
             return Ok(out);
         }
         self.pending.push((frame.clone(), display));
+        if let Some(lookahead) = &mut self.lookahead {
+            lookahead.pending.push(lookahead::Small::of(frame));
+        }
         if self.pending.len() > usize::from(self.b_frames) {
-            return self.flush();
+            let count = self.group_frames();
+            return self.code_group(count);
         }
         Ok(Vec::new())
+    }
+
+    /// Starts an open GOP with `frame`, display number `display` (M6.658): its I picture first, then the frames that
+    /// wait as its leading B pictures, between the last reference picture (the GOP before's) and the I picture. The
+    /// temporal references count from the first of them, which the GOP header's time code is of.
+    fn open_gop(
+        &mut self,
+        frame: &Frame420,
+        display: u64,
+    ) -> Result<Vec<CodedPicture>, EncodeError> {
+        let leading = std::mem::take(&mut self.pending);
+        let first = leading.first().map_or(display, |(_, shown)| *shown);
+        self.gop_first = first;
+        self.frames_in_gop = 0;
+        self.gop_header = (false, first);
+        // M6.740: the I picture's cost on its own, and its leading B pictures' between the reference before them and
+        // it.
+        let small = self.lookahead.as_mut().map(|lookahead| {
+            let small = lookahead::Small::of(frame);
+            lookahead.costs.push((display, small.intra_cost()));
+            if let Some(past) = &lookahead.reference
+                && lookahead.pending.len() == leading.len()
+            {
+                let between: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
+                let costs = lookahead::b_costs(past, &small, &between);
+                lookahead
+                    .costs
+                    .extend(leading.iter().map(|(_, shown)| *shown).zip(costs));
+            }
+            small
+        });
+        // At most `max_gop_frames` after the GOP's first picture, so it fits the 10-bit field.
+        let temporal = |shown: u64| u32::try_from(shown.saturating_sub(first)).unwrap_or(0);
+        let mut out = Vec::with_capacity(leading.len().saturating_add(1));
+        let data = self.code_picture(frame, PictureType::I, true, temporal(display), display)?;
+        out.push(self.coded(data, display, PictureType::I, true));
+        // The B pictures span from the reference picture before them to the I picture.
+        self.span = u8::try_from(leading.len().saturating_add(1)).unwrap_or(u8::MAX);
+        for (picture, shown) in leading {
+            let data =
+                self.code_picture(&picture, PictureType::B, false, temporal(shown), shown)?;
+            out.push(self.coded(data, shown, PictureType::B, false));
+        }
+        if let Some(lookahead) = &mut self.lookahead {
+            lookahead.reference = small;
+            lookahead.pending.clear();
+        }
+        Ok(out)
+    }
+
+    /// Makes the regular GOPs ([`GopStart::Open`] in [`Encoder::push`]) open (M6.658): a GOP's last frames are
+    /// coded as B pictures in front of the next GOP's I picture, predicted from both GOPs, rather than ending the
+    /// GOP with a P picture (a P picture takes about twice a B picture's bits). A DVD's cells start with closed
+    /// GOPs (chapters, layer breaks: [`GopStart::Closed`]); inside a cell its GOPs may be open (a player that jumps
+    /// to one drops its leading B pictures, as after any random access). Not with field pictures
+    /// ([`Encoder::set_field_pictures`]).
+    pub fn set_open_gops(&mut self, open: bool) {
+        self.open_gops = open;
+    }
+
+    /// How many of the frames that wait to code now (M6.647): a P picture after as many B pictures as
+    /// [`lookahead::plan`] finds cheapest, or all of them. M6.740: notes what those pictures cost on the small copies,
+    /// for the rate control.
+    fn group_frames(&mut self) -> usize {
+        let all = self.pending.len();
+        let Some(lookahead) = &mut self.lookahead else {
+            return all;
+        };
+        let Some(reference) = &lookahead.reference else {
+            return all;
+        };
+        if lookahead.pending.len() != all {
+            return all;
+        }
+        let waiting: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
+        let (count, costs) = lookahead::plan(reference, &waiting);
+        // M6.740: what the group's pictures cost as they are coded, by their display numbers.
+        lookahead
+            .costs
+            .extend(self.pending.iter().map(|(_, shown)| *shown).zip(costs));
+        count + 1
     }
 
     /// Codes the frames that wait for a reference picture ([`Encoder::push_frame`]): the last of them as a P
@@ -915,7 +1593,28 @@ impl Encoder {
     ///
     /// As [`Encoder::encode_frame_gop`].
     pub fn flush(&mut self) -> Result<Vec<CodedPicture>, EncodeError> {
-        let mut pending = std::mem::take(&mut self.pending);
+        let count = self.pending.len();
+        self.code_group(count)
+    }
+
+    /// Codes the first `count` frames that wait: the last of them as a P picture, the ones before it as B pictures.
+    fn code_group(&mut self, count: usize) -> Result<Vec<CodedPicture>, EncodeError> {
+        let count = count.min(self.pending.len());
+        let rest = self.pending.split_off(count);
+        let mut pending = std::mem::replace(&mut self.pending, rest);
+        if let Some(lookahead) = &mut self.lookahead {
+            if lookahead.pending.len() >= count {
+                let rest = lookahead.pending.split_off(count);
+                let group = std::mem::replace(&mut lookahead.pending, rest);
+                if let Some(anchor) = group.into_iter().last() {
+                    lookahead.reference = Some(anchor);
+                }
+            } else {
+                lookahead.pending.clear();
+                lookahead.reference = None;
+            }
+        }
+        self.span = u8::try_from(count).unwrap_or(u8::MAX).max(1);
         let Some((last, last_display)) = pending.pop() else {
             return Ok(Vec::new());
         };
@@ -980,13 +1679,28 @@ impl Encoder {
         let budget = self.budget();
         let codes = (self.quant_i, self.quant_p, self.quant_b);
         let index = usize::try_from(self.frames_encoded).unwrap_or(usize::MAX);
+        // M6.740: what the picture costs on the small copies, when the look-ahead measured it. Costs of pictures long
+        // shown are not kept (none should be left; a picture's leading B pictures are shown a few before it).
+        let estimate = self.lookahead.as_mut().and_then(|lookahead| {
+            lookahead
+                .costs
+                .retain(|(shown, _)| shown.saturating_add(COSTS_KEPT) >= display);
+            let at = lookahead
+                .costs
+                .iter()
+                .position(|(shown, _)| *shown == display)?;
+            let (_, cost) = lookahead.costs.swap_remove(at);
+            cost.is_finite().then_some(cost)
+        });
         let mut code = match self
             .plan
             .as_ref()
             .and_then(|plan| plan.code(index, budget, fullness))
         {
             Some(code) => code,
-            None => self.rate.code(picture_type, budget, fullness, codes),
+            None => self
+                .rate
+                .code(picture_type, budget, fullness, (codes, estimate)),
         };
         let mut attempts = 0u32;
         let mut bits;
@@ -1000,6 +1714,27 @@ impl Encoder {
                 .saturating_mul(8);
 
             if bits <= fullness {
+                // M6.643: the first I picture of a one-pass encode, coded at a quantiser chosen before anything was
+                // known, is coded again at the one its measured complexity asks for its share when it missed by far
+                // (a hard 1080p picture took most of its GOP's bits, which the pictures after it paid back).
+                let first = picture_type == PictureType::I
+                    && self.plan.is_none()
+                    && self.rate.complexity_i.is_none()
+                    && attempts == 0;
+                if first {
+                    let measured = RateControl {
+                        complexity_i: Some(bits as f64 * f64::from(scale_of(code))),
+                        ..RateControl::default()
+                    };
+                    // The fall limit is the last picture's; this first one has none.
+                    let better = measured.code(picture_type, budget, fullness, ((1, 1, 1), None));
+                    let ratio = f64::from(scale_of(better)) / f64::from(scale_of(code));
+                    if !(FIRST_KEPT.0..=FIRST_KEPT.1).contains(&ratio) {
+                        attempts += 1;
+                        code = better;
+                        continue;
+                    }
+                }
                 break encoded;
             }
 
@@ -1016,7 +1751,17 @@ impl Encoder {
 
         self.vbv_fullness = fullness.saturating_sub(bits);
 
-        self.rate.update(picture_type, bits, code, budget);
+        // M6.741: the frame's costs in the scan. A picture past it ends the forecast by the scan (the frames left by it
+        // are no longer the ones ahead).
+        let scanned = usize::try_from(display)
+            .ok()
+            .and_then(|at| self.scan.get(at))
+            .copied();
+        if scanned.is_none() {
+            self.rate.scan = None;
+        }
+        self.rate
+            .update(picture_type, (bits, code), (estimate, scanned), budget);
         if let Some(plan) = self.plan.as_mut() {
             plan.spent(index, bits, code);
         }
@@ -1043,8 +1788,8 @@ impl Encoder {
         if picture_type != PictureType::B {
             // A reference picture: the B pictures after it in decoding order look back to the one before it.
             self.older_reference = self.reference.replace(recon.clone());
-            self.older_reference_tr = self.reference_tr;
-            self.reference_tr = temporal_reference;
+            self.older_reference_display = self.reference_display;
+            self.reference_display = display;
             self.vectors = vectors;
         }
         self.reconstruction = Some(recon);
@@ -1064,7 +1809,7 @@ impl Encoder {
         self.reconstruction.as_ref()
     }
 
-    /// The quantiser_scale_codes (2–31; larger is coarser) of the last I and P pictures.
+    /// The quantiser_scale_codes (1–31 on the non-linear scale; larger is coarser) of the last I and P pictures.
     pub fn quantiser_codes(&self) -> (u8, u8) {
         (self.quant_i, self.quant_p)
     }
@@ -1133,11 +1878,22 @@ impl Encoder {
     }
 
     fn budget(&self) -> Budget {
+        let most = (ONE_PASS_HORIZON_SECONDS / self.frame_seconds()).round();
+        // `as` is exact for any count of pictures a disc holds.
+        let left = self
+            .frame_count
+            .map(|count| count.saturating_sub(self.frames_encoded) as f64);
         Budget {
             frame_bits: f64::from(self.config.bitrate) * self.frame_seconds(),
             gop_frames: f64::from(self.config.gop_size.max(1)),
             vbv_bits: self.params.vbv_bits as f64,
             b_frames: self.b_frames,
+            constant: self.config.bitrate >= self.config.max_bitrate || self.first_pass,
+            horizon: left.map_or(most, |left| left.min(most)).max(1.0),
+            near: left.map_or(0.0, |left| {
+                let scene = (SCENE_SECONDS / self.frame_seconds()).max(1.0);
+                (scene * (1.0 - (-left / scene).exp()) / left.max(1.0)).clamp(0.0, 1.0)
+            }),
         }
     }
 
@@ -1167,10 +1923,14 @@ impl Encoder {
 
         if is_gop_start {
             self.write_sequence_headers(&mut writer);
+            // The time code is of the GOP's first picture in display order (13818-2 6.3.8: the one with
+            // temporal_reference 0), an open GOP's first leading B picture.
+            let (closed, first) = self.gop_header;
             write_gop_header(
                 &mut writer,
-                self.shown_frames_before(self.coding_display),
+                self.shown_frames_before(first),
                 self.fps(),
+                closed,
             );
         }
 
@@ -1215,7 +1975,7 @@ impl Encoder {
             (field.is_some(), field_tools),
         );
 
-        let qs = u16::from(code).saturating_mul(2);
+        let qs = scale_of(code);
 
         let missing = || EncodeError("missing reference frame".to_string());
         // An interlaced picture with the field tools also predicts each field of a macroblock from either field of a
@@ -1261,10 +2021,16 @@ impl Encoder {
             half_pel,
             field: field_tools,
             between: (
-                i32::try_from(temporal_reference.saturating_sub(self.older_reference_tr))
-                    .unwrap_or(0),
-                i32::try_from(self.reference_tr.saturating_sub(self.older_reference_tr))
-                    .unwrap_or(0),
+                i32::try_from(
+                    self.coding_display
+                        .saturating_sub(self.older_reference_display),
+                )
+                .unwrap_or(0),
+                i32::try_from(
+                    self.reference_display
+                        .saturating_sub(self.older_reference_display),
+                )
+                .unwrap_or(0),
             ),
         };
         let (vectors, uses) = encode_slices(
@@ -1306,7 +2072,7 @@ impl Encoder {
         let first = usize::from(!top_first);
         let second = 1 - first;
         let (search, half_pel) = self.search();
-        let qs = u16::from(code).saturating_mul(2);
+        let qs = scale_of(code);
         let mut done: Option<Frame420> = None;
         for (index, parity) in [first, second].into_iter().enumerate() {
             let Some(cur) = current.get(parity) else {
@@ -1408,7 +2174,8 @@ impl Encoder {
     /// When the frame has the wrong size, or does not fit the buffer at the coarsest quantiser.
     pub fn encode_still(&self, frame: &Frame420, code: u8) -> Result<Vec<u8>, EncodeError> {
         validate_frame(frame, self.params.coded)?;
-        let mut code = code.clamp(1, 31);
+        // `code` is on the linear scale (twice the code); the pictures are coded on the non-linear one (M6.643).
+        let mut code = code_of_scale(f64::from(code.clamp(1, 31)) * 2.0);
         loop {
             let (mut data, _, _, _) = self.encode_picture(frame, PictureType::I, true, 0, code)?;
             let bits = u64::try_from(data.len())
@@ -1453,7 +2220,7 @@ enum Refs<'a> {
 struct Coding {
     /// quantiser_scale_code.
     code: u8,
-    /// The quantiser scale (twice the code: the linear scale).
+    /// The quantiser scale ([`scale_of`] the code: the non-linear scale).
     qs: u16,
     /// f_code of the forward vectors.
     f_code: u8,
@@ -1466,6 +2233,29 @@ struct Coding {
     /// A B picture's place between its references: (pictures after the past one, pictures between the two). The
     /// future reference's vectors (`previous`), scaled by it, start its searches.
     between: (i32, i32),
+}
+
+/// M6.659: a vector's bits weigh this many times the quantiser scale in the motion searches' error (SAD): the
+/// rate-constrained search of the common literature (a SAD's λ about the quantiser step), measured on natural
+/// pictures at 4 and 7 Mbit/s (0.25 to 1 alike, best at 0.5 and 0.75; 0 coded more vectors for little).
+const VECTOR_COST_PER_SCALE: f64 = 0.5;
+
+/// M6.659: rounds of the B macroblocks' joint refinement of their two vectors ([`motion::refine_bidirectional`]);
+/// more rounds measured no better than one.
+const BIDIRECTIONAL_ROUNDS: usize = 1;
+
+impl Coding {
+    /// What a vector's bits weigh against the prediction's error in the motion searches (M6.659), from the
+    /// predictor `pmv` (half pixels).
+    fn vector_cost(&self, pmv: (i32, i32)) -> motion::VectorCost {
+        motion::VectorCost {
+            pmv,
+            // `as` saturates; the quantiser scale is at most 112.
+            lambda: (VECTOR_COST_PER_SCALE * f64::from(self.qs)).round() as u32,
+            f_code: self.f_code,
+            zero_free: false,
+        }
+    }
 }
 
 /// Encodes the picture's slices (one per macroblock row) into `out` and `recon`, the rows in bands on the shared pool
@@ -1751,9 +2541,13 @@ fn write_sequence_header(
     writer.write_bits(1, 1);
     // vbv_buffer_size_value, units of 16,384 bits: 112 (MP@ML) or 597 (MP@HL).
     writer.write_bits(u32::try_from(params.vbv_bits / 16_384).unwrap_or(112), 10);
-    writer.write_bits(0, 1);
-    writer.write_bits(0, 1);
-    writer.write_bits(0, 1);
+    writer.write_bits(0, 1); // constrained_parameters_flag
+    writer.write_bits(0, 1); // load_intra_quantiser_matrix: the default
+    // M6.739: load_non_intra_quantiser_matrix, and the matrix the pictures are quantised with.
+    writer.write_bits(1, 1);
+    for value in crate::quant::non_intra_matrix_zigzag() {
+        writer.write_bits(u32::from(value), 8);
+    }
 }
 
 /// The sequence extension (13818-2 6.2.2.3), 48 bits after its start code: a progressive sequence (only
@@ -1790,7 +2584,7 @@ fn write_sequence_display_extension(writer: &mut BitWriter, display: (u16, u16))
     writer.write_bits(0, 3); // to the byte
 }
 
-fn write_gop_header(writer: &mut BitWriter, total_frames: u64, fps: u32) {
+fn write_gop_header(writer: &mut BitWriter, total_frames: u64, fps: u32, closed: bool) {
     let fps = u64::from(fps);
     let hours = (total_frames / (3600 * fps)) as u32 & 0x1F;
     let minutes = ((total_frames / (60 * fps)) % 60) as u32;
@@ -1805,7 +2599,7 @@ fn write_gop_header(writer: &mut BitWriter, total_frames: u64, fps: u32) {
     writer.write_bits(1, 1);
     writer.write_bits(seconds, 6);
     writer.write_bits(pictures, 6);
-    writer.write_bits(1, 1); // closed_gop
+    writer.write_bits(u32::from(closed), 1); // closed_gop
     writer.write_bits(0, 1); // broken_link
 }
 
@@ -1870,7 +2664,7 @@ fn write_picture_coding_extension(
     // interlaced picture coded with frame tools only keeps 1 (M12.26).
     writer.write_bits(u32::from(!field_tools), 1);
     writer.write_bits(0, 1); // concealment_motion_vectors
-    writer.write_bits(0, 1); // q_scale_type: linear
+    writer.write_bits(1, 1); // q_scale_type: non-linear (M6.643)
     writer.write_bits(1, 1); // intra_vlc_format: table one (B.15) for intra AC coefficients
     writer.write_bits(0, 1); // alternate_scan
     writer.write_bits(u32::from(repeat_first_field), 1);
@@ -1906,7 +2700,7 @@ fn write_field_picture_coding_extension(
     writer.write_bits(0, 1); // top_field_first
     writer.write_bits(0, 1); // frame_pred_frame_dct
     writer.write_bits(0, 1); // concealment_motion_vectors
-    writer.write_bits(0, 1); // q_scale_type: linear
+    writer.write_bits(1, 1); // q_scale_type: non-linear (M6.643)
     writer.write_bits(1, 1); // intra_vlc_format
     writer.write_bits(0, 1); // alternate_scan
     writer.write_bits(0, 1); // repeat_first_field
@@ -2285,19 +3079,6 @@ fn luma_layout(
     }
 }
 
-/// What a macroblock's four quantised luma blocks would cost: a rough count of the bits of their coefficients
-/// (each coefficient that is not 0, and the size of its level).
-fn levels_cost(blocks: &[[i16; 64]; 4]) -> u32 {
-    blocks
-        .iter()
-        .flatten()
-        .filter(|level| **level != 0)
-        .map(|level| 4 + (16 - level.unsigned_abs().leading_zeros()))
-        .sum()
-}
-
-/// Whether the intra macroblock at `(x, y)` costs less transformed as two fields than as a frame (M6.371): both
-/// are quantised at `qs` and the cheaper kept.
 /// The least share of a P picture's coded macroblocks that take a field tool ([`FieldUse`]) for the next P picture to
 /// keep the field tools (M12.36). Measured on 59.94p material woven into interlaced frames: a pan and a moving test
 /// pattern took them in 18–50 % of the macroblocks and gained 0.3–0.7 dB over frames; a slow zoom with fine detail
@@ -2308,14 +3089,114 @@ const FIELD_TOOLS_SHARE_P: f64 = 0.18;
 /// where they paid, 7–14 % where they did not.
 const FIELD_TOOLS_SHARE_B: f64 = 0.13;
 
+/// M6.663: what a field prediction's vectors cost, as [`motion::VectorCost::of`] weighs a frame vector: `cost`'s
+/// lambda times their bits, two field select bits and each field's vector against its predictor (the frame
+/// predictor's vertical part halved, 13818-2 7.6.3.1). `pmv`: the two predictors, `PMV[0]` and `PMV[1]`.
+fn field_vectors_cost(
+    motion: &FieldMotion,
+    pmv: [(i32, i32); 2],
+    cost: &motion::VectorCost,
+) -> u32 {
+    let bits = motion
+        .vectors
+        .iter()
+        .zip(pmv)
+        .map(|((vx, vy), predictor)| {
+            vlc::motion_delta_bits(vx.saturating_sub(predictor.0), cost.f_code).saturating_add(
+                vlc::motion_delta_bits(vy.saturating_sub(predictor.1 >> 1), cost.f_code),
+            )
+        })
+        .fold(2u32, u32::saturating_add);
+    cost.lambda.saturating_mul(bits)
+}
+
+/// M6.663: a macroblock's four luma residual blocks against `pred_y` (16 x 16) for a frame (`field` false) or field
+/// DCT, quantised, with their cost by the trellis's measure ([`trellis::block_cost`]).
+fn luma_residual(
+    cur: &Frame420,
+    pred_y: &[u8],
+    (x, y): (usize, usize),
+    field: bool,
+    qs: u16,
+) -> ([[i16; 64]; 4], f64) {
+    let w = usize::from(cur.width);
+    let mut cost = 0.0;
+    let levels = luma_layout(field, w, (x, y)).map(|((pw, bx, by), (ps, px, py))| {
+        let residual = residual_block(&cur.y, pw, bx, by, pred_y, ps, px, py);
+        let coeffs = forward_dct8x8_i16(&residual);
+        let levels = trellis::quantise_non_intra(&coeffs, qs);
+        cost += trellis::block_cost(&coeffs, &levels, qs, false);
+        levels
+    });
+    (levels, cost)
+}
+
+/// The luma levels of a predicted macroblock and whether they are of a field DCT (only when `field`: an interlaced
+/// picture with the field tools), with their cost: the frame or field DCT whose levels cost less by the trellis's
+/// measure, their squared error plus lambda times their bits (M6.663; before, the fewer bits alone, which took the
+/// DCT that threw away more of the picture as readily as the one that coded it better).
+fn choose_luma(
+    cur: &Frame420,
+    pred_y: &[u8],
+    (x, y): (usize, usize),
+    field: bool,
+    qs: u16,
+) -> (bool, [[i16; 64]; 4], f64) {
+    let (frame_levels, frame_cost) = luma_residual(cur, pred_y, (x, y), false, qs);
+    if !field {
+        return (false, frame_levels, frame_cost);
+    }
+    let (field_levels, field_cost) = luma_residual(cur, pred_y, (x, y), true, qs);
+    if field_cost < frame_cost {
+        (true, field_levels, field_cost)
+    } else {
+        (false, frame_levels, frame_cost)
+    }
+}
+
+/// M6.663: the two chroma residual blocks' cost by the trellis's measure.
+fn chroma_cost(cur: &Frame420, (x, y): (usize, usize), pred: &Prediction, qs: u16) -> f64 {
+    let cw = usize::from(cur.width) / 2;
+    [(&cur.cb, &pred.1), (&cur.cr, &pred.2)]
+        .iter()
+        .map(|(plane, pred)| {
+            let residual = residual_block(plane, cw, x / 2, y / 2, &pred[..], 8, 0, 0);
+            let coeffs = forward_dct8x8_i16(&residual);
+            let levels = trellis::quantise_non_intra(&coeffs, qs);
+            trellis::block_cost(&coeffs, &levels, qs, false)
+        })
+        .sum()
+}
+
+/// M6.663: what coding a macroblock from `pred` with vectors of `vector_bits` bits costs by the trellis's measure:
+/// its luma (the cheaper DCT when `field`) and chroma residuals plus lambda times the vectors' bits. Frame and field
+/// predictions are chosen between by it.
+fn prediction_cost(
+    cur: &Frame420,
+    (x, y): (usize, usize),
+    pred: &Prediction,
+    vector_bits: u32,
+    (field, qs): (bool, u16),
+) -> f64 {
+    let (_, _, luma) = choose_luma(cur, &pred.0, (x, y), field, qs);
+    luma + chroma_cost(cur, (x, y), pred, qs) + trellis::lambda(qs) * f64::from(vector_bits)
+}
+
+/// Whether the intra macroblock at `(x, y)` is cheaper transformed as two fields than as a frame (M6.371), by the
+/// trellis's measure (M6.663; before, by the bits of its levels alone).
 fn intra_field_dct(frame: &Frame420, x: usize, y: usize, qs: u16) -> bool {
     let w = usize::from(frame.width);
-    let levels = |field: bool| {
-        luma_layout(field, w, (x, y)).map(|((pw, bx, by), _)| {
-            quant::quantise_intra(&dct::forward_dct8x8(&block8x8(&frame.y, pw, bx, by)), qs)
-        })
+    let cost = |field: bool| -> f64 {
+        luma_layout(field, w, (x, y))
+            .iter()
+            .map(|((pw, bx, by), _)| {
+                let coeffs = dct::forward_dct8x8(&block8x8(&frame.y, *pw, *bx, *by));
+                let levels = trellis::quantise_intra(&coeffs, qs);
+                trellis::block_cost(&coeffs, &levels, qs, true)
+            })
+            .sum()
     };
-    levels_cost(&levels(true)) < levels_cost(&levels(false))
+    cost(true) < cost(false)
 }
 
 #[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
@@ -2396,7 +3277,7 @@ fn encode_intra_block(
 ) {
     let samples = block8x8(plane, width, x, y);
     let coeffs = dct::forward_dct8x8(&samples);
-    let levels = quant::quantise_intra(&coeffs, qs);
+    let levels = trellis::quantise_intra(&coeffs, qs);
 
     let dc = levels.first().copied().unwrap_or(0);
     let diff = i32::from(dc) - i32::from(*predictor);
@@ -2534,33 +3415,43 @@ fn encode_p_macroblock(
     // The search starts from the best of no motion, the vector before this one, and (M6.394) the last picture's
     // vector here: started from no motion alone, interlaced pictures fell into vectors that take one field for the
     // other.
-    let (dx, dy, sad) = motion::search_fast(
+    // To half a pixel around the best whole-pixel vector (a low quality keeps whole pixels), each vector's error
+    // weighed with its bits (M6.659).
+    let (mv_x, mv_y, sad) = motion::search_costed(
         cur,
         reference,
         (x, y),
-        coding.search,
+        (coding.search, coding.half_pel),
         &[
             (first_pmv.0 / 2, first_pmv.1 / 2),
             (temporal.0 / 2, temporal.1 / 2),
         ],
+        &motion::VectorCost {
+            zero_free: true,
+            ..coding.vector_cost(first_pmv)
+        },
     );
-    // To half a pixel around the best whole-pixel vector (a low quality keeps whole pixels).
-    let (mv_x, mv_y, sad) = if coding.half_pel {
-        motion::refine_half(cur, reference, (x, y), (dx, dy, sad), coding.search)
-    } else {
-        (dx.saturating_mul(2), dy.saturating_mul(2), sad)
-    };
-    // M12.36: each field predicted on its own when that is clearly closer (it takes two vectors and their fields).
+    // M12.36: each field predicted on its own when that codes better (it takes two vectors and their fields).
+    // M6.663: chosen by what each prediction costs to code ([`prediction_cost`]: the residual's error and bits and
+    // the vectors' bits), not by their SAD with a fixed allowance for the second vector.
     let field_motion = fields
         .map(|set| {
             let motion = search_fields((&set.current, &set.past), (x, y), coding, (mv_x, mv_y));
             (set, motion)
         })
-        .filter(|(_, motion)| {
-            motion
-                .sad
-                .saturating_add(u32::from(qs).saturating_mul(FIELD_MOTION_PENALTY))
-                < sad
+        .filter(|(set, motion)| {
+            let frame_bits = vlc::motion_delta_bits(mv_x - first_pmv.0, f_code)
+                .saturating_add(vlc::motion_delta_bits(mv_y - first_pmv.1, f_code));
+            let bits = motion::VectorCost {
+                lambda: 1,
+                ..coding.vector_cost(first_pmv)
+            };
+            let field_bits = field_vectors_cost(motion, *pmv, &bits);
+            let frame = motion::predict(reference, x, y, mv_x, mv_y);
+            let field = predict_fields(&set.past, (x, y), motion);
+            let tools = (coding.field, qs);
+            prediction_cost(cur, (x, y), &field, field_bits, tools)
+                < prediction_cost(cur, (x, y), &frame, frame_bits, tools)
         });
     let sad = field_motion.map_or(sad, |(_, motion)| motion.sad);
     let intra = motion::intra_cost(cur, x, y);
@@ -2594,22 +3485,7 @@ fn encode_p_macroblock(
     let cw = w / 2;
 
     // An interlaced picture's macroblock transforms its residual as two fields when they are closer (M6.371).
-    let quantised = |field: bool| {
-        luma_layout(field, w, (x, y)).map(|((pw, bx, by), (ps, px, py))| {
-            quantise_residual_block(&cur.y, pw, bx, by, &pred_y, ps, px, py, qs)
-        })
-    };
-    let frame_levels = quantised(false);
-    let (field_dct, luma_levels) = if coding.field {
-        let field_levels = quantised(true);
-        if levels_cost(&field_levels) < levels_cost(&frame_levels) {
-            (true, field_levels)
-        } else {
-            (false, frame_levels)
-        }
-    } else {
-        (false, frame_levels)
-    };
+    let (field_dct, luma_levels, _) = choose_luma(cur, &pred_y, (x, y), coding.field, qs);
     let layout = luma_layout(field_dct, w, (x, y));
     let [levels0, levels1, levels2, levels3] = luma_levels;
     let levels4 = quantise_residual_block(&cur.cb, cw, x / 2, y / 2, &pred_cb, 8, 0, 0, qs);
@@ -2748,10 +3624,6 @@ fn encode_p_macroblock(
     })
 }
 
-/// How much closer (in SAD per unit of the quantiser scale) a field prediction must be than the frame one to be taken:
-/// it codes a second vector and two field select bits.
-const FIELD_MOTION_PENALTY: u32 = 4;
-
 /// What a B picture's slice carries from one macroblock to the next.
 #[derive(Debug, Clone, Copy, Default)]
 struct BState {
@@ -2804,28 +3676,74 @@ fn encode_b_macroblock(
 ) -> (i32, i32) {
     use vlc::BPrediction;
     let (qs, f_code) = (coding.qs, coding.f_code);
-    let search = |reference: &Frame420, pmv: (i32, i32), temporal: (i32, i32)| {
-        let starts = [(pmv.0 / 2, pmv.1 / 2), (temporal.0 / 2, temporal.1 / 2)];
-        let (dx, dy, sad) = motion::search_fast(cur, reference, (x, y), coding.search, &starts);
-        if coding.half_pel {
-            motion::refine_half(cur, reference, (x, y), (dx, dy, sad), coding.search)
-        } else {
-            (dx.saturating_mul(2), dy.saturating_mul(2), sad)
-        }
+    let search = |reference: &Frame420, cost: &motion::VectorCost, temporal: (i32, i32)| {
+        let starts = [
+            (cost.pmv.0 / 2, cost.pmv.1 / 2),
+            (temporal.0 / 2, temporal.1 / 2),
+        ];
+        motion::search_costed(
+            cur,
+            reference,
+            (x, y),
+            (coding.search, coding.half_pel),
+            &starts,
+            cost,
+        )
     };
     let [forward_pmv, _] = state.pmv_forward;
     let [backward_pmv, _] = state.pmv_backward;
-    let (fx, fy, sad_forward) = search(past, forward_pmv, temporal.0);
-    let (bx, by, sad_backward) = search(future, backward_pmv, temporal.1);
+    let (forward_cost, backward_cost) = (
+        coding.vector_cost(forward_pmv),
+        coding.vector_cost(backward_pmv),
+    );
+    let (fx, fy, sad_forward) = search(past, &forward_cost, temporal.0);
+    let (bx, by, sad_backward) = search(future, &backward_cost, temporal.1);
     let forward = motion::predict(past, x, y, fx, fy);
     let backward = motion::predict(future, x, y, bx, by);
-    let interpolated = average_prediction(&forward, &backward);
-    // Two vectors cost more bits than one: the interpolated prediction must be a little better to be chosen.
-    let sad_interpolated = motion::sad_prediction(cur, x, y, &interpolated.0).saturating_add(32);
+    // M6.659: the interpolated prediction's two vectors refined together (to half a pixel: not at a low quality).
+    let (both_forward, both_backward, sad_both) = if coding.half_pel {
+        motion::refine_bidirectional(
+            cur,
+            (past, future),
+            (x, y),
+            ((fx, fy), (bx, by)),
+            coding.search,
+            (&forward_cost, &backward_cost),
+            BIDIRECTIONAL_ROUNDS,
+        )
+    } else {
+        let both = average_prediction(&forward, &backward);
+        (
+            (fx, fy),
+            (bx, by),
+            motion::sad_prediction(cur, x, y, &both.0),
+        )
+    };
+    let interpolated = if (both_forward, both_backward) == ((fx, fy), (bx, by)) {
+        average_prediction(&forward, &backward)
+    } else {
+        average_prediction(
+            &motion::predict(past, x, y, both_forward.0, both_forward.1),
+            &motion::predict(future, x, y, both_backward.0, both_backward.1),
+        )
+    };
+    // Each prediction's error plus its vectors' bits (M6.659; before, a fixed 32 for the interpolated one's second
+    // vector): two vectors cost more than one.
+    let sad_interpolated = sad_both
+        .saturating_add(forward_cost.of(both_forward))
+        .saturating_add(backward_cost.of(both_backward));
     let mut candidates = vec![
         (BPrediction::Interpolated, false, sad_interpolated),
-        (BPrediction::Forward, false, sad_forward),
-        (BPrediction::Backward, false, sad_backward),
+        (
+            BPrediction::Forward,
+            false,
+            sad_forward.saturating_add(forward_cost.of((fx, fy))),
+        ),
+        (
+            BPrediction::Backward,
+            false,
+            sad_backward.saturating_add(backward_cost.of((bx, by))),
+        ),
     ];
     // M12.36: the same three as field predictions, each field of the macroblock from either field of a reference.
     let field = fields.and_then(|set| {
@@ -2843,32 +3761,80 @@ fn encode_b_macroblock(
             (both, sad_both),
         ))
     });
+    // M6.663: the field predictions weighed with their vectors' bits as the frame ones are (before, a fixed allowance
+    // per field prediction of 4 times the quantiser scale, and 32 more for the interpolated one's second pair).
     if let Some(((forward_motion, _), (backward_motion, _), (_, sad_both))) = &field {
-        let penalty = u32::from(qs).saturating_mul(FIELD_MOTION_PENALTY);
+        let forward_bits = field_vectors_cost(forward_motion, state.pmv_forward, &forward_cost);
+        let backward_bits = field_vectors_cost(backward_motion, state.pmv_backward, &backward_cost);
         candidates.extend([
             (
                 BPrediction::Interpolated,
                 true,
                 sad_both
-                    .saturating_add(32)
-                    .saturating_add(penalty.saturating_mul(2)),
+                    .saturating_add(forward_bits)
+                    .saturating_add(backward_bits),
             ),
             (
                 BPrediction::Forward,
                 true,
-                forward_motion.sad.saturating_add(penalty),
+                forward_motion.sad.saturating_add(forward_bits),
             ),
             (
                 BPrediction::Backward,
                 true,
-                backward_motion.sad.saturating_add(penalty),
+                backward_motion.sad.saturating_add(backward_bits),
             ),
         ]);
     }
-    let (mode, by_fields, sad) = candidates
-        .into_iter()
-        .min_by_key(|(_, _, sad)| *sad)
-        .unwrap_or((BPrediction::Forward, false, sad_forward));
+    let best_of = |by_fields: bool| {
+        candidates
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.1 == by_fields)
+            .min_by_key(|candidate| candidate.2)
+    };
+    // M6.663: the closest frame prediction and the closest field prediction by their SAD and vectors, then the one
+    // that costs less to code ([`prediction_cost`]).
+    let (mode, by_fields, sad) = match (best_of(false), best_of(true), &field) {
+        (Some(frame_best), Some(field_best), Some((forward_field, backward_field, (both, _)))) => {
+            let delta = |vector: (i32, i32), pmv: (i32, i32)| {
+                vlc::motion_delta_bits(vector.0 - pmv.0, f_code)
+                    .saturating_add(vlc::motion_delta_bits(vector.1 - pmv.1, f_code))
+            };
+            let (frame, frame_bits) = match frame_best.0 {
+                BPrediction::Interpolated => (
+                    interpolated,
+                    delta(both_forward, forward_pmv)
+                        .saturating_add(delta(both_backward, backward_pmv)),
+                ),
+                BPrediction::Forward => (forward, delta((fx, fy), forward_pmv)),
+                BPrediction::Backward => (backward, delta((bx, by), backward_pmv)),
+            };
+            let bits = |pmv: (i32, i32)| motion::VectorCost {
+                lambda: 1,
+                ..coding.vector_cost(pmv)
+            };
+            let forward_bits =
+                field_vectors_cost(&forward_field.0, state.pmv_forward, &bits(forward_pmv));
+            let backward_bits =
+                field_vectors_cost(&backward_field.0, state.pmv_backward, &bits(backward_pmv));
+            let (fields_prediction, field_bits) = match field_best.0 {
+                BPrediction::Interpolated => (*both, forward_bits.saturating_add(backward_bits)),
+                BPrediction::Forward => (forward_field.1, forward_bits),
+                BPrediction::Backward => (backward_field.1, backward_bits),
+            };
+            let tools = (coding.field, qs);
+            if prediction_cost(cur, (x, y), &fields_prediction, field_bits, tools)
+                < prediction_cost(cur, (x, y), &frame, frame_bits, tools)
+            {
+                field_best
+            } else {
+                frame_best
+            }
+        }
+        (Some(frame_best), _, _) => frame_best,
+        _ => (BPrediction::Forward, false, sad_forward),
+    };
 
     if motion::intra_cost(cur, x, y).saturating_add(512) < sad {
         vlc::write_macroblock_address_increment_after(writer, state.skipped);
@@ -2889,8 +3855,16 @@ fn encode_b_macroblock(
         return (0, 0);
     }
 
-    let (vector_forward, vector_backward) = ((fx, fy), (bx, by));
     let field = field.filter(|_| by_fields);
+    // The vectors the chosen prediction uses; an unused direction's is none (zero), so that a skipped macroblock
+    // repeats the last one's prediction whatever the last one's unused vector was (M6.659: the whole pair was
+    // compared, which kept macroblocks that could be skipped).
+    let (vector_forward, vector_backward) = match (mode, field.is_some()) {
+        (BPrediction::Interpolated, false) => (both_forward, both_backward),
+        (BPrediction::Interpolated, true) => ((fx, fy), (bx, by)),
+        (BPrediction::Forward, _) => ((fx, fy), (0, 0)),
+        (BPrediction::Backward, _) => ((0, 0), (bx, by)),
+    };
     let prediction = match (&field, mode) {
         (Some(((_, prediction), _, _)), BPrediction::Forward)
         | (Some((_, (_, prediction), _)), BPrediction::Backward)
@@ -2961,7 +3935,8 @@ fn encode_b_macroblock(
     state.last = field
         .is_none()
         .then_some((mode, vector_forward, vector_backward));
-    vector_forward
+    // The forward search's vector: the next picture's searches start from it.
+    (fx, fy)
 }
 
 /// Writes a field prediction's two vectors, each after its field select bit, from their predictors `pmv` (the vertical
@@ -3005,22 +3980,7 @@ fn quantise_inter(
 ) -> InterLevels {
     let w = usize::from(cur.width);
     let cw = w / 2;
-    let quantised = |field: bool| {
-        luma_layout(field, w, (x, y)).map(|((pw, bx, by), (ps, px, py))| {
-            quantise_residual_block(&cur.y, pw, bx, by, &prediction.0, ps, px, py, qs)
-        })
-    };
-    let frame_levels = quantised(false);
-    let (field_dct, luma) = if field {
-        let field_levels = quantised(true);
-        if levels_cost(&field_levels) < levels_cost(&frame_levels) {
-            (true, field_levels)
-        } else {
-            (false, frame_levels)
-        }
-    } else {
-        (false, frame_levels)
-    };
+    let (field_dct, luma, _) = choose_luma(cur, &prediction.0, (x, y), field, qs);
     let cb = quantise_residual_block(&cur.cb, cw, x / 2, y / 2, &prediction.1, 8, 0, 0, qs);
     let cr = quantise_residual_block(&cur.cr, cw, x / 2, y / 2, &prediction.2, 8, 0, 0, qs);
     let mut cbp = 0u8;
@@ -3169,7 +4129,7 @@ fn quantise_residual_block(
 ) -> [i16; 64] {
     let residual = residual_block(orig, width, x, y, pred, pred_stride, pred_x, pred_y);
     let coeffs = forward_dct8x8_i16(&residual);
-    quant::quantise_non_intra(&coeffs, qs)
+    trellis::quantise_non_intra(&coeffs, qs)
 }
 
 #[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
@@ -3412,5 +4372,58 @@ mod tests {
             assert_eq!(recon, inter_recon, "P recon, {workers} threads");
         }
         Ok(())
+    }
+
+    /// M6.663: a field prediction's vectors cost two field select bits and each field's vector against its
+    /// predictor, whose vertical part is halved (the predictors keep frame units): a vector equal to its predictor
+    /// takes one bit per component.
+    #[test]
+    fn field_vectors_cost_their_select_bits_and_their_deltas() {
+        let motion = super::FieldMotion {
+            select: [0, 1],
+            vectors: [(2, 1), (0, 0)],
+            sad: 0,
+        };
+        let cost = crate::motion::VectorCost {
+            pmv: (0, 0),
+            lambda: 3,
+            f_code: 2,
+            zero_free: false,
+        };
+        // Field 0: (2, 1) against (2, 2 / 2); field 1: (0, 0) against (0, 0). 2 + 4 bits.
+        assert_eq!(
+            super::field_vectors_cost(&motion, [(2, 2), (0, 0)], &cost),
+            18
+        );
+        // Against (2, 1) unhalved the vertical part would be 1 - 0 off: more bits.
+        assert!(super::field_vectors_cost(&motion, [(2, 0), (0, 0)], &cost) > 18);
+    }
+
+    /// A 16 x 16 picture of `sample(x, y)`.
+    fn macroblock(sample: impl Fn(usize, usize) -> u8) -> Frame420 {
+        let mut frame = empty_frame(16, 16);
+        for (index, slot) in frame.y.iter_mut().enumerate() {
+            *slot = sample(index % 16, index / 16);
+        }
+        frame
+    }
+
+    /// M6.663: the frame or field DCT is chosen by the trellis's cost (error and bits): a macroblock whose two fields
+    /// differ (each flat) takes the field DCT, a smooth one the frame DCT; and only with the field tools. The same for
+    /// an intra macroblock.
+    #[test]
+    fn the_dct_that_codes_better_is_chosen() {
+        let fields =
+            macroblock(|x, y| if y % 2 == 0 { 60 } else { 180 } + u8::try_from(x).unwrap_or(0));
+        let smooth = macroblock(|x, y| u8::try_from(40 + y * 8 + x).unwrap_or(0));
+        let flat = [120u8; 256];
+        let (field_dct, _, field_cost) = super::choose_luma(&fields, &flat, (0, 0), true, 8);
+        assert!(field_dct);
+        let (frame_dct, _, frame_cost) = super::choose_luma(&fields, &flat, (0, 0), false, 8);
+        assert!(!frame_dct);
+        assert!(field_cost < frame_cost, "{field_cost} {frame_cost}");
+        assert!(!super::choose_luma(&smooth, &flat, (0, 0), true, 8).0);
+        assert!(super::intra_field_dct(&fields, 0, 0, 8));
+        assert!(!super::intra_field_dct(&smooth, 0, 0, 8));
     }
 }

@@ -371,7 +371,8 @@ mod imp {
         last_error: LastError,
     }
 
-    /// A loaded library, freed when dropped.
+    /// A loaded library of NVIDIA's driver; its handle let go when dropped, the library kept loaded until the process
+    /// ends (M6.674, [`crate::cuda::imp::keep_loaded`]).
     struct Library(HMODULE);
 
     impl Library {
@@ -380,9 +381,12 @@ mod imp {
             // the current folder or PATH, where another file of the same name could be planted.
             // SAFETY: `name` is a NUL-terminated wide string literal and there is no file handle (it must be null);
             // loading a system library runs its own start-up.
-            unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            let library = unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                 .map(Self)
-                .map_err(|error| format!("NVENC: {shown} is not there ({error})"))
+                .map_err(|error| format!("NVENC: {shown} is not there ({error})"))?;
+            // M6.674: the driver's libraries stay loaded until the process ends.
+            crate::cuda::imp::keep_loaded(name);
+            Ok(library)
         }
 
         /// The address of the export `name` (NUL-terminated), or an error naming it.

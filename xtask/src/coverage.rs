@@ -200,7 +200,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         .arg(format!("-output-dir={}", html.display()))
         .args(
             rows.iter()
-                .filter_map(|(_, row)| row.split_whitespace().next()),
+                .filter_map(|(_, row)| row.split_whitespace().next())
+                .map(|file| whole_path(file, root)),
         )
         .status()
         .map_err(|error| format!("cannot run llvm-cov: {error}"))?;
@@ -270,10 +271,32 @@ fn plain(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
+/// `root` as an `llvm-cov report` may print it (`plain`, no `/` at the end): whole, and without its drive (M6.640:
+/// llvm-cov leaves out the part all its files share, the drive when every one is on it).
+fn root_forms(root: &Path) -> Vec<String> {
+    let whole = plain(&root.to_string_lossy())
+        .trim_end_matches('/')
+        .to_string();
+    let mut forms = vec![whole.clone()];
+    if let Some((_, rest)) = whole.split_once(":/") {
+        forms.push(rest.to_string());
+    }
+    forms
+}
+
+/// A file of an `llvm-cov report` as a whole path: with `root`'s drive when the report left it out.
+fn whole_path(file: &str, root: &Path) -> String {
+    let root = root.to_string_lossy();
+    match root.split_once(':').map(|(drive, _)| drive) {
+        Some(drive) if !file.contains(':') => format!("{drive}:/{}", file.replace('\\', "/")),
+        _ => file.to_string(),
+    }
+}
+
 /// The lines of an `llvm-cov report` for the files in `root`'s `dirs` (the sweeps' and the tests' own files left
 /// out), each with its folder.
 fn measured<'a>(report: &'a str, root: &Path, dirs: &[&'a str]) -> Vec<(&'a str, &'a str)> {
-    let root = plain(&root.to_string_lossy());
+    let forms = root_forms(root);
     let mut out = Vec::new();
     for line in report.lines() {
         let Some(file) = line.split_whitespace().next() else {
@@ -284,7 +307,9 @@ fn measured<'a>(report: &'a str, root: &Path, dirs: &[&'a str]) -> Vec<(&'a str,
             continue;
         }
         if let Some(dir) = dirs.iter().find(|dir| {
-            file.starts_with(&format!("{}/{}/", root.trim_end_matches('/'), plain(dir)))
+            forms
+                .iter()
+                .any(|root| file.starts_with(&format!("{root}/{}/", plain(dir))))
         }) {
             out.push((*dir, line));
         }
@@ -310,14 +335,21 @@ fn numbers(line: &str) -> Option<[u64; 4]> {
 /// A line per file (a file the coverage data names twice, its drive letter in either case, added up), the most
 /// lines not reached first: lines not reached, lines, the share reached, the file under `root`.
 fn by_file(rows: &[(&str, &str)], root: &Path) -> String {
-    let prefix = format!("{}/", plain(&root.to_string_lossy()).trim_end_matches('/'));
+    let prefixes: Vec<String> = root_forms(root)
+        .into_iter()
+        .map(|form| format!("{form}/"))
+        .collect();
     let mut files: std::collections::BTreeMap<String, [u64; 4]> = std::collections::BTreeMap::new();
     for (_, line) in rows {
         let (Some(file), Some(counts)) = (line.split_whitespace().next(), numbers(line)) else {
             continue;
         };
         let file = plain(file);
-        let file = file.strip_prefix(&prefix).unwrap_or(&file).to_string();
+        let file = prefixes
+            .iter()
+            .find_map(|prefix| file.strip_prefix(prefix.as_str()))
+            .unwrap_or(&file)
+            .to_string();
         let sum = files.entry(file).or_default();
         for (total, count) in sum.iter_mut().zip(counts) {
             *total += count;
@@ -372,7 +404,7 @@ fn totals(rows: &[(&str, &str)], dirs: &[&str]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{measured, totals};
+    use super::{measured, totals, whole_path};
     use std::path::Path;
 
     #[test]
@@ -399,5 +431,25 @@ mod tests {
             table.contains("    40    100   60.0 %  crates/ui-egui/src/a.rs"),
             "{table}"
         );
+    }
+
+    /// M6.640: llvm-cov leaves out the drive when every file is on it: those rows count too, and go back whole to
+    /// `llvm-cov show`.
+    #[test]
+    fn rows_without_the_drive_are_measured() {
+        let report = "Filename Regions Missed Cover Functions Missed Executed Lines Missed Cover Branches Missed Cover\n\
+            ---\n\
+            r\\crates\\ui-egui\\src\\a.rs 10 5 50.00% 4 1 75.00% 100 40 60.00% 0 0 -\n\
+            Users\\x\\crates\\ui-egui\\src\\b.rs 10 0 100.00% 2 0 100.00% 50 0 100.00% 0 0 -\n";
+        let dirs = ["crates/ui-egui/src"];
+        let rows = measured(report, Path::new("C:\\r"), &dirs);
+        assert_eq!(rows.len(), 1);
+        let table = super::by_file(&rows, Path::new("C:\\r"));
+        assert!(table.contains("crates/ui-egui/src/a.rs"), "{table}");
+        assert_eq!(
+            whole_path("r\\crates\\ui-egui\\src\\a.rs", Path::new("C:\\r")),
+            "C:/r/crates/ui-egui/src/a.rs"
+        );
+        assert_eq!(whole_path("C:\\r\\a.rs", Path::new("C:\\r")), "C:\\r\\a.rs");
     }
 }

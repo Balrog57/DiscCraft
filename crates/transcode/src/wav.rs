@@ -7,32 +7,53 @@ use crate::{TranscodeError, io_error};
 const HEADER_BYTES: u64 = 44;
 const MAX_FILE_BYTES: u64 = 4_294_967_296;
 pub(crate) const MAX_DATA_BYTES: u64 = MAX_FILE_BYTES - HEADER_BYTES;
+/// The most sample frames a converted sound has: as many as a stereo WAV holds (about 6.2 hours at 48 kHz).
+pub(crate) const MAX_FRAMES: u64 = MAX_DATA_BYTES / 4;
+/// The most bytes of samples a WAV of more than two channels holds here (M6.725): [`MAX_FRAMES`] of eight channels.
+/// Past 4 GiB the header's sizes say `0xFFFFFFFF` (as a streaming writer's do) and the samples run to the end of the
+/// file: a 4 GiB WAV holds only about 2 hours 4 minutes of 5.1, less than many a feature film.
+const MAX_LONG_DATA_BYTES: u64 = MAX_FRAMES * 16;
 
 const SAMPLE_RATE: u32 = 48_000;
-const CHANNELS: u16 = 2;
 const BITS_PER_SAMPLE: u16 = 16;
-const BYTE_RATE: u32 = SAMPLE_RATE * CHANNELS as u32 * (BITS_PER_SAMPLE as u32 / 8);
-const BLOCK_ALIGN: u16 = CHANNELS * (BITS_PER_SAMPLE / 8);
 
 /// Streaming PCM WAV writer with fixed sizes on finish.
 pub(crate) struct WavWriter {
     path: PathBuf,
     writer: BufWriter<File>,
     data_bytes: u64,
+    /// Bytes of one sample frame (2 a channel).
+    block: u64,
 }
 
 impl WavWriter {
-    /// Create a WAV file and write a placeholder header.
-    pub(crate) fn new(path: &Path) -> Result<Self, TranscodeError> {
+    /// Create a WAV file of `channels` channels (2, or 6 for 5.1 in WAV's order: front left, front right, centre, LFE,
+    /// surround left, surround right) and write a placeholder header.
+    pub(crate) fn new(path: &Path, channels: u16) -> Result<Self, TranscodeError> {
+        if !(1..=8).contains(&channels) {
+            return Err(TranscodeError::Unsupported(format!(
+                "a WAV of {channels} channels"
+            )));
+        }
         let file = File::create(path).map_err(|error| io_error(path, error))?;
         let mut writer = BufWriter::new(file);
-        write_header(&mut writer, path)?;
+        write_header(&mut writer, path, channels)?;
 
         Ok(Self {
             path: path.to_path_buf(),
             writer,
             data_bytes: 0,
+            block: u64::from(channels) * 2,
         })
+    }
+
+    /// The most bytes of samples this WAV takes: 4 GiB of stereo, [`MAX_FRAMES`] of more channels.
+    fn max_data_bytes(&self) -> u64 {
+        if self.block <= 4 {
+            MAX_DATA_BYTES
+        } else {
+            MAX_LONG_DATA_BYTES
+        }
     }
 
     /// Append interleaved 16-bit little-endian samples.
@@ -47,7 +68,7 @@ impl WavWriter {
             .checked_add(bytes)
             .ok_or_else(|| TranscodeError::Unsupported("WAV size overflow".to_string()))?;
 
-        if next > MAX_DATA_BYTES {
+        if next > self.max_data_bytes() {
             return Err(TranscodeError::Unsupported(
                 "WAV output exceeds 4 GiB".to_string(),
             ));
@@ -75,26 +96,21 @@ impl WavWriter {
 
     /// Flush data and patch RIFF and data chunk sizes.
     pub(crate) fn finish(self) -> Result<(), TranscodeError> {
+        let max_data_bytes = self.max_data_bytes();
         let mut writer = self.writer;
         writer
             .flush()
             .map_err(|error| io_error(&self.path, error))?;
 
-        if self.data_bytes > MAX_DATA_BYTES {
+        if self.data_bytes > max_data_bytes {
             return Err(TranscodeError::Unsupported(
                 "WAV output exceeds 4 GiB".to_string(),
             ));
         }
 
-        let riff_size = self
-            .data_bytes
-            .checked_add(36)
-            .ok_or_else(|| TranscodeError::Unsupported("WAV RIFF size overflow".to_string()))?;
-
-        let riff_size = u32::try_from(riff_size)
-            .map_err(|_| TranscodeError::Unsupported("WAV RIFF size too large".to_string()))?;
-        let data_size = u32::try_from(self.data_bytes)
-            .map_err(|_| TranscodeError::Unsupported("WAV data size too large".to_string()))?;
+        // Past what the header's 32 bits say: `0xFFFFFFFF`, the samples run to the end of the file.
+        let riff_size = u32::try_from(self.data_bytes.saturating_add(36)).unwrap_or(u32::MAX);
+        let data_size = u32::try_from(self.data_bytes).unwrap_or(u32::MAX);
 
         writer
             .seek(SeekFrom::Start(4))
@@ -113,7 +129,13 @@ impl WavWriter {
     }
 }
 
-fn write_header(writer: &mut BufWriter<File>, path: &Path) -> Result<(), TranscodeError> {
+fn write_header(
+    writer: &mut BufWriter<File>,
+    path: &Path,
+    channels: u16,
+) -> Result<(), TranscodeError> {
+    let block_align = channels * (BITS_PER_SAMPLE / 8);
+    let byte_rate = SAMPLE_RATE * u32::from(block_align);
     writer
         .write_all(b"RIFF")
         .map_err(|error| io_error(path, error))?;
@@ -127,10 +149,10 @@ fn write_header(writer: &mut BufWriter<File>, path: &Path) -> Result<(), Transco
         .map_err(|error| io_error(path, error))?;
     write_u32(writer, 16, path)?;
     write_u16(writer, 1, path)?;
-    write_u16(writer, CHANNELS, path)?;
+    write_u16(writer, channels, path)?;
     write_u32(writer, SAMPLE_RATE, path)?;
-    write_u32(writer, BYTE_RATE, path)?;
-    write_u16(writer, BLOCK_ALIGN, path)?;
+    write_u32(writer, byte_rate, path)?;
+    write_u16(writer, block_align, path)?;
     write_u16(writer, BITS_PER_SAMPLE, path)?;
 
     writer
@@ -168,7 +190,7 @@ mod tests {
         let _ = fs::remove_file(&path);
 
         {
-            let mut writer = WavWriter::new(&path).map_err(|error| error.to_string())?;
+            let mut writer = WavWriter::new(&path, 2).map_err(|error| error.to_string())?;
             writer
                 .write_samples(&[0, 0, 0, 0])
                 .map_err(|error| error.to_string())?;
@@ -189,6 +211,24 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         Ok(())
+    }
+
+    /// M6.725: a WAV of 5.1 says six channels, 12 bytes a sample frame; other counts are refused.
+    #[test]
+    fn a_five_one_header_says_six_channels() {
+        let dir = disccraft_test_support::TempDir::new("wav-six").unwrap();
+        let path = dir.join("six.wav");
+        let mut writer = WavWriter::new(&path, 6).unwrap();
+        writer.write_samples(&[1, 2, 3, 4, 5, 6]).unwrap();
+        writer.finish().unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 56);
+        assert_eq!(&data[22..24], &6u16.to_le_bytes());
+        assert_eq!(&data[28..32], &(48_000u32 * 12).to_le_bytes());
+        assert_eq!(&data[32..34], &12u16.to_le_bytes());
+        assert_eq!(&data[40..44], &12u32.to_le_bytes());
+        assert!(WavWriter::new(&dir.join("none.wav"), 0).is_err());
+        assert!(WavWriter::new(&dir.join("nine.wav"), 9).is_err());
     }
 
     fn temp_path(name: &str) -> PathBuf {

@@ -19,7 +19,7 @@ pub(crate) struct Choice<T> {
     /// A filter field above the list narrows it as the user types (a long list: fonts).
     searchable: bool,
     /// Salts the field's id (a row shown by a shared function); its place among its siblings without it.
-    salt: Option<egui::IdSalt>,
+    id_source: Option<egui::IdSalt>,
     enabled: bool,
     /// The field's hover text, given to the field itself (M6.582: one attached to its response afterwards claimed the
     /// field's layer a second time while its list was open, and a debug build stopped).
@@ -46,7 +46,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             unlisted: None,
             list_width: None,
             searchable: false,
-            salt: None,
+            id_source: None,
             enabled: true,
             tooltip: None,
         }
@@ -102,9 +102,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
         self
     }
 
-    /// Salts the field's id with `salt`, so that it keeps its open list and state whatever is shown before it.
-    pub(crate) fn salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
-        self.salt = Some(egui::IdSalt::new(salt));
+    /// Adds `id_source` to the field's id, so that it keeps its open list and state whatever is shown before it.
+    pub(crate) fn id_source(mut self, id_source: impl std::hash::Hash + std::fmt::Debug) -> Self {
+        self.id_source = Some(egui::IdSalt::new(id_source));
         self
     }
 
@@ -142,7 +142,7 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
             unlisted,
             list_width,
             searchable,
-            salt,
+            id_source,
             enabled,
             tooltip,
         } = self;
@@ -158,8 +158,8 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
         if searchable {
             select = select.searchable();
         }
-        if let Some(salt) = salt {
-            select = select.id_salt(salt);
+        if let Some(id_source) = id_source {
+            select = select.id_salt(id_source);
         }
         if let Some(text) = tooltip {
             select = select.tooltip(text);

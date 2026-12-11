@@ -798,7 +798,15 @@ impl DiscCraftApp {
     }
 
     /// 1 つのコマンドを実行する（メニューのクリックとショートカットで共通）。
+    /// M6.697: as one Edit ▸ Undo, however many commands the action runs.
     pub(crate) fn run_action(&mut self, ui: &Ui, action: Action) {
+        self.session.begin_undo_group();
+        self.run_action_once(ui, action);
+        self.session.end_undo_group();
+    }
+
+    /// [`Self::run_action`]'s action.
+    fn run_action_once(&mut self, ui: &Ui, action: Action) {
         match action {
             Action::NewProject
             | Action::OpenProject

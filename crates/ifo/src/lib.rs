@@ -31,6 +31,7 @@ pub const BUP_GAP_SECTORS: u32 = 16;
 
 mod attr;
 mod bytes;
+mod menu;
 mod pgc;
 mod vmgi;
 mod vtsi;
@@ -38,10 +39,10 @@ mod vtsm;
 
 pub use attr::{AudioAttr, AudioCoding, BcdTime, Resolution, Standard, VideoAttr, VmCommand};
 pub use bytes::SECTOR;
+pub use menu::CellAddress;
 pub use pgc::{Cell, Pgc, read_pgc, write_pgc};
 pub use vmgi::{
-    CellAddress, MenuPgc, ParentalTable, TitleEntry, VmgMenus, Vmgi, read_vmgi, vmgi_sectors,
-    write_vmgi,
+    MenuPgc, ParentalTable, TitleEntry, VmgMenus, Vmgi, read_vmgi, vmgi_sectors, write_vmgi,
 };
 pub use vtsi::{BlockPlace, PgcCategory, TimeMap, Vtsi, read_vtsi, vts_attr_block, write_vtsi};
-pub use vtsm::VtsRootMenu;
+pub use vtsm::{ROOT_MENU, VtsMenuPgc, VtsMenus};

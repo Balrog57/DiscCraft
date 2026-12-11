@@ -62,15 +62,18 @@ What works today:
 
 - DVD: MPEG-2 (720 / 704 / 352 wide) / MPEG-1 / LPCM (up to 96 kHz, 24-bit) / AC-3 / DTS / MPEG-1 Layer II (PAL) passthrough and
   re-encoding to MPEG-2, VIDEO_TS folders and ISO images (dual-layer layer break)
-- DVD: titles (including a timeline built from several video clips), chapters, multiple audio tracks, subtitles, 16:9,
+- DVD: titles (including a timeline built from several video clips), chapters, multiple audio tracks, subtitles
+  (color sets and color groups), 16:9,
   region codes, playlists and chapter playlists
 - Blu-ray: BDMV folders and ISO images, PG subtitles, IG menus (HDMV; always-on and popup menus, motion menus), user
   operations (UO masks). Video is SD (720×480 / 720×576) MPEG-2 or HD (1080p 23.976 / 24 and
   720p 59.94 / 50 / 23.976 / 24 as H.264, 1080i 59.94 / 50 as MPEG-2 or, by the disc's codec setting, interlaced H.264; titles, subtitles and menus and popups are at the HD size too.
   Sources at 29.97 / 25 fps become HD at their own speed as 1080i 59.94 / 50. H.264 in an `.m2ts` / `.mkv` / `.mp4` / `.mov` that fits a
-  Blu-ray, interlaced 1080i included, goes on the disc as it is, without conversion. An mkv / mp4 / mov is written to the disc
-  straight from the source file, so no working space the size of the video is needed). Audio goes on as it is as LPCM (up to
-  7.1 and 192 kHz, 24-bit), AC-3 or DTS
+  Blu-ray, interlaced 1080i included, goes on the disc as it is, without conversion, when its frame rate is exactly the disc's
+  (24 fps on a 23.976 disc is converted). An mkv / mp4 / mov is written to the disc
+  straight from the source file, so no working space the size of the video is needed. The Disc panel of an HD Blu-ray can
+  stop the build instead of converting a clip that cannot go on as it is, or instead of leaving off sound that runs past the
+  end of the video). Audio goes on as it is as LPCM (up to 7.1 and 192 kHz, 24-bit), AC-3 or DTS
 - Menus: still menus, buttons and highlights, motion menus, timeouts (duration and end action), auto-activate, PSD import with
   button detection from layer names, layered PSD export with editable text, chapter index
 - Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF),
@@ -78,14 +81,18 @@ What works today:
   UTF-8 / UTF-16 / Shift_JIS)
 - Navigation: first play, title button, remote menu, links, flowchart, playlists, slideshows
 - Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters,
-  LPCM / AC-3 / DTS sound and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
+  LPCM / AC-3 / DTS sound, the Dolby Digital inside Dolby TrueHD, and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
   a DVD; `bd-chapters` on the command line prints a Blu-ray's chapters
 - Writing to disc (Windows): the Build panel's "DVD Disc / Blu-ray Disc" output writes to a recorder, with the write speed and the number of copies (erasing rewritable discs too); also `recorders` and `burn` on the command line
-- Transcode: automatic transcoding (audio to Dolby Digital (AC-3) at 192 kbps), bitrate allocation to fit the capacity, caching,
+- Transcode: automatic transcoding (audio to Dolby Digital (AC-3) at 192 kbps stereo, or 448 kbps 5.1 for sound of five to eight channels), bitrate allocation to fit the capacity, caching,
   several sources converted in parallel (the MPEG-2 encoder is multithreaded over macroblock rows, AC-3 is encoded in segments
   on every core). Transcode Now in the Project panel's right-click menu converts media in the background ahead of the build.
   Encore's quality presets (VBR 1-pass / 2-pass, CBR) and presets of your own, transcode settings per asset and Revert to
-  Original, 3:2 pulldown for 23.976 sources, and on Windows HD H.264 on the hardware encoder (Preferences)
+  Original, 3:2 pulldown for 23.976 sources, and on Windows HD H.264 on the hardware encoder (Preferences). The MPEG-2
+  encoder uses trellis quantization, picks the number of B pictures by the picture's motion, makes open GOPs on DVD and
+  chooses frame or field coding for interlaced video; in one-pass VBR it first looks over the whole clip, so it shares the
+  bits as two-pass does. "Use Maximum Render Quality" (Lanczos scaling, and deinterlacing
+  that looks at the frames around) is on by default
 - Output: DVD-5 / DVD-9, BD-25 / BD-50, BDXL (100 GB triple layer, 128 GB quad layer), capacity meter, DVD-ROM / BD-ROM content (files for a computer beside the video)
 - Verification: project checks (results grouped per item, in Encore's wording), the VM simulator and preview, read-back
   verification
@@ -152,7 +159,7 @@ clippy, the tests, the crates' layers, the assets' licences, and the manual's li
 ffmpeg installed, the tests that compare DiscCraft's output with ffmpeg run too (without it only those comparisons are
 skipped).
 
-The [user manual](docs/manual/en/README.md) explains how to use it. What is not done yet is in [open issues](docs/open-issues.md). What changed in each version is in the [changelog](CHANGELOG.md).
+The [user manual](docs/manual/en/README.md) explains how to use it. What is not done yet is in the [open issues](https://github.com/mOqOm/DiscCraft/issues) on GitHub. What changed in each version is in the [changelog](CHANGELOG.md). How the converted video compares with the source and with other ways of making the disc, and how the converted sound (AC-3 and LPCM) compares, is in [picture and sound quality](docs/quality.md).
 
 ## Driving it from an AI agent (MCP)
 
@@ -203,8 +210,8 @@ DiscCraft/
 
 ## Reusing FilmCraft
 
-Crates from FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) are used as git dependencies (pinned rev).
-Reused crates are listed in NOTICE.
+Crates from FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) are used as git dependencies (pinned rev),
+from FilmCraft's own repository. Reused crates are listed in NOTICE.
 
 | crate | what it is used for |
 |---|---|
@@ -229,6 +236,9 @@ craft-settings (the settings file, `config.toml`), craft-dialogs (native file di
 (the build embeds craft-fonts' faces, which craft-ui's font stack puts under Encore's), and in tests also craft-psd (writing PSD files
 for tests) and craft-media-testkit (finding ffmpeg and ffprobe for the tests that compare with them), and in the build tools craft-design-lint (the Craft apps' design-system lint, `cargo xtask design`). Release builds embed fonts from craft-fonts (https://github.com/storytold/craft-fonts, OFL-1.1) for the scripts the
 interface's own faces lack (Arabic, Thai, Hebrew, symbols and others); NOTICE lists them with their license.
+craft-video, craft-media and craft-audio come from DiscCraft's fork of craft-libs (https://github.com/mOqOm/craft-libs, pinned
+rev), which adds work not merged into craft-libs yet, most of it sent there as pull requests: interlaced, 4:2:2 and 10-bit
+H.264, H.264 and AC-3 quality, and fixes to the media readers.
 
 ## Trademarks
 

@@ -249,9 +249,15 @@ fn write_extent_ad(buf: &mut [u8], off: usize, length: u32, location: u32) -> Re
     put_u32(buf, off.checked_add(4).ok_or_else(out_of_bounds)?, location)
 }
 
+/// An lb_addr (ECMA-167 4/7.1): the logical block number (4 bytes), then the partition reference number (2). M6.706:
+/// the two were the other way round.
 fn write_lb_addr(buf: &mut [u8], off: usize, partition: u16, block: u32) -> Result<(), UdfError> {
-    put_u16(buf, off, partition)?;
-    put_u32(buf, off.checked_add(2).ok_or_else(out_of_bounds)?, block)
+    put_u32(buf, off, block)?;
+    put_u16(
+        buf,
+        off.checked_add(4).ok_or_else(out_of_bounds)?,
+        partition,
+    )
 }
 
 /// Build a volume recognition sector.
@@ -617,6 +623,14 @@ mod tests {
 
     fn u32_at(buf: &[u8], off: usize) -> u32 {
         u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    }
+
+    /// M6.706: an lb_addr is the block number, then the partition reference number (ECMA-167 4/7.1).
+    #[test]
+    fn an_lb_addr_is_the_block_then_the_partition() {
+        let mut buf = [0u8; 6];
+        write_lb_addr(&mut buf, 0, 0x0506, 0x0102_0304).unwrap();
+        assert_eq!(buf, [0x04, 0x03, 0x02, 0x01, 0x06, 0x05]);
     }
 
     #[test]

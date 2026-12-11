@@ -10,6 +10,8 @@ const DCSQ2_LEN: usize = 6;
 
 struct Layout {
     total_size: usize,
+    /// M6.703: one more end command after the last control sequence, so the unit's size is even.
+    pad: bool,
     dcsq1_offset: usize,
     dcsq2_offset: usize,
     top_offset: usize,
@@ -34,6 +36,9 @@ pub fn encode_spu(bitmap: &Bitmap, params: &SpuParams) -> Result<Vec<u8>, SpuErr
 
     if let Some(delay) = params.stop_delay {
         push_dcsq2(&mut out, delay, layout.dcsq2_offset)?;
+    }
+    if layout.pad {
+        push_u8(&mut out, 0xFF);
     }
     Ok(out)
 }
@@ -161,12 +166,24 @@ fn compute_layout(top_len: usize, bottom_len: usize, has_stop: bool) -> Result<L
             .ok_or_else(|| spu_error("size overflow"))?
     };
 
+    // M6.703: a DVD-Video subpicture unit has an even number of bytes; an odd one gets one more end command after
+    // its last control sequence (US 6,070,236: the unit is filled out by repeating the end command), counted in its
+    // size and in the 53,220-byte limit.
+    let pad = total_size % 2 == 1;
+    let total_size = if pad {
+        total_size
+            .checked_add(1)
+            .ok_or_else(|| spu_error("size overflow"))?
+    } else {
+        total_size
+    };
     if total_size > MAX_SPU_SIZE {
         return Err(spu_error("SPU too large"));
     }
 
     Ok(Layout {
         total_size,
+        pad,
         dcsq1_offset,
         dcsq2_offset,
         top_offset,
@@ -330,6 +347,46 @@ mod tests {
         assert_eq!(decoded.params.alpha, params.alpha);
         assert_eq!(decoded.params.forced, forced);
         assert_eq!(decoded.params.stop_delay, stop);
+        Ok(())
+    }
+
+    /// M6.703: every unit the encoder writes has an even size, its size field says so, and it decodes as before. A
+    /// one-line picture two pixels wide is 29 bytes without the padding (4 + 1 + 24).
+    #[test]
+    fn every_unit_is_an_even_number_of_bytes() -> Result<(), SpuError> {
+        let mut odd_ones = 0;
+        for (width, height) in [
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (2, 2),
+            (5, 3),
+            (7, 7),
+            (16, 9),
+            (33, 17),
+        ] {
+            for stop in [None, Some(100)] {
+                let bitmap = test_bitmap(width, height);
+                let data = encode_spu(&bitmap, &test_params(false, stop))?;
+                assert_eq!(
+                    data.len() % 2,
+                    0,
+                    "{width}x{height} {stop:?}: {} bytes",
+                    data.len()
+                );
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([data[0], data[1]])),
+                    data.len()
+                );
+                if data.last() == Some(&0xFF)
+                    && data.get(data.len().saturating_sub(2)) == Some(&0xFF)
+                {
+                    odd_ones += 1;
+                }
+                assert_eq!(decode_spu(&data)?.bitmap.pixels, bitmap.pixels);
+            }
+        }
+        assert!(odd_ones > 0, "some of the sizes were padded");
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! What DiscCraft's tests that compare with ffmpeg share (AGENTS.md rule 9, M9.67): where ffmpeg and ffprobe are, and
 //! where the fixtures they make are kept; and a folder of the temporary folder that goes when the test ends
-//! ([`TempDir`], M6.629). A dev-dependency only; nothing in the product uses it.
+//! ([`TempDir`], M6.629); and a Blu-ray clip's transport stream written by hand ([`m2ts`], M6.736). A dev-dependency
+//! only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -48,6 +49,9 @@ pub fn fixtures() -> PathBuf {
 /// its muxer from it): a fixture is made there and then moved to `out`, so a test never reads one another test is
 /// still writing (craft-media-testkit's).
 pub use craft_media_testkit::temp_path;
+
+pub mod hostile;
+pub mod m2ts;
 
 /// A new, empty folder of the temporary folder for a test (`disccraft-<name>-<process>-<n>`), removed with what is in
 /// it when the value is dropped: at the end of the test, and when it fails as well (M6.629: the tests used to leave
