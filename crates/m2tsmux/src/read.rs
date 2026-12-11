@@ -122,6 +122,8 @@ pub fn hd_audio_units(
     let mut packet = [0; SOURCE_PACKET_SIZE];
     let mut current = Vec::new();
     let mut units = Vec::new();
+    let mut last_payload = None::<[u8; SOURCE_PACKET_SIZE - EXTRA_HEADER]>;
+    let mut discontinuity = false;
     loop {
         match input.read(&mut packet[..1]) {
             Ok(0) => break,
@@ -133,6 +135,7 @@ pub fn hd_audio_units(
         }
         let ts = packet
             .get(EXTRA_HEADER..)
+            .and_then(|bytes| <&[u8; SOURCE_PACKET_SIZE - EXTRA_HEADER]>::try_from(bytes).ok())
             .ok_or_else(|| err("short transport packet"))?;
         let &[sync, b1, b2, b3] = ts
             .first_chunk::<4>()
@@ -146,9 +149,7 @@ pub fn hd_audio_units(
         if b1 & 0x80 != 0 || b3 & 0xC0 != 0 {
             return Err(err("HD audio transport packet is corrupt or scrambled"));
         }
-        if b3 & 0x10 == 0 {
-            continue;
-        }
+        let starts_pes = b1 & 0x40 != 0;
         let offset = if b3 & 0x20 == 0 {
             4
         } else {
@@ -157,7 +158,31 @@ pub fn hd_audio_units(
         let payload = ts
             .get(offset..)
             .ok_or_else(|| err("adaptation field exceeds packet"))?;
-        if b1 & 0x40 != 0 {
+        let signals_discontinuity = offset > 5 && ts[5] & 0x80 != 0;
+        if b3 & 0x10 == 0 {
+            discontinuity |= signals_discontinuity;
+            continue;
+        }
+        if payload.is_empty() {
+            return Err(err("HD audio transport packet has no payload"));
+        }
+        if last_payload.as_ref() == Some(ts) {
+            continue;
+        }
+        // H.222.0 increments the continuity counter only on packets carrying payload.
+        // A signalled discontinuity can start a new PES but cannot repair a partial one.
+        if let Some(previous) = last_payload {
+            if discontinuity || signals_discontinuity {
+                if !starts_pes {
+                    return Err(err("HD audio transport discontinuity inside a PES"));
+                }
+            } else if b3 & 0x0F != (previous[3] + 1) & 0x0F {
+                return Err(err("broken HD audio transport continuity counter"));
+            }
+        }
+        last_payload = Some(*ts);
+        discontinuity = false;
+        if starts_pes {
             if !current.is_empty() {
                 units.push(hd_audio_unit(&current, kind)?);
                 current.clear();
@@ -253,6 +278,55 @@ fn err(message: &str) -> M2tsError {
 mod tests {
     use super::pes_payloads;
     use crate::{EsInput, EsUnit, IG_PID, MuxConfig, StreamKind, VIDEO_PID, mux_m2ts};
+
+    #[test]
+    fn hd_audio_never_appends_duplicate_or_damaged_transport_payloads()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const PID: u16 = 0x1100;
+        const PACKET: usize = 192;
+        let units = vec![EsUnit {
+            pts: 90_000,
+            dts: 90_000,
+            data: (0..640).map(|i| (i % 251) as u8).collect(),
+            stream_id_extension: Some(0x71),
+            random_access: false,
+        }];
+        let mut clip = Vec::new();
+        mux_m2ts(
+            &[EsInput {
+                pid: PID,
+                kind: StreamKind::DtsHdMa,
+                units: units.clone(),
+            }],
+            &MuxConfig::default(),
+            &mut clip,
+        )?;
+        let continuation = clip
+            .chunks_exact(PACKET)
+            .position(|packet| {
+                (u16::from(packet[5] & 0x1f) << 8) | u16::from(packet[6]) == PID
+                    && packet[5] & 0x40 == 0
+                    && packet[7] & 0x10 != 0
+            })
+            .ok_or("missing audio continuation packet")?
+            * PACKET;
+        let next = continuation + PACKET;
+        let mut duplicate = clip[continuation..next].to_vec();
+        // The extra M2TS arrival-time header is outside the repeated TS packet.
+        duplicate[3] ^= 1;
+        let mut repeated = clip.clone();
+        repeated.splice(next..next, duplicate);
+        assert_eq!(
+            super::hd_audio_units(&repeated[..], PID, StreamKind::DtsHdMa)?,
+            units
+        );
+
+        repeated[next + PACKET - 1] ^= 1;
+        assert!(super::hd_audio_units(&repeated[..], PID, StreamKind::DtsHdMa).is_err());
+        clip.drain(continuation..next);
+        assert!(super::hd_audio_units(&clip[..], PID, StreamKind::DtsHdMa).is_err());
+        Ok(())
+    }
 
     #[test]
     fn copies_hd_audio_and_the_companion_without_changing_payloads()
