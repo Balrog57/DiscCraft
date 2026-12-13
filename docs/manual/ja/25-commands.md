@@ -554,6 +554,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"codec": "auto"|"h264"|"mpeg2"}`
 - `disc.setBlurayRejectAudioTail` — Blu-ray の音声を途中で切らない（ディスク）  
   `{"on": bool}`
+- `disc.setBlurayRequireFlacLpcm` — FLAC は LPCM のみ許可（ディスク）  
+  `{"on": bool}`
 - `disc.setBluraySourceVideoOnly` — トランスコードを選ばない限り Blu-ray の元の映像を維持（ディスク）  
   `{"on": bool}`
 - `disc.setCapacity` — 容量を設定（ディスク）  

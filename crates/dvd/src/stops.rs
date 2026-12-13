@@ -96,6 +96,19 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
     }
     rate::check(project, &mut stops);
     for timeline in project.timelines.values() {
+        if project.settings.kind == DiscKind::BluRay && project.settings.bd_require_flac_lpcm {
+            for (index, track) in timeline.audio.iter().enumerate() {
+                if let Some(asset) = project.assets.get(&track.asset)
+                    && let Err(reason) = prepare::checked_flac(project, track, &asset.media_file())
+                {
+                    stops.push(BuildStop {
+                        code: "flacLpcm",
+                        item: StopItem::Timeline(timeline.id),
+                        text: format!("audio track {}: {reason}", index + 1),
+                    });
+                }
+            }
+        }
         let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
         if let Some(length) = length {
             past_the_end(project, timeline, length, &mut stops);
@@ -412,6 +425,31 @@ mod tests {
 
     fn codes(project: &Project) -> Vec<&'static str> {
         build_stops(project).iter().map(|stop| stop.code).collect()
+    }
+
+    #[test]
+    fn strict_flac_checks_later_clips_only_on_blu_ray() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-flac")?;
+        let mut project = Project::default();
+        let video = project.add_asset(&dir.join("video.m2v"))?;
+        let first = project.add_asset(&dir.join("intro.wav"))?;
+        let second = project.add_asset(&dir.join("music.FLAC"))?;
+        let timeline = project.add_timeline(video, None)?;
+        let mut track = AudioTrack::of(first);
+        track.more.push(AudioTrack::of(second).first_clip());
+        project
+            .timeline_mut(timeline)
+            .ok_or("no timeline")?
+            .audio
+            .push(track);
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_reject_audio_tail = true;
+        assert!(!codes(&project).contains(&"flacLpcm"));
+        project.settings.bd_require_flac_lpcm = true;
+        assert!(codes(&project).contains(&"flacLpcm"));
+        project.settings.kind = DiscKind::Dvd;
+        assert!(!codes(&project).contains(&"flacLpcm"));
+        Ok(())
     }
 
     fn set_chapters(

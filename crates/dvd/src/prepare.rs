@@ -2683,10 +2683,45 @@ fn blu_ray_flac(
     .flatten()
 }
 
+/// Project Check and the export use the same decision. Check every clip: a joined
+/// track may start with a WAV and still convert a later FLAC to Dolby Digital.
+pub(crate) fn checked_flac(
+    project: &Project,
+    track: &disccraft_project::AudioTrack,
+    path: &Path,
+) -> Result<Option<BluRayFlac>, String> {
+    let candidate = blu_ray_flac(project, track, path);
+    if candidate.is_none()
+        && project.settings.kind == DiscKind::BluRay
+        && project.settings.bd_require_flac_lpcm
+    {
+        for (_, clip) in track.clips() {
+            if let Some(asset) = project.assets.get(&clip.asset)
+                && asset
+                    .media_file()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))
+            {
+                let reason = if track.stream != 0 || !track.is_whole() {
+                    "Use a single unedited FLAC file starting at the beginning of the timeline."
+                } else {
+                    "Use a compatible FLAC file at 48, 96 or 192 kHz. A 44.1 kHz file needs conversion."
+                };
+                return Err(format!(
+                    "FLAC '{}' cannot use Blu-ray LPCM. {reason} Clear Require LPCM for FLAC to allow Dolby Digital.",
+                    asset.name
+                ));
+            }
+        }
+    }
+    Ok(candidate)
+}
+
 fn flac_to_cache(
     input: &Path,
     cache_dir: &Path,
     flac: BluRayFlac,
+    require_lpcm: bool,
 ) -> Result<Option<PathBuf>, DvdError> {
     fs::create_dir_all(cache_dir).map_err(|error| crate::io_error(cache_dir, error))?;
     let key = audio_cache_key(input)?;
@@ -2702,7 +2737,13 @@ fn flac_to_cache(
         let _ = fs::remove_file(&partial);
         return match error {
             // The existing converter can recover the usable frames of some damaged FLACs.
-            disccraft_transcode::TranscodeError::Decode(_) => Ok(None),
+            disccraft_transcode::TranscodeError::Decode(_) if !require_lpcm => Ok(None),
+            disccraft_transcode::TranscodeError::Decode(reason) => {
+                Err(DvdError::Unsupported(format!(
+                    "{}: Require LPCM for FLAC stopped Dolby Digital fallback after a decode error: {reason}. Check the source or clear Require LPCM for FLAC to allow conversion.",
+                    input.display()
+                )))
+            }
             error => Err(DvdError::Unsupported(format!(
                 "FLAC to LPCM {}: {error}",
                 input.display()
@@ -2732,8 +2773,9 @@ fn prepare_audio_tracks(
         let media = asset.media_file();
         let path: &Path = &media;
 
-        if let Some(flac) = blu_ray_flac(project, track, path)
-            && let Some(wav) = flac_to_cache(path, cache_dir, flac)?
+        if let Some(flac) = checked_flac(project, track, path).map_err(DvdError::Unsupported)?
+            && let Some(wav) =
+                flac_to_cache(path, cache_dir, flac, project.settings.bd_require_flac_lpcm)?
         {
             out.push(PreparedAudio::Wav(wav));
             continue;

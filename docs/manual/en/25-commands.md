@@ -558,6 +558,8 @@ prints, made from DiscCraft's commands.
   `{"codec": "auto"|"h264"|"mpeg2"}`
 - `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)  
   `{"on": bool}`
+- `disc.setBlurayRequireFlacLpcm` — Require LPCM for FLAC (Disc)  
+  `{"on": bool}`
 - `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)  
   `{"on": bool}`
 - `disc.setCapacity` — Set Capacity (Disc)  

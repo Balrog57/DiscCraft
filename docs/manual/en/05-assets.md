@@ -221,7 +221,8 @@ stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next
 On Blu-ray, a whole standalone FLAC track with a compatible 48, 96 or 192 kHz layout is decoded to LPCM without
 resampling or downmixing. This covers 16- and 24-bit PCM output and layouts such as 5.1 and 7.1, within the
 Blu-ray bitrate and RIFF WAV size limits. Other FLAC tracks (including tracks inside a video or edited tracks) use
-the usual audio conversion.
+the usual audio conversion. To stop automatic Dolby Digital conversion for standalone FLAC files, select
+**Require LPCM for FLAC** in the Disc panel.
 
 When a video file contains multiple audio streams (such as a bilingual MKV), the timeline created from that file gets an
 audio track for each stream (up to 8). See [6.4](06-timelines.md#64-tracks) for how to choose which stream each track

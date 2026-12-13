@@ -1551,13 +1551,12 @@ fn a_dts_file_goes_on_a_blu_ray_as_it_is() {
     }
 }
 
-/// A Blu-ray folder of a short video with a 5.1 FLAC of three seconds at `rate` (16 bits) as its English sound, in
-/// `dir`: the FLAC and the folder.
-fn five_one_flac_disc(
+/// A short video with three seconds of 16-bit 5.1 FLAC in English.
+fn five_one_flac_project(
     ffmpeg: &Path,
     dir: &disccraft_test_support::TempDir,
     rate: u32,
-) -> (PathBuf, PathBuf) {
+) -> (PathBuf, Project) {
     let video = short_video(ffmpeg);
     let flac = dir.join("five_one.flac");
     let ok = Command::new(ffmpeg)
@@ -1581,9 +1580,62 @@ fn five_one_flac_disc(
     track.language = "en".to_string();
     p.timeline_mut(t).unwrap().audio.push(track);
     p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
+    (flac, p)
+}
+
+#[test]
+fn strict_flac_refuses_conversion_before_replacing_a_blu_ray() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-strict-flac").unwrap();
+    let (_, mut p) = five_one_flac_project(&ffmpeg, &dir, 44_100);
     let out = dir.join("out");
+    let previous = out.join("BDMV/STREAM/00001.m2ts");
+    std::fs::create_dir_all(out.join("BDMV/STREAM")).unwrap();
+    std::fs::write(&previous, b"previous build").unwrap();
+    p.settings.bd_require_flac_lpcm = true;
+    let message = build_bdmv(&p, &out).unwrap_err().to_string();
+    for detail in [
+        "five_one",
+        "audio track 1",
+        "44.1 kHz",
+        "Require LPCM for FLAC",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+    assert_eq!(std::fs::read(previous).unwrap(), b"previous build");
+    assert!(!out.join("disccraft-cache").exists());
+    p.settings.bd_require_flac_lpcm = false;
     build_bdmv(&p, &out).unwrap();
-    (flac, out)
+}
+
+#[test]
+fn strict_flac_refuses_a_decode_failure_after_a_successful_probe() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bd-flac-decode").unwrap();
+    let (flac, mut p) = five_one_flac_project(&ffmpeg, &dir, 48_000);
+    // The last byte of STREAMINFO's total sample count. Declare one more
+    // frame than is actually present, without touching the encoded frames.
+    let mut bytes = std::fs::read(&flac).unwrap();
+    assert_eq!(&bytes[..4], b"fLaC");
+    bytes[25] ^= 1;
+    std::fs::write(&flac, bytes).unwrap();
+    assert!(disccraft_transcode::BluRayFlac::probe(&flac).is_some());
+    p.settings.bd_require_flac_lpcm = true;
+    let out = dir.join("out");
+    let message = build_bdmv(&p, &out).unwrap_err().to_string();
+    assert!(
+        message.contains("decode error") && message.contains("Require LPCM for FLAC"),
+        "{message}"
+    );
+    assert!(!out.join("BDMV").exists());
+    p.settings.bd_require_flac_lpcm = false;
+    build_bdmv(&p, &out).unwrap();
 }
 
 /// M6.725: a 5.1 FLAC that is converted (M6.762: one at 44.1 kHz; one at 48 kHz stays LPCM) goes on a Blu-ray as
@@ -1596,7 +1648,9 @@ fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
         return;
     };
     let dir = disccraft_test_support::TempDir::new("bd-five-one").unwrap();
-    let (_, out) = five_one_flac_disc(&ffmpeg, &dir, 44_100);
+    let (_, p) = five_one_flac_project(&ffmpeg, &dir, 44_100);
+    let out = dir.join("out");
+    build_bdmv(&p, &out).unwrap();
 
     let bdmv = out.join("BDMV");
     let info =
@@ -1648,8 +1702,8 @@ fn a_five_one_flac_becomes_five_one_dolby_digital_on_a_blu_ray() {
 }
 
 /// M6.762 (GitHub PR #120): a 5.1 FLAC at 48 kHz used whole goes on a Blu-ray as LPCM as it is: the clip and the
-/// playlist list a multi-channel LPCM stream of 48 kHz, and ffmpeg (a black box) reads six channels whose first
-/// second is the FLAC's samples, speaker for speaker.
+/// playlist list multi-channel LPCM at 48 kHz. With Require LPCM for FLAC on, ffmpeg decodes
+/// all three seconds identically, speaker for speaker.
 #[test]
 fn a_five_one_flac_at_48_khz_stays_lpcm_on_a_blu_ray() {
     let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
@@ -1657,7 +1711,10 @@ fn a_five_one_flac_at_48_khz_stays_lpcm_on_a_blu_ray() {
         return;
     };
     let dir = disccraft_test_support::TempDir::new("bd-five-one-lpcm").unwrap();
-    let (flac, out) = five_one_flac_disc(&ffmpeg, &dir, 48_000);
+    let (flac, mut p) = five_one_flac_project(&ffmpeg, &dir, 48_000);
+    p.settings.bd_require_flac_lpcm = true;
+    let out = dir.join("out");
+    build_bdmv(&p, &out).unwrap();
 
     let bdmv = out.join("BDMV");
     let info =
@@ -1709,12 +1766,14 @@ fn a_five_one_flac_at_48_khz_stays_lpcm_on_a_blu_ray() {
     };
     let source = pcm(&flac, "0:a:0");
     let disc = pcm(&clip, "0:a:0");
-    let second = 48_000 * 6 * 2;
-    assert!(source.len() >= second && disc.len() >= second);
-    assert!(
-        source[..second] == disc[..second],
-        "the first second differs"
-    );
+    assert_eq!(source.len(), 3 * 48_000 * 6 * 2);
+    assert!(source == disc, "decoded 5.1 samples differ");
+
+    // Clearing the guard still prefers the native LPCM path when it is available.
+    p.settings.bd_require_flac_lpcm = false;
+    let normal = dir.join("normal");
+    build_bdmv(&p, &normal).unwrap();
+    assert!(pcm(&normal.join("BDMV/STREAM/00001.m2ts"), "0:a:0") == source);
 }
 
 /// M6.368: HD titles are made side by side; two that play the same clip encode it once (the second waits for the

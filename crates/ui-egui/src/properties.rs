@@ -209,7 +209,7 @@ impl DiscCraftApp {
         }
     }
 
-    /// These two guards only apply to HD. A project changed to SD can still clear an active guard.
+    /// A project changed to SD can still clear its HD-only guards. FLAC applies to both profiles.
     fn bluray_guard_rows(&mut self, ui: &mut Ui, settings: &disccraft_project::DiscSettings) {
         let hd = settings.bd_video.hd().is_some();
         let mut source = settings.bd_source_video_only;
@@ -241,6 +241,15 @@ impl DiscCraftApp {
             let _ = self.run_command(
                 "disc.setBlurayRejectAudioTail",
                 serde_json::json!({ "on": audio }),
+            );
+        }
+        let mut flac = settings.bd_require_flac_lpcm;
+        if ui.check(&mut flac, tl!("Require LPCM for FLAC")).tip(tl!(
+            "Stop if a FLAC file on a timeline audio track would be converted to Dolby Digital. Use a whole compatible file or clear this option to allow conversion."
+        )).changed() {
+            let _ = self.run_command(
+                "disc.setBlurayRequireFlacLpcm",
+                serde_json::json!({ "on": flac }),
             );
         }
         if !hd && (source || audio) {
@@ -4206,6 +4215,15 @@ mod tests {
             let s = &window.app.session.project.settings;
             (s.bd_source_video_only, s.bd_reject_audio_tail)
         };
+        let flac = |w: &crate::ui_test::Window| w.app.session.project.settings.bd_require_flac_lpcm;
+        assert!(!flac(&window));
+        let _ = window.click(tl!("Require LPCM for FLAC"));
+        assert!(flac(&window));
+        assert_eq!(flags(&window), (false, false));
+        window.app.undo();
+        assert!(!flac(&window));
+        let _ = window.settle();
+        let _ = window.click(tl!("Require LPCM for FLAC"));
         let undo_depth = window.app.session.undo_depth();
         assert_eq!(flags(&window), (false, false));
         let _ = window.click(tl!("Keep source video"));
@@ -4219,6 +4237,7 @@ mod tests {
         window.run("file.saveAs", json!({ "path": path }));
         window.app.open_path(&path).unwrap();
         assert_eq!(flags(&window), (true, true));
+        assert!(flac(&window));
 
         window.app.show_panel(Panel::Disc);
         let _ = window.settle();
@@ -4233,6 +4252,9 @@ mod tests {
         let _ = window.click(tl!("Keep source video"));
         let _ = window.click(tl!("Reject audio truncation"));
         assert_eq!(flags(&window), (false, false));
+        assert!(flac(&window));
+        let _ = window.click(tl!("Require LPCM for FLAC"));
+        assert!(!flac(&window));
         window.run("file.save", json!({}));
         window.app.open_path(&path).unwrap();
         assert_eq!(flags(&window), (false, false));
