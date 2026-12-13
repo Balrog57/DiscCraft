@@ -103,6 +103,31 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
     })
 }
 
+/// M6.836: whether the pictures of the video at `input` were drawn too narrow on a disc of `standard`, on a title that is
+/// 16:9 when `wide`: those that stand between black bars at their left and right there. The conversions' caches make them
+/// again. The file's own shape is remembered.
+#[must_use]
+pub fn was_drawn_narrow(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    const FACT: &str = "picture shape";
+    let known = crate::media_cache::fact(FACT, input).or_else(|| {
+        let source = crate::source::Source::open(input).ok()?;
+        let ((width, height), par) = source.own_shape()?;
+        let shape = format!("{width} {height} {} {}", par.0, par.1);
+        crate::media_cache::remember(FACT, input, &shape);
+        Some(shape)
+    });
+    let numbers: Vec<u32> = known
+        .iter()
+        .flat_map(|shape| shape.split(' '))
+        .filter_map(|number| number.parse().ok())
+        .collect();
+    let &[width, height, num, den] = numbers.as_slice() else {
+        return false;
+    };
+    let par = chosen_pixel_aspect(input).unwrap_or((num, den));
+    crate::picture::was_drawn_narrow((width, height), par, (standard, wide))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{chosen_pixel_aspect, set_pixel_aspects, still_default_aspect, still_own_aspect};

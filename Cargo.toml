@@ -33,6 +33,7 @@ disccraft-ddp = { path = "crates/ddp" }
 disccraft-dv = { path = "crates/dv" }
 disccraft-ffv1 = { path = "crates/ffv1" }
 disccraft-h263 = { path = "crates/h263" }
+disccraft-lossless = { path = "crates/lossless" }
 disccraft-project = { path = "crates/project" }
 disccraft-vm = { path = "crates/vm" }
 disccraft-menu = { path = "crates/menu" }
@@ -66,6 +67,8 @@ winresource = "0.1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # Subtitle files in Shift_JIS / UTF-16 ((Apache-2.0 OR MIT) AND BSD-3-Clause; already in the tree).
 encoding_rs = "0.8"
+# Which older encoding a subtitle file without one named is in (M6.808; Apache-2.0 OR MIT).
+chardetng = "1"
 # zlib (M6.422: Matroska tracks stored compressed). Already in the tree through png.
 miniz_oxide = "0.8"
 # SVG rendering (MPL-2.0, used unmodified).
@@ -164,6 +167,11 @@ craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "79
 # craft-libs' file signatures (MIT OR Apache-2.0), the same revision: an imported file's kind from its first bytes
 # where they name a format DiscCraft reads (M6.568), its name otherwise.
 craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
+# craft-libs' picture files and colour management (MIT OR Apache-2.0): a photo with a colour profile of its own,
+# HEIC and AVIF pictures (M6.797). The revision PhotoCraft (above) uses, so that there is one copy of them: they move
+# with it.
+craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147", default-features = false }
 # craft-libs' settings storage (MIT OR Apache-2.0), the same revision: DiscCraft's settings in a config.toml with
 # atomic saves, a backup, damaged-file recovery and schema migration, as the other Craft apps keep theirs (M9.62).
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }

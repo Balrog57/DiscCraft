@@ -34,6 +34,27 @@ pub(crate) fn has_parental_blocks(project: &Project) -> bool {
             .any(|timeline| !timeline.parental_variants().is_empty())
 }
 
+/// `timeline` with its parental chapters' alternatives as clips behind its own (M6.868), for what the disc has room for:
+/// [`extended_timeline`] without a look into the files. `None` when it has none.
+pub(crate) fn with_alternatives(project: &Project, timeline: &Timeline) -> Option<Timeline> {
+    if project.settings.kind != DiscKind::Dvd || timeline.parental_variants().is_empty() {
+        return None;
+    }
+    let mut extended = timeline.clone();
+    let alternatives = timeline.parental_chapters.iter();
+    extended
+        .more_video
+        .extend(alternatives.map(|parental| parental.alternative));
+    extended.parental_chapters.clear();
+    let sounds =
+        |path: &Path| disccraft_transcode::probe_video(path).is_ok_and(|video| video.has_audio);
+    let video = project.assets.get(&timeline.video);
+    if extended.audio.is_empty() && video.is_some_and(|video| sounds(&video.media_file())) {
+        extended.audio.push(AudioTrack::of(timeline.video));
+    }
+    Some(extended)
+}
+
 /// The timeline `timeline` is built from when it has parental chapters (a DVD's), and how its block is made: its
 /// clips, then each alternative as a clip and a chapter of its own, its own sound (when it has one) on the first
 /// audio track (made from the timeline's video's own sound when the timeline has no audio track but that sound).
@@ -52,11 +73,11 @@ pub(crate) fn extended_timeline(
     if project.settings.kind != DiscKind::Dvd || variants.is_empty() {
         return Ok(None);
     }
-    // How many pictures a timeline's video has, and whether it brings its own sound (no audio track of its own).
+    // How many frames a timeline's video plays, and whether it brings its own sound (no audio track of its own).
     let mut frames_of = |one: &Timeline| -> Result<(u32, bool), DvdError> {
         let prepared = crate::prepare::prepare_title(project, one, cache_dir, budget, progress)?;
         let (video, _) = crate::source::load_video(&prepared.video_path)?;
-        let frames = u32::try_from(video.pictures.len())
+        let frames = u32::try_from(crate::source::frames(&video, project.settings.standard))
             .map_err(|_| DvdError::Unsupported("a video too long for a title".to_string()))?;
         Ok((frames, prepared.transcoded_audio.is_some()))
     };

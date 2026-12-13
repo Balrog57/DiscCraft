@@ -260,9 +260,8 @@ impl DiscCraftApp {
             .and_then(|json| disccraft_project::from_json(&json).map_err(|e| e.to_string()));
         match project {
             Ok(project) => {
-                let mut session = disccraft_engine::Session::new();
-                session.project = project;
-                session.path = entry.meta.original.clone();
+                let mut session =
+                    disccraft_engine::Session::of(project, entry.meta.original.clone());
                 session.changed();
                 self.session = session;
                 let document = self.session.document();

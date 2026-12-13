@@ -17,26 +17,30 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::Tick;
 
 use crate::TranscodeError;
-use crate::plane_colour::{PlanePicture, plane_picture};
+use crate::plane_colour::{PlanePicture, full_chroma};
 use crate::source::Source;
 
 /// Without the frame before or after (the source's ends, a one-frame source): a sample of the other field further
 /// than this outside the range of the kept lines above and below it is taken for a comb.
 const COMB: i32 = 10;
 
-/// `picture` (8-bit 4:2:0) as the moment of the field `keep_top` says (the top: lines 0, 2, 4, …), the other field's
-/// lines kept where `around`'s frames (the source's frames before and after it, as planes of the same size) show no
-/// motion there and interpolated where they do; the chroma planes, whose lines alternate between the fields as the
-/// luma's do, likewise.
+/// `picture` (8-bit 4:2:0, or 4:2:2: M6.790) as the moment of the field `keep_top` says (the top: lines 0, 2, 4, …),
+/// the other field's lines kept where `around`'s frames (the source's frames before and after it, as planes of the same
+/// size) show no motion there and interpolated where they do; the chroma planes, whose lines alternate between the
+/// fields as the luma's do, likewise.
 pub(crate) fn one_field(
     picture: &PlanePicture<'_>,
     (keep_top, keep_first): (bool, bool),
     around: [Option<&PlanePicture<'_>>; 2],
 ) -> PlanePicture<'static> {
     let (width, height) = (picture.width, picture.height);
-    let fits = |other: &&PlanePicture<'_>| other.width == width && other.height == height;
+    let fits = |other: &&PlanePicture<'_>| {
+        other.width == width
+            && other.height == height
+            && other.chroma_lines() == picture.chroma_lines()
+    };
     let [before, after] = around.map(|other| other.filter(fits));
-    let chroma = (width / 2, height / 2);
+    let chroma = (width / 2, picture.chroma_lines());
     let luma = fill_plane(
         &picture.y,
         [before.map(|p| &*p.y), after.map(|p| &*p.y)],
@@ -271,36 +275,33 @@ impl Woven {
         })
     }
 
-    /// The picture at `time`: the source's frame there made the moment of the field shown at `time`, or the frame as
-    /// it is when its planes are not taken (RGB, 4:4:4, alpha, an odd size).
+    /// The picture at `time` ([`Moment::frame`]).
     pub(crate) fn picture(
         &mut self,
         source: &Source,
         time: Tick,
     ) -> Result<Arc<VideoFrame>, TranscodeError> {
+        self.moment(source, time).map(|moment| moment.frame())
+    }
+
+    /// What the picture at `time` is made of.
+    pub(crate) fn moment(&mut self, source: &Source, time: Tick) -> Result<Moment, TranscodeError> {
         let index = self.rate.frame_at(time);
         let (start, end) = (
             self.rate.tick_of(index),
             self.rate.tick_of(index.saturating_add(1)),
         );
-        let (now, [before, after]) = self.around(source, time)?;
+        let (frame, around) = self.around(source, time)?;
         let keep_top = top_at(
             time.0,
             start.0,
             end.0.saturating_sub(start.0),
             self.top_first,
         );
-        let keep_first = keep_top == self.top_first;
-        Ok(
-            match one_field_frame(
-                &now,
-                (keep_top, keep_first),
-                [before.as_deref(), after.as_deref()],
-            ) {
-                Some(frame) => Arc::new(frame),
-                None => now,
-            },
-        )
+        Ok(Moment {
+            frame,
+            field: Some((around, (keep_top, keep_top == self.top_first))),
+        })
     }
 
     /// The source's frame at `time` and the frames before and after it (none past the source's ends).
@@ -345,17 +346,52 @@ impl Woven {
     }
 }
 
-/// [`one_field`] of a decoded frame, as a frame of its own (8-bit 4:2:0, the frame's colours, shape and time); none
-/// when its planes are not taken ([`plane_picture`]).
+/// What a picture of one moment is made of, decoded: a frame, and for an interlaced source's the frames before and after
+/// it and which of its fields is kept (the top one, the first one).
+pub(crate) struct Moment {
+    frame: Arc<VideoFrame>,
+    field: Option<([Option<Arc<VideoFrame>>; 2], (bool, bool))>,
+}
+
+impl Moment {
+    /// A progressive source's frame.
+    pub(crate) fn whole(frame: Arc<VideoFrame>) -> Self {
+        Self { frame, field: None }
+    }
+
+    /// The picture: the source's frame made the moment of its kept field, or the frame as it is when its planes are
+    /// not taken (RGB, an odd size).
+    pub(crate) fn frame(&self) -> Arc<VideoFrame> {
+        self.field
+            .as_ref()
+            .and_then(|([before, after], keep)| {
+                one_field_frame(&self.frame, *keep, [before.as_deref(), after.as_deref()])
+            })
+            .map_or_else(|| Arc::clone(&self.frame), Arc::new)
+    }
+}
+
+/// [`one_field`] of a decoded frame, as a frame of its own (8-bit 4:2:0, or M6.790 4:2:2 where the frame is; its
+/// colours, shape and time); none when its planes are not taken ([`full_chroma`]).
 pub(crate) fn one_field_frame(
     frame: &VideoFrame,
     keep: (bool, bool),
     around: [Option<&VideoFrame>; 2],
 ) -> Option<VideoFrame> {
-    let picture = plane_picture(frame)?;
-    let [before, after] = around.map(|other| other.and_then(plane_picture));
+    let picture = full_chroma(frame)?;
+    let [before, after] = around.map(|other| other.and_then(full_chroma));
     let out = one_field(&picture, keep, [before.as_ref(), after.as_ref()]);
-    Some(VideoFrame {
+    Some(moment_frame(out, frame))
+}
+
+/// A field's moment `out` as a frame like `frame` it was made from.
+fn moment_frame(out: PlanePicture<'_>, frame: &VideoFrame) -> VideoFrame {
+    let chroma = if out.chroma_lines() == out.height {
+        Chroma::C422
+    } else {
+        Chroma::C420
+    };
+    VideoFrame {
         width: frame.width,
         height: frame.height,
         data: PixelData::Yuv8 {
@@ -364,13 +400,13 @@ pub(crate) fn one_field_frame(
                 Arc::new(out.u.into_owned()),
                 Arc::new(out.v.into_owned()),
             ],
-            chroma: Chroma::C420,
+            chroma,
             alpha: None,
         },
         color: frame.color,
         par: frame.par,
         pts: frame.pts,
-    })
+    }
 }
 
 /// M6.662: an interlaced frame whose fields stay apart in a picture of another height (1080i made a DVD, 480i made a
@@ -378,38 +414,26 @@ pub(crate) fn one_field_frame(
 /// other field's lines where nothing moves and the vertical-temporal estimate where something does), to be scaled as
 /// progressive pictures and woven back ([`weave_lines`]: the output's top field from the top field's moment). Scaled a
 /// field at a time (M6.651), each field had only its own lines, half the picture's, even where nothing moves. The
-/// pictures are 8-bit 4:2:0 with the chroma of each field's lines ([`crate::dvd_planes::field_picture`]: 4:2:2 made
-/// 4:2:0 a field at a time); interlaced 4:2:0 chroma lines sit where progressive ones do (13818-2 6.1.1.8), so the
-/// chroma is scaled and woven as the luma is. `[top, bottom]`; none when the frame's planes are not taken.
+/// pictures are 8-bit 4:2:0, whose chroma lines, the two fields' in turn, sit where a progressive picture's do
+/// (13818-2 6.1.1.8), so the chroma is scaled and woven as the luma is; or M6.790 4:2:2, each moment's chroma made of
+/// all its field's lines ([`full_chroma`]) before it is 4:2:0. M6.790: frames of more than 8 bits are taken too (they
+/// had been scaled a field at a time). `[top, bottom]`; none when the frame's planes are not taken, or its colours are
+/// not the planes' (HDR, BT.2020): rounded to 8 bits before their conversion, they would band.
 pub(crate) fn both_moments(
     now: &VideoFrame,
     around: [Option<&VideoFrame>; 2],
     top_first: bool,
 ) -> Option<[VideoFrame; 2]> {
-    let picture = crate::dvd_planes::field_picture(now)?;
-    let [before, after] = around.map(|frame| frame.and_then(crate::dvd_planes::field_picture));
+    crate::plane_colour::colour_map(now.color)?;
+    let picture = full_chroma(now)?;
+    let [before, after] = around.map(|frame| frame.and_then(full_chroma));
     let moment = |keep_top: bool| {
         let out = one_field(
             &picture,
             (keep_top, keep_top == top_first),
             [before.as_ref(), after.as_ref()],
         );
-        VideoFrame {
-            width: now.width,
-            height: now.height,
-            data: PixelData::Yuv8 {
-                planes: [
-                    Arc::new(out.y.into_owned()),
-                    Arc::new(out.u.into_owned()),
-                    Arc::new(out.v.into_owned()),
-                ],
-                chroma: Chroma::C420,
-                alpha: None,
-            },
-            color: now.color,
-            par: now.par,
-            pts: now.pts,
-        }
+        moment_frame(out, now)
     };
     let (top, bottom) = rayon::join(|| moment(true), || moment(false));
     Some([top, bottom])
@@ -445,7 +469,10 @@ pub(crate) fn top_at(time: i64, start: i64, duration: i64, top_first: bool) -> b
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing)]
-    use super::{fill_plane, one_field, top_at, weave_lines};
+    use super::{
+        Arc, Chroma, PixelData, Tick, VideoFrame, both_moments, fill_plane, one_field,
+        one_field_frame, top_at, weave_lines,
+    };
     use crate::plane_colour::PlanePicture;
     use std::borrow::Cow;
 
@@ -649,6 +676,82 @@ mod tests {
         let out = one_field(&picture, (true, true), [None, None]);
         assert!(out.y.iter().all(|v| *v == 50));
         assert!(out.u.iter().all(|v| *v == 60) && out.v.iter().all(|v| *v == 60));
+    }
+
+    /// M6.790: a 4:2:2 picture's chroma (NTSC DV's too), a line for each of the luma's, is made the field's moment line by
+    /// line: the other moment's colour had been averaged into each line before. Pictures of more than 8 bits, 4:2:0 too,
+    /// have moments like any other (they had none, and were scaled a field at a time).
+    #[test]
+    fn a_full_chromas_fields_are_not_mixed() {
+        let (w, h) = (8usize, 16usize);
+        // Cb and Cr of a frame whose even lines are `even` and whose odd lines are `odd`.
+        let frame = |(even, odd): (u8, u8), deep: bool, sampling: Chroma| -> VideoFrame {
+            let plane = |width: usize, lines: usize| -> Vec<u8> {
+                (0..width * lines)
+                    .map(|i| [even, odd][i / width % 2])
+                    .collect()
+            };
+            let lines = if sampling == Chroma::C422 { h } else { h / 2 };
+            let planes = [plane(w, h), plane(w / 2, lines), plane(w / 2, lines)];
+            VideoFrame {
+                width: w as u32,
+                height: h as u32,
+                data: if deep {
+                    PixelData::Yuv16 {
+                        planes: planes
+                            .map(|p| Arc::new(p.iter().map(|v| u16::from(*v) << 2).collect())),
+                        chroma: sampling,
+                        bits: 10,
+                        alpha: None,
+                    }
+                } else {
+                    PixelData::Yuv8 {
+                        planes: planes.map(Arc::new),
+                        chroma: sampling,
+                        alpha: None,
+                    }
+                },
+                color: filmcraft_color::ColorInfo::default(),
+                par: (1, 1),
+                pts: Tick(0),
+            }
+        };
+        for (deep, sampling) in [
+            (false, Chroma::C422),
+            (true, Chroma::C422),
+            (true, Chroma::C420),
+        ] {
+            let now = frame((60, 200), deep, sampling);
+            let chroma = |picture: &VideoFrame| match &picture.data {
+                PixelData::Yuv8 {
+                    planes: [_, u, v],
+                    chroma,
+                    ..
+                } if *chroma == sampling => [u.to_vec(), v.to_vec()],
+                _ => panic!("not 8 bits of the same chroma"),
+            };
+            let top = one_field_frame(&now, (true, true), [None, None]).unwrap();
+            assert!(
+                chroma(&top).concat().iter().all(|v| *v == 60),
+                "{deep} {sampling:?}"
+            );
+            let moments = both_moments(&now, [None, None], true).unwrap();
+            for (moment, colour) in moments.iter().zip([60, 200]) {
+                assert!(
+                    chroma(moment).concat().iter().all(|v| *v == colour),
+                    "{deep} {sampling:?}"
+                );
+            }
+            // HDR's are not rounded to 8 bits before their colours are converted.
+            let hdr = VideoFrame {
+                color: filmcraft_color::ColorInfo {
+                    transfer: filmcraft_color::Transfer::Hlg,
+                    ..now.color
+                },
+                ..now
+            };
+            assert!(both_moments(&hdr, [None, None], true).is_none());
+        }
     }
 
     /// M6.662: a woven plane's even lines are the top picture's, its odd lines the bottom one's; planes too short for

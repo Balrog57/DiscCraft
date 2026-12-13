@@ -33,8 +33,10 @@ pub(crate) fn simple_block(track: u8, time: i16, payload: &[u8]) -> Vec<u8> {
 
 /// What a test file holds.
 pub(crate) struct Spec {
-    /// The video frames' payloads, one block every 40 ms from the Cluster's Timestamp.
+    /// The video frames' payloads, a block each.
     pub(crate) frames: Vec<Vec<u8>>,
+    /// When the video frame of a number is shown, in milliseconds from the Cluster's Timestamp ([`every_40_ms`]).
+    pub(crate) shown: fn(usize) -> i16,
     /// Sound blocks (track 2) every 40 ms to this many milliseconds.
     pub(crate) sound_ms: u16,
     /// The Cluster's Timestamp, in milliseconds.
@@ -43,6 +45,11 @@ pub(crate) struct Spec {
     pub(crate) duration_ms: f64,
     /// Bytes put in the Segment after the Cluster.
     pub(crate) tail: Vec<u8>,
+}
+
+/// The times of 25 frames a second ([`Spec::shown`]).
+pub(crate) fn every_40_ms(index: usize) -> i16 {
+    i16::try_from(index * 40).unwrap_or(i16::MAX)
 }
 
 /// A Matroska file: an EBML header; a Segment with Info (1 ms units), Tracks (video track 1 as Video for Windows
@@ -128,8 +135,7 @@ pub(crate) fn file(spec: &Spec) -> Vec<u8> {
     let tracks = el(0x1654_AE6B, &[video, sound].concat());
     let mut blocks = Vec::new();
     for (index, frame) in spec.frames.iter().enumerate() {
-        let time = i16::try_from(index * 40).unwrap_or(i16::MAX);
-        blocks.extend_from_slice(&simple_block(1, time, frame));
+        blocks.extend_from_slice(&simple_block(1, (spec.shown)(index), frame));
     }
     let mut at = 0u16;
     while at < spec.sound_ms {
@@ -195,6 +201,7 @@ pub(crate) fn usual() -> Vec<u8> {
         frames: (0u8..5)
             .map(|frame| png(&[frame * 40, 0, 0, 0, frame * 40, 0]))
             .collect(),
+        shown: every_40_ms,
         sound_ms: 480,
         cluster_ms: 0,
         duration_ms: 480.0,

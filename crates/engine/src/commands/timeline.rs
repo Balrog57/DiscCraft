@@ -1,14 +1,12 @@
 use crate::params::{opt_str, opt_u64, req_link, req_str, req_u64, req_usize, time_param};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{
-    AssetId, AssetKind, AudioTrack, ClipTrim, DiscKind, Link, SubtitleColor, SubtitleColorSet,
-    SubtitleGroup, SubtitleTrack, Tick, TimelineId, format_time,
+    AssetId, AssetKind, AudioTrack, ClipTrim, Link, MAX_AUDIO_TRACKS, SubtitleColor,
+    SubtitleColorSet, SubtitleGroup, SubtitleTrack, Tick, TimelineId, VideoStandard, format_time,
 };
 use serde_json::{Map, Value};
 
 use super::{always_enabled, empty_object, object};
-
-const DVD_MAX_AUDIO_TRACKS: usize = 8;
 
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -216,7 +214,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Subtitle Track",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string}"#,
+        params: r#"{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}"#,
         enabled: always_enabled,
         run: run_add_subtitle_track,
         journal: true,
@@ -236,9 +234,9 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Subtitles in the Video to Subtitle Tracks",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id} → {"added", "skipped"} (an mkv's subtitles, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in `<project>.subtitles` and added as subtitle tracks; a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)"#,
+        params: r#"{"timeline": id} → {"added", "extended", "there", "skipped"} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in `<project>.subtitles` and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)"#,
         enabled: always_enabled,
-        run: run_import_source_subtitles,
+        run: super::source_subtitles::run_import_source_subtitles,
         journal: true,
     },
     CommandSpec {
@@ -592,7 +590,7 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId) {
             let streams = video_path
                 .as_deref()
                 .map_or(1, disccraft_transcode::audio_stream_count)
-                .clamp(1, DVD_MAX_AUDIO_TRACKS);
+                .clamp(1, MAX_AUDIO_TRACKS);
             // M6.421: each track in the language the file names for its stream (else the disc's own).
             let languages = video_path
                 .as_deref()
@@ -618,7 +616,7 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId) {
             .get(&timeline)
             .is_some_and(|timeline| timeline.subtitles.is_empty());
         if empty {
-            let _ = add_embedded_subtitles(session, timeline, path);
+            add_embedded_subtitles(session, timeline, path);
         }
     }
 }
@@ -654,13 +652,9 @@ pub fn subtitle_folder_of(project: Option<&std::path::Path>) -> std::path::PathB
 /// taken out as a subtitle file (`.srt`, `.sup` — M6.541: a DVD draws PGS in its four colours — or, M6.542, a
 /// VobSub `.idx` + `.sub`, which a Blu-ray makes PGS, M6.546) and laid out as a subtitle track of `timeline` in the language the file
 /// names for it (English on every track counts as the file saying nothing, as for the sound streams), up to
-/// [`MAX_SUBTITLE_TRACKS`] in all. Gives (added, left out): a track that cannot be taken out and those past the limit
-/// are left out.
-fn add_embedded_subtitles(
-    session: &mut Session,
-    timeline: TimelineId,
-    path: &std::path::Path,
-) -> (usize, usize) {
+/// [`MAX_SUBTITLE_TRACKS`] in all. The file is the timeline's one clip, all of it (`source_subtitles` adds those of
+/// clips that were edited). A track that cannot be taken out and those past the limit are left out.
+fn add_embedded_subtitles(session: &mut Session, timeline: TimelineId, path: &std::path::Path) {
     let room = session
         .project
         .timelines
@@ -668,12 +662,14 @@ fn add_embedded_subtitles(
         .map_or(0, |timeline| {
             MAX_SUBTITLE_TRACKS.saturating_sub(timeline.subtitles.len())
         });
-    let all = disccraft_transcode::embedded_subtitles(path);
-    let found = all.len();
     // M6.546: a Blu-ray takes VobSub too (each subpicture made PGS).
-    let embedded: Vec<disccraft_transcode::EmbeddedSubtitle> = all.into_iter().take(room).collect();
+    let embedded: Vec<disccraft_transcode::EmbeddedSubtitle> =
+        disccraft_transcode::embedded_subtitles(path)
+            .into_iter()
+            .take(room)
+            .collect();
     if embedded.is_empty() {
-        return (0, found);
+        return;
     }
     let english = |code: &str| disccraft_bdmv::iso639_1(code) == Some("en");
     let all_english = embedded
@@ -681,7 +677,6 @@ fn add_embedded_subtitles(
         .filter_map(|subtitle| subtitle.language.as_deref())
         .all(english);
     let folder = subtitle_folder(session);
-    let mut added = 0usize;
     for subtitle in embedded {
         let Ok(file) =
             disccraft_transcode::extract_embedded_subtitle(path, subtitle.stream, &folder)
@@ -700,37 +695,14 @@ fn add_embedded_subtitles(
             .to_owned();
         if let Some(timeline) = session.project.timelines.get_mut(&timeline) {
             timeline.subtitles.push(SubtitleTrack {
+                stream: 0,
                 asset,
                 language,
                 group: 0,
+                spans: Vec::new(),
             });
-            added += 1;
         }
     }
-    (added, found.saturating_sub(added))
-}
-
-/// `timeline.importSourceSubtitles` (M6.422): the subtitle tracks inside the timeline's video file as subtitle tracks,
-/// beside the ones it has.
-fn run_import_source_subtitles(session: &mut Session, params: &Value) -> CommandResult {
-    let timeline = TimelineId(req_u64(params, "timeline")?);
-    let video = session
-        .project
-        .timeline(timeline)
-        .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?
-        .video;
-    let path = session
-        .project
-        .assets
-        .get(&video)
-        .filter(|asset| asset.kind == AssetKind::Video)
-        .map(|asset| asset.media_file().into_owned())
-        .ok_or_else(|| format!("timeline {} has no video file", timeline.0))?;
-    let (added, skipped) = add_embedded_subtitles(session, timeline, &path);
-    Ok(object(&[
-        ("added", Value::from(added)),
-        ("skipped", Value::from(skipped)),
-    ]))
 }
 
 /// The languages (ISO 639-1, as a track holds them) the media file at `path` names for its sound streams, in their
@@ -749,6 +721,7 @@ pub(crate) fn stream_languages(path: &std::path::Path) -> Vec<Option<String>> {
 fn run_add_chapter(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let time = time_param(params, &session.project.settings)?;
+    let time = time_on_timeline(session, timeline, time)?;
     let time = gop_chapter_time(session, timeline, time, None)?;
     let name = opt_str(params, "name")?;
 
@@ -767,8 +740,38 @@ fn run_add_chapter(session: &mut Session, params: &Value) -> CommandResult {
     ]))
 }
 
+/// `time` on the frame nearest it, inside `timeline` (M6.862): its very end is its last frame, where a marker dragged all
+/// the way goes; a time past that is refused. Any time is taken while there is no video or its length cannot be read.
+pub(super) fn time_on_timeline(
+    session: &mut Session,
+    timeline: TimelineId,
+    time: Tick,
+) -> Result<Tick, String> {
+    if time < Tick::ZERO {
+        return Err("a time on the timeline must not be negative".to_string());
+    }
+    let rate = session.project.settings.frame_rate();
+    let frame = rate.frame_at(rate.snap_nearest(time));
+    let Some((_, start, length)) = clip_spans(session, timeline)
+        .ok()
+        .and_then(|spans| spans.last().copied())
+    else {
+        return Ok(rate.tick_of(frame));
+    };
+    let end = rate.frame_at(Tick(start.0.saturating_add(length.0)));
+    if frame > end {
+        let settings = &session.project.settings;
+        return Err(format!(
+            "{} is past the end of the timeline ({})",
+            format_time(time, settings),
+            format_time(rate.tick_of(end), settings)
+        ));
+    }
+    Ok(rate.tick_of(frame.min(end.saturating_sub(1))))
+}
+
 /// Where each video clip of `timeline` plays: its asset, start and length. An MPEG-2 elementary stream is as long
-/// as its pictures; other files as long as they say.
+/// as its pictures are shown; other files as long as they say.
 fn clip_spans(
     session: &mut Session,
     timeline: TimelineId,
@@ -963,16 +966,19 @@ fn place_own_sound(
 
 /// Where a video clip is on its timeline: its file, its first frame on the timeline, the frames of its file's head it
 /// leaves out, and how many frames it plays.
-#[derive(Clone, Copy)]
-struct ClipPlace {
-    asset: AssetId,
-    start: i64,
-    trim_start: u32,
-    frames: i64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClipPlace {
+    pub(super) asset: AssetId,
+    pub(super) start: i64,
+    pub(super) trim_start: u32,
+    pub(super) frames: i64,
 }
 
 /// The places of timeline `timeline`'s video clips (M6.379).
-fn clip_places(session: &mut Session, timeline: TimelineId) -> Result<Vec<ClipPlace>, String> {
+pub(super) fn clip_places(
+    session: &mut Session,
+    timeline: TimelineId,
+) -> Result<Vec<ClipPlace>, String> {
     let spans = clip_spans(session, timeline)?;
     let rate = session.project.settings.frame_rate();
     let Some(found) = session.project.timeline(timeline) else {
@@ -990,11 +996,29 @@ fn clip_places(session: &mut Session, timeline: TimelineId) -> Result<Vec<ClipPl
         .collect())
 }
 
+/// Whether an audio clip is linked to the video clip at `place` (M6.379): of the same file, from the same frame of the
+/// timeline, with as much of the file's head left out.
+fn is_linked(place: &ClipPlace, clip: &disccraft_project::AudioClip) -> bool {
+    place.asset == clip.asset
+        && place.start == i64::from(clip.start)
+        && place.trim_start == clip.trim_start
+}
+
+/// The frame of its file linked clip `clip` ends at when its video clip goes from `old` to `new`: where the picture
+/// does, or earlier where the sound was trimmed shorter than the picture by itself (M6.861).
+fn linked_end(clip: &disccraft_project::AudioClip, old: &ClipPlace, new: &ClipPlace) -> i64 {
+    let end = |place: &ClipPlace| i64::from(place.trim_start).saturating_add(place.frames);
+    clip.trim_end
+        .map(i64::from)
+        .filter(|own| *own < end(old))
+        .map_or(end(new), |own| own.min(end(new)))
+}
+
 /// Encore links a clip's picture and its sound (M6.379): after an edit of the video clips, the audio clips linked
-/// to them (on any track, a clip of the same file that starts where the video clip started and leaves out as much
-/// of the file's head) follow. `before` are the clips' places before the edit, `mapping` what each became (`None`:
-/// removed, and its sound with it). A linked clip takes its video clip's new place, in point and length; a track
-/// left with no clip goes. Other sound stays where it is.
+/// to them (on any track, see [`is_linked`]) follow. `before` are the clips' places before the edit, `mapping` what
+/// each became (`None`: removed, and its sound with it). A linked clip takes its video clip's new place, in point and
+/// length; a track left with no clip goes. Other sound stays where it is, and the sounds of a track stay beside each
+/// other (M6.861, see [`part_sounds`]).
 fn follow_video_edit(
     session: &mut Session,
     timeline: TimelineId,
@@ -1002,62 +1026,189 @@ fn follow_video_edit(
     mapping: &[Option<usize>],
 ) -> Result<(), String> {
     let after = clip_places(session, timeline)?;
-    let Some(found) = session.project.timeline_mut(timeline) else {
+    let Some(found) = session.project.timeline(timeline) else {
         return Ok(());
     };
-    let mut emptied = Vec::new();
-    for (index, track) in found.audio.iter_mut().enumerate() {
+    let mut tracks = Vec::new();
+    for (index, track) in found.audio.iter().enumerate() {
         let mut changed = false;
+        // The clips, and whether the edit moved each.
         let mut clips = Vec::new();
         for (_, clip) in track.clips() {
-            let linked = before.iter().position(|place| {
-                place.asset == clip.asset
-                    && place.start == i64::from(clip.start)
-                    && place.trim_start == clip.trim_start
-            });
-            match linked.map(|at| mapping.get(at).copied().flatten()) {
-                // Not linked: as it is.
-                None => clips.push(clip),
-                // Its video clip went.
-                Some(None) => changed = true,
-                Some(Some(now)) => {
-                    let Some(place) = after.get(now) else {
-                        clips.push(clip);
-                        continue;
-                    };
-                    let (Ok(start), Ok(frames)) =
-                        (u32::try_from(place.start), u32::try_from(place.frames))
-                    else {
-                        clips.push(clip);
-                        continue;
-                    };
-                    let moved = disccraft_project::AudioClip {
-                        asset: clip.asset,
-                        start,
-                        trim_start: place.trim_start,
-                        trim_end: Some(place.trim_start.saturating_add(frames)),
-                    };
-                    changed |= moved != clip;
-                    clips.push(moved);
-                }
+            let linked = before
+                .iter()
+                .zip(mapping)
+                .find(|(place, _)| is_linked(place, &clip));
+            let Some((old, now)) = linked else {
+                clips.push((clip, false));
+                continue;
+            };
+            // Its video clip went.
+            let Some(now) = now else {
+                changed = true;
+                continue;
+            };
+            let Some(new) = after.get(*now).filter(|new| *new != old) else {
+                clips.push((clip, false));
+                continue;
+            };
+            changed = true;
+            let end = linked_end(&clip, old, new);
+            if end <= i64::from(new.trim_start) {
+                // The picture starts behind what was left of its sound.
+                continue;
             }
+            let (Ok(start), Ok(end)) = (u32::try_from(new.start), u32::try_from(end)) else {
+                return Err("the clip is too far along".to_string());
+            };
+            let moved = disccraft_project::AudioClip {
+                asset: clip.asset,
+                start,
+                trim_start: new.trim_start,
+                trim_end: Some(end),
+            };
+            clips.push((moved, true));
         }
         if !changed {
+            tracks.push(track.clone());
             continue;
         }
-        clips.sort_by_key(|clip| clip.start);
-        match clips.split_first() {
-            Some((first, rest)) => {
-                track.more = rest.to_vec();
-                let _ = track.set_clip(0, *first);
-            }
-            None => emptied.push(index),
+        clips.sort_by_key(|(clip, _)| clip.start);
+        part_sounds(session, index, &mut clips)?;
+        if let Some(((first, _), rest)) = clips.split_first() {
+            let mut track = track.clone();
+            track.more = rest.iter().map(|(clip, _)| *clip).collect();
+            let _ = track.set_clip(0, *first);
+            tracks.push(track);
         }
     }
-    for index in emptied.into_iter().rev() {
-        let _ = found.audio.remove(index);
+    if let Some(found) = session.project.timeline_mut(timeline) {
+        found.audio = tracks;
     }
     Ok(())
+}
+
+/// Keeps the clips of audio track `index` off each other once linked sounds (`true`) went with their pictures
+/// (M6.861): a sound that runs into the next one ends where that starts, as when a clip is appended. Where one of the
+/// two would be gone, or the later one sits inside the earlier, the edit is refused, as a clip added there is.
+fn part_sounds(
+    session: &Session,
+    index: usize,
+    clips: &mut [(disccraft_project::AudioClip, bool)],
+) -> Result<(), String> {
+    for at in 1..clips.len() {
+        let (Some((earlier, earlier_moved)), Some((later, later_moved))) =
+            (clips.get(at - 1).copied(), clips.get(at).copied())
+        else {
+            break;
+        };
+        if !earlier_moved && !later_moved {
+            continue;
+        }
+        let (start, end) = audio_clip_span(session, &earlier);
+        let (next, next_end) = audio_clip_span(session, &later);
+        if end.is_some_and(|end| end <= next) {
+            continue;
+        }
+        let inside = end.zip(next_end).is_some_and(|(end, next)| next < end);
+        let kept = u32::try_from(next.saturating_sub(start)).unwrap_or(0);
+        if kept == 0 || inside {
+            let time = session.project.settings.frame_rate().tick_of(next);
+            return Err(format!(
+                "the sound of a clip would lie over another clip of audio track {} at {}; move or remove that one first",
+                index.saturating_add(1),
+                format_time(time, &session.project.settings)
+            ));
+        }
+        if let Some((slot, _)) = clips.get_mut(at - 1) {
+            slot.trim_end = Some(slot.trim_start.saturating_add(kept));
+        }
+    }
+    Ok(())
+}
+
+/// Where video clip `clip` of `places` may start so that the sounds linked to it keep off the other clips of their
+/// tracks, frames (`None`: as late as wanted).
+fn linked_sound_room(
+    session: &Session,
+    timeline: TimelineId,
+    places: &[ClipPlace],
+    clip: usize,
+) -> (i64, Option<i64>) {
+    let mut room = (0, None);
+    let (Some(place), Some(found)) = (places.get(clip), session.project.timeline(timeline)) else {
+        return room;
+    };
+    // Where a sound ends; one that runs on past its own picture can make way there.
+    let sound_end = |clip: &disccraft_project::AudioClip| {
+        let (start, end) = audio_clip_span(session, clip);
+        let end = end.unwrap_or_else(|| start.saturating_add(1));
+        places
+            .iter()
+            .find(|place| is_linked(place, clip))
+            .map_or(end, |place| {
+                end.min(place.start.saturating_add(place.frames))
+            })
+    };
+    for track in &found.audio {
+        let clips = track.clips();
+        for (at, (_, clip)) in clips.iter().enumerate() {
+            if !is_linked(place, clip) {
+                continue;
+            }
+            let before = at
+                .checked_sub(1)
+                .and_then(|at| clips.get(at))
+                .map_or(0, |(_, clip)| sound_end(clip));
+            let length = linked_end(clip, place, place).saturating_sub(i64::from(clip.trim_start));
+            let latest = clips
+                .get(at.saturating_add(1))
+                .map(|(_, after)| i64::from(after.start).saturating_sub(length));
+            room = (room.0.max(before), room.1.into_iter().chain(latest).min());
+        }
+    }
+    room
+}
+
+/// M6.859: moves up what is behind the video clips of `timeline` that were `held` frames longer (one number for each
+/// clip) when it was made: the chapters and the subtitles, and the sound linked to the clips, which ends with them.
+pub(crate) fn close_up(
+    session: &mut Session,
+    timeline: TimelineId,
+    held: &[i64],
+) -> Result<(), String> {
+    let now = clip_places(session, timeline)?;
+    let rate = session.project.settings.frame_rate();
+    let mut before = now.clone();
+    let mut cuts = Vec::new();
+    let mut late = 0_i64;
+    for (clip, (place, held)) in before.iter_mut().zip(held).enumerate() {
+        place.start = place.start.saturating_add(late);
+        if *held > 0 {
+            let end = place.start.saturating_add(place.frames);
+            cuts.push((clip, end, *held));
+            place.frames = place.frames.saturating_add(*held);
+            late = late.saturating_add(*held);
+        }
+    }
+    // From the last one on: what is in front of a cut stays where it is.
+    for (clip, end, held) in cuts.into_iter().rev() {
+        let Some(trim) = session
+            .project
+            .timeline(timeline)
+            .map(|found| found.video_trim(clip))
+        else {
+            continue;
+        };
+        let (from, to) = (rate.tick_of(end), rate.tick_of(end.saturating_add(held)));
+        let cut = ((from, Tick(to.0.saturating_sub(from.0))), false);
+        session
+            .project
+            .trim_timeline_video(timeline, clip, trim, Some(cut))
+            .map_err(|error| error.to_string())?;
+    }
+    let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
+    follow_video_edit(session, timeline, &before, &mapping)
 }
 
 /// Takes a clip after the first off the timeline; its chapters go with it and the rest moves up.
@@ -1118,7 +1269,7 @@ fn run_remove_video(session: &mut Session, params: &Value) -> CommandResult {
 /// Moves a video clip along the track to start at the time given (Encore: a clip dragged along the video track; it
 /// moves by frames and leaves a gap, which plays black). The clip cannot go in front of the clip before it or past
 /// the one after it, which stays where it is; the last clip can go as far as wanted. The chapters inside the clip
-/// move with it.
+/// move with it, and so does its linked sound, which stops at its neighbours on its track (M6.861).
 ///
 /// Encore removes a clip that another is dropped on; here the move stops at the neighbour instead.
 fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
@@ -1143,6 +1294,9 @@ fn run_move_video(session: &mut Session, params: &Value) -> CommandResult {
     let old_start = rate.frame_at(start);
     let earliest = old_start.saturating_sub(old_gap);
     let latest = next_gap.map_or(i64::MAX, |gap| old_start.saturating_add(gap));
+    let (sound_earliest, sound_latest) = linked_sound_room(session, timeline, &before, clip);
+    let earliest = earliest.max(sound_earliest.min(old_start));
+    let latest = sound_latest.map_or(latest, |sound| latest.min(sound.max(old_start)));
     let wanted = rate.frame_at(rate.snap_nearest(Tick(time.0.max(0))));
     let new_start = wanted.clamp(earliest, latest);
     let moved = new_start.saturating_sub(old_start);
@@ -1210,13 +1364,17 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     let mut any_frame = false;
     // Video transcoded for a DVD (or an SD Blu-ray) is cut on any frame too (M6.409): the build starts a GOP there.
     let transcoded = transcoded_for_sd(session, asset);
-    let gops = if transcoded {
-        None
-    } else {
-        gops_of(&mut session.gops, &session.project, &path)
+    let gops = gops_of(&mut session.gops, &session.project, asset, &path);
+    // On an HD Blu-ray, MPEG-2 that goes on it as it is starts on the I picture of a GOP, not on the pictures an open one
+    // shows before it (M6.789).
+    let own = match &gops {
+        Some(_) => disccraft_dvd::bd_cut_points(&session.project, &path, &cut_index_dir())
+            .map_err(|error| error.to_string())?,
+        None => None,
     };
     let (starts, pictures, as_it_is) = match gops {
-        Some(gops) => (gops.starts.clone(), gops.pictures, None),
+        Some(gops) if own.is_some() => (Vec::new(), gops.frames, own),
+        Some(gops) => (gops.starts.clone(), gops.frames, None),
         None if transcoded => {
             any_frame = true;
             (Vec::new(), file_frames(session, asset, &path)?, None)
@@ -1324,7 +1482,7 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
         let from = if out_edge { end_tick } else { start };
         session
             .project
-            .shift_timeline_chapters(timeline, from, by, !out_edge)
+            .grow_timeline_video(timeline, clip, (from, by), !out_edge)
             .map_err(|error| error.to_string())?;
     }
     let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
@@ -1332,7 +1490,8 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
         .project
         .trim_timeline_video(timeline, clip, trim, cut)
         .map_err(|error| error.to_string())?;
-    // Its linked sound is cut as it is, and the sound of the clips after it moves up with them (M6.379).
+    // Its linked sound is cut as it is, and the sound of the clips after it moves up with them (M6.379). (The project
+    // moves the chapters and the subtitles, M6.820.)
     let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
     follow_video_edit(session, timeline, &before, &mapping)?;
     Ok(object(&[
@@ -1348,35 +1507,50 @@ fn transcoded_for_sd(session: &Session, asset: AssetId) -> bool {
         && !disccraft_dvd::asset_goes_as_is(&session.project, asset)
 }
 
-/// Where the GOPs of the video at `path` start when it goes on the disc as it is: an elementary stream's or a program
-/// stream's read from its headers, else (M6.780) those of a transport stream, or of a program stream that starts in the
-/// middle of a GOP, on a DVD. (An HD Blu-ray's are found by [`disccraft_dvd::bd_cut_points`].)
+/// Where the GOPs of the video of `asset` at `path` start, in frames of the timeline, when it goes on the disc as it is: an
+/// elementary stream's or a program stream's read from its headers, else (M6.780) those of a transport stream, or of a
+/// program stream that starts in the middle of a GOP, on a DVD. (An HD Blu-ray's are found by
+/// [`disccraft_dvd::bd_cut_points`].) M6.812: `None` for video that is converted for the disc, whose GOPs are not the
+/// file's: a 25-frame MPEG-2 file on an NTSC disc was as long as its pictures make at 29.97.
 fn gops_of(
     cache: &mut crate::gop::GopCache,
     project: &disccraft_project::Project,
+    asset: AssetId,
     path: &std::path::Path,
 ) -> Option<std::sync::Arc<crate::gop::Gops>> {
-    if let Some(gops) = cache.starts(path) {
-        return Some(gops);
-    }
-    if disccraft_dvd::BdVideoFormat::of(project).is_some() {
+    let hd = disccraft_dvd::BdVideoFormat::of(project).is_some();
+    let frame = match project.settings.standard {
+        VideoStandard::Ntsc => 900_900,
+        VideoStandard::Pal => 1_080_000,
+    };
+    // (Asked first: it is known for the file, and most files have none.)
+    let gops = cache.starts(path);
+    if gops.is_none() && hd {
         return None;
     }
-    let (starts, pictures) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
-    Some(std::sync::Arc::new(crate::gop::Gops { starts, pictures }))
+    if !disccraft_dvd::asset_goes_as_is(project, asset) {
+        return None;
+    }
+    if let Some(gops) = gops {
+        return Some(gops.counted_in(frame));
+    }
+    let (starts, frames) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+    Some(std::sync::Arc::new(crate::gop::Gops {
+        starts,
+        frames,
+        frame,
+    }))
 }
 
-/// How many frames the video of `asset` at `path` plays: the pictures of an MPEG-2 stream that goes on the disc as
-/// it is, else its length at the disc's rate.
-fn file_frames(
+/// How many frames the video of `asset` at `path` plays: what the pictures of an MPEG-2 stream that goes on the disc as
+/// it is are shown for, else its length at the disc's rate.
+pub(super) fn file_frames(
     session: &mut Session,
     asset: AssetId,
     path: &std::path::Path,
 ) -> Result<i64, String> {
-    if !transcoded_for_sd(session, asset)
-        && let Some(gops) = gops_of(&mut session.gops, &session.project, path)
-    {
-        return Ok(gops.pictures);
+    if let Some(gops) = gops_of(&mut session.gops, &session.project, asset, path) {
+        return Ok(gops.frames);
     }
     let probe = disccraft_transcode::probe_video(path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -1449,7 +1623,7 @@ fn gop_chapter_time(
         else {
             return Ok(time);
         };
-        let Some(gops) = gops_of(&mut session.gops, &session.project, &path) else {
+        let Some(gops) = gops_of(&mut session.gops, &session.project, video, &path) else {
             return Ok(time);
         };
         // The empty stretch in front of the clip has no GOP to put a chapter on.
@@ -1459,11 +1633,13 @@ fn gop_chapter_time(
         let first = i64::from(trim.start);
         let end = trim
             .end
-            .map_or(gops.pictures, |end| i64::from(end).min(gops.pictures));
+            .map_or(gops.frames, |end| i64::from(end).min(gops.frames));
+        // (It starts one wherever it is cut: on an HD Blu-ray, after the pictures an open GOP shows first.)
+        starts.push(offset);
         starts.extend(
             gops.starts
                 .iter()
-                .filter(|start| **start >= first && **start < end)
+                .filter(|start| **start > first && **start < end)
                 .map(|start| start.saturating_sub(first).saturating_add(offset)),
         );
         offset = offset.saturating_add(end.saturating_sub(first).max(0));
@@ -1499,6 +1675,7 @@ fn run_move_chapter(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let chapter = req_usize(params, "chapter")?;
     let time = time_param(params, &session.project.settings)?;
+    let time = time_on_timeline(session, timeline, time)?;
     let time = gop_chapter_time(session, timeline, time, Some(chapter))?;
 
     let index = session
@@ -1532,7 +1709,8 @@ fn run_set_poster_frame(session: &mut Session, params: &Value) -> CommandResult 
         .iter()
         .any(|name| params.get(*name).is_some_and(|value| !value.is_null()));
     let poster = if given {
-        Some(time_param(params, &session.project.settings)?)
+        let time = time_param(params, &session.project.settings)?;
+        Some(time_on_timeline(session, timeline, time)?)
     } else {
         None
     };
@@ -2172,8 +2350,11 @@ fn run_add_subtitle_track(session: &mut Session, params: &Value) -> CommandResul
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let asset = AssetId(req_u64(params, "asset")?);
     let language = opt_str(params, "language")?.unwrap_or_default();
-    match session.project.assets.get(&asset) {
-        Some(a) if a.kind == AssetKind::Subtitle => {}
+    let stream = opt_u64(params, "stream")?;
+    let streams = match session.project.assets.get(&asset) {
+        Some(a) if a.kind == AssetKind::Subtitle => {
+            subtitle_streams(std::path::Path::new(&a.path), stream, &language)?
+        }
         Some(_) => {
             return Err(format!(
                 "asset {} is not a subtitle asset (.srt, .vtt, .txt, .idx or .sup)",
@@ -2181,21 +2362,70 @@ fn run_add_subtitle_track(session: &mut Session, params: &Value) -> CommandResul
             ));
         }
         None => return Err(format!("asset {} does not exist", asset.0)),
-    }
+    };
     let Some(timeline) = session.project.timeline_mut(timeline) else {
         return Err(format!("timeline {} does not exist", timeline.0));
     };
-    if timeline.subtitles.len() >= 32 {
-        return Err("DVD timelines support at most 32 subtitle tracks".to_string());
+    let first = timeline.subtitles.len();
+    let room = MAX_SUBTITLE_TRACKS.saturating_sub(first);
+    if room == 0 {
+        return Err("a timeline holds at most 32 subtitle tracks".to_string());
     }
-    timeline.subtitles.push(SubtitleTrack {
-        asset,
-        language,
-        group: 0,
-    });
-    let index = u64::try_from(timeline.subtitles.len().saturating_sub(1))
-        .map_err(|_| "subtitle track index is too large".to_string())?;
-    Ok(object(&[("track", Value::from(index))]))
+    let tracks = streams
+        .into_iter()
+        .take(room)
+        .map(|(stream, language)| SubtitleTrack {
+            asset,
+            stream,
+            language,
+            group: 0,
+            spans: Vec::new(),
+        });
+    timeline.subtitles.extend(tracks);
+    let added = timeline.subtitles.len().saturating_sub(first);
+    Ok(object(&[
+        ("track", Value::from(first)),
+        ("tracks", Value::from(added)),
+    ]))
+}
+
+/// M6.834: the subtitle streams of the file `path` that a new track is made for, each with its language: the one
+/// asked for, else every one of a VobSub with several. A file with one is `language`'s; of several, each is in the
+/// language that the file gives it (`language` when it gives none).
+fn subtitle_streams(
+    path: &std::path::Path,
+    stream: Option<u64>,
+    language: &str,
+) -> Result<Vec<(u8, String)>, String> {
+    let is_idx = path
+        .extension()
+        .is_some_and(|ending| ending.eq_ignore_ascii_case("idx"));
+    let streams = if is_idx {
+        disccraft_dvd::vobsub_streams(path)
+    } else {
+        Vec::new()
+    };
+    let Some(asked) = stream else {
+        return Ok(match streams.len() {
+            0 | 1 => vec![(
+                streams.first().map_or(0, |(number, _)| *number),
+                language.to_owned(),
+            )],
+            _ => streams
+                .into_iter()
+                .map(|(number, own)| (number, own.unwrap_or_else(|| language.to_owned())))
+                .collect(),
+        });
+    };
+    let found = streams
+        .into_iter()
+        .find(|(number, _)| u64::from(*number) == asked);
+    match found {
+        Some((number, own)) if language.is_empty() => Ok(vec![(number, own.unwrap_or_default())]),
+        Some((number, _)) => Ok(vec![(number, language.to_owned())]),
+        None if asked == 0 => Ok(vec![(0, language.to_owned())]),
+        None => Err(format!("the file has no subtitle stream {asked}")),
+    }
 }
 
 fn run_remove_subtitle_track(session: &mut Session, params: &Value) -> CommandResult {
@@ -2245,13 +2475,12 @@ fn run_add_audio_track(session: &mut Session, params: &Value) -> CommandResult {
             .flatten()
             .unwrap_or_default(),
     };
-    let is_dvd = session.project.settings.kind == DiscKind::Dvd;
     let Some(timeline) = session.project.timeline_mut(timeline) else {
         return Err(format!("timeline {} does not exist", timeline.0));
     };
 
-    if is_dvd && timeline.audio.len() >= DVD_MAX_AUDIO_TRACKS {
-        return Err("DVD timelines support at most 8 audio tracks".to_string());
+    if timeline.audio.len() >= MAX_AUDIO_TRACKS {
+        return Err("a timeline holds at most 8 audio tracks".to_string());
     }
 
     timeline.audio.push(AudioTrack {
@@ -2319,6 +2548,12 @@ fn run_set_user_ops(session: &mut Session, params: &Value) -> CommandResult {
 /// Change the language of an audio or subtitle track (Encore's language list in the track header).
 /// The length of an audio clip's file in frames of the disc's standard rate, when it can be told.
 fn audio_file_frames(session: &Session, asset: AssetId) -> Option<i64> {
+    // `as` saturates; a clip's length is far inside the range.
+    audio_file_length(session, asset).map(|frames| (frames.round() as i64).max(1))
+}
+
+/// [`audio_file_frames`], with the part of a frame at its end.
+fn audio_file_length(session: &Session, asset: AssetId) -> Option<f64> {
     let rate = session.project.settings.frame_rate();
     session
         .project
@@ -2326,8 +2561,7 @@ fn audio_file_frames(session: &Session, asset: AssetId) -> Option<i64> {
         .get(&asset)
         .and_then(|asset| disccraft_transcode::probe_audio_seconds(&asset.media_file()).ok())
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-        // `as` saturates; a clip's length is far inside the range.
-        .map(|seconds| ((seconds * rate.as_f64()).round() as i64).max(1))
+        .map(|seconds| seconds * rate.as_f64())
 }
 
 /// Where a clip sounds on the timeline, frames: its start and its end (`None`: its file's length is not known,
@@ -2374,7 +2608,9 @@ fn clip_param(params: &Value) -> Result<usize, String> {
 }
 
 /// Adds a clip to an audio track (Encore: a sound file dropped on a track that has a clip): at the time given,
-/// or right after the track's last clip. A clip does not go over another: one that would is refused.
+/// or right after the track's last clip. A clip does not go over another: one that would is refused. One whose
+/// last part of a frame is all that does not fit in front of the next clip ends there (M6.858): the file of the
+/// sound of a scene is hardly ever a whole number of frames long.
 fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
     let timeline = TimelineId(req_u64(params, "timeline")?);
     let track = req_usize(params, "track")?;
@@ -2424,8 +2660,24 @@ fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
             .max()
             .unwrap_or(0),
     };
-    let length = audio_file_frames(session, asset);
-    let end = length.map(|length| start.saturating_add(length));
+    let length = audio_file_length(session, asset);
+    let mut end = length.map(|length| start.saturating_add((length.round() as i64).max(1)));
+    let next = spans
+        .iter()
+        .map(|(other_start, _)| *other_start)
+        .filter(|other_start| *other_start > start)
+        .min();
+    let mut trim_end = None;
+    if let (Some(length), Some(next)) = (length, next)
+        && end.is_some_and(|end| end > next)
+    {
+        let room = next.saturating_sub(start);
+        // The whole frames of the file (a length told in seconds may be a hair short of one).
+        if (length + 1e-6).floor() as i64 <= room {
+            trim_end = u32::try_from(room).ok();
+            end = Some(next);
+        }
+    }
     let overlaps = spans.iter().any(|(other_start, other_end)| {
         let ends_before = end.is_some_and(|end| end <= *other_start);
         let starts_after = other_end.is_some_and(|other_end| start >= other_end);
@@ -2441,7 +2693,7 @@ fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
         asset,
         start: u32::try_from(start).map_err(|_| "the clip is too far along".to_string())?,
         trim_start: 0,
-        trim_end: None,
+        trim_end,
     };
     let Some(slot) = session
         .project
@@ -3324,6 +3576,175 @@ mod tests {
             ]),
         )?;
         assert_eq!(sound(&session), [(0, 0, Some(30))]);
+        Ok(())
+    }
+
+    /// A DVD-ready program stream of `pictures` flat NTSC pictures with `frames` frames (32 ms each) of Dolby Digital
+    /// silence.
+    fn video_with_sound(pictures: usize, frames: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+        use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
+        use disccraft_psmux::{es, mux, sink};
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 12,
+            bitrate: 2_000_000,
+            max_bitrate: 4_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })?;
+        let frame = disccraft_mpeg2venc::Frame420 {
+            width: 720,
+            height: 480,
+            y: vec![90; 720 * 480],
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        };
+        let mut video = Vec::new();
+        for _ in 0..pictures {
+            video.extend(encoder.encode_frame(&frame)?);
+        }
+        video.extend(encoder.finish());
+        let sound = disccraft_ac3enc::silent_frame(2, false, 192)?.repeat(frames);
+        // (A title starts 0.3 s in, the first pictures being sent before.)
+        let parsed = es::mpeg2v::parse_video(&video, 8_100_000)?;
+        let start = parsed.pictures.first().ok_or("no picture")?.pts;
+        let mut out = sink::MemorySink::default();
+        mux::mux_vobs(
+            &mux::MuxInput {
+                video: &parsed,
+                video_data: &video,
+                audio: vec![mux::AudioSource::Ac3 {
+                    stream: &es::ac3::parse_ac3(&sound, start)?,
+                    data: &sound,
+                }],
+                audio_start_pts: start,
+                subpictures: Vec::new(),
+                cell_starts: vec![0],
+                vob_id: 1,
+                ntsc: true,
+            },
+            &mut out,
+        )?;
+        Ok(out.sectors.concat())
+    }
+
+    /// M6.861: sounds linked to pictures stay off the other sounds of their track: a moved clip stops where its sound
+    /// would meet one, a sound that runs into the next ends where that starts, an edit that would cover one is
+    /// refused, and a sound trimmed shorter than its picture stays so.
+    #[test]
+    fn linked_sounds_do_not_lie_over_others() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("linked_sounds")?;
+        let path = dir.path().join("talk.vob");
+        // 60 pictures, and a sound a little longer (63 frames of 32 ms: 60.4 pictures).
+        fs::write(&path, video_with_sound(60, 63)?)?;
+        let mut session = Session::new();
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let video = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
+            "asset",
+        )?;
+        let timeline = value_u64(
+            &session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?,
+            "timeline",
+        )?;
+        let run = |session: &mut Session, id: &str, mut params: Value| {
+            if let Value::Object(params) = &mut params {
+                let _ = params.insert("timeline".to_owned(), Value::from(timeline));
+            }
+            session.execute(id, &params)
+        };
+        let sound = |session: &Session| -> Vec<(u32, u32, Option<u32>)> {
+            session
+                .project
+                .timeline(disccraft_project::TimelineId(timeline))
+                .and_then(|found| found.audio.first())
+                .map(|track| {
+                    let clips = track.clips();
+                    let clips = clips.iter();
+                    clips
+                        .map(|(_, clip)| (clip.start, clip.trim_start, clip.trim_end))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        use serde_json::json;
+        assert_eq!(sound(&session), [(0, 0, None)]);
+        // Another clip of the same file's sound behind it, at frame 70.
+        run(
+            &mut session,
+            "timeline.addAudioClip",
+            json!({"track": 0, "asset": video, "time": rate_tick(70)}),
+        )?;
+        // The picture can go on as far as its sound can: to 10 (60 frames before 70).
+        let moved = run(
+            &mut session,
+            "timeline.moveVideo",
+            json!({"clip": 0, "time": rate_tick(30)}),
+        )?;
+        assert_eq!(moved.get("gap"), Some(&Value::from(10)));
+        assert_eq!(sound(&session), [(10, 0, Some(60)), (70, 0, None)]);
+        // The out point taken back to 40, the second sound put right behind: then the picture grows again, and its
+        // sound goes on only as far as there is room.
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(50)}),
+        )?;
+        run(
+            &mut session,
+            "timeline.moveAudio",
+            json!({"track": 0, "clip": 1, "time": rate_tick(55)}),
+        )?;
+        assert_eq!(sound(&session), [(10, 0, Some(40)), (55, 0, None)]);
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(70)}),
+        )?;
+        assert_eq!(sound(&session), [(10, 0, Some(45)), (55, 0, None)]);
+        // That sound, shorter than its picture now, stays so when the clip moves.
+        run(
+            &mut session,
+            "timeline.moveVideo",
+            json!({"clip": 0, "time": rate_tick(4)}),
+        )?;
+        assert_eq!(sound(&session), [(4, 0, Some(45)), (55, 0, None)]);
+        // A silent stretch of the track, then a third clip with its sound; the first two clips' edits move it back.
+        run(
+            &mut session,
+            "timeline.appendVideo",
+            json!({"asset": video}),
+        )?;
+        let laid = sound(&session);
+        assert_eq!(laid, [(4, 0, Some(45)), (55, 0, Some(9)), (64, 0, None)]);
+        // Trimmed to 30 pictures, the second clip and its sound would come to 34, right over the sound at 55.
+        let before = session.project.clone();
+        let refused = run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(34)}),
+        );
+        let message = refused
+            .err()
+            .ok_or("the sounds lie over one another")?
+            .to_string();
+        assert!(
+            message.contains("audio track 1") && message.contains("move or remove"),
+            "{message}"
+        );
+        assert_eq!(session.project, before);
+        // Taken back by 5: the second clip's sound starts at 59 and the one at 55 ends there.
+        run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({"clip": 0, "edge": "out", "time": rate_tick(59)}),
+        )?;
+        assert_eq!(
+            sound(&session),
+            [(4, 0, Some(45)), (55, 0, Some(4)), (59, 0, Some(60))]
+        );
         Ok(())
     }
 
@@ -4247,6 +4668,28 @@ mod tests {
                 .execute("asset.remove", &obj(&[("asset", Value::from(audio_id))]))
                 .is_err()
         );
+        // M6.858: the ten seconds are 299.7 frames. Between two clips with 299 frames of room the last part of
+        // a frame is left out; with 298 the clip does not fit.
+        for (clip, frame) in [(1, 150 + 300 + 299), (0, 50)] {
+            run(
+                &mut session,
+                "timeline.moveAudio",
+                serde_json::json!({"clip": clip, "time": rate_tick(frame)}),
+            )?;
+        }
+        let between = serde_json::json!({"asset": audio_id, "time": rate_tick(450)});
+        run(&mut session, "timeline.addAudioClip", between.clone())?;
+        assert_eq!(
+            clips(&session),
+            [(50, 0, Some(100)), (749, 0, None), (450, 0, Some(299))]
+        );
+        session.undo()?;
+        run(
+            &mut session,
+            "timeline.moveAudio",
+            serde_json::json!({"clip": 1, "time": rate_tick(748)}),
+        )?;
+        assert!(run(&mut session, "timeline.addAudioClip", between).is_err());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -4440,6 +4883,35 @@ mod tests {
         Ok(())
     }
 
+    /// A Blu-ray took any number, and its build stopped at the ninth (M6.867).
+    #[test]
+    fn a_timeline_takes_eight_audio_tracks_on_both_kinds() -> Result<(), Box<dyn Error>> {
+        let dir = temp_dir("eight_audio_tracks")?;
+        let audio = dir.join("audio.wav");
+        fs::write(&audio, b"fake")?;
+        for kind in ["dvd", "bluRay"] {
+            let mut session = Session::new();
+            session.execute(
+                "file.new",
+                &obj(&[("kind", Value::String(kind.to_string()))]),
+            )?;
+            let asset = session.execute("asset.import", &obj(&[("path", string_value(&audio))]))?;
+            let timeline = session.execute("timeline.create", &obj(&[]))?;
+            let add = obj(&[
+                ("timeline", Value::from(value_u64(&timeline, "timeline")?)),
+                ("asset", Value::from(value_u64(&asset, "asset")?)),
+            ]);
+            for _ in 0..8 {
+                session.execute("timeline.addAudioTrack", &add)?;
+            }
+            assert!(
+                session.execute("timeline.addAudioTrack", &add).is_err(),
+                "{kind}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn add_audio_track_and_undo() -> Result<(), Box<dyn Error>> {
         let dir = temp_dir("add_audio_track_undo")?;
@@ -4556,6 +5028,231 @@ mod tests {
         ] {
             assert!(session.execute("timeline.setPosterFrame", &params).is_err());
         }
+        Ok(())
+    }
+
+    /// M6.862: poster frames stay on their pictures through the edits of the video, whichever chapter has them; a chapter
+    /// or a poster frame is on a frame of the timeline, its end being its last one and a time past that refused.
+    #[test]
+    fn chapters_and_posters_keep_to_the_video() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("posters")?;
+        let path = dir.path().join("talk.vob");
+        fs::write(&path, video_with_sound(60, 62)?)?;
+        let mut session = Session::new();
+        // Encoded for the disc, so that it is cut on any frame.
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let video = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
+            "asset",
+        )?;
+        let timeline = value_u64(
+            &session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?,
+            "timeline",
+        )?;
+        let run = |session: &mut Session, id: &str, mut params: Value| {
+            if let Value::Object(params) = &mut params {
+                let _ = params.insert("timeline".to_owned(), Value::from(timeline));
+            }
+            session.execute(id, &params)
+        };
+        // (frame of the chapter, frame of its poster)
+        let chapters = |session: &Session| -> Vec<(i64, Option<i64>)> {
+            let rate = session.project.settings.frame_rate();
+            session
+                .project
+                .timeline(disccraft_project::TimelineId(timeline))
+                .map(|found| {
+                    let chapters = found.chapters.iter();
+                    chapters
+                        .map(|chapter| {
+                            (
+                                rate.frame_at(chapter.time),
+                                chapter.poster.map(|poster| rate.frame_at(poster)),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let add = "timeline.addChapter";
+        let poster = "timeline.setPosterFrame";
+        // Two clips of 60 frames, the second with a chapter at its start (the join).
+        let _ = run(
+            &mut session,
+            "timeline.appendVideo",
+            json!({ "asset": video }),
+        )?;
+        // Between two frames, at the very end, past it.
+        let _ = run(&mut session, add, json!({ "time": rate_tick(20) + 12 }))?;
+        let _ = run(&mut session, add, json!({ "time": rate_tick(120) }))?;
+        assert_eq!(
+            chapters(&session),
+            [(0, None), (20, None), (60, None), (119, None)]
+        );
+        let refused = run(&mut session, add, json!({ "time": rate_tick(121) }));
+        let message = refused.err().ok_or("a chapter past the end")?.to_string();
+        assert!(message.contains("past the end"), "{message}");
+        assert!(
+            run(
+                &mut session,
+                "timeline.moveChapter",
+                json!({ "chapter": 1, "time": rate_tick(500) })
+            )
+            .is_err()
+        );
+        assert!(
+            run(
+                &mut session,
+                poster,
+                json!({ "chapter": 1, "time": rate_tick(500) })
+            )
+            .is_err()
+        );
+        // Posters: the first chapter's and the second's in the second clip, the third's in the first, the last's at
+        // the end.
+        for (chapter, frame) in [(0, 70), (1, 110), (2, 40), (3, 120)] {
+            let _ = run(
+                &mut session,
+                poster,
+                json!({ "chapter": chapter, "time": rate_tick(frame) }),
+            )?;
+        }
+        let start = [
+            (0, Some(70)),
+            (20, Some(110)),
+            (60, Some(40)),
+            (119, Some(119)),
+        ];
+        assert_eq!(chapters(&session), start);
+        // 10 frames later, the second clip takes its pictures along.
+        let _ = run(
+            &mut session,
+            "timeline.moveVideo",
+            json!({ "clip": 1, "time": rate_tick(70) }),
+        )?;
+        assert_eq!(
+            chapters(&session),
+            [
+                (0, Some(80)),
+                (20, Some(120)),
+                (70, Some(40)),
+                (129, Some(129))
+            ]
+        );
+        session.undo()?;
+        // The first clip ends at 30: the poster at 40 is gone, the others move up with their pictures.
+        let _ = run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({ "clip": 0, "edge": "out", "time": rate_tick(30) }),
+        )?;
+        assert_eq!(
+            chapters(&session),
+            [(0, Some(40)), (20, Some(80)), (30, None), (89, Some(89))]
+        );
+        // The trim taken back: they are where they were (but for the one that went).
+        let _ = run(
+            &mut session,
+            "timeline.trimVideo",
+            json!({ "clip": 0, "edge": "out", "time": rate_tick(60) }),
+        )?;
+        assert_eq!(
+            chapters(&session),
+            [(0, Some(70)), (20, Some(110)), (60, None), (119, Some(119))]
+        );
+        // The second clip goes, and the pictures in it.
+        let _ = run(&mut session, "timeline.removeVideo", json!({ "clip": 1 }))?;
+        assert_eq!(chapters(&session), [(0, None), (20, None)]);
+        Ok(())
+    }
+
+    /// M6.864: the manual layer break follows its picture when the video is edited, keeps inside the timeline, and goes
+    /// with it.
+    #[test]
+    fn the_layer_break_keeps_to_its_picture() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("layer-break")?;
+        let path = dir.path().join("talk.vob");
+        fs::write(&path, video_with_sound(60, 62)?)?;
+        let mut session = Session::new();
+        // Encoded for the disc, so that it is cut on any frame.
+        session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let video = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
+            "asset",
+        )?;
+        let made = session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?;
+        let timeline = value_u64(&made, "timeline")?;
+        let _ = session.execute(
+            "timeline.appendVideo",
+            &json!({ "timeline": timeline, "asset": video }),
+        )?;
+        let set = |session: &mut Session, time: i64| {
+            session.execute(
+                "disc.setLayerBreak",
+                &json!({ "timeline": timeline, "time": time }),
+            )
+        };
+        let found = |session: &Session| {
+            let rate = session.project.settings.frame_rate();
+            session
+                .project
+                .settings
+                .layer_break
+                .map(|point| rate.frame_at(point.time))
+        };
+        assert!(set(&mut session, rate_tick(121)).is_err());
+        let empty = session.execute("timeline.create", &json!({}))?;
+        assert!(
+            session
+                .execute(
+                    "disc.setLayerBreak",
+                    &json!({ "timeline": value_u64(&empty, "timeline")?, "time": 0 })
+                )
+                .is_err()
+        );
+        let _ = set(&mut session, rate_tick(120))?;
+        assert_eq!(found(&session), Some(119));
+        let _ = set(&mut session, rate_tick(70) + 9)?;
+        assert_eq!(found(&session), Some(70));
+        let edits = [
+            // The second clip 10 frames later; 20 frames of its head, then 5 more, gone; the first clip 30 long; gone.
+            (
+                "timeline.moveVideo",
+                json!({ "clip": 1, "time": rate_tick(70) }),
+                Some(80),
+            ),
+            (
+                "timeline.trimVideo",
+                json!({ "clip": 0, "edge": "out", "time": rate_tick(30) }),
+                Some(40),
+            ),
+            (
+                "timeline.trimVideo",
+                json!({ "clip": 1, "edge": "in", "time": rate_tick(75) }),
+                None,
+            ),
+            ("timeline.removeVideo", json!({ "clip": 1 }), None),
+        ];
+        for (command, mut params, expected) in edits {
+            if let Value::Object(params) = &mut params {
+                let _ = params.insert("timeline".to_owned(), Value::from(timeline));
+            }
+            let _ = session.execute(command, &params)?;
+            assert_eq!(found(&session), expected, "{command} {params}");
+            session.undo()?;
+            assert_eq!(found(&session), Some(70), "{command} undone");
+        }
+        let _ = session.execute(
+            "project.remove",
+            &json!({ "kind": "timeline", "id": timeline }),
+        )?;
+        assert_eq!(found(&session), None);
+        session.undo()?;
+        assert_eq!(found(&session), Some(70));
         Ok(())
     }
 

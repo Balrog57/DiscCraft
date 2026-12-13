@@ -47,14 +47,20 @@ pub(crate) struct Headers {
 /// The first bytes of an MPEG-2 stream made anew where its first GOP is an open one (module doc): those of its I
 /// picture and the B pictures shown before it, to be written over the same bytes of the stream (they are as many).
 /// Empty when the GOP is closed already. `head` is the stream from its start on, at least up to the slices of the first
-/// I or P picture after the first; what follows may be cut anywhere.
+/// I or P picture after the first; what follows may be cut anywhere. With `whole` it is all of the stream, which may end
+/// with those B pictures (M6.867).
 ///
 /// `None` when it cannot be done: the stream does not start with a sequence header, a GOP header and an I picture, it
 /// is MPEG-1 or codes fields as pictures, its pictures are not numbered from 0, no picture follows those shown before
 /// the I picture, or a B picture is too short to hold the P picture that replaces it.
 #[must_use]
-pub fn close_start(head: &[u8]) -> Option<Vec<u8>> {
-    close_first_gop(&units(head)).map(|units| units.concat())
+pub fn close_start(head: &[u8], whole: bool) -> Option<Vec<u8>> {
+    const SEQUENCE_END: &[u8] = &[0, 0, 1, 0xB7];
+    let pictures = match head.strip_suffix(SEQUENCE_END) {
+        Some(pictures) if whole => pictures,
+        _ => head,
+    };
+    close_first_gop(&units(pictures), whole).map(|units| units.concat())
 }
 
 /// The first pictures of the stream `head`, each from the first header after the slices of the one before: as many as
@@ -89,8 +95,8 @@ fn next_start_code(data: &[u8], at: usize) -> Option<(usize, u8)> {
 }
 
 /// [`close_start`] of the stream's first pictures `units` (decoding order, each with the headers before it): the new
-/// bytes of those changed.
-pub(crate) fn close_first_gop(units: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+/// bytes of those changed. With `whole` there are no others.
+pub(crate) fn close_first_gop(units: &[&[u8]], whole: bool) -> Option<Vec<Vec<u8>>> {
     let (first, rest) = units.split_first()?;
     let intra = headers(first)?;
     let (sequence, extension, gop) = (intra.sequence?, intra.sequence_extension?, intra.gop?);
@@ -105,7 +111,7 @@ pub(crate) fn close_first_gop(units: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
     let (columns, rows) = macroblocks(first.get(sequence..)?, first.get(extension..)?)?;
 
     let mut leading = Vec::new();
-    let mut ended = false;
+    let mut ended = whole;
     for unit in rest {
         let picture = headers(unit)?;
         if picture.kind != TYPE_B {
@@ -291,9 +297,9 @@ mod tests {
 
     #[test]
     fn what_is_no_such_stream_is_left_alone() {
-        assert_eq!(close_start(&[]), None);
-        assert_eq!(close_start(&[0, 0, 1]), None);
-        assert_eq!(close_start(&[0xFF; 64]), None);
+        assert_eq!(close_start(&[], false), None);
+        assert_eq!(close_start(&[0, 0, 1], true), None);
+        assert_eq!(close_start(&[0xFF; 64], false), None);
         // Headers alone, cut anywhere.
         let headers = [
             0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24, 0x13, 0x88, 0x23, 0x80, 0, 0, 1, 0xB5, 0x14,
@@ -301,7 +307,11 @@ mod tests {
             1, 0xB5, 0x8F, 0xFF, 0xF3, 0x41, 0x80, 0, 0, 0, 1, 1, 0x13,
         ];
         for end in 0..=headers.len() {
-            assert_eq!(close_start(headers.get(..end).unwrap()), None, "{end}");
+            assert_eq!(
+                close_start(headers.get(..end).unwrap(), false),
+                None,
+                "{end}"
+            );
         }
     }
 

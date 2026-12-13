@@ -370,7 +370,7 @@ fn hd_still_decodes() {
     })
     .unwrap();
     let source = synthetic(1920, 1088, 0);
-    let es = enc.encode_still(&source, 2).unwrap();
+    let es = enc.encode_still(&source, usize::MAX).unwrap();
     assert!(es.ends_with(&[0, 0, 1, 0xB7]));
     assert!((es.len() as u64) * 8 <= Format::Hd1080.vbv_bits());
     let mut dec = Decoder::new();

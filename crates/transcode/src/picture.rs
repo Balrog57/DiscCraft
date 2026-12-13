@@ -60,8 +60,12 @@ pub(crate) fn frame_count(duration: Tick, standard: Standard, film: bool) -> Opt
     u64::try_from(numerator.checked_add(denominator / 2)? / denominator).ok()
 }
 
-/// Encode all output frames into an MPEG-2 video elementary stream. VBR 2 pass ([`crate::RateMode::Vbr2Pass`])
-/// goes over the pictures twice: the first pass only measures them, the second codes them by what it measured.
+/// What takes the frames of a video one after another in display order, each with its number
+/// ([`crate::encode_frames`]).
+pub type TakePicture<'a> =
+    dyn FnMut(u64, &disccraft_mpeg2venc::Frame420) -> Result<(), TranscodeError> + 'a;
+
+/// Encode all output frames of a video into an MPEG-2 video elementary stream ([`encode_pictures`]).
 pub(crate) fn encode_video(
     source: &Source,
     output_path: &Path,
@@ -70,8 +74,64 @@ pub(crate) fn encode_video(
     frames: u64,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
-    let config = encoder_config(options, max_bitrate);
     let fields = interlaced_output(source, options);
+    encode_pictures(
+        &mut |take| {
+            each_picture((source, fields), options, frames, &mut |index, frame| {
+                take(index, &frame)
+            })
+        },
+        fields.map(FieldsFrom::top_first),
+        output_path,
+        options,
+        max_bitrate,
+        frames,
+        progress,
+    )
+}
+
+/// [`encode_pictures_to`] into the file `output_path`.
+pub(crate) fn encode_pictures(
+    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    top_first: Option<bool>,
+    output_path: &Path,
+    options: &crate::TranscodeOptions,
+    max_bitrate: u32,
+    frames: u64,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let file = File::create(output_path).map_err(|error| io_error(output_path, error))?;
+    let mut writer = BufWriter::new(file);
+    encode_pictures_to(
+        &mut |data| {
+            writer
+                .write_all(data)
+                .map_err(|error| io_error(output_path, error))
+        },
+        pictures,
+        top_first,
+        options,
+        max_bitrate,
+        frames,
+        progress,
+    )?;
+    writer.flush().map_err(|error| io_error(output_path, error))
+}
+
+/// Encodes `frames` frames as an MPEG-2 video elementary stream, given to `write` in pieces. `pictures` gives them to
+/// what it is called with, and is called once for each pass. VBR 2 pass ([`crate::RateMode::Vbr2Pass`]) goes over the
+/// pictures twice: the first pass only measures them, the second codes them by what it measured. `top_first`: of frames
+/// whose two fields are two moments, whether the top one comes first.
+pub(crate) fn encode_pictures_to(
+    write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
+    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    top_first: Option<bool>,
+    options: &crate::TranscodeOptions,
+    max_bitrate: u32,
+    frames: u64,
+    progress: &mut dyn FnMut(f32),
+) -> Result<(), TranscodeError> {
+    let config = encoder_config(options, max_bitrate);
     let two_pass = options.mode == crate::RateMode::Vbr2Pass && frames > 1;
     let first = if two_pass {
         let mut encoder =
@@ -81,12 +141,12 @@ pub(crate) fn encode_video(
         // M6.740: the first pass measures with Test Model 5's rate control, as before.
         encoder.set_first_pass();
         encoder.set_open_gops(true);
-        if let Some(fields) = fields {
-            encoder.set_interlaced(fields.top_first());
+        if let Some(top_first) = top_first {
+            encoder.set_interlaced(top_first);
         }
         let mut stats = Vec::new();
         encode_pass(
-            (source, fields),
+            pictures,
             options,
             frames,
             &mut encoder,
@@ -110,7 +170,7 @@ pub(crate) fn encode_video(
         .flatten();
     let measured = scanned && kept.is_none();
     let scan = if measured {
-        let scan = scan_pass((source, fields), options, frames, &mut |fraction| {
+        let scan = scan_pass(pictures, options, frames, &mut |fraction| {
             progress(fraction * SCAN_SHARE)
         })?;
         if let Some(path) = &options.scan_file {
@@ -121,8 +181,6 @@ pub(crate) fn encode_video(
         kept
     };
 
-    let file = File::create(output_path).map_err(|error| io_error(output_path, error))?;
-    let mut writer = BufWriter::new(file);
     let mut encoder = Encoder::new(config).map_err(|e| TranscodeError::Encode(e.to_string()))?;
     encoder.set_quality(options.quality);
     encoder.set_b_frames(B_FRAMES);
@@ -137,8 +195,8 @@ pub(crate) fn encode_video(
     // Pictures whose fields are two moments (an interlaced source's, M6.785 a faster progressive one's) with the field
     // tools (M12.36): each macroblock transformed and predicted as a frame or as two fields, the tools kept on the
     // pictures where enough macroblocks take them.
-    if let Some(fields) = fields {
-        encoder.set_interlaced(fields.top_first());
+    if let Some(top_first) = top_first {
+        encoder.set_interlaced(top_first);
     }
     if let Some(first) = &first {
         encoder.plan_second_pass(first);
@@ -151,25 +209,15 @@ pub(crate) fn encode_video(
         (0.0, 1.0)
     };
     encode_pass(
-        (source, fields),
+        pictures,
         options,
         frames,
         &mut encoder,
-        &mut |picture| {
-            writer
-                .write_all(&picture.data)
-                .map_err(|error| io_error(output_path, error))
-        },
+        &mut |picture| write(&picture.data),
         &mut |fraction| progress(from + fraction * span),
     )?;
 
-    let tail = encoder.finish();
-    writer
-        .write_all(&tail)
-        .map_err(|error| io_error(output_path, error))?;
-    writer
-        .flush()
-        .map_err(|error| io_error(output_path, error))?;
+    write(&encoder.finish())?;
 
     if frames == 0 {
         progress(1.0);
@@ -190,7 +238,7 @@ fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Opti
 }
 
 /// A DVD's frames a second (numerator, denominator).
-fn disc_rate(standard: Standard) -> (u32, u32) {
+pub(crate) fn disc_rate(standard: Standard) -> (u32, u32) {
     match standard {
         Standard::Ntsc => (30_000, 1001),
         Standard::Pal => (25, 1),
@@ -204,12 +252,11 @@ pub(crate) const B_FRAMES: u8 = 2;
 /// M6.741: the share of one-pass VBR's progress its scan ([`scan_pass`]) takes.
 pub(crate) const SCAN_SHARE: f32 = 0.2;
 
-/// One pass over the output frames: each is decoded, scaled and converted on a thread of its own, a few ahead of
-/// `encoder` (which runs here, its slices on threads of their own), and each coded picture goes to `sink` in
-/// decoding order.
-/// `fields`: where the fields come from when they are two moments ([`interlaced_output`]).
+/// One pass over the output frames, as `pictures` gives them (a video's are decoded, scaled and converted on a thread
+/// of their own, a few ahead of `encoder`, which runs here, its slices on threads of their own): each coded picture
+/// goes to `sink` in decoding order.
 fn encode_pass(
-    (source, fields): (&Source, Option<FieldsFrom>),
+    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
     options: &crate::TranscodeOptions,
     frames: u64,
     encoder: &mut Encoder,
@@ -218,12 +265,12 @@ fn encode_pass(
 ) -> Result<(), TranscodeError> {
     let mut gops = gop_planner(options);
     let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
-    each_picture((source, fields), options, frames, &mut |index, frame420| {
-        let start = gops.starts(index, cuts.push(&frame420));
-        let pictures = encoder
-            .push(&frame420, start)
+    pictures(&mut |index, frame420| {
+        let start = gops.starts(index, cuts.push(frame420));
+        let coded = encoder
+            .push(frame420, start)
             .map_err(|error| TranscodeError::Encode(error.to_string()))?;
-        for picture in &pictures {
+        for picture in &coded {
             sink(picture)?;
         }
         report_progress(progress, index, frames);
@@ -258,7 +305,7 @@ fn gop_planner(options: &crate::TranscodeOptions) -> GopPlanner {
 /// M6.741: one-pass VBR's scan ([`disccraft_mpeg2venc::encoder::Scan`]): the frames [`encode_pass`] will code, made
 /// the same way, measured on the encoder's small copies before it codes them.
 fn scan_pass(
-    (source, fields): (&Source, Option<FieldsFrom>),
+    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
     options: &crate::TranscodeOptions,
     frames: u64,
     progress: &mut dyn FnMut(f32),
@@ -268,8 +315,8 @@ fn scan_pass(
     scan.set_open_gops(true);
     let mut gops = gop_planner(options);
     let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
-    each_picture((source, fields), options, frames, &mut |index, frame420| {
-        scan.push(&frame420, gops.starts(index, cuts.push(&frame420)));
+    pictures(&mut |index, frame420| {
+        scan.push(frame420, gops.starts(index, cuts.push(frame420)));
         report_progress(progress, index, frames);
         crate::check_stop()
     })?;
@@ -529,6 +576,8 @@ fn weave_pictures(
 /// moments ([`crate::deinterlace::both_moments`]): each scaled as a progressive picture ("Use Maximum Render Quality"'s
 /// filter), the output's top field taken from the top field's moment and its bottom field from the other's. `None`
 /// (scaled a field at a time instead): the picture keeps its height in the frame, or its planes are not taken.
+/// M6.790: so does a 4:2:2 picture here, where [`crate::hd`]'s go through the moments too: at a DVD's bit rates the finer
+/// chroma took as much from the luma as it gave (7 Mbit/s, four clips: VMAF down 0.12 on one, the others level).
 fn convert_moments(
     frame: &VideoFrame,
     around: [Option<&VideoFrame>; 2],
@@ -723,7 +772,7 @@ impl GopPlanner {
 }
 
 /// How many converted pictures the decoding thread keeps ready ahead of the encoder.
-const PIPELINE_DEPTH: usize = 8;
+pub(crate) const PIPELINE_DEPTH: usize = 8;
 
 /// Compute letterbox/pillarbox geometry for a source frame.
 pub(crate) fn target_geometry(
@@ -762,7 +811,7 @@ pub(crate) fn target_geometry(
         let height = scaled_height(output_height, aspect_num, aspect_den, target)?;
         (OUTPUT_WIDTH, height)
     } else {
-        let width = scaled_width(output_height, aspect_num, aspect_den, target)?;
+        let width = scaled_width(aspect_num, aspect_den, target)?;
         (width, output_height)
     };
 
@@ -796,21 +845,37 @@ fn scaled_height(
     Some(clamp_u128(numerator / denominator, output_height))
 }
 
-fn scaled_width(
-    output_height: u32,
-    aspect_num: u128,
-    aspect_den: u128,
-    target: Target,
-) -> Option<u32> {
-    let numerator = u128::from(output_height)
+/// The width of a picture as tall as the frame: its share of the frame's width is its shape over the frame's shown
+/// shape (`target`), whatever the frame's pixels are. M6.836: it was that share of the frame's height, two thirds of the
+/// right width on an NTSC disc and four fifths on a PAL one: a 4:3 video on a 16:9 title, and a phone's upright one on
+/// any, was drawn too narrow ([`was_drawn_narrow`]). M6.845: to the nearest four pixels, so that both its sides are
+/// between two samples of the colour and it is made from the decoded planes.
+fn scaled_width(aspect_num: u128, aspect_den: u128, target: Target) -> Option<u32> {
+    let numerator = u128::from(OUTPUT_WIDTH)
         .checked_mul(aspect_num)?
         .checked_mul(target.den)?;
     let denominator = aspect_den.checked_mul(target.num)?;
-    if denominator == 0 {
-        return Some(OUTPUT_WIDTH);
-    }
+    let fours = numerator
+        .checked_add(denominator.checked_mul(2)?)?
+        .checked_div(denominator.checked_mul(4)?)?;
+    Some(clamp_u128(fours.max(1).saturating_mul(4), OUTPUT_WIDTH))
+}
 
-    Some(clamp_u128(numerator / denominator, OUTPUT_WIDTH))
+/// Whether a picture of `size` pixels of the shape `par` stands between black bars at its left and right in the frame
+/// of `standard`, shown 16:9 when `wide`: it was drawn too narrow there before M6.836 ([`scaled_width`]).
+pub(crate) fn was_drawn_narrow(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (Standard, bool),
+) -> bool {
+    let target = if wide { SIXTEEN_NINE } else { FOUR_THREE };
+    let lines = output_height(standard);
+    let across = u128::from(width) * u128::from(par.0.max(1)) * target.den;
+    let frame = u128::from(height) * u128::from(par.1.max(1)) * target.num;
+    let fills = (width, height) == (OUTPUT_WIDTH, lines)
+        && target_geometry(width, height, par, lines, target)
+            .is_some_and(|geometry| geometry.width == OUTPUT_WIDTH);
+    across < frame && !fills
 }
 
 fn clamp_u128(value: u128, max: u32) -> u32 {
@@ -1108,70 +1173,71 @@ fn write_rgb(rgb: &mut [u8], output_width: usize, y: u32, x: u32, pixel: [u8; 3]
     Some(())
 }
 
-/// Calls `f(index, rgb)` for the first `frames` output frames of `source` (RGB24, 720 × 480 / 576, 4:3 letterboxed), at the DVD frame rate.
 /// The frame at `time` as letterboxed RGB24 at the NTSC DVD frame size (720 x 480, 4:3).
 pub(crate) fn rgb_frame_at(source: &Source, time: Tick) -> Result<Vec<u8>, TranscodeError> {
     let frame = source.video_frame(time)?;
     render_source_frame(&frame, output_height(Standard::Ntsc), FOUR_THREE)
 }
 
-/// The picture at `time` without the letterbox or pillarbox bars of [`rgb_frame_at`]: its part of the 720 x 480
-/// frame, as (width, height, RGB24).
-pub(crate) fn rgb_picture_at(
-    source: &Source,
-    time: Tick,
+/// The time of a DVD's frame `index`.
+pub(crate) fn dvd_frame_time(index: u64, standard: Standard) -> Result<Tick, TranscodeError> {
+    Ok(frame_rate(standard).tick_of(frame_index_to_i64(index)?))
+}
+
+/// A DVD's frame in pixels.
+pub(crate) fn dvd_frame_size(standard: Standard) -> (u32, u32) {
+    (OUTPUT_WIDTH, output_height(standard))
+}
+
+/// `frame` in the 720-wide frame of `standard`, letterboxed or pillarboxed for a 16:9 screen when `wide` (an anamorphic
+/// widescreen menu, M6.406: it was always for a 4:3 one) or a 4:3 one, by the filter of "Use Maximum Render Quality"; an
+/// interlaced one whose `fields` stay apart with each of them scaled on its own.
+pub(crate) fn render_dvd_frame(
+    frame: &VideoFrame,
+    standard: Standard,
+    wide: bool,
+    fields: bool,
+) -> Result<Vec<u8>, TranscodeError> {
+    let target = if wide { SIXTEEN_NINE } else { FOUR_THREE };
+    let output_height = output_height(standard);
+    if fields {
+        render_fields(frame, output_height, target)
+    } else {
+        render_frame_with(frame, output_height, target, true)
+    }
+}
+
+/// `frame`, a whole picture, without the letterbox or pillarbox bars of [`rgb_frame_at`], as (width, height, RGB24): as
+/// large as its part of the 720 x 480 frame, or as `least` where that is larger (an HD menu's button; not larger than
+/// the picture itself). M6.815: by the filter of "Use Maximum Render Quality", not two by two pixels.
+pub(crate) fn rgb_picture(
+    frame: &VideoFrame,
+    least: (u32, u32),
 ) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
-    let frame = source.video_frame(time)?;
     let height = output_height(Standard::Ntsc);
     let geometry = target_geometry(frame.width, frame.height, frame.par, height, FOUR_THREE)
         .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
-    let rgb = render_source_frame(&frame, height, FOUR_THREE)?;
-    let crop = || -> Option<Vec<u8>> {
-        let stride = usize::try_from(OUTPUT_WIDTH).ok()?.checked_mul(3)?;
-        let left = usize::try_from(geometry.x).ok()?.checked_mul(3)?;
-        let row_bytes = usize::try_from(geometry.width).ok()?.checked_mul(3)?;
-        let mut out =
-            Vec::with_capacity(row_bytes.checked_mul(usize::try_from(geometry.height).ok()?)?);
-        for row in geometry.y..geometry.y.checked_add(geometry.height)? {
-            let start = usize::try_from(row)
-                .ok()?
-                .checked_mul(stride)?
-                .checked_add(left)?;
-            out.extend_from_slice(rgb.get(start..start.checked_add(row_bytes)?)?);
-        }
-        Some(out)
-    };
-    let picture = crop()
-        .ok_or_else(|| TranscodeError::Unsupported("failed to crop the picture".to_string()))?;
-    Ok((geometry.width, geometry.height, picture))
-}
-
-/// Each of the first `frames` frames of `source` as the 720-wide frame of `standard`, letterboxed or pillarboxed for
-/// a 16:9 screen when `wide` (an anamorphic widescreen menu, M6.406: it was always for a 4:3 one) or a 4:3 one.
-pub(crate) fn for_each_rgb_frame(
-    source: &Source,
-    standard: Standard,
-    frames: u64,
-    wide: bool,
-    f: &mut dyn FnMut(u64, &[u8]) -> Result<(), String>,
-) -> Result<(), TranscodeError> {
-    let output_height = output_height(standard);
-    let rate = frame_rate(standard);
-    let target = if wide { SIXTEEN_NINE } else { FOUR_THREE };
-    for index in 0..frames {
-        let time = rate.tick_of(frame_index_to_i64(index)?);
-        let frame = source.video_frame(time)?;
-        let rgb = render_source_frame(&frame, output_height, target)?;
-        f(index, &rgb).map_err(TranscodeError::Encode)?;
-    }
-    Ok(())
+    let side = |shown: u32, least: u32, stored: u32| shown.max(least.min(stored));
+    let size = (
+        side(geometry.width, least.0, frame.width),
+        side(geometry.height, least.1, frame.height),
+    );
+    let rgb = crate::resample::render_rgb_filtered(
+        &frame.to_rgba8(),
+        (frame.width, frame.height),
+        (0, 0, size.0, size.1),
+        size,
+    )
+    .ok_or_else(|| TranscodeError::Unsupported("failed to render frame".to_string()))?;
+    Ok((size.0, size.1, rgb))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    use super::{FOUR_THREE, GopPlanner, SIXTEEN_NINE, target_geometry};
+    use super::{FOUR_THREE, GopPlanner, SIXTEEN_NINE, output_height, target_geometry};
+    use disccraft_mpeg2venc::Standard;
     use disccraft_mpeg2venc::encoder::GopStart;
 
     fn starts(gop: u64, max: u64, forced: &[u64], frames: u64) -> Vec<u64> {
@@ -1319,7 +1385,7 @@ mod tests {
         // A 4:3 picture on a 16:9 frame is pillarboxed, a 16:9 one on a 4:3 frame letterboxed.
         let g = target_geometry(720, 480, (10, 11), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
         assert!(
-            g.width < 560 && g.height == 480,
+            (540..560).contains(&g.width) && g.height == 480,
             "{:?}",
             (g.width, g.height)
         );
@@ -1346,13 +1412,71 @@ mod tests {
         Ok(())
     }
 
+    /// M6.836: a picture between black bars at its left and right has its own shape on the screen, on a disc of either
+    /// standard and a title of either shape: a 4:3 video on a 16:9 title, a phone's upright one on both, and a square
+    /// one. They were two thirds (NTSC) or four fifths (PAL) as wide.
     #[test]
-    fn geometry_9_16_pillarbox() -> Result<(), String> {
-        let geometry = target_geometry(9, 16, (1, 1), 480, FOUR_THREE).ok_or("missing geometry")?;
-        assert_eq!(geometry.height, 480);
-        assert!((i64::from(geometry.width) - 202).abs() <= 1);
-        assert_eq!(geometry.x, (720 - geometry.width) / 2);
-        assert_eq!(geometry.y, 0);
+    fn a_picture_between_side_bars_has_its_own_shape() -> Result<(), String> {
+        for (size, par, shape) in [
+            ((640, 480), (1, 1), 4.0 / 3.0),
+            ((720, 480), (8, 9), 4.0 / 3.0),
+            ((720, 576), (16, 15), 4.0 / 3.0),
+            ((1080, 1920), (1, 1), 9.0 / 16.0),
+            ((9, 16), (1, 1), 9.0 / 16.0),
+            ((1000, 1000), (1, 1), 1.0),
+        ] {
+            for standard in [Standard::Ntsc, Standard::Pal] {
+                for (wide, target, screen) in [
+                    (true, SIXTEEN_NINE, 16.0 / 9.0),
+                    (false, FOUR_THREE, 4.0 / 3.0),
+                ] {
+                    let height = output_height(standard);
+                    let g = target_geometry(size.0, size.1, par, height, target)
+                        .ok_or("missing geometry")?;
+                    let shown = f64::from(g.width) / 720.0 * screen;
+                    let name = format!("{size:?} {par:?} on {standard:?}, wide {wide}: {g:?}");
+                    assert_eq!((g.y, g.height), (0, height), "{name}");
+                    assert!((shown - shape).abs() < 0.005, "{name}: {shown}");
+                    // M6.845: its sides are between two samples of the colour.
+                    assert_eq!((g.x % 2, g.x * 2 + g.width), (0, 720), "{name}");
+                    assert_eq!(
+                        super::was_drawn_narrow(size, par, (standard, wide)),
+                        shape < screen - 0.01,
+                        "{name}"
+                    );
+                }
+            }
+        }
+        // A hair narrower than 16:9: made again too, also where it fills the frame now.
+        let g = target_geometry(848, 480, (1, 1), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
+        assert_eq!((g.x, g.width, g.height), (2, 716, 480));
+        let g = target_geometry(1918, 1080, (1, 1), 480, SIXTEEN_NINE).ok_or("missing geometry")?;
+        assert_eq!((g.x, g.width, g.height), (0, 720, 480));
+        for size in [(848, 480), (1918, 1080)] {
+            assert!(super::was_drawn_narrow(
+                size,
+                (1, 1),
+                (Standard::Ntsc, true)
+            ));
+            assert!(!super::was_drawn_narrow(
+                size,
+                (1, 1),
+                (Standard::Ntsc, false)
+            ));
+        }
+        // What fills the frame was right.
+        for (size, par, wide) in [
+            ((720, 480), (40, 33), true),
+            ((720, 480), (32, 27), true),
+            ((1920, 1080), (1, 1), true),
+            ((640, 480), (1, 1), false),
+            ((720, 480), (10, 11), false),
+        ] {
+            assert!(
+                !super::was_drawn_narrow(size, par, (Standard::Ntsc, wide)),
+                "{size:?} {par:?}"
+            );
+        }
         Ok(())
     }
 }
@@ -1409,7 +1533,7 @@ mod scaler_tests {
 
 /// The threads the DVD's pictures are made on (M6.575): a quarter of the processor's, two to eight; `None` when they
 /// cannot be started (the shared pool is used then).
-fn picture_pool() -> Option<&'static rayon::ThreadPool> {
+pub(crate) fn picture_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8));
@@ -1674,7 +1798,40 @@ mod plane_route_tests {
         }
     }
 
-    /// What the planes do not take is rendered through RGB: RGB pictures, 4:4:4, BT.2020, an odd width.
+    /// M6.790: a still interlaced picture's colours stay beside its luma when 4:2:2 chroma is made 4:2:0 within the
+    /// fields: each 4:2:0 line has the colour of its own place between the two luma lines it belongs to. They had been
+    /// half a line off, the top field's one way and the bottom field's the other.
+    #[test]
+    fn an_interlaced_pictures_colours_stay_where_they_are() {
+        // The chroma climbs by 16 every 8 lines.
+        let ramp = |plane: usize, _x: usize, y: usize| {
+            if plane == 0 {
+                100
+            } else {
+                (2 * (y % 64)) as u8
+            }
+        };
+        let frame = picture((720, 480), Chroma::C422, Matrix::Bt601, ramp);
+        let out =
+            plane_frame420(&frame, (720, 480), FOUR_THREE, true, true).expect("the planes take it");
+        for plane in [&out.cb, &out.cr] {
+            for (row, line) in plane.as_chunks::<360>().0.iter().enumerate() {
+                // Line `row` is at luma line 2 x row + 0.5 (the ramp's ends left out).
+                let at = 2 * (row % 32);
+                if (2..61).contains(&at) {
+                    let expected = (2 * at + 1) as u8;
+                    assert!(
+                        line.iter().all(|s| *s == expected),
+                        "line {row}: {} not {expected}",
+                        line[0]
+                    );
+                }
+            }
+        }
+    }
+
+    /// What the planes do not take is rendered through RGB: RGB pictures, BT.2020 with its fields kept apart, an
+    /// odd width. BT.2020 itself they take (M12.71): grey stays grey.
     #[test]
     fn what_the_planes_do_not_take_goes_through_rgb() {
         let flat = |_: usize, _: usize, _: usize| 128;
@@ -1683,8 +1840,6 @@ mod plane_route_tests {
             ..picture((64, 48), Chroma::C420, Matrix::Bt709, flat)
         };
         assert!(plane_frame420(&rgba, (720, 480), FOUR_THREE, false, false).is_none());
-        let full = picture((64, 48), Chroma::C444, Matrix::Bt709, flat);
-        assert!(plane_frame420(&full, (720, 480), FOUR_THREE, false, false).is_none());
         let wide_gamut = VideoFrame {
             color: ColorInfo {
                 matrix: Matrix::Bt2020Ncl,
@@ -1693,7 +1848,11 @@ mod plane_route_tests {
             },
             ..picture((64, 48), Chroma::C420, Matrix::Bt709, flat)
         };
-        assert!(plane_frame420(&wide_gamut, (720, 480), FOUR_THREE, false, false).is_none());
+        assert!(plane_frame420(&wide_gamut, (720, 480), FOUR_THREE, false, true).is_none());
+        let grey = plane_frame420(&wide_gamut, (720, 480), FOUR_THREE, false, false).unwrap();
+        for plane in [&grey.y, &grey.cb, &grey.cr] {
+            assert!(plane.iter().all(|sample| sample.abs_diff(128) <= 1));
+        }
         let odd = picture((65, 48), Chroma::C420, Matrix::Bt709, flat);
         assert!(plane_frame420(&odd, (720, 480), FOUR_THREE, false, false).is_none());
     }

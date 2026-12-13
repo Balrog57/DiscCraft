@@ -3,11 +3,11 @@
 //! none; Encore stretches the whole frame over the area.
 
 use crate::Tick;
-use crate::ids::AssetId;
+use crate::ids::{AssetId, TimelineId};
 use crate::link::Link;
 use crate::lists::PlaylistItem;
 use crate::menu::{Button, Menu, Rect};
-use crate::model::{AssetKind, Project};
+use crate::model::{AssetKind, Project, Timeline};
 use serde::{Deserialize, Serialize};
 
 /// The fractions of [`ThumbnailArea`] count in this many parts of the button.
@@ -215,8 +215,12 @@ impl Button {
 pub struct ThumbnailSource {
     /// The video.
     pub asset: AssetId,
-    /// The still picture: the chapter's poster frame, or the chapter.
+    /// The still picture: the chapter's poster frame, or the chapter (a time in the file).
     pub start: Tick,
+    /// Where the part of the file the timeline plays ends, when it was trimmed (`None`: at its end).
+    pub end: Option<Tick>,
+    /// The timeline it is on and the time there (`None` for a slideshow's slide).
+    pub on_timeline: Option<(TimelineId, Tick)>,
     /// Whether the chapter has a poster frame. Without one, a still thumbnail shows the chapter's first bright
     /// (non-black) frame from `start`, and a moving one plays from `start` (Encore).
     pub poster: bool,
@@ -236,11 +240,54 @@ pub struct MenuThumbnail {
     pub source: ThumbnailSource,
 }
 
+/// How many frames of the disc a video is shown for, when that is known (asked for the clips in front of the one a
+/// time falls in).
+pub type ClipFrames<'a> = &'a dyn Fn(AssetId) -> Option<i64>;
+
+impl Timeline {
+    /// M6.863: what plays at `time` of the timeline: the video, the time in its file and where the file's used part
+    /// ends (`None`: at its end). In front of a clip moved away from the one before it, it is that clip's start; past
+    /// the end, the last clip. A clip whose length is needed and not known is taken to play at `time`.
+    pub fn in_clips(
+        &self,
+        rate: filmcraft_time::FrameRate,
+        time: Tick,
+        frames: ClipFrames<'_>,
+    ) -> (AssetId, Tick, Option<Tick>) {
+        let mut at = 0_i64;
+        let videos = self.videos();
+        let mut found = (self.video, time, None);
+        for (index, video) in videos.iter().copied().enumerate() {
+            at = at.saturating_add(i64::from(self.video_gap(index)));
+            let trim = self.video_trim(index);
+            let start = rate.tick_of(at);
+            let inside = time.0.saturating_sub(start.0).max(0);
+            found = (
+                video,
+                Tick(rate.tick_of(i64::from(trim.start)).0.saturating_add(inside)),
+                trim.end.map(|end| rate.tick_of(i64::from(end))),
+            );
+            if index.saturating_add(1) >= videos.len() {
+                break;
+            }
+            let Some(end) = trim.end.map(i64::from).or_else(|| frames(video)) else {
+                break;
+            };
+            at = at.saturating_add(end.saturating_sub(i64::from(trim.start)).max(0));
+            if time < rate.tick_of(at) {
+                break;
+            }
+        }
+        found
+    }
+}
+
 impl Project {
     /// What a video thumbnail linked to `link` shows (Encore): a timeline's chapter (its poster frame, or the
     /// chapter) of a video that is online, a slideshow's first slide, or the first entry of a playlist or a chapter
-    /// playlist. `None` for other links (and empty lists), which leave the thumbnail's own pixels.
-    pub fn thumbnail_source(&self, link: &Link) -> Option<ThumbnailSource> {
+    /// playlist. `None` for other links (and empty lists), which leave the thumbnail's own pixels. `frames` tells how
+    /// long the videos of a timeline of several clips are.
+    pub fn thumbnail_source(&self, link: &Link, frames: ClipFrames<'_>) -> Option<ThumbnailSource> {
         let (id, chapter) = match link {
             Link::Timeline { id, chapter } => (id, chapter),
             Link::Slideshow { id } => {
@@ -252,6 +299,8 @@ impl Project {
                 return Some(ThumbnailSource {
                     asset: picture.id,
                     start: Tick::ZERO,
+                    end: None,
+                    on_timeline: None,
                     poster: true,
                     still: true,
                 });
@@ -265,23 +314,20 @@ impl Project {
                     PlaylistItem::Slideshow(id) => Link::Slideshow { id },
                     PlaylistItem::ChapterPlaylist(id) => Link::ChapterPlaylist { id },
                 };
-                return self.thumbnail_source(&first);
+                return self.thumbnail_source(&first, frames);
             }
             Link::ChapterPlaylist { id } => {
                 let list = self.chapter_playlists.get(id)?;
-                return self.thumbnail_source(&Link::Timeline {
+                let first = Link::Timeline {
                     id: list.timeline,
                     chapter: *list.chapters.first()?,
-                });
+                };
+                return self.thumbnail_source(&first, frames);
             }
             _ => return None,
         };
         let timeline = self.timelines.get(id)?;
-        let video = self
-            .assets
-            .get(&timeline.video)
-            .filter(|asset| asset.kind == AssetKind::Video && !asset.offline)?;
-        let (start, poster) = match usize::try_from(*chapter)
+        let (time, poster) = match usize::try_from(*chapter)
             .ok()
             .and_then(|index| timeline.chapters.get(index))
         {
@@ -289,16 +335,24 @@ impl Project {
             None if *chapter == 0 => (Tick::ZERO, false),
             None => return None,
         };
+        let (video, start, end) = timeline.in_clips(self.settings.frame_rate(), time, frames);
+        let video = self
+            .assets
+            .get(&video)
+            .filter(|asset| asset.kind == AssetKind::Video && !asset.offline)?;
         Some(ThumbnailSource {
             asset: video.id,
             start,
+            end,
+            on_timeline: Some((timeline.id, time)),
             poster,
             still: false,
         })
     }
 
-    /// The video thumbnails of `menu` that have a picture: each button with a thumbnail area and a link to a video.
-    pub fn menu_thumbnails(&self, menu: &Menu) -> Vec<MenuThumbnail> {
+    /// The video thumbnails of `menu` that have a picture: each button with a thumbnail area and a link to a video
+    /// (`frames` as for [`Project::thumbnail_source`]).
+    pub fn menu_thumbnails(&self, menu: &Menu, frames: ClipFrames<'_>) -> Vec<MenuThumbnail> {
         menu.buttons
             .iter()
             .enumerate()
@@ -306,7 +360,7 @@ impl Project {
                 Some(MenuThumbnail {
                     button,
                     rect: found.thumbnail_rect()?,
-                    source: self.thumbnail_source(&found.link)?,
+                    source: self.thumbnail_source(&found.link, frames)?,
                 })
             })
             .collect()
@@ -399,6 +453,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let video = dir.join("clip.m2v");
         std::fs::write(&video, b"")?;
+        let shown = |project: &Project, link: &Link| project.thumbnail_source(link, &|_| None);
         let mut project = Project::default();
         let asset = project.add_asset(&video)?;
         if let Some(found) = project.assets.get_mut(&asset) {
@@ -411,24 +466,24 @@ mod tests {
             chapter,
         };
         assert_eq!(
-            project.thumbnail_source(&at(0)),
+            shown(&project, &at(0)),
             Some(ThumbnailSource {
                 asset,
                 start: Tick::ZERO,
+                end: None,
+                on_timeline: Some((timeline, Tick::ZERO)),
                 poster: false,
                 still: false,
             })
         );
-        let second = project.thumbnail_source(&at(1)).map(|source| source.start);
+        let second = shown(&project, &at(1)).map(|source| source.start);
         assert_eq!(second, Some(Tick(1000)));
         project.set_poster_frame(timeline, 1, Some(Tick(1200)))?;
-        let second = project
-            .thumbnail_source(&at(1))
-            .map(|source| (source.start, source.poster));
+        let second = shown(&project, &at(1)).map(|source| (source.start, source.poster));
         // A poster frame is shown as it is (without one, a still thumbnail looks for a bright frame).
         assert_eq!(second, Some((Tick(1200), true)));
-        assert_eq!(project.thumbnail_source(&at(9)), None);
-        assert_eq!(project.thumbnail_source(&Link::Stop), None);
+        assert_eq!(shown(&project, &at(9)), None);
+        assert_eq!(shown(&project, &Link::Stop), None);
 
         // A slideshow shows its first slide; a playlist and a chapter playlist their first entry (Encore).
         let picture = dir.join("slide.png");
@@ -438,43 +493,100 @@ mod tests {
             found.kind = crate::AssetKind::Image;
         }
         let show = project.add_slideshow(None)?;
-        assert_eq!(
-            project.thumbnail_source(&Link::Slideshow { id: show }),
-            None
-        );
+        assert_eq!(shown(&project, &Link::Slideshow { id: show }), None);
         let _ = project.add_slide(show, slide, Tick(5000 * 254_016_000))?;
-        let still = project.thumbnail_source(&Link::Slideshow { id: show });
+        let still = shown(&project, &Link::Slideshow { id: show });
         assert_eq!(
             still,
             Some(ThumbnailSource {
                 asset: slide,
                 start: Tick::ZERO,
+                end: None,
+                on_timeline: None,
                 poster: true,
                 still: true,
             })
         );
         let list = project.add_playlist(None)?;
-        assert_eq!(project.thumbnail_source(&Link::Playlist { id: list }), None);
+        assert_eq!(shown(&project, &Link::Playlist { id: list }), None);
         let _ = project.add_playlist_entry(list, crate::PlaylistItem::Slideshow(show), None)?;
         let _ = project.add_playlist_item(list, timeline)?;
-        assert_eq!(
-            project.thumbnail_source(&Link::Playlist { id: list }),
-            still
-        );
+        assert_eq!(shown(&project, &Link::Playlist { id: list }), still);
         let chapters = project.add_chapter_playlist(timeline, None)?;
         let _ = project.add_chapter_playlist_entry(chapters, 1, None)?;
-        let first = project
-            .thumbnail_source(&Link::ChapterPlaylist { id: chapters })
-            .map(|source| source.start);
+        let first =
+            shown(&project, &Link::ChapterPlaylist { id: chapters }).map(|source| source.start);
         assert_eq!(first, Some(Tick(1200)));
         assert_eq!(
-            project.thumbnail_source(&Link::Timeline {
-                id: TimelineId(999),
-                chapter: 0
-            }),
+            shown(
+                &project,
+                &Link::Timeline {
+                    id: TimelineId(999),
+                    chapter: 0
+                }
+            ),
             None
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    /// M6.863: on a timeline of several clips, trimmed and moved, a chapter's picture is the one that plays there.
+    #[test]
+    fn a_thumbnail_shows_the_clip_that_plays_there() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("thumbnail-clips")?;
+        let mut project = Project::default();
+        let mut videos = Vec::new();
+        for name in ["a.m2v", "b.m2v", "c.m2v"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"")?;
+            videos.push(project.add_asset(&path)?);
+        }
+        let &[a, b, c] = videos.as_slice() else {
+            return Err("three videos".into());
+        };
+        let rate = project.settings.frame_rate();
+        let timeline = project.add_timeline(a, None)?;
+        let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+        // a: frames 30 to 100 at 0; b: its 50 frames at 80, behind 10 black ones; c from its frame 5 at 130.
+        found.more_video = vec![b, c];
+        let trim = |start, end| crate::ClipTrim { start, end };
+        found.video_trims = vec![trim(30, Some(100)), trim(0, None), trim(5, Some(45))];
+        found.video_gaps = vec![0, 10];
+        for frame in [69, 75, 80, 129, 130, 140, 400] {
+            let _ = project.add_chapter(timeline, rate.tick_of(frame), None)?;
+        }
+        let frames = |asset: crate::AssetId| (asset == b).then_some(50);
+        let shown = |project: &Project, frames: super::ClipFrames<'_>| -> Vec<_> {
+            (0..8)
+                .filter_map(|chapter| {
+                    let link = Link::Timeline {
+                        id: timeline,
+                        chapter,
+                    };
+                    let source = project.thumbnail_source(&link, frames)?;
+                    Some((
+                        source.asset,
+                        rate.frame_at(source.start),
+                        source.end.map(|end| rate.frame_at(end)),
+                    ))
+                })
+                .collect()
+        };
+        assert_eq!(
+            shown(&project, &frames),
+            [
+                (a, 30, Some(100)),
+                (a, 99, Some(100)),
+                (b, 0, None),
+                (b, 0, None),
+                (b, 49, None),
+                (c, 5, Some(45)),
+                (c, 15, Some(45)),
+                (c, 275, Some(45)),
+            ]
+        );
+        // The second clip's length not known: what is past it is taken to be in it.
+        assert_eq!(shown(&project, &|_| None).get(5), Some(&(b, 50, None)));
         Ok(())
     }
 }

@@ -11,10 +11,12 @@
 
 use std::fmt;
 
+mod changes;
 mod decode;
 mod encode;
 mod rle;
 
+pub use changes::{ColumnChange, LineChange, changed_color_positions};
 pub use decode::decode_spu;
 pub use encode::encode_spu;
 
@@ -73,8 +75,58 @@ pub struct SpuParams {
 pub struct DecodedSpu {
     /// Decoded bitmap.
     pub bitmap: Bitmap,
-    /// Decoded display parameters.
+    /// Decoded display parameters. A unit that changes its colours or contrasts while it is up (M6.833) has those it
+    /// shows the longest.
     pub params: SpuParams,
+    /// The lines in which the pixel values stand for other colours and contrasts (CHG_COLCON).
+    pub changes: Vec<LineChange>,
+}
+
+impl DecodedSpu {
+    /// The unit as an SPU byte string, with its colour changes.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_spu`]; also when the colour changes do not fit in a command.
+    pub fn encode(&self) -> Result<Vec<u8>, SpuError> {
+        encode::encode_changed(&self.bitmap, &self.params, &self.changes)
+    }
+
+    /// What each pixel shows, line by line: its palette index in the high four bits, its alpha value in the low ones.
+    #[must_use]
+    pub fn shown(&self) -> Vec<u8> {
+        let of = |colors: &[u8; 4], alpha: &[u8; 4], value: u8| {
+            let value = usize::from(value & 3);
+            let color = colors.get(value).copied().unwrap_or(0) & 15;
+            color << 4 | alpha.get(value).copied().unwrap_or(0).min(15)
+        };
+        let mut shown = Vec::with_capacity(self.bitmap.pixels.len());
+        let lines = self
+            .bitmap
+            .pixels
+            .chunks(usize::from(self.bitmap.width).max(1));
+        for (line, pixels) in lines.enumerate() {
+            let line = line.saturating_add(usize::from(self.params.y));
+            let mut changes = self
+                .changes
+                .iter()
+                .find(|change| (change.first.into()..=change.last.into()).contains(&line))
+                .map_or(&[][..], |change| &change.columns)
+                .iter()
+                .peekable();
+            let (mut colors, mut alpha) = (&self.params.colors, &self.params.alpha);
+            for (column, value) in pixels.iter().enumerate() {
+                let column = column.saturating_add(usize::from(self.params.x));
+                while let Some(change) =
+                    changes.next_if(|change| usize::from(change.column) <= column)
+                {
+                    (colors, alpha) = (&change.colors, &change.alpha);
+                }
+                shown.push(of(colors, alpha, *value));
+            }
+        }
+        shown
+    }
 }
 
 /// Convert a 90 kHz timestamp to SPU delay units, saturating to `u16`.

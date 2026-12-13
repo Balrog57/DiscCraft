@@ -993,6 +993,13 @@
 	There are too many buttons.	ボタンの数が多すぎます。
 	The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons.	16:9 のメニューに 18 を超えるボタンがあるため、4:3 のテレビではハイライトがボタンに表示されません。
 	A layer lies outside the frame.	レイヤーがフレームの外にあります。
+	There is no timeline or slideshow to put on the disc.	ディスクに入れるタイムラインもスライドショーもありません。
+	Chapter {n} is past the end of the video.	チャプター {n} がビデオの終わりより後にあります。
+	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。
+	Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.	クリップ {n} が、そのままディスクに入るビデオの GOP の途中でトリムされています。
+	The layer break is past the end of the video.	レイヤーブレークがビデオの終わりより後にあります。
+	The file cannot be read: {message}	ファイルを読めません: {message}
+	The ROM content cannot go on the disc: {message}	ROM コンテンツをディスクに入れられません: {message}
 	The slideshow has no slides.	スライドショーにスライドがありません。
 	The playlist has no items.	プレイリストに項目がありません。
 	The chapter playlist has no entries.	チャプタープレイリストにエントリーがありません。
@@ -1040,6 +1047,10 @@
 	The project file does not hold together: it was changed outside DiscCraft.	プロジェクトファイルの中身が食い違っています。DiscCraft の外で変更されています。
 	Subtitles are less than 5 frames apart: subtitle track {n}, {a} to {b}	字幕の間隔が 5 フレーム未満です: 字幕トラック {n}、{a}〜{b}
 	Subtitles are less than 5 frames apart.	字幕の間隔が 5 フレーム未満です。
+	No font was found on this computer for some characters of subtitle track {n} (the first at {a}): {text}	字幕トラック {n} に、使えるフォントがこのパソコンに見つからない文字があります (最初は {a}): {text}
+	No font was found on this computer for some characters of the subtitle of slide {n}: {text}	スライド {n} の字幕に、使えるフォントがこのパソコンに見つからない文字があります: {text}
+	No font was found on this computer for some characters of the subtitles.	字幕に、使えるフォントがこのパソコンに見つからない文字があります。
+	No font was found on this computer for some characters of the menu: {text}	メニューに、使えるフォントがこのパソコンに見つからない文字があります: {text}
 	Subtitle Clip	字幕クリップ
 	Track Setting (Group {n})	トラック設定 (グループ {n})
 	Extra Thick	極太
@@ -1173,7 +1184,9 @@
 	Import Subtitles	字幕を読み込み
 	Subtitles in the Video	ビデオ内の字幕
 	The video has no subtitles to take	ビデオに取り出せる字幕がありません
+	The subtitles in the video are on the timeline already	ビデオ内の字幕はもうタイムラインにあります
 	Added {n} subtitle tracks from the video	ビデオから {n} 個の字幕トラックを追加しました
+	Subtitles of the other clips: {extended} tracks extended, {added} added	ほかのクリップの字幕: {extended} 個のトラックに足し、{added} 個を追加しました
 	Text Script…	テキストスクリプト…
 	FAB Image Script…	FAB 画像スクリプト…
 	Image Script…	画像スクリプト…
@@ -1335,6 +1348,7 @@
 	{rate} Mbps on average: a Blu-ray takes up to 40	平均 {rate} Mbps: Blu-ray は 40 まで
 	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
 	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
+	Shown turned (a phone held upright): turned as it is transcoded	回して表示するビデオ (縦に持って撮ったスマートフォンなど): トランスコードで回します
 	Changed in Transcode Settings…	変更する場所: トランスコード設定…
 	Characters:	文字:
 	{start} to {end} (selected in the text)	{start}〜{end} (テキストで選択中)
@@ -1645,6 +1659,7 @@ xmp:tiff	Copyright	著作権
 	A writing stopped on this DVD+R DL before: the drive calls it blank, but its first layer is fixed at {layer0} sectors, so part of it may be written. Use a blank DVD+R DL.	この DVD+R DL では以前に書き込みが止まっています。ドライブは空と答えますが、1 層目が {layer0} セクターで決まっているので、一部が書き込まれているかもしれません。空の DVD+R DL を使ってください。
 	{kind}: a writing stopped on it before (its first layer is fixed), so it cannot be written	{kind}: 以前に書き込みが止まっているため (1 層目が決まっています)、書き込めません
 	Erasing the disc	ディスクを消去中
+	Formatting the disc	ディスクをフォーマット中
 	Closing the disc	ディスクを閉じています
 	Verifying the disc	ディスクを検証中
 	{kind}: cannot be written (a disc already written and closed, or a pressed one)	{kind}: 書き込めません (書き込んで閉じたディスクか、プレスしたディスク)

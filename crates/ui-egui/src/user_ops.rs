@@ -16,6 +16,7 @@ pub(crate) enum UserOpsTarget {
     Timeline(TimelineId),
     Menu(MenuId),
     ChapterPlaylist(u64),
+    Slideshow(u64),
     /// The whole disc (File ▸ Set Disc User Operations…).
     Disc,
 }
@@ -168,6 +169,10 @@ impl DiscCraftApp {
                     UserOpsTarget::ChapterPlaylist(id) => (
                         "chapterplaylist.setUserOps",
                         json!({"chapterPlaylist": id, "prohibited": names}),
+                    ),
+                    UserOpsTarget::Slideshow(id) => (
+                        "slideshow.setUserOps",
+                        json!({"slideshow": id, "prohibited": names}),
                     ),
                     UserOpsTarget::Disc => ("disc.setUserOps", json!({"prohibited": names})),
                 };

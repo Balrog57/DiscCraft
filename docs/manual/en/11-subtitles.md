@@ -12,7 +12,12 @@
 - Choose **Timeline ▸ Import Subtitles ▸ Text Script…** (SRT / WebVTT / text with timecodes; UTF-8 / UTF-16 / Shift_JIS;
   ASS / SSA, SCC, MCC, EBU STL, TTML / DFXP and SAMI files can be chosen too) to add one subtitle track to the selected timeline.
   In an SRT file, text after an empty line inside a subtitle, and a block whose timing line is missing, are read as the
-  rest of the subtitle before them, as other players read them.
+  rest of the subtitle before them, as other players read them. Text in an older encoding of another language
+  (Windows-1252, Windows-1251, GBK, Big5, EUC-KR and so on) is recognized.
+- Formatting inside the file is left out (italics, colors, the tags of WebVTT), except for a subtitle's place: `{\an1}`
+  to `{\an9}` in an SRT file (`{\an8}` puts it at the top of the picture), the alignment of ASS / SSA, and `line:`,
+  `position:` and `align:` in WebVTT. It becomes the nearest place that a DiscCraft subtitle can have.
+- An `.idx` (VobSub) with several languages becomes a subtitle track for each of them.
 - You can import subtitles from images (JPG, GIF, PNG, TIF, BMP) using **Timeline ▸ Import Subtitles ▸ FAB Image Script…
   / Image Script…**.
 
@@ -35,11 +40,11 @@
 
   > **Details**
   >
-  > - Text subtitles (SRT, WebVTT, ASS / SSA, MP4 / MOV text (tx3g)) are extracted as `.srt`, Blu-ray PGS as `.sup`,
+  > - Text subtitles (SRT, ASS / SSA, MP4 / MOV text (tx3g)) are extracted as `.srt`, WebVTT as `.vtt`, Blu-ray PGS as `.sup`,
   >   and DVD subtitles (VobSub) as `.idx` and `.sub`. They are placed in the `<Project Name>.subtitles` folder next to
   >   the project (or a temporary folder if the project is not yet saved), becoming regular subtitle assets that can be
   >   edited.
-  > - ASS decorations (character positioning, color specifications, shapes) are removed, leaving only the text.
+  > - ASS decorations (color specifications, shapes) are removed, leaving the text and its nearest place.
   > - The language is taken from what is written in the file.
   > - A VobSub without a palette (such as an MKV made from a VOB alone) is extracted with a default palette that
   >   shows white letters with a black edge.
@@ -50,6 +55,28 @@
   > - Forced subtitles (shown even with subtitles turned off, such as translations of foreign-language lines) stay
   >   forced either way.
   > - To add them later, choose **Timeline ▸ Import Subtitles ▸ Subtitles in the Video** (a DiscCraft-only item).
+  >   Choose it also after adding more clips to the timeline: the subtitles inside every clip are taken. Those of the
+  >   same language and kind go on one track, and a track the timeline already has from one of the clips is extended.
+  >   Subtitles that are all there are not added twice, unless you have edited them: then the video's own are added
+  >   beside yours.
+- A `.sup` (Blu-ray PGS) or `.idx` + `.sub` (VobSub) file made for another frame size, such as a 1920 x 1080 disc's
+  subtitles on a 720p title or a PAL disc's on an NTSC one, is scaled to the title's.
+- Subtitles of one track that are shown at the same time go on the disc together: the later one is placed clear of the
+  one already there (above it in the lower half of the picture, below it in the upper half). When they overlap by less
+  than 0.4 seconds, the earlier one ends where the later one starts.
+- Subtitles end with the video: what is past the end of the timeline's video is left off the disc.
+- Subtitles follow the video clips: trimming the start of a clip, clearing, ripple deleting or moving it changes the
+  subtitles of every subtitle track with it, as it does linked audio. The subtitle file itself is not changed, so trimming the
+  clip back brings the subtitles back.
+
+  > **Details**
+  >
+  > - A subtitle that was already on the screen at the new start of the clip is shown from the start for the time it has
+  >   left; subtitles wholly inside a removed part are not shown.
+  > - A file made for the trimmed video is imported after trimming: the times of a newly added file count from the start of the
+  >   timeline. If it was added before the trim, delete its track and drag the file into the timeline again.
+  > - An exported subtitle track has the times of the timeline. An SRT also has the places: `{\an8}` in front of a
+  >   subtitle at the top.
 - You can also read text scripts exported by Encore (UTF-16 LE). You can export as SRT / Text Script using **Timeline ▸
   Export Subtitles ▸ Subtitle Track**.
 - You can also create subtitles from slide names and descriptions using **Create Subtitle** in **File ▸ New ▸
@@ -90,6 +117,7 @@ When you select a subtitle clip, the **Subtitle Clip** sheet appears in Properti
 Colors are determined by the **Color Set** in the Properties of the timeline (or slideshow for slide subtitles).
 **Timeline ▸ Edit Timeline Color Set…** opens that of the timeline open in the viewer.
 
+- The stroke is as wide beside the letters on a Blu-ray disc as on a DVD.
 - Each of Groups 1–3 has fill, stroke, and anti-alias colors, each with its opacity (the default colors at first).
 - Enabling **Create anti-alias color from fill and stroke** makes the anti-aliasing (the blending color at character
   edges) intermediate between the fill and stroke. Disabling it allows you to set it manually.
@@ -98,6 +126,17 @@ Colors are determined by the **Color Set** in the Properties of the timeline (or
   does not affect them).
 - You can exchange Color Sets with files (`.dccolors`) using **Export… / Import…**. Use **Reset to Default** to restore
   the original colors.
+
+The Monitor and the preview show subtitles as the disc does: the same letters, outlines and places, and for `.sup` and
+VobSub tracks the same pictures (on a DVD in its four colors). The first time a long one is shown, it appears after a
+moment, once its file has been read.
+A line wider than the title safe area is broken into several.
+Characters that the subtitles' font does not have, such as Korean, Arabic or Thai letters and pictographs, are drawn in
+a font of this computer that has them; only characters that none of its usual fonts has become boxes, and the
+[Project Check](12-check.md#12-checking-the-project) names those.
+
+A DVD title has 16 colors for all its subtitles. Text takes one black and three for each group in use; `.sup` and VobSub
+tracks share the rest, and when they have more colors than that, some are shown in the nearest of the sixteen.
 
 Subtitle text must fit within the title safe area (80 % of the frame). You can check the range with **View ▸ Show Safe
 Areas** (Ctrl+6). Subtitles that do not fit are reported in [Project Check](12-check.md#12-checking-the-project).

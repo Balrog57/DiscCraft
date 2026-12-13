@@ -5,10 +5,15 @@
 //! faces a build embeds (`build.rs`; release builds embed them) for the UI language and every other script the
 //! interface offers, then the installed system fonts (Japanese on a machine whose craft-fonts have no Japanese interface
 //! face) and the emoji faces.
+//!
+//! A name may be in any script (a Korean film's file, a Thai button): craft-ui's loader reads the installed font of a
+//! script the stack lacks the first time a character of it is drawn (M6.879).
 
-use craft_ui::fonts::{EmbeddedFace, I18nScripts, Stack, UiFonts};
+use craft_ui::fonts::{
+    EmbeddedFace, I18nScripts, OnDemandFonts, Stack, SystemCandidates, UiFonts, han_for_locale,
+};
 use egui::{Context, FontData, FontId, Id};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// craft-fonts faces (OFL-1.1); empty unless built with a craft-fonts checkout (see `build.rs`).
 static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
@@ -146,6 +151,7 @@ fn installed_language_id() -> Id {
 /// text (the dock's tabs, the menu bar).
 fn install_for(ctx: &Context, language: &str) {
     ui_fonts(language, japanese()).install(ctx);
+    OnDemandFonts::new(Arc::new(SystemCandidates), han_for_locale(language, None)).install(ctx);
     ctx.data_mut(|data| data.insert_temp(installed_language_id(), language.to_owned()));
     ctx.request_repaint();
 }
@@ -235,6 +241,39 @@ mod tests {
                 "missing U+{:04X}",
                 u32::from(character)
             );
+        }
+    }
+
+    /// A name in a script the stack has no face for (a Korean or Chinese file, a Thai button) gets the installed
+    /// font of that script once it is drawn; a name in Japanese reads nothing more.
+    #[test]
+    fn a_name_in_another_script_is_drawn_with_the_installed_font() {
+        if !cfg!(any(windows, target_os = "macos")) {
+            return;
+        }
+        let ctx = Context::default();
+        crate::framework::install(&ctx);
+        install_for(&ctx, "ja");
+        let id = FontId::proportional(body_size());
+        let draw = |text: &str| {
+            for _ in 0..8 {
+                let mut output = ctx.run_ui(Default::default(), |ui| {
+                    ui.label(text);
+                });
+                output.textures_delta.clear();
+            }
+        };
+        draw("本編.mp4 ファイル");
+        assert_eq!(craft_ui::fonts::on_demand_registered(&ctx), []);
+        for name in ["한국 드라마.mp4", "这个们.mkv", "ภาพยนตร์.mov"] {
+            draw(name);
+            for character in name.chars().filter(|c| c.is_alphabetic()) {
+                assert!(
+                    ctx.fonts_mut(|fonts| fonts.has_glyph(&id, character)),
+                    "{name}: missing U+{:04X}",
+                    u32::from(character)
+                );
+            }
         }
     }
 

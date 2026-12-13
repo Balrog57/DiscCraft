@@ -12,14 +12,21 @@ use disccraft_transcode::hd::AccessUnit;
 
 use crate::DvdError;
 use crate::demux::{BdVideoFormat, sps_fits};
-use crate::h264_cut::Part;
+use crate::h264_cut::{A_MOMENT, Encoded, Part, TICKS_PER_SECOND};
 use crate::prepare::{audio_cache_key, part_number};
+use disccraft_project::Tick;
 use disccraft_transcode::{h264_sps, h264_start};
 
 /// The most parameter-set bytes taken from a track's configuration record.
 const MAX_PARAMETER_SETS: usize = 64 * 1024;
 /// The most pictures of one file (a day at 60 a second).
 const MAX_PICTURES: usize = 60 * 60 * 24 * 60;
+
+/// M6.788: how many seconds of a file whose edit hides the start of a group of pictures may be encoded, up to the first
+/// group of which nothing is hidden.
+const MOST_ENCODED: u32 = 60;
+/// How many groups are tried as that one.
+const GROUPS_TRIED: usize = 4;
 
 /// An access unit delimiter that allows every slice type (7.3.2.4: primary_pic_type 7).
 const DELIMITER: [u8; 6] = [0, 0, 0, 1, 9, 0xF0];
@@ -198,7 +205,8 @@ pub(crate) fn frame_to_90k(frame: i64, rate: (u32, u32)) -> Option<i64> {
     i64::try_from(value).ok()
 }
 
-/// The presentation and decode times (90 kHz, the first shown picture at frame `late`) of pictures given in decode order
+/// The presentation and decode times (90 kHz, the first shown picture at frame `late`, which is less than 0 when the file
+/// hides it) of pictures given in decode order
 /// by their frame numbers. Each is decoded when the picture that many places into the display order is shown, less
 /// the delay the stream's reordering needs, so decode times rise evenly and never pass a picture's own time.
 /// `None` when two pictures share a frame. The first is not always the first shown (M6.778): an AVCHD camcorder's IDR
@@ -233,7 +241,7 @@ struct Fit {
     track: usize,
     config: Config,
     bytes: u64,
-    late: i64,
+    late: Late,
 }
 
 /// Opens `path` (its header only: no index is built) and checks its first video track against `format`.
@@ -288,20 +296,56 @@ pub(crate) fn has_fields_of(path: &Path, format: BdVideoFormat) -> bool {
             .is_ok_and(|probe| crate::demux::same_rate(probe.fps, format.rate))
 }
 
+/// When a file shows its first picture ([`frames_late`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Late {
+    /// How many frames after its start; less than 0 when that many pictures are hidden (M6.788).
+    pub(crate) frames: i64,
+    /// How much later than that frame, in ticks (a picture is shown on a frame of the disc's).
+    pub(crate) beside: i64,
+}
+
+impl Late {
+    /// A first picture shown `seconds` after the file's start, on a disc of `rate`.
+    pub(crate) fn of(seconds: f64, rate: (u32, u32)) -> Self {
+        let rate = f64::from(rate.0.max(1)) / f64::from(rate.1.max(1));
+        let frames = if seconds.abs() <= rate.recip().max(0.045) {
+            0.0
+        } else {
+            (seconds * rate).round()
+        };
+        Self {
+            // `as` saturates.
+            frames: frames as i64,
+            beside: ((seconds - frames / rate) * TICKS_PER_SECOND as f64).round() as i64,
+        }
+    }
+
+    /// The same for a picture shown `ns` nanoseconds after that one.
+    pub(crate) fn after(self, ns: i64, rate: (u32, u32)) -> Self {
+        let frame = f64::from(rate.1) / f64::from(rate.0.max(1));
+        let seconds = self.frames as f64 * frame + self.beside as f64 / TICKS_PER_SECOND as f64;
+        Self::of(seconds + ns as f64 / 1e9, rate)
+    }
+}
+
 /// M6.779: how many frames of `format` after the file's start the first picture of the MP4, QuickTime or Matroska file
 /// `path` is shown; 0 within a frame or 45 ms of it (the sound is not noticed to be early up to there, Rec. ITU-R
-/// BT.1359-1). `None` when it cannot go on a disc as it is: the file starts in the middle of its pictures, or so long
-/// before them that the first one cannot be held up to there (M6.781).
-pub(crate) fn frames_late(path: &Path, format: BdVideoFormat) -> Option<i64> {
-    let (num, den) = format.rate;
-    let rate = f64::from(num) / f64::from(den.max(1));
+/// BT.1359-1), less when the file starts in the middle of its pictures (M6.788: the edit of an MP4 or QuickTime file cut
+/// out of a longer one). `None` when it cannot go on a disc as it is: the file starts so long before its pictures that the
+/// first one cannot be held up to there (M6.781).
+pub(crate) fn frames_late(path: &Path, format: BdVideoFormat) -> Option<Late> {
     let seconds = disccraft_transcode::first_picture_seconds(path).unwrap_or(0.0);
-    if seconds.abs() <= rate.recip().max(0.045) {
-        return Some(0);
-    }
-    let frames = (seconds * rate).round();
-    let longest = f64::from(crate::h264_open::longest_hold(format.rate));
-    (frames > 0.0 && frames <= longest).then_some(frames as i64)
+    let late = Late::of(seconds, format.rate);
+    let longest = i64::from(crate::h264_open::longest_hold(format.rate));
+    (late.frames <= longest && (late.frames >= 0 || crate::demux_mp4::is_mp4(path))).then_some(late)
+}
+
+/// Half a frame of `rate` in ticks, less a moment ([`A_MOMENT`]).
+fn half_a_frame(rate: (u32, u32)) -> i64 {
+    let half = TICKS_PER_SECOND.saturating_mul(i64::from(rate.1))
+        / i64::from(rate.0.max(1)).saturating_mul(2);
+    half.saturating_sub(A_MOMENT)
 }
 
 /// Whether a track's frame duration `duration_ns` is a frame of `rate` (a fraction), within
@@ -352,7 +396,7 @@ impl Pictures for Fit {
         self.bytes
     }
 
-    fn late(&self) -> i64 {
+    fn late(&self, _first: i64) -> Late {
         self.late
     }
 
@@ -400,8 +444,8 @@ pub(crate) trait Pictures {
     fn config(&self) -> &Config;
     /// The file's size.
     fn bytes(&self) -> u64;
-    /// [`frames_late`].
-    fn late(&self) -> i64;
+    /// When the first picture is shown ([`frames_late`]): the one whose time is `first`.
+    fn late(&self, first: i64) -> Late;
     /// The next picture; an error when the file cannot be read.
     fn next(&mut self) -> Result<Option<Picture>, String>;
 }
@@ -422,6 +466,10 @@ pub struct H264Samples {
     /// change.
     made: Vec<Vec<u8>>,
     shift: Option<h264_start::Shift>,
+    /// M6.788: how many pictures the file shows before the first of `units`, which refer to ones its edit hides; and the
+    /// time in the file at which the middle of a title's first frame is.
+    encoded: u32,
+    middle: Tick,
 }
 
 /// Where a picture is in its file: the offset and length of its sample, and of the next one when each holds one of its
@@ -446,7 +494,7 @@ impl Place {
 }
 
 /// What the index of a file's pictures starts with (its version in the last byte).
-const SAMPLES_MAGIC: &[u8; 8] = b"DCH264S\x03";
+const SAMPLES_MAGIC: &[u8; 8] = b"DCH264S\x04";
 /// Bytes of one picture in the index: where it is (8 + 4, twice), its unit's length (4), times (8 + 8), key frame (1),
 /// counted from the new start (1).
 const SAMPLE_ENTRY: usize = 46;
@@ -462,6 +510,19 @@ impl H264Samples {
     #[must_use]
     pub fn units(&self) -> &[AccessUnit] {
         &self.units
+    }
+
+    /// M6.788: the pictures the file shows before the first of [`Self::units`], which are encoded; `None` without any.
+    pub(crate) fn encoded_start(&self) -> Option<Encoded> {
+        (self.encoded > 0).then(|| Encoded {
+            from: Tick(self.middle.0.max(0)),
+            frames: self.encoded,
+        })
+    }
+
+    /// The time in the file, in ticks, at which the middle of a title's first frame is.
+    pub(crate) fn middle(&self) -> i64 {
+        self.middle.0
     }
 
     /// The pictures of `part` alone: a trimmed clip.
@@ -495,6 +556,8 @@ impl H264Samples {
             units: part.units,
             made,
             shift,
+            encoded: 0,
+            middle: self.middle,
         }
     }
 
@@ -580,6 +643,8 @@ impl H264Samples {
             writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
             writer.write_all(bytes)?;
         }
+        writer.write_all(&self.middle.0.to_le_bytes())?;
+        writer.write_all(&self.encoded.to_le_bytes())?;
         writer.write_all(&(self.samples.len() as u64).to_le_bytes())?;
         for (place, unit) in self.samples.iter().zip(&self.units) {
             for (offset, len) in [place.first, place.second] {
@@ -618,6 +683,8 @@ impl H264Samples {
             none if none.is_empty() => None,
             bytes => Some(h264_start::Shift::from_bytes(&bytes)?),
         };
+        let (middle, rest) = rest.split_first_chunk::<8>()?;
+        let (encoded, rest) = rest.split_first_chunk::<4>()?;
         let (count, rest) = rest.split_first_chunk::<8>()?;
         let count = usize::try_from(u64::from_le_bytes(*count)).ok()?;
         if count > MAX_PICTURES || rest.len() != count.checked_mul(SAMPLE_ENTRY)? {
@@ -656,6 +723,8 @@ impl H264Samples {
             units,
             made,
             shift,
+            encoded: u32::from_le_bytes(*encoded),
+            middle: Tick(i64::from_le_bytes(*middle)),
         })
     }
 
@@ -686,14 +755,60 @@ impl H264Samples {
             .collect();
         let (made, starts): (Vec<Vec<u8>>, Vec<AccessUnit>) = opened.made.into_iter().unzip();
         self.units = starts.into_iter().chain(units).collect();
+        self.made = made;
+        self.shift = opened.shift;
+        self.lay_out();
+        Some(self)
+    }
+
+    /// Puts the units one after another in the stream they make.
+    fn lay_out(&mut self) {
         let mut offset = 0u64;
         for unit in &mut self.units {
             unit.offset = offset;
             offset = offset.saturating_add(u64::from(unit.len));
         }
-        self.made = made;
-        self.shift = opened.shift;
-        Some(self)
+    }
+
+    /// M6.788: the pictures of a file that starts in the middle of a group of pictures (those shown before 0 are hidden),
+    /// as a title of `rate` carries them: its own from the first group on of which nothing is hidden, which starts as a
+    /// trimmed clip does ([`Part::open`]); those before it are encoded, as the others they refer to have no place to be
+    /// shown. `None` when there is no such group near the start.
+    fn opened_at_a_group(&self, rate: (u32, u32), progress: &mut dyn FnMut(f32)) -> Option<Self> {
+        let file = std::cell::RefCell::new(fs::File::open(&self.path).ok()?);
+        let read = |unit: usize| self.read(&mut *file.try_borrow_mut().ok()?, unit).ok();
+        let latest = i64::from(MOST_ENCODED).checked_mul(90_000)?;
+        let mut opened = |first: usize| {
+            let start = self.units.get(first)?.pts;
+            let own = self.units.iter().enumerate().skip(first);
+            let (indices, units): (Vec<usize>, Vec<AccessUnit>) = own
+                .filter(|(_, unit)| unit.pts >= start)
+                .map(|(index, unit)| (index, unit.clone()))
+                .unzip();
+            let mut part = Part {
+                indices,
+                units,
+                made: Vec::new(),
+                counted: None,
+            };
+            part.open(&self.units, progress, &read, &|_| Some(None))?;
+            let frames = crate::h264_cut::frame_of(start, rate)?;
+            Some((u32::try_from(frames).ok()?, part))
+        };
+        let (frames, part) = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| unit.pts >= 0)
+            .take_while(|(_, unit)| unit.pts <= latest)
+            .filter(|(unit, _)| read(*unit).is_some_and(|bytes| h264_sps::opens_a_gop(&bytes)))
+            .take(GROUPS_TRIED)
+            .find_map(|(unit, _)| opened(unit))?;
+        let mut samples = self.keep(part);
+        samples.units.first_mut()?.keyframe = true;
+        samples.lay_out();
+        samples.encoded = frames;
+        Some(samples)
     }
 }
 
@@ -710,8 +825,8 @@ pub(crate) fn demux_pictures(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = format!("{}-{}", audio_cache_key(path)?, format.key());
     let index_path = crate::cache::file(cache_dir, &format!("{key}.passthrough.src"));
-    // What a file that was read and found unfit leaves, so it is not read through again ("3": M6.781 takes more).
-    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no3"));
+    // What a file that was read and found unfit leaves, so it is not read through again ("4": M6.788 takes more).
+    let refused = crate::cache::file(cache_dir, &format!("{key}.passthrough.no4"));
     if let Some(known) = H264Samples::load(&index_path, path) {
         return Ok(Some(known));
     }
@@ -788,7 +903,8 @@ pub(crate) fn demux_pictures(
         if in_fields && shown - frames.len() as f64 > shown * crate::demux::BD_RATE_TOLERANCE {
             return Ok(None);
         }
-        let Some(times) = times(&frames, source.late(), format.rate) else {
+        let late = source.late(origin);
+        let Some(times) = times(&frames, late.frames, format.rate) else {
             return Ok(None);
         };
         let mut offset = 0u64;
@@ -812,8 +928,15 @@ pub(crate) fn demux_pictures(
             units,
             made: Vec::new(),
             shift: None,
+            encoded: 0,
+            middle: Tick(late.beside.saturating_add(half_a_frame(format.rate))),
         };
-        let Some(mut samples) = samples.opened(format, progress) else {
+        let opened = if late.frames < 0 {
+            samples.opened_at_a_group(format.rate, progress)
+        } else {
+            samples.opened(format, progress)
+        };
+        let Some(mut samples) = opened else {
             return Ok(None);
         };
         samples.mark_open_gops(progress);
@@ -991,8 +1114,8 @@ mod tests {
             fn bytes(&self) -> u64 {
                 100
             }
-            fn late(&self) -> i64 {
-                0
+            fn late(&self, _: i64) -> Late {
+                Late::default()
             }
             fn next(&mut self) -> Result<Option<Picture>, String> {
                 Ok((!self.1.is_empty()).then(|| self.1.remove(0)))

@@ -52,6 +52,19 @@ impl Link {
     pub fn is_not_set(&self) -> bool {
         *self == Self::NotSet
     }
+
+    /// Whether it plays a title (a timeline, a slideshow, a playlist or a chapter playlist): only then does the
+    /// override beside it (Encore's Override, where to go when that title is over) count.
+    #[must_use]
+    pub fn plays_title(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeline { .. }
+                | Self::Slideshow { .. }
+                | Self::Playlist { .. }
+                | Self::ChapterPlaylist { .. }
+        )
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -174,6 +187,27 @@ mod tests {
     use super::Link;
     use crate::ids::{MenuId, TimelineId};
     use serde_json::{from_str, to_string};
+
+    #[test]
+    fn titles_are_what_a_link_can_play() {
+        let timeline = Link::Timeline {
+            id: TimelineId(1),
+            chapter: 0,
+        };
+        let titles = [
+            timeline,
+            Link::Slideshow { id: 2 },
+            Link::Playlist { id: 3 },
+            Link::ChapterPlaylist { id: 4 },
+        ];
+        assert!(titles.iter().all(Link::plays_title));
+        let menu = Link::Menu {
+            id: MenuId(5),
+            button: None,
+        };
+        let others = [Link::NotSet, Link::Stop, Link::LastMenu, Link::Resume, menu];
+        assert!(!others.iter().any(Link::plays_title));
+    }
 
     #[test]
     fn json_round_trip() {

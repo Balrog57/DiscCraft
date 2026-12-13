@@ -69,6 +69,13 @@ impl Window {
             .unwrap_or_else(|error| panic!("{id} {params}: {error}"))
     }
 
+    /// A timeline of a video whose file is not there (so of a length nobody knows), put into the project; its id.
+    pub(crate) fn timeline_with_video(&mut self) -> u64 {
+        let project = &mut self.app.session.project;
+        let video = project.add_asset(std::path::Path::new("main.m2v")).unwrap();
+        project.add_timeline(video, None).unwrap().0
+    }
+
     /// One pass of the window with `events`; what it painted is in [`Self::shown`].
     pub(crate) fn pass(&mut self, events: Vec<egui::Event>) -> &[(String, egui::Rect)] {
         self.pass_with(|input| input.events = events)

@@ -28,9 +28,9 @@ pub(crate) const START_BYTES: u64 = 8 << 20;
 const START_UNITS: usize = 18;
 
 /// The new first bytes of the MPEG-2 video whose first bytes are `head`, when its first GOP is an open one that can be
-/// closed; `None` when it is not (or is closed already).
-pub(crate) fn closed(head: &[u8]) -> Option<Vec<u8>> {
-    disccraft_mpeg2venc::close_start(head)
+/// closed; `None` when it is not (or is closed already). `whole` says that `head` is all of it.
+pub(crate) fn closed(head: &[u8], whole: bool) -> Option<Vec<u8>> {
+    disccraft_mpeg2venc::close_start(head, whole)
         .filter(|start| !start.is_empty() && disccraft_psmux::es::starts_whole(start))
 }
 
@@ -53,7 +53,7 @@ fn video_head(path: &Path) -> Option<Vec<u8>> {
 
 /// [`closed`] of the video of `path` (an elementary or a program stream).
 pub(crate) fn closed_start(path: &Path) -> Option<Vec<u8>> {
-    closed(&video_head(path)?)
+    closed(&video_head(path)?, false)
 }
 
 /// Whether the video of `path` (an elementary or a program stream) starts with an open GOP that is closed when it goes
@@ -332,7 +332,7 @@ fn closed_units(
         .take(START_UNITS)
         .map(|unit| file.read_unit(source, index, unit).ok())
         .collect::<Option<_>>()?;
-    overlaid(closed(&units.concat())?, units)
+    overlaid(closed(&units.concat(), false)?, units)
 }
 
 /// The first of `units` with `start` written over their first bytes: those it reaches.

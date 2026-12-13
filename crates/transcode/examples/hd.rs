@@ -1,6 +1,6 @@
 //! Encode a file to HD H.264 (Blu-ray settings), or HEVC (M12.43), or MPEG-2 (M6.760), and print the access-unit
 //! index summary. M6.760: `DISCCRAFT_KBPS` another target rate, `DISCCRAFT_SCAN_FILE` where MPEG-2's one-pass VBR keeps
-//! its scan (timing an encode at another rate that reads it).
+//! its scan (timing an encode at another rate that reads it). `DISCCRAFT_MAX_QUALITY=1`: "Use Maximum Render Quality".
 //!
 //! `cargo run --release -p disccraft-transcode --example hd -- <input> <out.h264> <out.idx> [h264|hevc|mpeg2]
 //! [width height]`
@@ -34,7 +34,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_kbps: 30_000,
         codec,
         quality: disccraft_transcode::BEST_QUALITY,
-        rendering: disccraft_transcode::Rendering::default(),
+        rendering: disccraft_transcode::Rendering {
+            max_quality: std::env::var_os("DISCCRAFT_MAX_QUALITY").is_some_and(|on| on == "1"),
+            ..disccraft_transcode::Rendering::default()
+        },
         mode: disccraft_transcode::RateMode::Vbr,
         interlaced: false,
         wide: false,

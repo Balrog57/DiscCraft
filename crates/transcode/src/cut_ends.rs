@@ -18,7 +18,9 @@
 //!   H.264 and HEVC are decoded to tell ([`is_damaged`]).
 //! - In MPEG-1 and MPEG-2 video, its slices: each names its row of macroblocks (ISO/IEC 13818-2 6.2.4), and the last one
 //!   of a picture is as far down as those of the pictures before it. They go down row by row: one that goes back up, or
-//!   leaves rows out, is of what the recording is joined to, which starts in the middle of a picture.
+//!   leaves rows out, is of what the recording is joined to, which starts in the middle of a picture. One cut in its last
+//!   row has them all (M6.787): the transport stream's last packet tells, or the program stream's last pack
+//!   ([`crate::pack_ends`]), unless something follows that slice.
 //! - In H.264 the same: slices of another picture after its own ([`h264_sps::is_of_one_picture`]).
 
 use std::collections::HashMap;
@@ -100,7 +102,15 @@ pub(crate) fn cuts(
         };
         let is_bad = match info.codec {
             _ if matches!(end, End::Mixed(_)) => true,
-            _ if is_mpeg => is_short(units, &own),
+            _ if is_mpeg => {
+                is_short(units, &own)
+                    || (end == End::Cut
+                        && units
+                            .len()
+                            .checked_sub(1)
+                            .and_then(own)
+                            .is_some_and(|bytes| ends_in_a_slice(&bytes)))
+            }
             Codec::H264 | Codec::Hevc => {
                 let is_mixed = info.codec == Codec::H264
                     && units
@@ -385,6 +395,21 @@ struct Reach {
     step: u8,
 }
 
+/// Whether nothing tells that the last slice in the bytes of an MPEG-2 unit is whole: no start code after it, and no
+/// zero bytes, of which a slice has fewer in a row (ISO/IEC 13818-2 6.2.4: 23 zero bits end it).
+fn ends_in_a_slice(bytes: &[u8]) -> bool {
+    let last = bytes
+        .windows(4)
+        .rposition(|code| code.starts_with(&[0, 0, 1]));
+    last.and_then(|at| bytes.get(at + 3..))
+        .is_some_and(|slice| {
+            matches!(slice.first(), Some(1..=0xAF))
+                && ![&[0, 0, 0][..], &[0, 0, 1]]
+                    .iter()
+                    .any(|end| slice.ends_with(end))
+        })
+}
+
 fn reach(bytes: &[u8]) -> Reach {
     let mut reached = Reach {
         pictures: 0,
@@ -438,13 +463,19 @@ fn is_a_first_field(count: usize, read: &dyn Fn(usize) -> Option<Vec<u8>>) -> bo
     open.is_some()
 }
 
-/// How the last PES packet of each recording in video stream `stream` of the transport stream `path` ends: of `joints`
-/// recordings that are joined to another, then of the last one. Empty when it cannot be told.
+/// How the last PES packet of each recording in video stream `stream` of `path` ends: of `joints` recordings that are
+/// joined to another, then of the last one. Empty when it cannot be told. (Of a program stream, only the last one's is
+/// looked at.)
 fn packet_ends(path: &Path, file: &File, stream: usize, joints: usize) -> Vec<End> {
-    let (Format::Ts { packet_size, .. }, Some(StreamId::Pid(pid))) = (
-        file.format,
-        file.streams.get(stream).map(|stream| stream.id),
-    ) else {
+    let id = file.streams.get(stream).map(|stream| stream.id);
+    if let Some(StreamId::Ps { stream_id, .. }) = id {
+        let is_cut = fs::File::open(path)
+            .is_ok_and(|mut input| crate::pack_ends::stops_in_video(&mut input, stream_id));
+        let mut ends = vec![End::Whole; joints];
+        ends.push(if is_cut { End::Cut } else { End::Whole });
+        return ends;
+    }
+    let (Format::Ts { packet_size, .. }, Some(StreamId::Pid(pid))) = (file.format, id) else {
         return Vec::new();
     };
     let Ok(mut input) = fs::File::open(path) else {
@@ -747,7 +778,10 @@ fn for_each_packet(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::{End, Packets, Started, Times, for_each_packet, is_filled_up, reach, shown_to};
+    use super::{
+        End, Packets, Started, Times, ends_in_a_slice, for_each_packet, is_filled_up, reach,
+        shown_to,
+    };
 
     /// Units shown and decoded at these frames (3600 each).
     fn units(frames: &[(i64, i64)]) -> Vec<Times> {
@@ -973,5 +1007,19 @@ mod tests {
         assert_eq!(mixed(10, 14), (1, 18, 4));
         assert_eq!(mixed(10, 5), (1, 18, u8::MAX));
         assert_eq!(mixed(10, 11), (1, 18, 1));
+    }
+
+    #[test]
+    fn a_slice_is_whole_when_something_follows_it() {
+        let slice = [0, 0, 1, 18, 0x55, 0x55, 0, 0];
+        let picture = [&[0, 0, 1, 0, 9], &slice[..]].concat();
+        assert!(ends_in_a_slice(&picture));
+        assert!(!ends_in_a_slice(&[&picture[..], &[0]].concat()));
+        assert!(!ends_in_a_slice(&[&picture[..], &[1]].concat()));
+        for code in [0, 0xB3, 0xB7, 0xB8] {
+            let next = [&picture[..], &[1, code, 0x55]].concat();
+            assert!(!ends_in_a_slice(&next), "{code:X}");
+        }
+        assert!(!ends_in_a_slice(&[]));
     }
 }

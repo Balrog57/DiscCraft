@@ -112,10 +112,7 @@ impl DiscCraftApp {
             self.set_first_play(&link);
         }
         // 上書き（Encore のディスクの「上書き」）: ファーストプレイの先のタイトルが終わったあとの行き先。
-        let can_override = matches!(
-            first_play,
-            Link::Timeline { .. } | Link::Slideshow { .. } | Link::Playlist { .. }
-        );
+        let can_override = first_play.plays_title();
         let current = self
             .session
             .project
@@ -527,10 +524,7 @@ impl DiscCraftApp {
         }
         // 上書き: エンドアクションの先のタイトルが終わったあと、その終了アクションの代わりに行く先。
         // エンドアクションがタイトル（タイムライン・スライドショー・再生リスト）のときだけ使える。
-        let can_override = matches!(
-            timeline.end_action,
-            Link::Timeline { .. } | Link::Slideshow { .. } | Link::Playlist { .. }
-        );
+        let can_override = timeline.end_action.plays_title();
         let current = timeline.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -1010,10 +1004,7 @@ impl DiscCraftApp {
             self.set_menu_end_action(id, &link);
         }
         // 上書き: エンドアクションの先のタイトルが終わったあとの行き先（Encore のメニューの「上書き」）。
-        let can_override = matches!(
-            menu.end_action,
-            Link::Timeline { .. } | Link::Slideshow { .. } | Link::Playlist { .. }
-        );
+        let can_override = menu.end_action.plays_title();
         let current = menu.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -1957,10 +1948,7 @@ impl DiscCraftApp {
             self.set_button_link(id, index, &link);
         }
         // 上書き: このボタンで再生したタイトルが終わったあとの行き先（リンクがタイトルのときだけ）。
-        let can_override = matches!(
-            button.link,
-            Link::Timeline { .. } | Link::Slideshow { .. } | Link::Playlist { .. }
-        );
+        let can_override = button.link.plays_title();
         let current = button.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -2148,6 +2136,7 @@ impl DiscCraftApp {
         ) {
             self.set_slideshow_end_action(id, &link);
         }
+        self.slideshow_link_rows(ui, id, &slideshow, &targets);
         if let Some(level) =
             self.title_parental_level_row(ui, "slideshow_parental_level", slideshow.parental_level)
         {
@@ -2183,15 +2172,59 @@ impl DiscCraftApp {
         });
         ui.divider();
 
-        let ticks = slideshow
-            .slides
-            .iter()
-            .fold(0_i64, |sum, slide| sum.saturating_add(slide.duration.0));
+        let ticks = self.slideshow_ticks(id);
         text_row(ui, tl!("Slides:"), &slideshow.slides.len().to_string());
         text_row(
             ui,
             tl!("Total duration:"),
             &self.duration_text(ticks_to_seconds(ticks)),
+        );
+    }
+
+    /// The slideshow's override and remote menu, and the operations it prohibits (M6.873; as a timeline's).
+    fn slideshow_link_rows(
+        &mut self,
+        ui: &mut Ui,
+        id: u64,
+        slideshow: &disccraft_project::Slideshow,
+        targets: &[(String, Link)],
+    ) {
+        let current = slideshow.override_link.clone().unwrap_or(Link::NotSet);
+        let mut chosen = None;
+        let _ = ui
+            .add_enabled_ui(slideshow.end_action.plays_title(), |ui| {
+                let port = Port::SlideshowOverride(id);
+                chosen = self.link_row(ui, tl!("Override:"), port, &current, targets);
+            })
+            .response
+            .disabled_tip(tl!(
+                "Set the end action to a timeline, slideshow or playlist first"
+            ));
+        if let Some(link) = chosen {
+            let _ = self.run_link_command_pub(
+                "slideshow.setOverride",
+                json!({ "slideshow": id }),
+                &link,
+            );
+        }
+        let remote_targets = link_targets(&self.session.project, true);
+        if let Some(link) = self.link_row(
+            ui,
+            tl!("Remote Menu:"),
+            Port::SlideshowMenuRemote(id),
+            &slideshow.menu_remote,
+            &remote_targets,
+        ) {
+            let _ = self.run_link_command_pub(
+                "slideshow.setMenuRemote",
+                json!({ "slideshow": id }),
+                &link,
+            );
+        }
+        self.user_ops_row(
+            ui,
+            crate::user_ops::UserOpsTarget::Slideshow(id),
+            &slideshow.prohibited_ops,
         );
     }
 
@@ -2571,12 +2604,13 @@ impl DiscCraftApp {
             );
         }
         ui.divider();
-        let in_point = slideshow
-            .slides
+        // M6.874: as the disc plays it (a show fitted to its audio).
+        let lengths = self.slide_ticks(id);
+        let in_point = lengths
             .iter()
             .take(index)
-            .fold(0_i64, |sum, slide| sum.saturating_add(slide.duration.0));
-        let out_point = in_point.saturating_add(slide.duration.0);
+            .fold(0_i64, |sum, length| sum.saturating_add(*length));
+        let out_point = in_point.saturating_add(lengths.get(index).copied().unwrap_or(0));
         text_row(
             ui,
             tl!("In point:"),
@@ -2750,13 +2784,7 @@ impl DiscCraftApp {
                 serde_json::json!({ "chapterPlaylist": id, "level": level }),
             );
         }
-        let can_override = matches!(
-            playlist.end_action,
-            Link::Timeline { .. }
-                | Link::Slideshow { .. }
-                | Link::Playlist { .. }
-                | Link::ChapterPlaylist { .. }
-        );
+        let can_override = playlist.end_action.plays_title();
         let current = playlist.override_link.clone().unwrap_or(Link::NotSet);
         let mut chosen = None;
         let _ = ui
@@ -3139,18 +3167,17 @@ impl DiscCraftApp {
             self.cue_focus = None;
             return;
         };
-        let asset = subtitle.asset;
-        let cues = self.subtitle_cues(asset);
+        let cues = self.track_cues(id, track);
         let Some(cue) = cues.get(index).cloned() else {
             self.cue_focus = None;
             return;
         };
-        let set = |app: &mut Self, extra: serde_json::Value| {
-            let mut params = json!({ "asset": asset.0, "cue": index });
-            if let (Some(map), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
-                map.extend(extra.clone());
+        let number = cue.number;
+        let set = |app: &mut Self, mut extra: serde_json::Value| {
+            if let Some(map) = extra.as_object_mut() {
+                let _ = map.insert("cue".to_owned(), json!(number));
             }
-            let _ = app.run_command("subtitle.setCue", params);
+            let _ = app.run_track_command("subtitle.setCue", (id, track), &extra);
         };
 
         let mut changed_text = None;
@@ -3644,6 +3671,7 @@ pub(crate) fn link_back_here(port: &Port) -> Option<Link> {
         }
         Port::MenuOverride(id) => NodeId::Menu(*id),
         Port::ChapterPlaylistOverride(id) => NodeId::ChapterPlaylist(*id),
+        Port::SlideshowOverride(id) | Port::SlideshowMenuRemote(id) => NodeId::Slideshow(*id),
         Port::FirstPlay | Port::TitleButton | Port::DiscOverride | Port::PlaylistItems(_) => {
             return None;
         }
@@ -3942,6 +3970,9 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
                 "The pictures start more than a second after the sound, or at a place a disc cannot start at"
             )
             .to_owned()
+        }
+        BdMismatch::Turned => {
+            tl!("Shown turned (a phone held upright): turned as it is transcoded").to_owned()
         }
     }
 }

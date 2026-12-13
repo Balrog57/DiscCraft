@@ -13,6 +13,7 @@
     clippy::cognitive_complexity
 )]
 
+mod borrowed;
 mod draw;
 mod effects;
 mod graphic;
@@ -1083,6 +1084,13 @@ pub fn font_families() -> Vec<String> {
 /// not have) lists the default font's styles.
 pub fn font_styles(family: Option<&str>) -> Vec<String> {
     draw::font_styles(family)
+}
+
+/// M6.835: the characters of a menu's texts and buttons that no font of this computer has, each once: they are boxes
+/// on the disc. (Those that only the font they are set in lacks are drawn in another.)
+#[must_use]
+pub fn menu_characters_without_a_font(menu: &Menu) -> Vec<char> {
+    draw::characters_without_a_font(menu)
 }
 
 /// A button's text as an RGBA layer of the whole frame (for a Blu-ray pop-up menu's normal state).

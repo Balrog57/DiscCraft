@@ -15,6 +15,11 @@ can move items up or down, delete them, or double-click to open them. Buttons in
 
 ![Playlist properties](../images/en/playlists/properties-playlist.png)
 
+While a playlist plays, the end of each timeline or slideshow leads to the next item, not to its own end action. After
+the last item comes the playlist's end action (or the destination of the **Override**, when the link to the playlist has
+one). The viewer can press the remote's Menu button on the way: a **Resume** button goes back to the title, and the
+playlist goes on with its next item. Choosing another title from the menu ends the playlist.
+
 ## 8.2 Chapter Playlist
 
 Select a timeline and choose **Timeline ▸ New Chapter Playlist**. This creates a list of the chapters from the selected

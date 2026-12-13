@@ -8,7 +8,7 @@
 //! described from the Theora headers.
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use craft_media::matroska::{MkvFile, OpenOptions, TrackKind, open_with};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
@@ -21,6 +21,7 @@ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use crate::TranscodeError;
 use crate::avi::{code_at, le32, read};
 use crate::container_colour::ContainerColour;
+use crate::decoders::Decoders;
 use crate::own_video::{Format, FrameDecoder, decoder};
 
 /// How far back a key frame is looked for before decoding from the first frame.
@@ -163,10 +164,11 @@ struct OwnVideo {
     /// The colours the container says the video is in (M6.664: a Matroska track's `Colour`).
     colour: ContainerColour,
     rate: FrameRate,
-    state: Mutex<State>,
+    states: Decoders<State>,
 }
 
 /// The decoder of a source whose frames need the ones before them, and the last picture given.
+#[derive(Default)]
 struct State {
     decoder: Option<Box<dyn FrameDecoder>>,
     /// The frame the decoder takes next (frames are decoded in order from a key frame).
@@ -239,12 +241,7 @@ pub(crate) fn with_own_video(
         size: (video.width, video.height),
         colour,
         rate: video.frame_rate,
-        state: Mutex::new(State {
-            decoder: None,
-            next: 0,
-            shown: None,
-            last: None,
-        }),
+        states: Decoders::new(),
     }))
 }
 
@@ -277,7 +274,7 @@ pub(crate) fn alone(
 }
 
 /// A file with nothing the media reader shows: no pictures, no sound.
-struct Silent(MediaInfo);
+pub(crate) struct Silent(pub(crate) MediaInfo);
 
 impl MediaSource for Silent {
     fn info(&self) -> &MediaInfo {
@@ -332,22 +329,29 @@ fn ogg_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames, VideoSt
     ))
 }
 
+/// How many pictures the Theora stream of the Ogg file `reader` has (M6.859).
+pub(crate) fn theora_pictures(reader: &SharedReader) -> Option<u64> {
+    let (_, _, frames, _) = ogg_frames(reader)?;
+    u64::try_from(frames.count()).ok()
+}
+
 /// The format, setup data and chunks of an AVI's first video stream of a format DiscCraft decodes itself.
 fn avi_frames(reader: &SharedReader) -> Option<(Format, Vec<u8>, Frames)> {
     let avi = crate::avi::read_avi(reader)?;
-    let (number, stream, format) =
+    let (number, stream, code, format) =
         avi.streams
             .iter()
             .enumerate()
             .find_map(|(number, stream)| {
-                let format = Format::of_code(&stream.compression)
-                    .or_else(|| Format::of_code(&stream.handler));
                 (&stream.kind == b"vids").then_some(())?;
-                Some((number, *stream, format?))
+                let (code, format) = [stream.compression, stream.handler]
+                    .into_iter()
+                    .find_map(|code| Some((code, Format::of_code(&code)?)))?;
+                Some((number, *stream, code, format))
             })?;
     let (at, size) = stream.format;
     let bytes = read(reader, at, size.min(MOST_SETUP) as usize).unwrap_or_default();
-    let setup = after_bitmap_header(&bytes);
+    let setup = format.setup(code, bits_a_pixel(&bytes), after_bitmap_header(&bytes));
     let chunks = avi.chunks(reader, number);
     Some((
         format,
@@ -402,7 +406,11 @@ fn matroska_frames(
         .unwrap_or_default();
     let private = &entry.codec_private;
     let setup = if entry.codec_id == "V_MS/VFW/FOURCC" {
-        after_bitmap_header(private)
+        format.setup(
+            code_at(private, 16),
+            bits_a_pixel(private),
+            after_bitmap_header(private),
+        )
     } else {
         private.clone()
     };
@@ -437,6 +445,14 @@ fn matroska_frames(
     )))
 }
 
+/// The bits a pixel a BITMAPINFOHEADER says (0 when it is cut short).
+fn bits_a_pixel(format: &[u8]) -> u16 {
+    format
+        .get(14..)
+        .and_then(|bytes| bytes.first_chunk::<2>())
+        .map_or(0, |bytes| u16::from_le_bytes(*bytes))
+}
+
 /// The codec's own data after a BITMAPINFOHEADER (`format`: an AVI stream's `strf`, a Matroska Video for Windows
 /// track's private data). The header's size field counts the codec data too when a writer puts it there (ffmpeg's
 /// AVI writer does; RFC 9043 §4.3.3.1 takes the data after the 40-byte header), and a chunk may end in a padding
@@ -457,7 +473,7 @@ fn after_bitmap_header(format: &[u8]) -> Vec<u8> {
 
 /// The file's reader as craft-media's readers take one.
 #[derive(Clone)]
-struct Shared(SharedReader);
+pub(crate) struct Shared(pub(crate) SharedReader);
 
 impl craft_media::ByteSource for Shared {
     fn len(&self) -> u64 {
@@ -469,12 +485,33 @@ impl craft_media::ByteSource for Shared {
     }
 }
 
+impl State {
+    /// Whether the decoder comes to frame `index` when it goes on from where it is.
+    fn on_the_way_to(&self, index: usize) -> bool {
+        self.decoder.is_some() && self.next > 0 && self.next <= index
+    }
+}
+
 impl OwnVideo {
     /// The picture of frame `index`. A frame that stands alone is decoded on its own (an empty one: the last frame
     /// before it with a picture); otherwise the frames are decoded in order, from where the decoder is when it is on
     /// the way, else from the last key frame at or before `index` (an empty frame keeps the picture before it).
     fn picture(&self, index: usize) -> Result<Arc<VideoFrame>, String> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let alone = self.format.intra_only();
+        let mut state = self
+            .states
+            .take(|state| match &state.last {
+                Some((at, _)) if *at == index => Some(usize::MAX),
+                _ => (alone || state.on_the_way_to(index)).then_some(state.next),
+            })
+            .unwrap_or_default();
+        let picture = self.picture_by(&mut state, index);
+        self.states.put(state);
+        picture
+    }
+
+    /// [`OwnVideo::picture`] with the decoder `state`.
+    fn picture_by(&self, state: &mut State, index: usize) -> Result<Arc<VideoFrame>, String> {
         if let Some((at, frame)) = &state.last
             && *at == index
         {
@@ -492,8 +529,7 @@ impl OwnVideo {
             };
             decoder(self.format, &self.setup, self.size, self.colour)?.decode(&coded, pts)?
         } else {
-            let on_the_way = state.decoder.is_some() && state.next > 0 && state.next <= index;
-            let from = if on_the_way {
+            let from = if state.on_the_way_to(index) {
                 state.next
             } else {
                 state.decoder = Some(decoder(self.format, &self.setup, self.size, self.colour)?);

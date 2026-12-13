@@ -25,9 +25,11 @@ fn bluray_with(video: &Path, subtitles: &Path, out: &Path) -> PathBuf {
         .unwrap()
         .subtitles
         .push(SubtitleTrack {
+            stream: 0,
             asset: sub,
             language: "ja".to_owned(),
             group: 0,
+            spans: Vec::new(),
         });
     project.settings.first_play = Link::Timeline {
         id: timeline,

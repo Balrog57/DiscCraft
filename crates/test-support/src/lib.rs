@@ -50,6 +50,23 @@ pub fn fixtures() -> PathBuf {
 /// still writing (craft-media-testkit's).
 pub use craft_media_testkit::temp_path;
 
+/// M9.160: moves `part`, just made, to `path`. When another test has made `path` meanwhile (and may be reading it: Windows
+/// moves no file over one that is open), that one stands and `part` is removed.
+///
+/// # Errors
+///
+/// When `part` cannot be moved and there is no file at `path`.
+pub fn into_place(part: &Path, path: &Path) -> std::io::Result<()> {
+    let Err(error) = std::fs::rename(part, path) else {
+        return Ok(());
+    };
+    if !path.is_file() {
+        return Err(error);
+    }
+    let _ = std::fs::remove_file(part);
+    Ok(())
+}
+
 pub mod hostile;
 pub mod m2ts;
 
@@ -176,6 +193,24 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!failed.exists());
+    }
+
+    /// M9.160: a part becomes the file; a second one finds it there, open or not, and goes; with nowhere to go it stays.
+    #[test]
+    fn a_part_is_moved_into_place() {
+        let dir = TempDir::new("into-place").unwrap();
+        let (part, path) = (dir.path().join("a.part"), dir.path().join("a"));
+        std::fs::write(&part, b"one").unwrap();
+        into_place(&part, &path).unwrap();
+        let open = std::fs::File::open(&path).unwrap();
+        std::fs::write(&part, b"one").unwrap();
+        into_place(&part, &path).unwrap();
+        drop(open);
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+        std::fs::write(&part, b"two").unwrap();
+        assert!(into_place(&part, &dir.path().join("none/b")).is_err());
+        assert!(part.exists());
     }
 
     #[test]

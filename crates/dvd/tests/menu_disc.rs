@@ -548,6 +548,11 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
         id: top,
         button: None,
     };
+    // M6.870: the Title Button comes to a button of the menu, not the menu's own.
+    project.settings.title_remote = Link::Menu {
+        id: top,
+        button: Some(2),
+    };
 
     let out = dir.join("out");
     let result = (|| -> Result<(), Box<dyn Error>> {
@@ -567,6 +572,9 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
         if chapters != [2, 2, 1] {
             return Err(format!("unexpected titles: {:?}", model.titles).into());
         }
+        let mut vm = Vm::start(&model)?;
+        assert_eq!(*vm.location(), Location::Menu { pgcn: 1, button: 1 });
+        assert_eq!(*vm.title_key()?, Location::Menu { pgcn: 1, button: 3 });
         Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);

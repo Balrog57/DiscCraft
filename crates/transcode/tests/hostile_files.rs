@@ -305,6 +305,22 @@ fn hostile_dv() {
     }
 }
 
+/// M6.794: the fields of these are read from their first frame and from their container's headers.
+#[test]
+fn hostile_interlaced_prores() {
+    let small = "testsrc2=size=160x96:rate=30000/1001";
+    let prores = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
+    for name in ["a.mov", "b.mkv", "c.mxf"] {
+        let fields = ["-vf", "setfield=bff", "-flags", "+ildct", "-frames:v", "2"];
+        hostile(
+            name,
+            &["-f", "lavfi", "-i", small],
+            &[&fields[..], &prores[..]].concat(),
+            60,
+        );
+    }
+}
+
 #[test]
 fn hostile_dv_mxf() {
     hostile(

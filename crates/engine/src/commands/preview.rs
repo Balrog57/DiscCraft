@@ -10,7 +10,7 @@
 use super::always_enabled;
 use crate::params::opt_str;
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{DiscKind, Project};
+use disccraft_project::{DiscKind, Project, Timeline};
 use disccraft_vm::{
     BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, Registers, Vm,
     load_bdmv_from, load_video_ts_from,
@@ -58,8 +58,6 @@ struct BdLayout {
     /// チャプター再生リストの順）と、再生する視聴制限の版（[`disccraft_project::Timeline::parental_variants`] の
     /// 番号。視聴制限のチャプターのあるタイムラインだけ）。
     titles: BTreeMap<u32, (u32, Option<usize>)>,
-    /// タイムラインの数（そのタイトルが先頭に並ぶ）。
-    timelines: u32,
     /// メニューのプレイリストの最初の番号（プロジェクトのメニューの順に続く）。
     menu_base: u32,
 }
@@ -109,7 +107,6 @@ fn bd_layout(project: &Project) -> BdLayout {
     }
     BdLayout {
         titles,
-        timelines,
         menu_base: next,
     }
 }
@@ -287,15 +284,11 @@ impl BdPreview {
             }
             _ => (0, None),
         };
-        let popup_pages: &[u16] = if (1..=self.layout.timelines).contains(&title) {
-            usize::try_from(title)
-                .ok()
-                .and_then(|title| title.checked_sub(1))
-                .and_then(|index| self.popups.get(index))
-                .map_or(&[], Vec::as_slice)
-        } else {
-            &[]
-        };
+        let popup_pages: &[u16] = usize::try_from(title)
+            .ok()
+            .and_then(|title| title.checked_sub(1))
+            .and_then(|index| self.popups.get(index))
+            .map_or(&[], Vec::as_slice);
         // ページのあるポップアップは、IG のページ n が n 番目のページのメニュー。
         let popup = match shown {
             Some((menu, view)) if menu.popup && view.open => popup_pages
@@ -342,34 +335,42 @@ impl Default for Preview {
 /// ポップアップメニュー（M6.579。なければリモートメニュー）が「Blu-ray のポップアップメニューに設定」した
 /// ボタンのあるメニューなら（`Project::timeline_popup`）、そのページの PGCN
 /// （メニューの順。ページがまとめてポップアップになるメニューは全ページ、最初のページが先。そうでなければその
-/// メニューだけ）。スライドショーとチャプター再生リストにはない（空）。DVD では空。
+/// メニューだけ）。スライドショーにはない（空）。チャプター再生リストは、元のタイムラインのもの（M6.849）。DVD では
+/// 空。
 fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
     if project.settings.kind != DiscKind::BluRay {
         return Vec::new();
     }
     let groups = disccraft_build::popup_page_groups(project);
     let pgcn = |index: usize| u16::try_from(index.saturating_add(1)).ok();
+    let popup = |timeline: &Timeline| match project.timeline_popup(timeline) {
+        Some(id) => {
+            project
+                .menus
+                .keys()
+                .position(|key| *key == id)
+                .map_or_else(Vec::new, |index| {
+                    groups
+                        .iter()
+                        .find(|group| group.contains(&index))
+                        .map_or_else(|| vec![index], Clone::clone)
+                        .into_iter()
+                        .filter_map(pgcn)
+                        .collect()
+                })
+        }
+        None => Vec::new(),
+    };
+    let lists = project
+        .chapter_playlists
+        .values()
+        .map(|list| project.timeline(list.timeline).map_or_else(Vec::new, popup));
     project
         .timelines
         .values()
-        .map(|timeline| match project.timeline_popup(timeline) {
-            Some(id) => {
-                project
-                    .menus
-                    .keys()
-                    .position(|key| *key == id)
-                    .map_or_else(Vec::new, |index| {
-                        groups
-                            .iter()
-                            .find(|group| group.contains(&index))
-                            .map_or_else(|| vec![index], Clone::clone)
-                            .into_iter()
-                            .filter_map(pgcn)
-                            .collect()
-                    })
-            }
-            None => Vec::new(),
-        })
+        .map(popup)
+        .chain(project.slideshows.values().map(|_| Vec::new()))
+        .chain(lists)
         .collect()
 }
 
@@ -1429,6 +1430,12 @@ mod tests {
             id: timeline,
             chapter: 0,
         };
+        // M6.849: a title each for the timeline, a slideshow (without a pop-up) and a chapter playlist of the timeline
+        // (with its pop-up).
+        let mut more = session.project.clone();
+        let _ = more.add_slideshow(None)?;
+        let _ = more.add_chapter_playlist(timeline, None)?;
+        assert_eq!(super::popup_menus(&more), vec![vec![1], vec![], vec![1]]);
 
         let state = session.execute("preview.open", &json!({}))?;
         let _ = std::fs::remove_dir_all(&dir);
@@ -1645,7 +1652,7 @@ mod tests {
                 (7, (2, Some(2))),
             ]
         );
-        assert_eq!((layout.timelines, layout.menu_base), (2, 8));
+        assert_eq!(layout.menu_base, 8);
         Ok(())
     }
 

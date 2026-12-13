@@ -196,6 +196,18 @@ until the build finishes (including key operations and file drops).
   >   (`--recorder E:`, `--speed 8`, `--erase`, `--no-verify`) burns and verifies an image;
   >   `disccraft-cli verify <image>` (`--recorder E:`) compares a written disc with the image
   > - Writing is not yet available on macOS and Linux
+- A 25 GB **BD-RE** holds 24.22 GB when Windows formats it, because part of the disc is kept as spare area, which the
+  drive uses in place of spots that turn out to be bad. When an image needs more, DiscCraft formats the disc with a
+  smaller spare area or none (up to 25.03 GB, the size of a BD-R) and writes it itself, if the drive offers that.
+
+  > **Details**
+  >
+  > - Such a disc is formatted first (under a minute), which loses what was on it, and only with **Auto-erase rewritable
+  >   discs** on when the disc is not blank
+  > - It keeps the largest spare area that leaves room for the image
+  > - The steps go into `<Name>.burnlog.txt` next to the image, as for a DVD+R DL
+  > - An image that the disc cannot hold in any way is refused before the disc is touched: what is on it stays
+  > - `disccraft-cli disc-info` lists the sizes that the drive can format the disc to
 - DVD-9 images are written to blank **DVD+R DL** according to the Layer Break: before writing, it instructs the drive to
   end layer 0 at the image's Layer Break (`<Name>.layerbreak.txt` next to the image), and checks the disc's layer
   boundary after writing.

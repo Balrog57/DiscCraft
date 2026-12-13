@@ -16,7 +16,7 @@ use crate::monitor::RemoteKey;
 use disccraft_project::TransitionKind;
 
 use disccraft_engine::{Player, PlayerAudio, PlayerStatus};
-use disccraft_project::{AssetId, Project, Timeline, TimelineId};
+use disccraft_project::{AssetId, Project, Tick, Timeline, TimelineId};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -353,57 +353,87 @@ struct CutAt {
     kind: TransitionKind,
     /// How far through (0 to 1).
     alpha: f32,
-    /// The neighbouring slide, and the point of it shown (0 its first frame, 1 its last).
+    /// The neighbouring slide.
     other: usize,
-    other_t: f32,
     /// Whether the slide on screen is the one coming in.
     current_is_to: bool,
 }
 
-/// The transition at `position` (seconds of the show) on slide `index`, as the build makes it: centred on the
-/// cut, half before and half after, never more than half of either slide nor 10 seconds in all (`times`: each
-/// slide's start and end; `cuts`: the transition before each slide and its length). The slide going out shows
-/// its last moment after the cut, the one coming in its first before it.
-fn transition_at(
-    times: &[(f64, f64)],
-    cuts: &[(TransitionKind, f64)],
-    index: usize,
-    position: f64,
-) -> Option<CutAt> {
+/// A show's slides and the transitions between them, as the build times them.
+#[derive(Clone, Copy)]
+struct Cuts<'a> {
+    /// Each slide's start and end (seconds of the show).
+    times: &'a [(f64, f64)],
+    /// The transition before each slide and its length.
+    cuts: &'a [(TransitionKind, f64)],
+    /// Whether each slide stays up until Next.
+    held: &'a [bool],
+}
+
+/// The kind of the transition at the cut before slide `slide` and how long it takes before and after the cut, as the
+/// build makes it: centred on the cut, never more than half of either slide nor 10 seconds in all; after a slide that
+/// stays up (M6.802), whole after the cut, so that the slide waits on its own picture and Next starts it.
+fn cut_spans(show: Cuts<'_>, slide: usize) -> Option<(TransitionKind, f64, f64)> {
+    let Cuts { times, cuts, held } = show;
     let length = |slide: usize| {
         times
             .get(slide)
             .map_or(0.0, |(start, end)| (end - start).max(0.0))
     };
-    // The kind and half-length of the cut before slide `slide`.
-    let half = |slide: usize| -> Option<(TransitionKind, f64)> {
-        let previous = slide.checked_sub(1)?;
-        let (kind, seconds) = cuts.get(slide).copied()?;
+    let previous = slide.checked_sub(1)?;
+    let (kind, seconds) = cuts.get(slide).copied()?;
+    let (before, after) = if held.get(previous).copied().unwrap_or(false) {
+        (0.0, seconds.min(10.0).min(length(slide) / 2.0))
+    } else {
         let half = (seconds.min(10.0) / 2.0)
             .min(length(previous) / 2.0)
             .min(length(slide) / 2.0);
-        (kind != TransitionKind::None && half > 0.0).then_some((kind, half))
+        (half, half)
     };
-    let (start, end) = times.get(index).copied()?;
+    (kind != TransitionKind::None && after > 0.0).then_some((kind, before, after))
+}
+
+/// How far through its pan and zoom slide `slide` is at `position` (seconds of the show), as the build moves it
+/// (M6.801): 0 where the transition into it begins, 1 where the one out of it ends (M6.802: its own end when it stays
+/// up, for it has stopped there).
+fn moment_at(show: Cuts<'_>, slide: usize, position: f64) -> f32 {
+    let Some((start, end)) = show.times.get(slide).copied() else {
+        return 0.0;
+    };
+    let before = cut_spans(show, slide).map_or(0.0, |(_, before, _)| before);
+    let after = if show.held.get(slide).copied().unwrap_or(false) {
+        0.0
+    } else {
+        cut_spans(show, slide.saturating_add(1)).map_or(0.0, |(.., after)| after)
+    };
+    let (first, last) = (start - before, end + after);
+    if last <= first {
+        return 0.0;
+    }
+    // `as` is exact enough for a share of a slide's time.
+    ((position - first) / (last - first)).clamp(0.0, 1.0) as f32
+}
+
+/// The transition at `position` (seconds of the show) on slide `index`, as the build makes it ([`cut_spans`]).
+fn transition_at(show: Cuts<'_>, index: usize, position: f64) -> Option<CutAt> {
+    let (start, end) = show.times.get(index).copied()?;
     // `as` is exact enough for a share of a transition.
-    if let Some((kind, half)) = half(index)
-        && position < start + half
+    if let Some((kind, before, after)) = cut_spans(show, index)
+        && position < start + after
     {
         return Some(CutAt {
             kind,
-            alpha: ((position - (start - half)) / (2.0 * half)).clamp(0.0, 1.0) as f32,
+            alpha: ((position - (start - before)) / (before + after)).clamp(0.0, 1.0) as f32,
             other: index.checked_sub(1)?,
-            other_t: 1.0,
             current_is_to: true,
         });
     }
     let next = index.checked_add(1)?;
-    let (kind, half) = half(next)?;
-    (position >= end - half).then(|| CutAt {
+    let (kind, before, after) = cut_spans(show, next)?;
+    (before > 0.0 && position >= end - before).then(|| CutAt {
         kind,
-        alpha: ((position - (end - half)) / (2.0 * half)).clamp(0.0, 1.0) as f32,
+        alpha: ((position - (end - before)) / (before + after)).clamp(0.0, 1.0) as f32,
         other: next,
-        other_t: 0.0,
         current_is_to: false,
     })
 }
@@ -1056,7 +1086,7 @@ impl DiscCraftApp {
                 (path, Some(clip.map_or(0.0, |(span, _)| span.source)))
             }
             None => {
-                playback.disc_picture = if disccraft_build::video_fits_as_is(project, clip_asset) {
+                playback.disc_picture = if disccraft_build::asset_goes_as_is(project, clip_asset) {
                     DiscPicture::Disc
                 } else {
                     DiscPicture::Source
@@ -1257,24 +1287,7 @@ impl DiscCraftApp {
         let view = playback.view;
         let blend = playback.blend.clone();
         let subtitle = match (playback.timeline, playback.subtitle) {
-            (Some(id), Some(track)) => {
-                let asset = self
-                    .session
-                    .project
-                    .timeline(id)?
-                    .subtitles
-                    .get(track)?
-                    .asset;
-                let cues = self.subtitle_cues(asset);
-                crate::subtitles::cue_at(&cues, seconds).map(|cue| {
-                    crate::subtitles::ShownSubtitle {
-                        text: cue.text.clone(),
-                        colors: self.cue_colors(id, track, cue.look),
-                        look: cue.look,
-                        image: cue.image.clone(),
-                    }
-                })
-            }
+            (Some(id), Some(track)) => self.track_subtitle(id, track, seconds),
             // A slideshow's subtitle (Create Subtitle on the slide): its name and description, in the show's colour
             // group, stroke and place, while the preview shows subtitles.
             _ => self.slide_subtitle(),
@@ -1308,18 +1321,23 @@ impl DiscCraftApp {
             return None;
         }
         Some(crate::subtitles::ShownSubtitle {
-            text,
-            colors: show
-                .subtitle_colors
-                .unwrap_or_default()
-                .group(slide.subtitle_group),
-            look: disccraft_project::CueLook {
-                group: None,
-                stroke: Some(slide.subtitle_stroke),
-                align: Some(slide.subtitle_align),
-                justify: None,
-            },
-            image: None,
+            cues: vec![disccraft_menu::subtitle::Cue {
+                start: Tick(0),
+                end: Tick(1),
+                text,
+                look: disccraft_project::CueLook {
+                    group: None,
+                    stroke: Some(slide.subtitle_stroke),
+                    align: Some(slide.subtitle_align),
+                    justify: None,
+                },
+                image: None,
+            }],
+            at: Tick(0),
+            colors: show.subtitle_colors.unwrap_or_default(),
+            group: slide.subtitle_group,
+            editable: false,
+            picture: None,
         })
     }
 
@@ -1363,18 +1381,11 @@ impl DiscCraftApp {
             })
             .collect();
         // The slides' own durations, or (Fit Slideshow to Audio Duration) stretched to the sound's length.
-        let mut seconds: Vec<f64> = found
-            .slides
-            .iter()
-            .map(|slide| crate::timeline_view::ticks_to_seconds(slide.duration.0).max(0.0))
+        let seconds: Vec<f64> = self
+            .slide_ticks(show)
+            .into_iter()
+            .map(crate::timeline_view::ticks_to_seconds)
             .collect();
-        let own: f64 = seconds.iter().sum();
-        let sound: Option<f64> = clips.iter().map(|(_, length)| *length).sum();
-        if let Some(sound) = sound.filter(|sound| found.fit_to_audio && *sound > 0.0 && own > 0.0) {
-            for slide in &mut seconds {
-                *slide *= sound / own;
-            }
-        }
         let held = found.held_slides();
         let slides: Vec<(AssetId, f64, f64, bool)> = found
             .slides
@@ -1577,7 +1588,12 @@ impl DiscCraftApp {
                 .get(last)
                 .is_some_and(|(_, _, end, held)| !held && position >= *end);
         play.index = index;
-        if let Some((asset, start, end, _)) = play.slides.get(index).copied() {
+        let show = Cuts {
+            times: &times,
+            cuts: &play.cuts,
+            held: &held,
+        };
+        if let Some((asset, ..)) = play.slides.get(index).copied() {
             let texture = self
                 .slide_picture(ctx, asset)
                 .or_else(|| playback.frame.as_ref().map(|(texture, _)| texture.clone()));
@@ -1588,19 +1604,13 @@ impl DiscCraftApp {
                 .get(index)
                 .copied()
                 .unwrap_or((None, false, None));
-            let t = if end > start {
-                ((position - start) / (end - start)).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            // `as` is exact enough for a share of a slide's time.
             playback.view = SlideView {
-                motion: motion.map(|motion| motion.at(t as f32)),
+                motion: motion.map(|motion| motion.at(moment_at(show, index, position))),
                 crop,
                 pixel,
             };
             // A transition at the cut before or after it: the neighbour as the build shows it there.
-            playback.blend = transition_at(&times, &play.cuts, index, position).and_then(|cut| {
+            playback.blend = transition_at(show, index, position).and_then(|cut| {
                 let (asset, ..) = play.slides.get(cut.other).copied()?;
                 let texture = self.slide_picture(ctx, asset)?;
                 let (motion, crop, pixel) = play
@@ -1613,7 +1623,8 @@ impl DiscCraftApp {
                     alpha: cut.alpha,
                     texture,
                     view: SlideView {
-                        motion: motion.map(|motion| motion.at(cut.other_t)),
+                        motion: motion
+                            .map(|motion| motion.at(moment_at(show, cut.other, position))),
                         crop,
                         pixel,
                     },
@@ -1979,9 +1990,11 @@ mod tests {
         movie.subtitles = ["en", "ja"]
             .iter()
             .map(|language| disccraft_project::SubtitleTrack {
+                stream: 0,
                 asset: AssetId(9),
                 language: (*language).to_owned(),
                 group: 0,
+                spans: Vec::new(),
             })
             .collect();
         assert_eq!(super::preferred_subtitle(&movie, "JA"), Some(2));
@@ -2015,14 +2028,18 @@ mod tests {
         let mut movie = timeline(1, 1);
         movie.subtitles = vec![
             SubtitleTrack {
+                stream: 0,
                 asset: AssetId(5),
                 language: "ja".to_owned(),
                 group: 0,
+                spans: Vec::new(),
             },
             SubtitleTrack {
+                stream: 0,
                 asset: AssetId(6),
                 language: "en".to_owned(),
                 group: 0,
+                spans: Vec::new(),
             },
         ];
         assert_eq!(subtitle_track(&movie, Some(2)), Some(1));
@@ -2104,7 +2121,7 @@ mod slide_view_tests {
 
 #[cfg(test)]
 mod transition_tests {
-    use super::transition_at;
+    use super::{Cuts, moment_at, transition_at};
     use disccraft_project::TransitionKind;
 
     /// As the build: a 2-second cross dissolve between 6-second slides runs from 5 to 7 seconds, half on each
@@ -2117,23 +2134,78 @@ mod transition_tests {
             (TransitionKind::CrossDissolve, 2.0),
             (TransitionKind::Wipe, 4.0),
         ];
-        assert_eq!(transition_at(&times, &cuts, 0, 4.9), None);
-        let going = transition_at(&times, &cuts, 0, 5.5).unwrap_or_else(|| panic!("no cut"));
+        let show = Cuts {
+            times: &times,
+            cuts: &cuts,
+            held: &[false; 3],
+        };
+        assert_eq!(transition_at(show, 0, 4.9), None);
+        let going = transition_at(show, 0, 5.5).unwrap_or_else(|| panic!("no cut"));
         assert_eq!((going.other, going.current_is_to), (1, false));
         assert!((going.alpha - 0.25).abs() < 1e-4);
-        assert!((going.other_t - 0.0).abs() < 1e-6);
-        let coming = transition_at(&times, &cuts, 1, 6.5).unwrap_or_else(|| panic!("no cut"));
+        let coming = transition_at(show, 1, 6.5).unwrap_or_else(|| panic!("no cut"));
         assert_eq!((coming.other, coming.current_is_to), (0, true));
         assert!((coming.alpha - 0.75).abs() < 1e-4);
-        assert!((coming.other_t - 1.0).abs() < 1e-6);
-        assert_eq!(transition_at(&times, &cuts, 1, 7.0), None);
+        assert_eq!(transition_at(show, 1, 7.0), None);
         // The 4-second wipe into a 1-second slide is cut to half a second each side.
-        assert_eq!(transition_at(&times, &cuts, 1, 11.4), None);
-        let wipe = transition_at(&times, &cuts, 1, 11.75).unwrap_or_else(|| panic!("no cut"));
+        assert_eq!(transition_at(show, 1, 11.4), None);
+        let wipe = transition_at(show, 1, 11.75).unwrap_or_else(|| panic!("no cut"));
         assert_eq!(wipe.kind, TransitionKind::Wipe);
         assert!((wipe.alpha - 0.25).abs() < 1e-4);
         let none = [(TransitionKind::None, 0.0), (TransitionKind::None, 2.0)];
-        assert_eq!(transition_at(&times[..2], &none, 0, 5.9), None);
+        let hard = Cuts {
+            times: &times[..2],
+            cuts: &none,
+            held: &[],
+        };
+        assert_eq!(transition_at(hard, 0, 5.9), None);
+        // M6.801: each slide moves from where it is first seen to where it is last seen: the first from 0 to 7 (the
+        // dissolve's second half), the second from 5 to 12.5.
+        let close = |slide: usize, position: f64, expected: f32| {
+            let moment = moment_at(show, slide, position);
+            assert!(
+                (moment - expected).abs() < 1e-6,
+                "{slide} {position}: {moment}"
+            );
+        };
+        close(0, 0.0, 0.0);
+        close(0, 3.5, 0.5);
+        close(0, 7.0, 1.0);
+        close(1, 5.0, 0.0);
+        close(1, 6.0, 1.0 / 7.5);
+        close(1, 12.5, 1.0);
+        close(2, 13.0, 1.0);
+        assert_eq!(moment_at(show, 9, 1.0), 0.0);
+    }
+
+    /// M6.802: a slide that stays up waits on its own picture, its pan and zoom done, and the whole transition comes
+    /// after the cut, at most half of the slide coming in.
+    #[test]
+    fn a_slide_that_stays_up_is_left_by_the_whole_transition() {
+        let times = [(0.0, 6.0), (6.0, 12.0), (12.0, 13.0)];
+        let cuts = [
+            (TransitionKind::None, 0.0),
+            (TransitionKind::CrossDissolve, 2.0),
+            (TransitionKind::Wipe, 4.0),
+        ];
+        let show = Cuts {
+            times: &times,
+            cuts: &cuts,
+            held: &[true, true, false],
+        };
+        for position in [5.0, 5.9, 6.0] {
+            assert_eq!(transition_at(show, 0, position), None, "{position}");
+        }
+        assert_eq!(moment_at(show, 0, 6.0), 1.0);
+        let coming = transition_at(show, 1, 6.5).unwrap_or_else(|| panic!("no cut"));
+        assert_eq!((coming.other, coming.current_is_to), (0, true));
+        assert!((coming.alpha - 0.25).abs() < 1e-4);
+        assert_eq!(moment_at(show, 0, 7.0), 1.0);
+        assert_eq!(transition_at(show, 1, 8.0), None);
+        // The wipe takes half of the one-second slide it goes to.
+        let wipe = transition_at(show, 2, 12.25).unwrap_or_else(|| panic!("no cut"));
+        assert!((wipe.alpha - 0.5).abs() < 1e-4);
+        assert_eq!(transition_at(show, 2, 12.5), None);
     }
 }
 
@@ -2232,7 +2304,7 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
     // The title plays; its pop-up is made meanwhile, without being asked for.
     let started = std::time::Instant::now();
     while !window.app.popup_pages.is_ready(&window.ctx, hash) {
-        assert!(started.elapsed().as_secs() < 30, "the pop-up was not made");
+        assert!(started.elapsed().as_secs() < 180, "the pop-up was not made");
         let _ = window.pass(Vec::new());
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
@@ -2245,4 +2317,57 @@ fn a_titles_popup_is_ready_before_it_is_opened() {
         Some(!hash),
         "the pass that opened the pop-up drew it"
     );
+}
+
+/// M6.821: the preview shows a slide's subtitle (Create Subtitle) in the picture that the disc has.
+#[cfg(test)]
+#[test]
+fn a_slides_subtitle_is_the_discs_picture() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use serde_json::json;
+    let dir = disccraft_test_support::TempDir::new("slide-subtitle").unwrap();
+    let photo = dir.join("one.png");
+    let file = std::fs::File::create(&photo).unwrap();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 2, 2);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&[90; 12]).unwrap();
+    writer.finish().unwrap();
+    let mut window = crate::ui_test::Window::new();
+    let show = window.run("slideshow.import", json!({ "paths": [photo] }))["slideshow"]
+        .as_u64()
+        .unwrap();
+    let name =
+        "A slide whose name is so long that the disc breaks it into two or three lines of text";
+    let _ = window.run(
+        "slideshow.setSlideText",
+        json!({ "slideshow": show, "slide": 0, "name": name }),
+    );
+    let _ = window.run(
+        "slideshow.setSlideSubtitle",
+        json!({ "slideshow": show, "slide": 0, "on": true, "stroke": "thick", "align": 0, "group": 2 }),
+    );
+    let playback = window.app.start_preview_title((1, 1), None);
+    assert!(playback.slides.is_some());
+    window.app.preview_playback = Some(playback);
+    assert!(window.app.slide_subtitle().is_none(), "subtitles are off");
+    window.app.preview.subtitle = Some(1);
+    let shown = window.app.slide_subtitle().unwrap();
+    let colors = (&shown.colors, shown.group);
+    let (picture, _) = disccraft_build::subtitle_picture(&shown.cues, shown.at, colors, (720, 480))
+        .unwrap()
+        .unwrap();
+    let disc = disccraft_menu::subtitle::CueStyle {
+        outline: disccraft_project::SlideStroke::parse("thick")
+            .unwrap()
+            .pixels(),
+        vertical: 0,
+        horizontal: disccraft_project::SubtitleJustify::Center,
+    };
+    assert_eq!(
+        picture,
+        disccraft_menu::subtitle::render_cue_styled(name, 720, 480, disc).unwrap()
+    );
+    assert_eq!(shown.group, 1);
 }

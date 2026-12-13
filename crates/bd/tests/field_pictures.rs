@@ -102,6 +102,7 @@ fn hd_mpeg2_field_pictures_go_on_the_disc_as_they_are() {
     if !es_path.is_file() || !ts_path.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
         std::fs::write(&es_path, field_picture_stream()).unwrap();
+        let part = disccraft_test_support::temp_path(&ts_path);
         let made = Command::new(&ffmpeg)
             // A raw stream has no times: ffmpeg makes them (a frame a packet, both field pictures in it).
             .args([
@@ -120,12 +121,13 @@ fn hd_mpeg2_field_pictures_go_on_the_disc_as_they_are() {
                 "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "ac3", "-b:a", "192k",
             ])
             .args(["-shortest", "-f", "mpegts", "-mpegts_m2ts_mode", "1"])
-            .arg(&ts_path)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&ts_path);
+            let _ = std::fs::remove_file(&part);
             panic!("ffmpeg could not put the field pictures in a transport stream");
         }
+        disccraft_test_support::into_place(&part, &ts_path).unwrap();
     }
     let source_structures = structures(&std::fs::read(&es_path).unwrap());
     assert_eq!(source_structures.len(), 60);

@@ -1,4 +1,4 @@
-//! Writes `target/fixtures/still.m2v`: an NTSC colour-bar still from the intra-only encoder, for checks with ffprobe / ffmpeg.
+//! Writes `target/fixtures/still.m2v`: an NTSC colour-bar still as a menu's is made, for checks with ffprobe / ffmpeg.
 
 use disccraft_mpeg2venc::{Standard, StillOptions, encode_still, rgb_to_frame420};
 use std::path::PathBuf;
@@ -24,7 +24,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frame = rgb_to_frame420(720, 480, &rgb)?;
     let options = StillOptions {
         standard: Standard::Ntsc,
-        quantiser_scale_code: 4,
         max_bytes: 224 * 1024,
         wide: false,
     };

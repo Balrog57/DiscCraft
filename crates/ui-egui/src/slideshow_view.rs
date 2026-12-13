@@ -31,10 +31,7 @@ impl DiscCraftApp {
             return;
         };
 
-        let total = slideshow
-            .slides
-            .iter()
-            .fold(0_i64, |sum, slide| sum.saturating_add(slide.duration.0));
+        let total = self.slideshow_ticks(id);
 
         ui.horizontal_top(|ui| {
             let slides_width = (ui.available_width() - OPTIONS_WIDTH - 12.0).max(TILE.x + 16.0);
@@ -68,15 +65,17 @@ impl DiscCraftApp {
 
         let settings = self.session.project.settings.clone();
         let mut start = disccraft_project::Tick::ZERO;
+        let lengths = self.slide_ticks(id);
         let tiles: Vec<(String, String, Option<egui::TextureHandle>)> = slides
             .iter()
-            .map(|slide| {
+            .zip(lengths)
+            .map(|(slide, length)| {
                 let tile = (
                     self.asset_name(slide.asset),
                     format_time(start, &settings),
                     self.asset_thumbnail(ui.ctx(), slide.asset),
                 );
-                start = disccraft_project::Tick(start.0.saturating_add(slide.duration.0));
+                start = disccraft_project::Tick(start.0.saturating_add(length));
                 tile
             })
             .collect();
@@ -503,4 +502,36 @@ fn slide_tile(
         visuals.text_color(),
     );
     response
+}
+
+/// M6.874: a show fitted to its sound is shown as long as the disc plays it, each slide in proportion.
+#[cfg(test)]
+#[test]
+fn a_fitted_show_is_as_long_as_its_sound() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use serde_json::json;
+    use std::path::Path;
+    const SECOND: i64 = 254_016_000_000;
+    let mut window = crate::ui_test::Window::new();
+    let show = window.run("slideshow.create", json!({}))["slideshow"]
+        .as_u64()
+        .unwrap();
+    let project = &mut window.app.session.project;
+    let slide = project.add_asset(Path::new("slide.png")).unwrap();
+    let sound = project.add_asset(Path::new("music.mp3")).unwrap();
+    for seconds in [2, 4] {
+        let length = disccraft_project::Tick(seconds * SECOND);
+        project.add_slide(show, slide, length).unwrap();
+    }
+    project.add_slideshow_audio(show, sound).unwrap();
+    let probe = crate::project_panel::ProbeInfo {
+        seconds: Some(60.0),
+        ..Default::default()
+    };
+    window.app.durations.insert(sound.0, probe);
+    assert_eq!(window.app.slideshow_ticks(show), 6 * SECOND);
+    let project = &mut window.app.session.project;
+    project.slideshow_mut(show).unwrap().fit_to_audio = true;
+    assert_eq!(window.app.slide_ticks(show), [20 * SECOND, 40 * SECOND]);
+    assert_eq!(window.app.slideshow_ticks(show), 60 * SECOND);
 }

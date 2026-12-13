@@ -29,14 +29,17 @@ indicates a good location), use the same icons.
 | **Overlapping Buttons** | Buttons with overlapping Highlights, menus with too many buttons |
 | **Menu Total Size** | Menus without buttons, Duration, mixed 4:3 and 16:9 aspect ratios |
 | **Disc capacity** | Whether capacity is exceeded, whether bitrate is too low |
-| **Chapters and Trims** | More than 99 chapters, first chapter not at the beginning, incorrect order, an empty timeline without video (an error: drag a video onto it) |
+| **Chapters and Trims** | More than 99 chapters, first chapter not at the beginning, incorrect order, chapters past the end of the video, chapters and trims that do not fit the GOPs of a video used as it is, an empty timeline without video (an error: drag a video onto it) |
 | **Timeline Bitrate Too High** | Timelines on DVD where the total of video and Audio tracks used as-is exceeds 9.8 Mbps |
-| **Subtitle Text Overflow** | Subtitles where text does not fit within title safe margins (11 or more lines at standard NTSC size, or long lines that cannot wrap). Shows Subtitle Track and in/out times |
+| **Subtitle Text Overflow** | Subtitles where text does not fit within title safe margins (11 or more lines at standard NTSC size, or long lines that cannot wrap). Shows Subtitle Track and in/out times. Also subtitles with characters that no font of the computer has |
 | **Subtitle Spacing** | On Blu-ray (HD or PAL), subtitles with a gap of less than 5 frames from the previous subtitle on the same track. Not checked for DVD |
 | **Playback Type** | On DVD, Chapter Playlist entries set to **Random** or **Shuffle** with 65 or more items: DVD selects only from the first 64. (Encore plays random and shuffle Chapter Playlists in order on DVD. DiscCraft writes them as configured) |
-| **Track and title limits** | Limits such as 8 Audio tracks, 32 Subtitle tracks, 99 titles on DVD |
-| **Media files** | Offline, missing, or unsupported media formats |
+| **Track and title limits** | Limits such as 8 Audio tracks, 32 Subtitle tracks, 99 titles on DVD; a project without a timeline or slideshow |
+| **Media files** | Offline, missing, or unreadable files, unsupported media formats, ROM content that cannot go on the disc |
 | **Other** | Items not covered by the above categories |
+
+An error (the circle with an ×) about a file, a chapter, a trim, or something empty stops the build at its start; before,
+some of them stopped it after its conversions.
 
 The **Build** button always runs checks before building. If problems are found, the **Check Project** dialog asks
 **The project has problems, so the disc may not play correctly. Do you want to look at them?**: **Show** opens the check
@@ -69,7 +72,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties.** | As it says (a Blu-ray; [16.1](16-bluray.md#161-pop-up-menus)) |
 | **Buttons overlap.** | Move or resize the buttons so that their highlights do not overlap (a DVD is not built otherwise) |
 | **There are too many buttons.** | Remove buttons, or spread them over pages (**Add New Page**) |
-| **The menu has no buttons.** | Add a button, or give the menu an end action, or the viewer cannot leave it |
+| **The menu has no buttons.** | Add a button, or delete the menu: a menu without one cannot go on a disc |
 | **The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons.** | Use 18 buttons or fewer, or make the menu 4:3 |
 | **The menu's duration must be from 1 to ‹limit› seconds.** | Change the menu's duration |
 | **The menus mix 4:3 and 16:9: the disc shows every menu as ‹aspect›.** (or **The menus mix 4:3 and 16:9.**) | A disc has one menu aspect: make the menus the same |
@@ -81,17 +84,25 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **The first chapter is not at the start.** | Put a chapter point at the timeline's start |
 | **The chapters are out of order.** | Move the chapter points into order |
 | **The timeline has no video: drag a video from the Project panel onto it.** | As it says |
-| **The timeline's bit rate is too high.** | Lower the video's bit rate (**Transcode Settings**), or use fewer audio tracks or compressed ones |
+| **Chapter ‹n› is past the end of the video.** | Delete the chapter point, or move it onto the video |
+| **Chapters ‹n› and ‹n› fall in the same GOP of the video, which goes on the disc as it is.** | Delete one of them or move it further away, or give the video a transcode preset: converted video gets a GOP at each chapter |
+| **Clip ‹n› is trimmed inside a GOP of its video, which goes on the disc as it is.** | Trim the clip again (its In and Out points snap to the GOPs), or give the video a transcode preset |
+| **The timeline's bit rate is too high.** | Lower the video's bit rate (**Transcode Settings**), or use fewer audio tracks or compressed ones. As an error: the video goes on the DVD as it is, and cannot be read from the disc in time with its sound |
 | **Subtitle overflow: subtitle track ‹n›, ‹time› to ‹time›**, **Subtitle overflow: slide ‹n›** (or **Subtitle text does not fit.**) | Shorten the subtitle or make its text smaller |
 | **Subtitles are less than 5 frames apart: subtitle track ‹n›, ‹time› to ‹time›** (or **Subtitles are less than 5 frames apart.**) | Leave 5 frames between the subtitles (a Blu-ray needs them) |
+| **No font was found on this computer for some characters of subtitle track ‹n› (the first at ‹time›): ‹characters›**, **No font was found on this computer for some characters of the subtitle of slide ‹n›: ‹characters›** (or **No font was found on this computer for some characters of the subtitles.**) | They would be boxes on the disc ([11.3](11-subtitles.md#113-appearance)): change or delete the characters |
+| **No font was found on this computer for some characters of the menu: ‹characters›** | They would be boxes on the disc ([9.3](09-menus.md#93-text-and-shapes)): change or delete the characters |
 | **On a DVD, random and shuffle play pick from the first 64 entries only.** | Use 64 entries or fewer, or play them in order |
 | **There are more than 8 audio tracks.**, **There are more than 32 subtitle tracks.**, **A DVD holds at most 99 titles.** | Remove tracks or titles |
+| **There is no timeline or slideshow to put on the disc.** | Make a timeline or a slideshow: menus alone are no disc |
 | **The file is offline.** | Put the file back where it was, or point the asset at it again ([Editing and Replacing](05-assets.md#editing-and-replacing)) |
 | **A file it uses is missing, or is not of the kind it needs.** | Choose another file for it |
 | **The picture cannot be decoded, so the video cannot be converted for this disc.** | Convert the video in another application first ([Video That Cannot Decode Pictures](05-assets.md#video-that-cannot-decode-pictures)) |
+| **The file cannot be read: ‹reason›** | It is empty, cut short, or not what its name says, or DTS that cannot go on a disc as it is (at another rate than 48 kHz, or over 1509.75 kbps; or as the sound of a menu or a slideshow): choose another file |
+| **The ROM content cannot go on the disc: ‹reason›** | Choose the folder again, or take the disc's own folders (`VIDEO_TS`, `BDMV`) out of it |
 | **The disc's size cannot be estimated: ‹reason›** | The reason names the file: replace it or take it out |
 | **A layer lies outside the frame.** | Move the image or shape into the picture |
-| **The layer break's timeline no longer exists.**, **The layer break is before the timeline's start.** | Set the layer break again |
+| **The layer break's timeline no longer exists.**, **The layer break is before the timeline's start.**, **The layer break is past the end of the video.** | Set the layer break again |
 | **The manual layer break is used only on a dual-layer DVD (DVD9).** | Nothing, unless the disc should be a DVD9 |
 | **The parental level is out of range.**, **A chapter's parental alternative cannot be used: the chapter must exist, its level be 2 to 8 and the alternative a video, at most ‹limit› in a timeline.** | Set the level or the alternative again in the Properties panel |
 | **The DVD region is not one of 1 to 8.** | Choose the regions again (**Region Code** in the Build panel) |

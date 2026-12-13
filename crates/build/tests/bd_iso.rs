@@ -18,6 +18,7 @@ fn long_video(ffmpeg: &Path) -> PathBuf {
     let video = fixtures().join("bd_iso.m2v");
     if !video.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&video);
         let seconds = SECONDS.to_string();
         let ok = Command::new(ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -27,11 +28,12 @@ fn long_video(ffmpeg: &Path) -> PathBuf {
                 "-maxrate", "6M", "-bufsize", "1835k", "-g", "15", "-bf", "0",
             ])
             .args(["-pix_fmt", "yuv420p", "-f", "mpeg2video"])
-            .arg(&video)
+            .arg(&part)
             .status()
             .unwrap()
             .success();
         assert!(ok, "ffmpeg could not create the fixture");
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     video
 }

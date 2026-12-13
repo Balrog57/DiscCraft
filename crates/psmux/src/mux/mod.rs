@@ -9,7 +9,10 @@ pub mod hli;
 pub mod menu;
 pub mod nav;
 pub mod pack;
+mod rate;
 mod schedule;
+
+pub use rate::{CodedPicture, Sent, packed_dts_rate, sent};
 
 /// Muxer error.
 #[derive(Debug)]
@@ -18,6 +21,8 @@ pub enum MuxError {
     Io(io::Error),
     /// Invalid input or impossible muxing condition.
     Invalid(String),
+    /// Data that cannot be sent at the mux rate by the time they are due: their rate is too high.
+    Late(String),
 }
 
 impl fmt::Display for MuxError {
@@ -25,6 +30,7 @@ impl fmt::Display for MuxError {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Invalid(msg) => write!(f, "invalid input: {msg}"),
+            Self::Late(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -33,7 +39,7 @@ impl std::error::Error for MuxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Invalid(_) => None,
+            Self::Invalid(_) | Self::Late(_) => None,
         }
     }
 }

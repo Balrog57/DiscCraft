@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-use disccraft_project::{DiscKind, Project, Timeline, VideoStandard};
+use disccraft_project::{DiscKind, MAX_AUDIO_TRACKS, Project, Timeline, VideoStandard};
 use disccraft_psmux::es::{
     Ac3Stream, LpcmStream, VideoStream, parse_ac3, parse_video_reader, parse_wav,
 };
 
+use crate::cue_layout::Drawn;
 use crate::prepare::{PreparedAudio, PreparedTitle};
 use crate::{DvdError, ticks_to_27m};
 use disccraft_menu::subtitle::{Cue, CueStyle, cue_shows, render_any_cue};
@@ -14,8 +15,7 @@ use disccraft_psmux::mux::{FileBytes, SubpictureUnit, VideoBytes};
 use disccraft_spu::{Bitmap, SpuParams, encode_spu, spu_delay_from_90k};
 
 const MAX_INPUT_BYTES: u64 = 8_589_934_592;
-const START_DTS: i64 = 8_100_000;
-const MAX_AUDIO: usize = 8;
+pub(crate) const START_DTS: i64 = 8_100_000;
 const MAX_CELLS: usize = 255;
 
 /// One title's parsed and validated inputs.
@@ -96,14 +96,19 @@ pub(crate) fn load_title(
         Some(time) => {
             // The frame's own time, where the transcode started a GOP for it.
             let frame = crate::prepare::frame_at(time.0, standard);
-            let frames = u64::try_from(video.pictures.len()).unwrap_or(u64::MAX);
+            let frames = frames(&video, standard);
             if frame >= frames {
                 return Err(DvdError::Invalid(format!(
                     "the layer break (frame {frame}) is past the end of timeline \"{}\" ({frames} frames)",
                     timeline.name
                 )));
             }
-            Some(frame_time_27m(frame, standard))
+            Some(at_chapters_gop(
+                &video,
+                first_pts,
+                &chapter_starts,
+                frame_time_27m(frame, standard),
+            ))
         }
         None => None,
     };
@@ -117,7 +122,21 @@ pub(crate) fn load_title(
         disc_language,
         project.settings.kind,
     )?;
-    let subtitles = load_subtitles(project, timeline, first_pts, standard)?;
+    // The title is as long as its video: sound that goes on past the last picture (a longer file, a clip moved
+    // along its track) is left off, so no cell ends in sound without pictures, and so are subtitles (M6.806).
+    let end = video
+        .pictures
+        .iter()
+        .map(|picture| picture.pts)
+        .max()
+        .map(|last| last.saturating_add(frame_time_27m(1, standard)));
+    let subtitles = load_subtitles(
+        project,
+        timeline,
+        first_pts,
+        end.unwrap_or(i64::MAX),
+        standard,
+    )?;
 
     // A transcoded asset brings its own soundtrack (AC-3) when the timeline has no explicit audio tracks.
     if audio.is_empty()
@@ -129,10 +148,7 @@ pub(crate) fn load_title(
             disc_language,
         )?);
     }
-    // The title is as long as its video: sound that goes on past the last picture (a longer file, a clip moved
-    // along its track) is left off, so no cell ends in sound without pictures.
-    if let Some(last) = video.pictures.iter().map(|picture| picture.pts).max() {
-        let end = last.saturating_add(frame_time_27m(1, standard));
+    if let Some(end) = end {
         for track in &mut audio {
             end_audio_at(track, first_pts, end);
         }
@@ -246,11 +262,14 @@ pub(crate) fn subtitle_file(path: &Path) -> SubtitleFile {
 }
 
 /// Load every subtitle track of the timeline as DVD subpicture units: text drawn (white text, black outline), a
-/// VobSub's units as they are with their colours moved into the title's palette.
+/// VobSub's units as they are with their colours moved into the title's palette. What lies past `end` (27 MHz, the
+/// end of the video) is left off: a unit there would be multiplexed behind the last picture, and a player would hold
+/// that picture until the unit's time has come.
 fn load_subtitles(
     project: &Project,
     timeline: &Timeline,
     first_pts: i64,
+    end: i64,
     standard: VideoStandard,
 ) -> Result<TitleSubtitles, DvdError> {
     if timeline.subtitles.len() > 32 {
@@ -274,51 +293,71 @@ fn load_subtitles(
                 .ok_or_else(|| DvdError::Invalid("subtitle asset does not exist".to_string()))
         })
         .collect::<Result<_, _>>()?;
-    let any_text = paths
+    // SRT, WebVTT or a timecoded text script, in UTF-8 / UTF-16 / Shift_JIS (or the subtitles edited in the project).
+    let mut texts = timeline
+        .subtitles
         .iter()
-        .any(|path| subtitle_file(path) == SubtitleFile::Text);
+        .zip(&paths)
+        .map(|(track, path)| match project.assets.get(&track.asset) {
+            Some(asset) if subtitle_file(path) == SubtitleFile::Text => {
+                disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
+                    .map_err(|e| DvdError::Invalid(e.to_string()))
+            }
+            _ => Ok(Vec::new()),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // The subtitle's own colour group where it has one, else the track's.
+    let mut groups = [false; 3];
+    for (track, cues) in timeline.subtitles.iter().zip(&texts) {
+        for (_, cue) in cues {
+            let group = cue.look.group.unwrap_or(track.group).min(2);
+            if let Some(used) = groups.get_mut(usize::from(group)) {
+                *used = true;
+            }
+        }
+    }
     let colors = timeline.subtitle_colors.unwrap_or_default();
     // Drawn text takes the colour set's entries (0 to 9); a VobSub's colours follow them.
-    let mut palette =
-        crate::vobsub::PaletteBuilder::new(any_text.then(|| subtitle_palette(&colors)));
+    let mut palette = crate::vobsub::PaletteBuilder::new(subtitle_palette(&colors), groups);
     let mut streams = Vec::new();
     let mut languages = Vec::new();
-    for (track, path) in timeline.subtitles.iter().zip(paths) {
-        let (units, file_language) = match subtitle_file(path) {
+    for ((track, path), text) in timeline.subtitles.iter().zip(paths).zip(&mut texts) {
+        let (mut units, file_language) = match subtitle_file(path) {
             SubtitleFile::Text => {
-                let asset = project.assets.get(&track.asset).ok_or_else(|| {
-                    DvdError::Invalid("subtitle asset does not exist".to_string())
-                })?;
-                // SRT, WebVTT or a timecoded text script, in UTF-8 / UTF-16 / Shift_JIS (or the subtitles edited
-                // in the project).
-                let cues = disccraft_menu::subtitle_file::asset_cues(asset, &project.settings)
-                    .map_err(|e| DvdError::Invalid(e.to_string()))?;
-                let mut units = Vec::with_capacity(cues.len());
+                let cues = std::mem::take(text).into_iter().map(|(_, cue)| cue);
+                let mut drawn = Vec::new();
                 // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an
                 // image script's) is its picture.
-                for cue in cues.into_iter().filter(cue_shows) {
+                let length = Tick(end.saturating_sub(first_pts).saturating_mul(9408));
+                for mut cue in cues.filter(cue_shows) {
+                    cue.end = cue.end.min(length);
+                    if cue.start >= cue.end {
+                        continue;
+                    }
                     // The subtitle's own group, stroke and place where it has them, else the track's.
-                    units.push(subtitle_unit_styled(
-                        &cue,
-                        first_pts,
-                        height,
-                        CueStyle {
-                            outline: cue.look.outline(),
-                            vertical: cue.look.vertical(),
-                            horizontal: cue.look.justify.unwrap_or_default(),
-                        },
-                        spu_look(&colors, cue.look.group.unwrap_or(track.group)),
-                    )?);
+                    let style = CueStyle {
+                        outline: cue.look.outline(),
+                        vertical: cue.look.vertical(),
+                        horizontal: cue.look.justify.unwrap_or_default(),
+                    };
+                    let look = spu_look(&colors, cue.look.group.unwrap_or(track.group));
+                    drawn.push(draw_cue(&cue, height, style, look)?);
                 }
+                // M6.805: a subpicture takes the place of the one before it, so subtitles that are on the screen at
+                // the same time go in one.
+                let units = crate::cue_layout::one_at_a_time(drawn, height)
+                    .into_iter()
+                    .map(|cue| subpicture_unit(cue, first_pts, height))
+                    .collect::<Result<Vec<_>, _>>()?;
                 (units, None)
             }
             // M6.546: a Blu-ray's SD title takes a VobSub as PGS (`streams::subtitle_tracks`), as a `.sup`.
             SubtitleFile::VobSub if project.settings.kind == DiscKind::BluRay => (Vec::new(), None),
             SubtitleFile::VobSub => {
-                let vobsub = crate::vobsub::read_vobsub(path)?;
+                let vobsub = crate::vobsub::vobsub_for_dvd(path, (720, height), track)?;
                 let mut units = Vec::with_capacity(vobsub.units.len());
                 for (ms, mut spu) in vobsub.units {
-                    palette.remap(&mut spu, &vobsub.palette)?;
+                    palette.remap(&mut spu, &vobsub.palette);
                     let pts = first_pts.saturating_add(ms.saturating_mul(27_000));
                     units.push(SubpictureUnit { pts, data: spu });
                 }
@@ -329,16 +368,17 @@ fn load_subtitles(
             SubtitleFile::Pgs if project.settings.kind == DiscKind::BluRay => (Vec::new(), None),
             // M6.541: on a DVD, each picture drawn in the DVD's four colours (`pgs_spu`).
             SubtitleFile::Pgs => {
-                let pgs = crate::pgs_spu::read_pgs_for_dvd(path, (720, height))?;
+                let pgs = crate::pgs_spu::read_pgs_for_dvd(path, (720, height), track)?;
                 let mut units = Vec::with_capacity(pgs.units.len());
                 for (pts, mut spu) in pgs.units {
-                    palette.remap(&mut spu, &pgs.palette)?;
+                    palette.remap(&mut spu, &pgs.palette);
                     let pts = first_pts.saturating_add(pts.saturating_mul(300));
                     units.push(SubpictureUnit { pts, data: spu });
                 }
                 (units, None)
             }
         };
+        units.retain(|unit| unit.pts < end);
         streams.push(units);
         languages.push(parse_language(&track.language).or(file_language));
     }
@@ -371,7 +411,7 @@ pub(crate) fn subtitle_palette(set: &disccraft_project::SubtitleColorSet) -> [u3
 
 /// The colour numbers and contrasts of a subpicture of `group` (from 0): pixel 1 the letters, pixel 2 the stroke,
 /// pixel 3 the anti-alias colour.
-pub(crate) fn spu_look(set: &disccraft_project::SubtitleColorSet, group: u8) -> ([u8; 4], [u8; 4]) {
+pub(crate) fn spu_look(set: &disccraft_project::SubtitleColorSet, group: u8) -> SpuLook {
     let group = group.min(2);
     let colors = set.group(group);
     let base = group.saturating_mul(3);
@@ -411,11 +451,47 @@ pub(crate) fn subtitle_unit_styled(
     first_pts: i64,
     height: u16,
     style: CueStyle,
-    (colors, alpha): ([u8; 4], [u8; 4]),
+    look: SpuLook,
 ) -> Result<SubpictureUnit, DvdError> {
+    subpicture_unit(draw_cue(cue, height, style, look)?, first_pts, height)
+}
+
+/// The colour numbers and the contrasts of a subpicture's four pixel values.
+type SpuLook = ([u8; 4], [u8; 4]);
+
+/// One cue drawn in `style` for the DVD's frame.
+fn draw_cue(
+    cue: &Cue,
+    height: u16,
+    style: CueStyle,
+    look: SpuLook,
+) -> Result<Drawn<SpuLook>, DvdError> {
     let bitmap = render_any_cue(cue, 720, height, style)
         .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?;
-    let duration_90k = ticks_to_27m(Tick(cue.end.0.saturating_sub(cue.start.0))) / 300;
+    Ok(Drawn {
+        start: cue.start,
+        end: cue.end,
+        bitmap,
+        fixed: cue.image.is_some(),
+        look,
+        runs_on: false,
+    })
+}
+
+/// One picture of a subtitle track as a DVD subpicture unit.
+fn subpicture_unit(
+    cue: Drawn<SpuLook>,
+    first_pts: i64,
+    height: u16,
+) -> Result<SubpictureUnit, DvdError> {
+    let bitmap = cue.bitmap;
+    let (colors, alpha) = cue.look;
+    let mut duration_90k = ticks_to_27m(Tick(cue.end.0.saturating_sub(cue.start.0))) / 300;
+    if cue.runs_on {
+        // The stop command counts in steps of 1024 / 90000 seconds: the step after the next unit's start, so that
+        // a subtitle both show does not blink.
+        duration_90k = duration_90k.saturating_add(1023);
+    }
     let params = SpuParams {
         x: bitmap.x,
         y: bitmap.y,
@@ -615,6 +691,29 @@ fn first_pts(video: &VideoStream) -> Result<i64, DvdError> {
         .ok_or_else(|| DvdError::Invalid("video has no pictures".to_string()))
 }
 
+/// The layer break at `time`, or the chapter it takes the GOP of (M6.867): video that goes on the disc as it is may have
+/// no GOP of its own between the two, and two cells cannot start at one.
+fn at_chapters_gop(video: &VideoStream, first_pts: i64, chapters: &[i64], time: i64) -> i64 {
+    let mut gops: Vec<i64> = Vec::new();
+    for picture in &video.pictures {
+        match gops.last_mut() {
+            Some(start) if !picture.gop_start => *start = picture.pts.min(*start),
+            _ => gops.push(picture.pts),
+        }
+    }
+    // (The first of equally near ones, as the multiplexer picks it.)
+    let nearest = |time: i64| {
+        let away = |gop: &i64| gop.saturating_sub(first_pts).saturating_sub(time).abs();
+        gops.iter().copied().min_by_key(away)
+    };
+    let taken = nearest(time);
+    chapters
+        .iter()
+        .copied()
+        .find(|chapter| nearest(*chapter) == taken)
+        .unwrap_or(time)
+}
+
 fn cell_starts(timeline: &Timeline) -> Result<Vec<i64>, DvdError> {
     if timeline.chapters.is_empty() {
         return Err(DvdError::Invalid("timeline has no chapters".to_string()));
@@ -654,6 +753,15 @@ fn cell_starts(timeline: &Timeline) -> Result<Vec<i64>, DvdError> {
 }
 
 /// The time (27 MHz) of `frame` at the disc's rate.
+/// How many frames of the disc the pictures of `video` are shown for (M6.812: film with pulldown has fewer pictures).
+pub(crate) fn frames(video: &VideoStream, standard: VideoStandard) -> u64 {
+    let length = video.pictures.iter().fold(0_i64, |length, picture| {
+        length.saturating_add(picture.duration)
+    });
+    let frame = frame_time_27m(1, standard).max(1);
+    u64::try_from(length.saturating_add(frame / 2) / frame).unwrap_or(0)
+}
+
 fn frame_time_27m(frame: u64, standard: VideoStandard) -> i64 {
     let per_frame: u64 = match standard {
         VideoStandard::Ntsc => 900_900,
@@ -743,7 +851,7 @@ fn load_audio(
             "prepared audio track count mismatch".to_string(),
         ));
     }
-    if timeline.audio.len() > MAX_AUDIO {
+    if timeline.audio.len() > MAX_AUDIO_TRACKS {
         return Err(DvdError::Unsupported("too many audio tracks".to_string()));
     }
 
@@ -874,28 +982,36 @@ fn validate_ac3(stream: &Ac3Stream) -> Result<(), DvdError> {
     Ok(())
 }
 
-/// A DTS stream a DVD carries as it is: 48 kHz, up to 8 channels, every frame small enough for one pack (a DVD
-/// does not split DTS frames over packs; 2 013 bytes at 1 509.75 kbit/s is the largest in use).
+/// A DTS stream a disc carries as it is ([`dts_problem`] of its largest frame).
 fn validate_dts(stream: &disccraft_psmux::es::DtsStream) -> Result<(), DvdError> {
+    let lengths = stream.frames.iter().map(|frame| frame.len);
+    let frame = disccraft_psmux::es::DtsFrame {
+        len: lengths.max().unwrap_or(0),
+        sample_rate: stream.sample_rate,
+        channels: stream.channels,
+    };
+    dts_problem(frame).map_or(Ok(()), |problem| Err(DvdError::Unsupported(problem)))
+}
+
+/// Why DTS of such frames cannot go on a disc, which carries it as it is: at 48 kHz, up to 8 channels, every frame small
+/// enough for one pack (a DVD does not split DTS frames over packs; 2 013 bytes at 1 509.75 kbit/s is the largest in
+/// use, on a Blu-ray too).
+pub(crate) fn dts_problem(frame: disccraft_psmux::es::DtsFrame) -> Option<String> {
     /// The frame bytes one pack holds behind its headers.
     const PACK_ROOM: usize = 2016;
-    if stream.sample_rate != 48_000 {
-        return Err(DvdError::Unsupported(format!(
-            "DTS sample rate {} is not 48 kHz",
-            stream.sample_rate
-        )));
-    }
-    if stream.channels == 0 || stream.channels > 8 {
-        return Err(DvdError::Unsupported(
-            "DTS channel count must be 1..=8".to_string(),
+    if frame.sample_rate != 48_000 {
+        return Some(format!(
+            "its DTS is at {} Hz, and a disc carries it at 48 kHz",
+            frame.sample_rate
         ));
     }
-    if stream.frames.iter().any(|frame| frame.len > PACK_ROOM) {
-        return Err(DvdError::Unsupported(
-            "DTS frames are too large for a DVD (the bit rate is over 1 509.75 kbit/s)".to_string(),
-        ));
+    if frame.channels == 0 || frame.channels > 8 {
+        return Some("DTS channel count must be 1..=8".to_string());
     }
-    Ok(())
+    (frame.len > PACK_ROOM).then(|| {
+        "its DTS is over 1 509.75 kbit/s, the most a disc carries (the frames are too large)"
+            .to_string()
+    })
 }
 
 fn validate_lpcm(stream: &LpcmStream) -> Result<(), DvdError> {
@@ -956,12 +1072,14 @@ mod subtitle_tests {
         asset.cues = Some(vec![cue(1, "Hello"), cue(3, " "), cue(5, "World")]);
         let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
         timeline.subtitles.push(SubtitleTrack {
+            stream: 0,
             asset: subs,
             language: "en".to_owned(),
             group: 0,
+            spans: Vec::new(),
         });
         let timeline = timeline.clone();
-        let loaded = load_subtitles(&project, &timeline, 0, VideoStandard::Ntsc)?;
+        let loaded = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
         let (streams, languages) = (loaded.streams, loaded.languages);
         assert_eq!(streams.first().map(Vec::len), Some(2));
         assert_eq!(languages, vec![Some(*b"en")]);
@@ -969,7 +1087,111 @@ mod subtitle_tests {
         if let Some(asset) = project.assets.get_mut(&subs) {
             asset.cues = None;
         }
-        assert!(load_subtitles(&project, &timeline, 0, VideoStandard::Ntsc).is_err());
+        assert!(load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc).is_err());
+        Ok(())
+    }
+
+    /// M6.805: a disc's subtitle stream holds one picture at a time, so a subtitle shown while another is still up
+    /// used to take it off the screen (and stopped a Blu-ray build): each stretch has a picture of all it shows.
+    #[test]
+    fn subtitles_shown_together_share_a_picture() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let video = project.add_asset(Path::new("movie.mp4"))?;
+        let subs = project.add_asset(Path::new("subs.srt"))?;
+        let timeline = project.add_timeline(video, None)?;
+        let cue = |start: i64, end: i64, text: &str| SubtitleCue {
+            start: Tick(start * 254_016_000_000),
+            end: Tick(end * 254_016_000_000),
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let asset = project.assets.get_mut(&subs).ok_or("asset")?;
+        asset.cues = Some(vec![cue(6, 12, "A long line"), cue(8, 9, "inside it")]);
+        let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+        timeline.subtitles.push(SubtitleTrack {
+            stream: 0,
+            asset: subs,
+            language: "en".to_owned(),
+            group: 0,
+            spans: Vec::new(),
+        });
+        let timeline = timeline.clone();
+
+        // The DVD: the times, and where each unit lies (its first and last line).
+        let loaded = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
+        let units = loaded.streams.first().ok_or("stream")?;
+        let decoded = units
+            .iter()
+            .map(|unit| {
+                let spu = disccraft_spu::decode_spu(&unit.data)?;
+                let lines = (spu.params.y, spu.params.y + spu.bitmap.height);
+                Ok((unit.pts / 27_000, lines, spu.params.stop_delay))
+            })
+            .collect::<Result<Vec<_>, disccraft_spu::SpuError>>()?;
+        let times: Vec<i64> = decoded.iter().map(|(ms, _, _)| *ms).collect();
+        assert_eq!(times, [6000, 8000, 9000]);
+        let (alone, both, again) = (decoded[0].1, decoded[1].1, decoded[2].1);
+        assert_eq!(alone, again);
+        assert!(both.0 < alone.0 && both.1 == alone.1, "{both:?} {alone:?}");
+        // The long line does not go off before the next unit shows it again (180000 / 1024 is 175.8 steps).
+        assert_eq!(decoded[0].2, Some(176));
+
+        // The Blu-ray: the same pictures, one after the other.
+        let tracks = crate::streams::subtitle_tracks_sized(&project, &timeline, 0, (720, 480))?;
+        let cues: Vec<_> = tracks
+            .iter()
+            .flat_map(|track| &track.cues)
+            .map(|cue| (cue.start / 27_000_000, cue.end / 27_000_000))
+            .collect();
+        assert_eq!(cues, [(6, 8), (8, 9), (9, 12)]);
+        Ok(())
+    }
+
+    /// M6.806: what a subtitle shows past the end of the video is left off the disc, and so is one that starts there.
+    #[test]
+    fn subtitles_end_with_the_video() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let video = project.add_asset(Path::new("movie.mp4"))?;
+        let subs = project.add_asset(Path::new("subs.srt"))?;
+        let timeline = project.add_timeline(video, None)?;
+        let cue = |start: i64, end: i64, text: &str| SubtitleCue {
+            start: Tick(start * 254_016_000_000),
+            end: Tick(end * 254_016_000_000),
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let asset = project.assets.get_mut(&subs).ok_or("asset")?;
+        asset.cues = Some(vec![
+            cue(1, 3, "inside"),
+            cue(8, 25, "past the end"),
+            cue(10, 12, "at the end"),
+            cue(30, 31, "after it"),
+        ]);
+        let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
+        timeline.subtitles.push(SubtitleTrack {
+            stream: 0,
+            asset: subs,
+            language: "en".to_owned(),
+            group: 0,
+            spans: Vec::new(),
+        });
+        let timeline = timeline.clone();
+        // A title of 10 seconds whose first picture is at 0.3 seconds.
+        let (first, end) = (8_100_000, 278_100_000);
+        let loaded = load_subtitles(&project, &timeline, first, end, VideoStandard::Ntsc)?;
+        let shown = loaded
+            .streams
+            .iter()
+            .flatten()
+            .map(|unit| {
+                let stop = disccraft_spu::decode_spu(&unit.data)?.params.stop_delay;
+                Ok(((unit.pts - first) / 27_000_000, stop))
+            })
+            .collect::<Result<Vec<_>, disccraft_spu::SpuError>>()?;
+        // 2 seconds each, in steps of 1024 / 90000 seconds.
+        assert_eq!(shown, [(1, Some(175)), (8, Some(175))]);
         Ok(())
     }
 
@@ -1023,12 +1245,14 @@ mod subtitle_tests {
         }]);
         let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
         timeline.subtitles.push(SubtitleTrack {
+            stream: 0,
             asset: subs,
             language: "en".to_owned(),
             group: 0,
+            spans: Vec::new(),
         });
         let timeline = timeline.clone();
-        let loaded = load_subtitles(&project, &timeline, 0, VideoStandard::Ntsc)?;
+        let loaded = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
         let unit = loaded
             .streams
             .first()
@@ -1069,9 +1293,9 @@ mod subtitle_tests {
             height,
             pixels,
             palette: vec![
-                disccraft_pgs::rgba_to_entry(0, 0, 0, 0, 0),
-                disccraft_pgs::rgba_to_entry(1, 255, 255, 255, 255),
-                disccraft_pgs::rgba_to_entry(2, 0, 0, 0, 255),
+                disccraft_pgs::rgba_to_entry(0, [0, 0, 0, 0], 480),
+                disccraft_pgs::rgba_to_entry(1, [255, 255, 255, 255], 480),
+                disccraft_pgs::rgba_to_entry(2, [0, 0, 0, 255], 480),
             ],
         };
         let sup = dir.join("movie.1.ja.sup");
@@ -1085,12 +1309,14 @@ mod subtitle_tests {
         let timeline = project.add_timeline(video, None)?;
         let timeline = project.timeline_mut(timeline).ok_or("timeline")?;
         timeline.subtitles.push(SubtitleTrack {
+            stream: 0,
             asset: subs,
             language: "ja".to_owned(),
             group: 0,
+            spans: Vec::new(),
         });
         let timeline = timeline.clone();
-        let loaded = load_subtitles(&project, &timeline, 0, VideoStandard::Ntsc)?;
+        let loaded = load_subtitles(&project, &timeline, 0, i64::MAX, VideoStandard::Ntsc)?;
         let units = loaded.streams.first().ok_or("no stream")?;
         assert_eq!(units.len(), 1);
         // One second (90 kHz in the file) on the 27 MHz clock.
@@ -1174,8 +1400,45 @@ mod audio_end_tests {
 
 #[cfg(test)]
 mod layer_break_tests {
-    use super::with_layer_break;
+    use super::{START_DTS, at_chapters_gop, with_layer_break};
+    use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::VideoStandard;
+
+    /// M6.867: in video that goes on the disc as it is, a layer break whose GOP a chapter has already is put on that
+    /// chapter; two cells cannot start at one GOP, and the build stopped there.
+    #[test]
+    fn the_layer_break_takes_the_chapter_of_its_gop() -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 2_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })?;
+        let mut stream = Vec::new();
+        for _ in 0..60 {
+            stream.extend(encoder.encode_frame(&disccraft_mpeg2venc::Frame420 {
+                width: 720,
+                height: 480,
+                y: vec![120; 720 * 480],
+                cb: vec![128; 360 * 240],
+                cr: vec![128; 360 * 240],
+            })?);
+        }
+        stream.extend(encoder.finish());
+        let video = disccraft_psmux::es::parse_video(&stream, START_DTS)?;
+        let first = video.pictures.iter().map(|picture| picture.pts).min();
+        let first = first.ok_or("no picture")?;
+        let frame = |frame: i64| frame * 900_900;
+        let chapters = [0, frame(13)];
+        // The GOPs start at 0, 15, 30 and 45.
+        let placed = |at: i64| at_chapters_gop(&video, first, &chapters, frame(at)) / 900_900;
+        assert_eq!([placed(2), placed(16), placed(22)], [0, 13, 13]);
+        assert_eq!([placed(23), placed(30), placed(50)], [23, 30, 50]);
+        Ok(())
+    }
 
     /// The layer break between chapters gets a cell of its own that starts no program; on a chapter's frame it is
     /// that chapter's cell; without one every cell is a program.

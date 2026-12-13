@@ -136,7 +136,11 @@ impl DiscCraftApp {
             state.target,
             LinkTarget::Buttons(..) | LinkTarget::Port(Port::Button { .. })
         );
-        let chapters = is_button || matches!(state.target, LinkTarget::Port(Port::MenuRemote(_)));
+        let chapters = is_button
+            || matches!(
+                state.target,
+                LinkTarget::Port(Port::MenuRemote(_) | Port::SlideshowMenuRemote(_))
+            );
         let targets = link_targets(&self.session.project, chapters);
         // M6.528: a menu's buttons and end action can resume the title the menu was called from.
         let menu_link = is_button

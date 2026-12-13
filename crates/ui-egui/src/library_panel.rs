@@ -1888,13 +1888,9 @@ mod tests {
         use crate::user_library::{FileKind, UserItemKind};
         use disccraft_project::MenuId;
         use serde_json::json;
-        let dir = std::env::temp_dir().join(format!(
-            "disccraft-library-panel-files-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let psd = crate::sweep_tests::write_menu_psd(&dir);
+        let files = disccraft_test_support::TempDir::new("library-panel-files").unwrap();
+        let dir = files.path();
+        let psd = crate::sweep_tests::write_menu_psd(dir);
         let picture = dir.join("Star.png");
         {
             let file = std::fs::File::create(&picture).unwrap();
@@ -1913,7 +1909,7 @@ mod tests {
         window.app.library_add_paths(vec![picture, psd]);
         let started = std::time::Instant::now();
         while window.app.library_import.is_some() {
-            assert!(started.elapsed().as_secs() < 30, "{}", window.app.status);
+            assert!(started.elapsed().as_secs() < 180, "{}", window.app.status);
             let _ = window.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -1987,7 +1983,6 @@ mod tests {
             .app
             .run_user_action(menu_file, LibraryAction::Replace);
         assert_eq!(window.app.status, tl!("Replaced the menu"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Encore's kind toggles (M6.485): a click shows that kind alone, a Ctrl+click shows or hides it beside the

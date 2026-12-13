@@ -11,13 +11,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_test_support::ffmpeg;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
+use disccraft_project::Tick;
 use disccraft_transcode::RateMode;
 use disccraft_transcode::hd::{
-    HardwareCodec, HardwareConfig, HardwarePacket, HardwareVideo, HdCodec, HdOptions,
-    read_h264_index, set_hardware_encoder, transcode_h264,
+    HardwareCodec, HardwareConfig, HardwarePacket, HardwareVideo, HdCodec, HdOptions, HdPart,
+    read_h264_index, set_hardware_encoder, transcode_h264, transcode_h264_part,
 };
 
 static PICTURES: AtomicUsize = AtomicUsize::new(0);
@@ -196,6 +198,26 @@ fn two_passes_on_the_hardware(
     set_hardware_encoder(Some(fake));
 }
 
+/// M6.877: a few pictures between others are the processor's, in one pass and in two.
+fn short_parts_are_the_processors(options: &HdOptions, source: &Path, out: (&Path, &Path)) {
+    let before = PICTURES.load(Ordering::SeqCst);
+    for mode in [RateMode::Vbr, RateMode::Vbr2Pass] {
+        let part = HdPart {
+            range: (Tick(254_016_000_000 / 24_000 * 1001 * 5), None),
+            pictures: Some(9),
+            between: true,
+        };
+        let options = HdOptions {
+            mode,
+            ..options.clone()
+        };
+        let frames = transcode_h264_part(source, out, &options, &part, None, &mut |_| {}).unwrap();
+        assert_eq!(frames, 9);
+        assert_eq!(read_h264_index(out.1).unwrap().len(), 9);
+    }
+    assert_eq!(PICTURES.load(Ordering::SeqCst), before);
+}
+
 #[test]
 fn a_registered_hardware_encoder_makes_progressive_hd_h264() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -280,6 +302,8 @@ fn a_registered_hardware_encoder_makes_progressive_hd_h264() {
     assert_eq!(PICTURES.load(Ordering::SeqCst), before + 6);
     assert_eq!(units.len(), pictures);
     assert_ne!(bytes, UNIT.repeat(pictures));
+
+    short_parts_are_the_processors(&options, &source, (&es, &index));
 
     // M12.51: 1080i from an interlaced source at its rate: the hardware makes it, as fields, the top one first from a
     // source whose top field comes first and the bottom one from one whose bottom field does.

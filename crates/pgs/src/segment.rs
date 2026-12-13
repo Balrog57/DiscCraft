@@ -48,11 +48,6 @@ fn push_object_header(body: &mut Vec<u8>, object_id: u16, version: u8, flags: u8
     push_u24(body, data_len);
 }
 
-fn clamp_to_range(value: i32, min_value: i32, max_value: i32) -> u8 {
-    let clamped = value.clamp(min_value, max_value);
-    u8::try_from(clamped).unwrap_or_default()
-}
-
 /// A palette entry in YCrCb with alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaletteEntry {
@@ -68,22 +63,34 @@ pub struct PaletteEntry {
     pub alpha: u8,
 }
 
-/// Convert RGBA to a BT.601 limited-range palette entry.
-pub fn rgba_to_entry(id: u8, r: u8, g: u8, b: u8, a: u8) -> PaletteEntry {
-    let rf = i32::from(r);
-    let gf = i32::from(g);
-    let bf = i32::from(b);
+/// The most lines of a standard-definition frame: the colours of a frame with more are BT.709's.
+const SD_LINES: u16 = 576;
 
-    let y = ((66 * rf + 129 * gf + 25 * bf + 128) >> 8) + 16;
-    let cb = ((-38 * rf - 74 * gf + 112 * bf + 128) >> 8) + 128;
-    let cr = ((112 * rf - 94 * gf - 18 * bf + 128) >> 8) + 128;
-
+/// The straight RGBA colour as the palette entry `id` of a frame of `frame_height` lines (video range). M6.818: in
+/// BT.709 for an HD frame, as the video under it, and in BT.601 for a standard-definition one; every frame had BT.601's,
+/// which a player showed with the colours moved (a full red as 255, 24, 0).
+pub fn rgba_to_entry(id: u8, [r, g, b, alpha]: [u8; 4], frame_height: u16) -> PaletteEntry {
+    let (r, g, b) = (f64::from(r), f64::from(g), f64::from(b));
+    let (kr, kb) = if frame_height > SD_LINES {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    };
+    let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
+    // `as` after clamping to the range.
+    let byte = |value: f64, most: f64| value.round().clamp(16.0, most) as u8;
     PaletteEntry {
         id,
-        y: clamp_to_range(y, 16, 235),
-        cr: clamp_to_range(cr, 16, 240),
-        cb: clamp_to_range(cb, 16, 240),
-        alpha: a,
+        y: byte(16.0 + luma * 219.0 / 255.0, 235.0),
+        cr: byte(
+            128.0 + (r - luma) / (2.0 * (1.0 - kr)) * 224.0 / 255.0,
+            240.0,
+        ),
+        cb: byte(
+            128.0 + (b - luma) / (2.0 * (1.0 - kb)) * 224.0 / 255.0,
+            240.0,
+        ),
+        alpha,
     }
 }
 
@@ -458,15 +465,34 @@ mod tests {
         );
     }
 
+    /// M6.818: BT.601 (ITU-R BT.601-7, 2.5) up to 576 lines, BT.709 (ITU-R BT.709-6, 3) above.
+    #[test]
+    fn colours_are_those_of_the_frames_video() {
+        let entry = |colour, lines| {
+            let entry = rgba_to_entry(1, colour, lines);
+            [entry.y, entry.cb, entry.cr, entry.alpha]
+        };
+        for lines in [480, 576] {
+            assert_eq!(entry([255, 0, 0, 255], lines), [81, 90, 240, 255]);
+            assert_eq!(entry([0, 255, 0, 128], lines), [145, 54, 34, 128]);
+            assert_eq!(entry([0, 0, 255, 255], lines), [41, 240, 110, 255]);
+        }
+        for lines in [720, 1080] {
+            assert_eq!(entry([255, 0, 0, 255], lines), [63, 102, 240, 255]);
+            assert_eq!(entry([0, 255, 0, 128], lines), [173, 42, 26, 128]);
+            assert_eq!(entry([0, 0, 255, 255], lines), [32, 240, 118, 255]);
+        }
+    }
+
     #[test]
     fn rgba_to_entry_black_and_white() {
-        let black = rgba_to_entry(0, 0, 0, 0, 255);
+        let black = rgba_to_entry(0, [0, 0, 0, 255], 480);
         assert_eq!(black.y, 16);
         assert_eq!(black.cr, 128);
         assert_eq!(black.cb, 128);
         assert_eq!(black.alpha, 255);
 
-        let white = rgba_to_entry(0, 255, 255, 255, 0);
+        let white = rgba_to_entry(0, [255, 255, 255, 0], 1080);
         assert_eq!(white.y, 235);
         assert_eq!(white.cr, 128);
         assert_eq!(white.cb, 128);

@@ -5,7 +5,7 @@ use std::path::Path;
 use disccraft_bdmv::clpi::{self, ClipInfo};
 use disccraft_bdmv::mpls::{PlayItem, StnTable};
 use disccraft_bdmv::{Stream, StreamCoding};
-use disccraft_dvd::{SubtitleTrack, TitleAudio, TitleStreams};
+use disccraft_dvd::{PgSegment, SubtitleTrack, TitleAudio, TitleStreams};
 use disccraft_m2tsmux::{
     AUDIO_PID, EsInput, EsUnit, M2tsLayout, MuxConfig, PCR_PID, PG_PID, PMT_PID, StreamKind,
     VIDEO_PID,
@@ -110,7 +110,13 @@ pub(crate) fn prepare_clip(
         Some(hd) => hd_presentation_times(title, hd)?,
         None => presentation_times(title)?,
     };
-    let (inputs, streams) = build_inputs(title, hd, number, settings.bd_reject_audio_tail)?;
+    let (inputs, streams) = build_inputs(
+        title,
+        hd,
+        number,
+        settings.bd_reject_audio_tail,
+        u64::from(presentation_end) * 2,
+    )?;
     let video_stream = Stream {
         pid: VIDEO_PID,
         coding: match hd {
@@ -140,6 +146,7 @@ pub(crate) fn prepare_clip(
         presentation_end,
         marks,
     };
+    prepared.marks = on_entry_points(&prepared.marks, &prepared.entry_points());
     prepared.start_at_600()?;
     Ok(prepared)
 }
@@ -218,6 +225,7 @@ fn build_inputs(
     hd: Option<&HdTitle>,
     number: u16,
     reject_audio_tail: bool,
+    video_end: u64,
 ) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
     let video = match hd {
         Some(hd) => EsInput {
@@ -241,10 +249,11 @@ fn build_inputs(
         finish_hd_audio(&mut audio_inputs, end, number, reject_audio_tail)?;
     }
     let (pg_inputs, pg_streams) = match hd {
-        Some(hd) => pg_inputs(&hd.subtitles, (hd.width, hd.height))?,
+        Some(hd) => pg_inputs(&hd.subtitles, (hd.width, hd.height), video_end)?,
         None => pg_inputs(
             &title.subtitles,
             (title.video.sequence.width, title.video.sequence.height),
+            video_end,
         )?,
     };
 
@@ -283,10 +292,11 @@ fn finish_hd_audio(
 }
 
 /// Encode every subtitle track as a presentation graphics stream (PID `PG_PID + i`) for a `width` x `height`
-/// video.
+/// video that ends at `end` (90 kHz).
 fn pg_inputs(
     subtitles: &[SubtitleTrack],
     (width, height): (u16, u16),
+    end: u64,
 ) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
     let mut inputs = Vec::new();
     let mut streams = Vec::new();
@@ -301,7 +311,7 @@ fn pg_inputs(
         inputs.push(EsInput {
             pid,
             kind: StreamKind::Pgs,
-            units: pg_units(track, width, height)?,
+            units: pg_units(track, width, height, end)?,
         });
         streams.push(Stream {
             pid,
@@ -313,12 +323,17 @@ fn pg_inputs(
     Ok((inputs, streams))
 }
 
-/// Subtitle bitmaps → PGS display sets. Palette: 0 transparent, 1 white text, 2 black outline.
-fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit>, BdError> {
+/// Subtitle bitmaps → PGS display sets. Palette: 0 transparent, 1 white text, 2 black outline. What would be shown
+/// past the video's `end` is left off (M6.806): the clip would go on past its last picture with it.
+fn pg_units(
+    track: &SubtitleTrack,
+    width: u16,
+    height: u16,
+    end: u64,
+) -> Result<Vec<EsUnit>, BdError> {
     // A PGS file's own segments, as they are (one PES each).
     if !track.segments.is_empty() {
-        return track
-            .segments
+        return segments_until(&track.segments, i64::try_from(end).unwrap_or(i64::MAX))
             .iter()
             .map(|segment| {
                 let time = |value: i64| {
@@ -335,10 +350,14 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
     }
     let mut subtitles = Vec::with_capacity(track.cues.len());
     for cue in &track.cues {
+        let start = to_90k(cue.start)?;
+        if start >= end {
+            continue;
+        }
         subtitles.push(disccraft_pgs::Subtitle {
             forced: false,
-            start: to_90k(cue.start)?,
-            end: to_90k(cue.end)?,
+            start,
+            end: to_90k(cue.end)?.min(end),
             x: cue.bitmap.x,
             y: cue.bitmap.y,
             width: cue.bitmap.width,
@@ -347,10 +366,10 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
             palette: {
                 let [[fr, fg, fb, fa], [sr, sg, sb, sa], [ar, ag, ab, aa]] = cue.colors;
                 vec![
-                    disccraft_pgs::rgba_to_entry(0, 0, 0, 0, 0),
-                    disccraft_pgs::rgba_to_entry(1, fr, fg, fb, fa),
-                    disccraft_pgs::rgba_to_entry(2, sr, sg, sb, sa),
-                    disccraft_pgs::rgba_to_entry(3, ar, ag, ab, aa),
+                    disccraft_pgs::rgba_to_entry(0, [0, 0, 0, 0], height),
+                    disccraft_pgs::rgba_to_entry(1, [fr, fg, fb, fa], height),
+                    disccraft_pgs::rgba_to_entry(2, [sr, sg, sb, sa], height),
+                    disccraft_pgs::rgba_to_entry(3, [ar, ag, ab, aa], height),
                 ]
             },
         });
@@ -366,6 +385,58 @@ fn pg_units(track: &SubtitleTrack, width: u16, height: u16) -> Result<Vec<EsUnit
             random_access: false,
         })
         .collect())
+}
+
+/// The display sets of a passed-through PGS track that are shown before `end` (90 kHz), a set that takes the last
+/// subtitle off the screen at `end` in place of those after it.
+fn segments_until(segments: &[PgSegment], end: i64) -> Vec<PgSegment> {
+    const PCS: u8 = 0x16;
+    const WDS: u8 = 0x17;
+    let kind = |segment: &PgSegment| segment.data.first().copied().unwrap_or(0);
+    let mut kept: Vec<PgSegment> = Vec::with_capacity(segments.len());
+    // A display set is shown at its composition's time; the segments after that belong to it.
+    let mut inside = true;
+    for segment in segments {
+        if kind(segment) == PCS {
+            inside = segment.pts < end;
+        }
+        if inside {
+            kept.push(segment.clone());
+        }
+    }
+    if kept.len() == segments.len() {
+        return kept;
+    }
+    // The composition: type, length, width, height, frame rate, number (2), state, palette flag, palette, and how
+    // many objects it shows.
+    let composition = kept.iter().rev().find(|segment| kind(segment) == PCS);
+    if let Some(PgSegment { data, .. }) = composition
+        && let (Some(video), Some(number), Some(&palette), Some(&objects)) = (
+            data.get(3..8),
+            data.get(8..10).and_then(|at| at.first_chunk::<2>()),
+            data.get(12),
+            data.get(13),
+        )
+        && objects > 0
+    {
+        let number = u16::from_be_bytes(*number).wrapping_add(1).to_be_bytes();
+        let mut clear = vec![PCS, 0, 11];
+        clear.extend_from_slice(video);
+        clear.extend_from_slice(&number);
+        clear.extend_from_slice(&[0, 0, palette, 0]);
+        let windows = kept.iter().rev().find(|segment| kind(segment) == WDS);
+        let set: Vec<Vec<u8>> = [Some(clear), windows.map(|segment| segment.data.clone())]
+            .into_iter()
+            .flatten()
+            .chain([disccraft_pgs::end()])
+            .collect();
+        kept.extend(set.into_iter().map(|data| PgSegment {
+            pts: end,
+            dts: end,
+            data,
+        }));
+    }
+    kept
 }
 
 fn video_units(title: &TitleStreams) -> Result<Vec<EsUnit>, BdError> {
@@ -733,6 +804,29 @@ fn chapter_marks(presentation_start: u32, chapter_starts: &[i64]) -> Result<Vec<
     Ok(marks)
 }
 
+/// Half of the longest picture (23.976 a second) in 45 kHz.
+const HALF_A_PICTURE_45K: u32 = 938;
+
+/// M6.802: the marks, each on the entry point (an I or IDR picture's time; sorted) at most half a picture from it. A
+/// chapter's or a slide's time lies between two pictures, and its GOP starts on the nearer one: a mark just before that
+/// made a player start at the GOP before, with the end of the other chapter or slide.
+fn on_entry_points(marks: &[u32], points: &[u32]) -> Vec<u32> {
+    marks
+        .iter()
+        .map(|mark| {
+            let after = points.partition_point(|point| point < mark);
+            let before = after.checked_sub(1).and_then(|index| points.get(index));
+            before
+                .into_iter()
+                .chain(points.get(after))
+                .copied()
+                .min_by_key(|point| point.abs_diff(*mark))
+                .filter(|point| point.abs_diff(*mark) <= HALF_A_PICTURE_45K)
+                .unwrap_or(*mark)
+        })
+        .collect()
+}
+
 pub(crate) fn write_m2ts(path: &Path, inputs: &[EsInput]) -> Result<(M2tsLayout, u64), BdError> {
     write_m2ts_with(path, inputs, None)
 }
@@ -945,6 +1039,78 @@ mod tests {
     fn negative_timestamp_is_invalid() {
         assert!(to_90k(-1).is_err());
         assert!(to_45k(-1).is_err());
+    }
+
+    /// M6.802: a mark within half a picture of a GOP's start is moved onto it, from either side; others stay.
+    #[test]
+    fn marks_go_onto_the_gops_they_are_next_to() {
+        let points = [13_500, 36_023, 58_545];
+        assert_eq!(
+            on_entry_points(&[13_500, 36_000, 37_000, 58_546, 90_000], &points),
+            [13_500, 36_023, 37_000, 58_545, 90_000]
+        );
+        assert_eq!(on_entry_points(&[1, 2_000], &[]), [1, 2_000]);
+    }
+
+    /// M6.806: subtitles end with the video, drawn ones and a PGS file's own display sets.
+    #[test]
+    fn subtitles_end_with_the_video() -> Result<(), BdError> {
+        let bitmap = || disccraft_menu::subtitle::CueBitmap {
+            x: 10,
+            y: 20,
+            width: 4,
+            height: 2,
+            pixels: vec![1; 8],
+        };
+        let cue = |start: i64, end: i64| disccraft_dvd::SubtitleCue {
+            start: start * 27_000_000,
+            end: end * 27_000_000,
+            bitmap: bitmap(),
+            colors: [[255; 4]; 3],
+        };
+        let drawn = SubtitleTrack {
+            language: None,
+            cues: vec![cue(1, 3), cue(8, 25), cue(30, 31)],
+            segments: Vec::new(),
+        };
+        // When each composition is shown (seconds), and how many objects it has.
+        let shown = |units: &[EsUnit]| -> Vec<(u64, u8)> {
+            units
+                .iter()
+                .filter(|unit| unit.data.first() == Some(&0x16))
+                .map(|unit| (unit.pts / 90_000, unit.data.get(13).copied().unwrap_or(9)))
+                .collect()
+        };
+        let whole = pg_units(&drawn, 720, 480, u64::MAX)?;
+        assert_eq!(
+            shown(&whole),
+            [(1, 1), (3, 0), (8, 1), (25, 0), (30, 1), (31, 0)]
+        );
+        let cut = pg_units(&drawn, 720, 480, 900_000)?;
+        assert_eq!(shown(&cut), [(1, 1), (3, 0), (8, 1), (10, 0)]);
+
+        // The same subtitles as a `.sup` would bring them: cut to the same display sets.
+        let passed = SubtitleTrack {
+            language: None,
+            cues: Vec::new(),
+            segments: whole
+                .iter()
+                .map(|unit| PgSegment {
+                    pts: i64::try_from(unit.pts).unwrap_or(0),
+                    dts: i64::try_from(unit.dts).unwrap_or(0),
+                    data: unit.data.clone(),
+                })
+                .collect(),
+        };
+        let same = |units: &[EsUnit]| -> Vec<(u64, Vec<u8>)> {
+            units
+                .iter()
+                .map(|unit| (unit.pts, unit.data.clone()))
+                .collect()
+        };
+        assert_eq!(same(&pg_units(&passed, 720, 480, 900_000)?), same(&cut));
+        assert_eq!(same(&pg_units(&passed, 720, 480, u64::MAX)?), same(&whole));
+        Ok(())
     }
 
     #[test]

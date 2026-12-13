@@ -161,7 +161,8 @@ pub fn audio_track_parts(
             path,
             silence,
             from: file_from,
-            until,
+            // M6.851: what follows is placed by this clip's end, so it is played up to there.
+            until: file_end,
             stream,
         });
         match end {
@@ -320,6 +321,14 @@ impl FrameSource {
             reader: FrameReader::open_own(path).map_err(|error| error.to_string())?,
             path: path.to_path_buf(),
         })
+    }
+
+    /// M6.846: the same file for a disc of `fps` frames a second: [`FrameSource::frame`] gives the pictures the disc shows
+    /// at its times ([`FrameReader::at_disc_fps`]).
+    #[must_use]
+    pub fn at_disc_fps(mut self, fps: f64) -> Self {
+        self.reader = self.reader.at_disc_fps(fps);
+        self
     }
 
     /// Whether `path` opens without a wait: it is open already (or was found not to be a video). When it is not,
@@ -486,6 +495,8 @@ pub struct FrameRequest {
     pub seconds: f64,
     /// The size it is wanted at (width, height).
     pub size: (u32, u32),
+    /// The disc's frames a second: the picture is the one the disc shows at that time (M6.846).
+    pub fps: f64,
     /// The caller's name for it (an asset and a frame number, say), given back with the frame.
     pub key: (u64, i64),
 }
@@ -582,7 +593,7 @@ impl Drop for FrameLoader {
 
 /// The loader's thread: decode the newest request, keeping the file open for the next.
 fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
-    let mut source: Option<FrameSource> = None;
+    let mut source: Option<(FrameSource, f64)> = None;
     loop {
         let request = {
             let Ok(mut state) = shared.0.lock() else {
@@ -605,13 +616,14 @@ fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
         let decoded = catch_unwind(AssertUnwindSafe(|| {
             if source
                 .as_ref()
-                .is_none_or(|open| open.path() != request.path.as_path())
+                .is_none_or(|(open, fps)| open.path() != request.path || *fps != request.fps)
             {
                 source = None;
-                source = Some(FrameSource::open(&request.path)?);
+                let open = FrameSource::open(&request.path)?.at_disc_fps(request.fps);
+                source = Some((open, request.fps));
             }
             match &source {
-                Some(open) => open.frame(request.seconds, request.size),
+                Some((open, _)) => open.frame(request.seconds, request.size),
                 None => Err("the video is not open".to_string()),
             }
         }))
@@ -1010,9 +1022,12 @@ fn decode_audio_part(
         let samples = reader
             .read_stereo(position, chunk, output_rate)
             .map_err(|error| error.to_string())?;
-        if samples.len() < 2 {
-            return Ok(true);
-        }
+        let samples = match end {
+            // M6.851: sound that ends before its out point is silent up to it: what follows is counted from there.
+            Some(_) if samples.len() < 2 => vec![0.0; chunk.saturating_mul(2)],
+            _ if samples.len() < 2 => return Ok(true),
+            _ => samples,
+        };
         let frames = u64::try_from(samples.len() / 2).unwrap_or(0);
         position = position.saturating_add(frames);
         let samples = played(stretch, samples);
@@ -1108,8 +1123,9 @@ fn play(
 ) -> Result<PlayerStatus, String> {
     #[cfg(test)]
     tests::slow_open(path);
+    // M6.846: the pictures the disc shows, also of a file whose times are rounded.
     let reader = match FrameReader::open(path) {
-        Ok(reader) => reader,
+        Ok(reader) => reader.at_disc_fps(fps),
         Err(error) if sound => {
             return play_sound_only(
                 path,
@@ -1296,6 +1312,64 @@ mod tests {
         }
     }
 
+    /// M6.851: the clips of a track are heard one after another, each at its own time: the second one was never heard
+    /// when the first had no out point (its reader gave silence past its end for ever), and one whose file is shorter
+    /// than its out point would not bring the next one forward.
+    #[test]
+    fn the_clips_of_a_track_play_one_after_another() {
+        let dir = disccraft_test_support::TempDir::new("player-clips").expect("a folder");
+        let (first, second) = (dir.join("first.wav"), dir.join("second.wav"));
+        steady_wav(&first, 0.5, 8_192);
+        steady_wav(&second, 0.5, 16_384);
+        let part = |path: &PathBuf, until| super::PlayerAudioPart {
+            path: path.clone(),
+            silence: 0.0,
+            from: 0.0,
+            until,
+            stream: 0,
+        };
+        for (until, gap) in [(None, 0), (Some(0.5), 0), (Some(0.75), 12_000)] {
+            let shared = Arc::new(AudioShared {
+                rate: 48_000,
+                speed: 1.0,
+                clock: Arc::default(),
+                queue: Mutex::default(),
+            });
+            let audio = PlayerAudio {
+                stream: 0,
+                parts: vec![part(&first, until), part(&second, None)],
+                path: first.clone(),
+                rate: 48_000,
+                from: None,
+                until: None,
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker = {
+                let (shared, stop) = (Arc::clone(&shared), Arc::clone(&stop));
+                std::thread::spawn(move || super::decode_audio(&audio, 0.0, &shared, &stop))
+            };
+            // The queue is emptied as it is filled, up to more than there is.
+            let mut heard: Vec<f32> = Vec::new();
+            while !worker.is_finished() && heard.len() < 480_000 {
+                heard.extend(shared.queue.lock().expect("a queue").samples.drain(..));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            worker.join().expect("a worker").expect("sound");
+            heard.extend(shared.queue.lock().expect("a queue").samples.drain(..));
+            let levels: Vec<f32> = heard.iter().copied().step_by(2).collect();
+            assert_eq!(levels.len(), 48_000 + gap, "{until:?}");
+            let is = |from: usize, to: usize, level: f32| {
+                levels[from..to]
+                    .iter()
+                    .all(|sample| (sample.abs() - level).abs() < 1e-3)
+            };
+            assert!(is(0, 24_000, 0.25), "{until:?}");
+            assert!(is(24_000, 24_000 + gap, 0.0), "{until:?}");
+            assert!(is(24_000 + gap, 48_000 + gap, 0.5), "{until:?}");
+        }
+    }
+
     /// A feed at `rate` whose clock started `ago` and whose queue holds `frames` stereo frames of (0.5, -0.5).
     fn queued_feed(rate: u32, ago: Duration, frames: usize) -> AudioFeed {
         let clock = OnceLock::new();
@@ -1449,6 +1523,7 @@ mod tests {
             path: path.clone(),
             seconds: frame as f64 / 30.0,
             size: (640, 480),
+            fps: 30.0,
             key: (7, frame),
         };
         // Asked in a burst: the last is answered, and nothing after it.
@@ -1656,15 +1731,15 @@ mod tests {
         };
         assert_eq!(
             parts(0.0),
-            [(false, 0.0, 0.0, Some(0.3)), (true, 0.2, 0.1, None)]
+            [(false, 0.0, 0.0, Some(0.3)), (true, 0.2, 0.1, Some(0.5))]
         );
         // From inside the first clip; from the gap; from inside the second clip; from behind everything.
         assert_eq!(
             parts(0.2),
-            [(false, 0.0, 0.2, Some(0.3)), (true, 0.2, 0.1, None)]
+            [(false, 0.0, 0.2, Some(0.3)), (true, 0.2, 0.1, Some(0.5))]
         );
-        assert_eq!(parts(0.4), [(true, 0.1, 0.1, None)]);
-        assert_eq!(parts(0.7), [(true, 0.0, 0.3, None)]);
+        assert_eq!(parts(0.4), [(true, 0.1, 0.1, Some(0.5))]);
+        assert_eq!(parts(0.7), [(true, 0.0, 0.3, Some(0.5))]);
         assert_eq!(parts(5.0), []);
         // A track of one clip has no parts: it plays as it always did.
         assert!(audio_track_parts(&project, &AudioTrack::of(first), 0.1, 0.0).is_empty());
@@ -1686,8 +1761,7 @@ mod tests {
                 path: wav.clone(),
                 rate: 48_000,
                 from: Some(0.0),
-                // A fifth of a second of the file at half speed (the queue holds no more than its lead). The
-                // file's end is given too: the sound decoder does not stop there by itself.
+                // A fifth of a second of the file at half speed (the queue holds no more than its lead).
                 until: Some(if speed < 1.0 { 0.2 } else { 0.8 }),
                 parts: Vec::new(),
             };

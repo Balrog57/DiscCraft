@@ -10,6 +10,7 @@
 use crate::ids::TimelineId;
 use crate::link::Link;
 use crate::model::Project;
+use crate::words::{Words, default_chapter_number};
 
 impl Project {
     /// Renumbers everything that names a chapter of `timeline`: `map` gives each old index its new one, `None`
@@ -55,6 +56,16 @@ impl Project {
                     }
                     None => false,
                 });
+            // M6.840: a default name ("Chapter 4") says the chapter's number, so it follows it: a chapter put between
+            // two others left two of the same name. (One that said another number before keeps it.)
+            for (new, chapter) in found.chapters.iter_mut().enumerate() {
+                let old = default_chapter_number(&chapter.name)
+                    .and_then(|number| number.parse::<usize>().ok())
+                    .and_then(|number| number.checked_sub(1));
+                if old.is_some_and(|old| old != new && map(old) == Some(new)) {
+                    chapter.name = Words::English.chapter(new.saturating_add(1));
+                }
+            }
         }
     }
 
@@ -235,6 +246,44 @@ mod tests {
                 vec![]
             )
         );
+        Ok(())
+    }
+
+    /// M6.840: "Chapter N" stays the number of its chapter; a name of its own, and a number that was another's, stay.
+    #[test]
+    fn default_names_follow_the_numbers() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("a.m2v"))?;
+        let timeline = project.add_timeline(asset, None)?;
+        let at = |seconds: i64| Tick(seconds * TICKS_PER_SECOND);
+        for seconds in [10, 20, 30] {
+            let _ = project.add_chapter(timeline, at(seconds), None)?;
+        }
+        let _ = project.add_chapter(timeline, at(40), Some("The end".to_owned()))?;
+        let _ = project.add_chapter(timeline, at(50), Some("Chapter 12".to_owned()))?;
+        let names = |project: &Project| -> Vec<String> {
+            project.timelines[&timeline]
+                .chapters
+                .iter()
+                .map(|chapter| chapter.name.clone())
+                .collect()
+        };
+        let numbers = |list: &[&str]| -> Vec<String> {
+            let last = ["The end", "Chapter 12"];
+            list.iter()
+                .map(|number| format!("Chapter {number}"))
+                .chain(last.map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(names(&project), numbers(&["1", "2", "3", "4"]));
+        // One between the second and the third.
+        let _ = project.add_chapter(timeline, at(15), None)?;
+        assert_eq!(names(&project), numbers(&["1", "2", "3", "4", "5"]));
+        // The second moved behind the fourth, and the third taken away.
+        let _ = project.move_chapter(timeline, 1, at(25))?;
+        assert_eq!(names(&project), numbers(&["1", "2", "3", "4", "5"]));
+        project.remove_chapter(timeline, 2)?;
+        assert_eq!(names(&project), numbers(&["1", "2", "3", "4"]));
         Ok(())
     }
 

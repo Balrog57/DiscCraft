@@ -21,7 +21,9 @@
 //! A DVD+R DL is written by DiscCraft's own commands (M9.46; [`crate::mmc`] has them): on the first real disc
 //! (M9.45), IMAPI2's `Write` gave the disc a layer 0 of its own, half the image, after DiscCraft had set it, and gave
 //! up on a WRITE the drive did not answer in time. Each step of such a writing is recorded in `<image>.burnlog.txt`.
-//! Other discs are written by IMAPI2's `Write` as before.
+//! Other discs are written by IMAPI2's `Write` as before, except an image too large for a BD-RE as IMAPI2 formats it
+//! (M9.159): IMAPI2 always leaves the drive's default spare areas, so that a 25 GB disc holds 24.22 GB. DiscCraft
+//! formats the disc with less of them, or none (25.03 GB), when the drive offers that, and writes it itself.
 //!
 //! Verifying (M9.38, DiscCraft's own: Encore's panel has no such box): after the disc is closed, and before it comes
 //! out, the disc is read back through its drive letter's volume (`\\.\E:`, unbuffered, and past the end its file
@@ -61,6 +63,22 @@ impl Recorder {
             None => self.name.clone(),
         }
     }
+}
+
+/// The vendor and product in a recorder's id (M9.159: `\\?\usbstor#cdrom&ven_pioneer&prod_bd-rw___bdr-212m&rev_1.00#…`
+/// is "PIONEER BD-RW BDR-212M"), for a drive whose vendor and product the system's disc writing leaves empty, as it did
+/// for that one in a USB case. The id has them in lower case, with `_` for spaces; drives give them in capitals.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn name_in_id(id: &str) -> Option<String> {
+    let device = id.split('#').nth(1)?;
+    let words: Vec<String> = ["ven_", "prod_"]
+        .into_iter()
+        .filter_map(|field| device.split('&').find_map(|part| part.strip_prefix(field)))
+        .flat_map(|text| text.split('_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_uppercase)
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// The kind of disc in a recorder.
@@ -268,6 +286,8 @@ pub struct BurnRequest {
 pub enum BurnStep {
     /// Erasing a rewritable disc.
     Erasing,
+    /// Formatting a BD-RE so that the image fits on it (M9.159).
+    Formatting,
     /// Writing the image.
     Writing,
     /// Closing the disc after the last sector.
@@ -574,6 +594,49 @@ pub struct DiscReport {
     pub written_layer0: Option<u32>,
     /// A DVD+R's or DVD+RW's media ID (M9.47).
     pub media_id: Option<crate::mmc::MediaId>,
+    /// How a rewritable disc is formatted and how the drive could format it (READ FORMAT CAPACITIES, M9.159).
+    pub formats: Option<Result<crate::mmc::FormatCapacities, String>>,
+}
+
+/// What a rewritable disc holds, in bytes (M9.159).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// For the system's disc writing, which formats a BD-RE the drive's default way whatever it was before.
+    system: u64,
+    /// As it is formatted now, or as the drive formats it by default.
+    as_it_is: u64,
+    /// In the largest way the drive can format it.
+    most: u64,
+}
+
+/// What a rewritable disc of the kind `kind` holds, whose `formats` the drive tells, when the system's disc writing
+/// sees `room` bytes on it. An unformatted BD-RE offers all of itself, but the system formats it the drive's default way
+/// (Format Type 00h) as it writes, with spare areas that take 0.8 GB of 25, and it sees no more than that on one that
+/// is formatted without them (measured on a Pioneer BDR-212M).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn room_when_formatted(kind: MediaKind, formats: &crate::mmc::FormatCapacities, room: u64) -> Room {
+    let bytes = |blocks: u32| u64::from(blocks).saturating_mul(SECTOR_BYTES);
+    let default = formats
+        .formats
+        .iter()
+        .find(|format| format.kind == 0)
+        .map_or(formats.blocks, |format| format.blocks);
+    let (system, as_it_is) = match kind {
+        MediaKind::BdRe if formats.formatted => (bytes(default), bytes(formats.blocks)),
+        MediaKind::BdRe => (bytes(default), bytes(default)),
+        _ => (room, room),
+    };
+    let most = formats
+        .formats
+        .iter()
+        .map(|format| bytes(format.blocks))
+        .fold(as_it_is.max(bytes(formats.blocks)), u64::max);
+    Room {
+        system,
+        as_it_is,
+        most,
+    }
 }
 
 /// Asks the drive `recorder` ([`Recorder::id`]) what is on the disc in it (M9.45). Nothing is written.
@@ -930,6 +993,73 @@ mod imp {
         Ok(data)
     }
 
+    /// How the disc in `recorder` is formatted and how the drive could format it (M9.159).
+    fn format_capacities(
+        recorder: &IDiscRecorder2,
+    ) -> Result<crate::mmc::FormatCapacities, String> {
+        let length = crate::mmc::FORMAT_CAPACITIES_BYTES;
+        let data = get_data(
+            recorder,
+            &crate::mmc::read_format_capacities(length),
+            length,
+        )?;
+        crate::mmc::FormatCapacities::parse(&data)
+            .ok_or_else(|| format!("{} bytes of format capacities", data.len()))
+    }
+
+    /// Formats the BD-RE in `recorder` as `wanted` (FORMAT UNIT, M9.159) and waits until the drive has done it: what is
+    /// on the disc is lost.
+    fn format_disc(
+        recorder: &IDiscRecorder2,
+        wanted: crate::mmc::DiscFormat,
+        log: &mut BurnLog,
+    ) -> Result<(), BurnError> {
+        const STEP: &str = "FORMAT UNIT";
+        log.line(&format!(
+            "{STEP}: type {:02X}h, {} sectors",
+            wanted.kind, wanted.blocks
+        ));
+        let device: IDiscRecorder2Ex = recorder.cast().map_err(|failure| error(&failure))?;
+        // SAFETY: a plain COM call on the live recorder.
+        unsafe { recorder.AcquireExclusiveAccess(variant_bool(false), &BSTR::from(CLIENT)) }
+            .map_err(|failure| error(&failure))?;
+        let formatted = wait_ready(
+            &device,
+            "the drive before formatting",
+            WRITE_BUSY_LIMIT,
+            log,
+        )
+        .and_then(|()| {
+            match send_data(
+                &device,
+                &crate::mmc::format_unit(),
+                COMMAND_SECONDS,
+                &crate::mmc::format_parameters(wanted),
+            ) {
+                Answer::Done | Answer::Busy(_) | Answer::TimedOut => {
+                    wait_ready(&device, STEP, FORMAT_LIMIT, log)
+                }
+                Answer::Sense(sense) => Err(drive_failed(STEP, &sense.to_string())),
+                Answer::Error(text) => Err(drive_failed(STEP, &text)),
+            }
+        });
+        // SAFETY: a plain COM call on the live recorder, undoing the one above.
+        let _ = unsafe { recorder.ReleaseExclusiveAccess() };
+        formatted?;
+        let now = format_capacities(recorder).map_err(|why| drive_failed(STEP, &why))?;
+        log.line(&format!("{STEP}: the disc now has {} sectors", now.blocks));
+        if !now.formatted || now.blocks < wanted.blocks {
+            return Err(drive_failed(
+                STEP,
+                &format!(
+                    "the disc has {} sectors after it, not {}",
+                    now.blocks, wanted.blocks
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Makes a blank DVD+R DL's layer 0 `sectors` long (format 20h): the parameter list is its length (10), two
     /// reserved bytes, four reserved bytes and the L0 Data Area Capacity. The recorder is held for it alone, unless
     /// `held` says the caller holds it already (M9.46).
@@ -1061,6 +1191,24 @@ mod imp {
         }
     }
 
+    /// The vendor and product of `recorder`, whose id is `id`.
+    fn name_of(recorder: &IDiscRecorder2, id: &str) -> String {
+        // SAFETY: plain COM calls on the live recorder.
+        let (vendor, product) = unsafe { (recorder.VendorId(), recorder.ProductId()) };
+        let name = [vendor, product]
+            .into_iter()
+            .filter_map(Result::ok)
+            .map(|text| text.to_string().trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if name.is_empty() {
+            super::name_in_id(id).unwrap_or_default()
+        } else {
+            name
+        }
+    }
+
     pub(super) fn recorders() -> Result<Vec<Recorder>, BurnError> {
         on_com_thread(|| {
             let master: IDiscMaster2 = create(&MsftDiscMaster2)?;
@@ -1091,22 +1239,9 @@ mod imp {
                 if !writes {
                     continue;
                 }
-                // SAFETY: plain COM calls on the live recorder; the SAFEARRAY is handed to `variants`, which owns it.
-                let (vendor, product, paths) = unsafe {
-                    (
-                        recorder.VendorId(),
-                        recorder.ProductId(),
-                        recorder.VolumePathNames(),
-                    )
-                };
-                let name = [vendor, product]
-                    .into_iter()
-                    .filter_map(Result::ok)
-                    .map(|text| text.to_string().trim().to_owned())
-                    .filter(|text| !text.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let drives = paths
+                let name = name_of(&recorder, &id);
+                // SAFETY: a plain COM call on the live recorder; the SAFEARRAY is handed to `variants`, which owns it.
+                let drives = unsafe { recorder.VolumePathNames() }
                     .map(|array| variants(array, variant_text))
                     .unwrap_or_default();
                 found.push(Recorder { id, name, drives });
@@ -1168,12 +1303,21 @@ mod imp {
             write_speeds.retain(|speed| *speed > 0);
             write_speeds.sort_unstable_by(|a, b| b.cmp(a));
             write_speeds.dedup();
+            let (mut free_bytes, mut total_bytes) = (bytes(free), bytes(total));
+            // M9.159: a BD-RE holds what the drive can format it to, which [`burn`] does when an image needs it.
+            if physical == MediaKind::BdRe
+                && let Ok(formats) = format_capacities(&recorder)
+            {
+                let most = super::room_when_formatted(physical, &formats, total_bytes).most;
+                total_bytes = total_bytes.max(most);
+                free_bytes = total_bytes;
+            }
             Ok(Some(Media {
                 kind: physical,
                 supported: true,
                 blank: blank.map(truthy).unwrap_or(false),
-                free_bytes: bytes(free),
-                total_bytes: bytes(total),
+                free_bytes,
+                total_bytes,
                 write_speeds,
                 layer_boundary: physical
                     .dual_layer()
@@ -1250,6 +1394,7 @@ mod imp {
                 layer_boundary: dual.then(|| layer_boundary(&recorder)).flatten(),
                 written_layer0: dual.then(|| written_layer0(&recorder)).flatten(),
                 media_id: media_id(&recorder, kind),
+                formats: kind.rewritable().then(|| format_capacities(&recorder)),
             })
         })
     }
@@ -1306,13 +1451,53 @@ mod imp {
                 layer0: boundary.layer0_sectors,
             });
         }
+        if !blank && (!physical.rewritable() || !request.erase_rewritable) {
+            return Err(BurnError::NotBlank);
+        }
+        // M9.159: an image that the disc cannot hold however it is formatted is refused before the disc is touched (it
+        // was erased first, then refused), and a BD-RE formatted too small for the image is formatted again.
+        let formats = physical
+            .rewritable()
+            .then(|| format_capacities(&recorder).ok())
+            .flatten();
+        let mut format_first = None;
+        // What the system's disc writing cannot write (M9.46: a DVD+R DL; M9.159: more than it sees on a BD-RE).
+        let mut written_here = physical == MediaKind::DvdPlusRDualLayer;
+        if let Some(formats) = &formats {
+            let room = room_on(&format, &recorder, !blank);
+            let room = super::room_when_formatted(physical, formats, room);
+            if room.most < size {
+                return Err(BurnError::TooLarge {
+                    needed: size,
+                    free: room.most,
+                });
+            }
+            written_here |= physical == MediaKind::BdRe && room.system < size;
+            if written_here
+                && room.as_it_is < size
+                && let Ok(blocks) = u32::try_from(size / SECTOR_BYTES)
+            {
+                format_first = formats.bd_re_format_for(blocks);
+            }
+        }
         let mut format = format;
+        let mut log = BurnLog::open(written_here.then_some(request.image.as_path()));
         // Written over from the start: a rewritable disc with something on it that is not erased first.
         let mut written_over = !blank;
-        if !blank {
-            if !physical.rewritable() || !request.erase_rewritable {
-                return Err(BurnError::NotBlank);
+        if let Some(wanted) = format_first {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(BurnError::Cancelled);
             }
+            drop(format);
+            progress(BurnStep::Formatting, 0.0);
+            format_disc(&recorder, wanted, &mut log)?;
+            progress(BurnStep::Formatting, 1.0);
+            format = writer(&recorder)?;
+            written_over = true;
+        } else if written_here {
+            // A BD-RE that already holds the image is written over from the start, as it is formatted.
+            written_over |= physical == MediaKind::BdRe;
+        } else if !blank {
             // M6.654: a disc IMAPI2 can erase is erased first (a BD-RE with something on it, written over, stopped with
             // "not enough space"); one it cannot is written over.
             if physical.erased_first() || erasable(&recorder) {
@@ -1344,22 +1529,25 @@ mod imp {
         let layer_break = request
             .layer_break
             .filter(|sectors| *sectors > 0 && u64::from(*sectors) < image_sectors);
-        if physical == MediaKind::DvdPlusRDualLayer {
+        if written_here {
             // M9.46: IMAPI2's Write gives a DVD+R DL a layer 0 of its own (half the image) after the host set it, so
-            // DiscCraft writes such a disc with its own commands.
+            // DiscCraft writes such a disc with its own commands; and a BD-RE that holds more than IMAPI2 writes on it
+            // (M9.159).
             drop(format);
             let sectors = u32::try_from(image_sectors).map_err(|_| BurnError::TooLarge {
                 needed: size,
                 free: room,
             })?;
-            write_dual_layer(
+            write_here(
                 &recorder,
+                physical,
                 file,
                 sectors,
                 request,
                 layer_break,
                 progress,
                 cancel,
+                &mut log,
             )?;
         } else {
             if let Some(wanted) = layer_break
@@ -1446,6 +1634,8 @@ mod imp {
     /// How long the drive may stay busy with a cache flush or a close before the writing is given up (finalizing a
     /// DVD+R DL writes its middle zones and the rest of layer 1 as lead-out).
     const CLOSE_BUSY_LIMIT: Duration = Duration::from_secs(3600);
+    /// How long a quick format of a BD-RE may take before it is given up (a 25 GB disc takes about half a minute).
+    const FORMAT_LIMIT: Duration = Duration::from_secs(1800);
     /// How many times one WRITE is sent again after the host's time limit ran out on it (MMC-5 4.1.9.1: a Group 1
     /// command is retried).
     const WRITE_RETRIES: u32 = 3;
@@ -1514,9 +1704,11 @@ mod imp {
     }
 
     impl BurnLog {
-        fn open(image: &Path) -> Self {
+        /// The record beside `image`, or one that keeps nothing for a writing that the system does.
+        fn open(image: Option<&Path>) -> Self {
             Self {
-                file: File::create(image.with_extension("burnlog.txt")).ok(),
+                file: image
+                    .and_then(|image| File::create(image.with_extension("burnlog.txt")).ok()),
                 started: Instant::now(),
             }
         }
@@ -1626,10 +1818,11 @@ mod imp {
 
     /// Writes `count` sectors of `data` at `lba` (M9.46): sent again while the drive is busy (its cache full), and
     /// after the host's time limit ran out, once the drive is ready, as its next writable address says (written:
-    /// done; not written: sent again).
+    /// done; not written: sent again). On a disc that is written over they are sent again in any case.
     fn write_sectors(
         recorder: &IDiscRecorder2,
         device: &IDiscRecorder2Ex,
+        kind: MediaKind,
         (lba, count): (u32, u16),
         data: &[u8],
         log: &mut BurnLog,
@@ -1689,6 +1882,10 @@ mod imp {
                         WRITE_BUSY_LIMIT,
                         log,
                     )?;
+                    // A disc that is written over has no next address: the same sectors are sent again.
+                    if kind.rewritable() {
+                        continue;
+                    }
                     let track = incomplete_track(recorder);
                     log.line(&format!("the incomplete track: {track:?}"));
                     let next = track.and_then(|track| track.next_writable);
@@ -1735,54 +1932,48 @@ mod imp {
         log.line(&format!("REQUEST SENSE: {said}"));
     }
 
-    /// Writes a blank DVD+R DL with DiscCraft's own MMC commands (M9.46), as MMC-5 lays the disc out (4.3.7.5): its
-    /// layer 0 made `layer_break` sectors (SEND DISC STRUCTURE, read back), the write speed asked (SET STREAMING), the
-    /// image written from sector 0 by WRITE (10) (the drive goes on to layer 1 where layer 0 ends), the drive's cache
-    /// flushed (SYNCHRONIZE CACHE), the track closed and the disc finalized with the minimal radius (CLOSE TRACK
-    /// SESSION 001b, then 101b, which MMC-5 recommends for DVD players: it writes the lead-in, both middle zones and
-    /// the lead-out). IMAPI2's own `Write` set the disc's layer 0 to half the image after DiscCraft had set it, and
-    /// gave up on a command the drive did not answer in time (M9.45). The recorder is held, and the system's media
-    /// change notices are off, while it writes. Each step goes into `<image>.burnlog.txt`.
-    fn write_dual_layer(
+    /// Writes a disc with DiscCraft's own MMC commands (M9.46). The recorder is held, and the system's media change
+    /// notices are off, while it writes. Each step goes into `<image>.burnlog.txt`.
+    ///
+    /// A blank DVD+R DL, as MMC-5 lays the disc out (4.3.7.5): its layer 0 made `layer_break` sectors (SEND DISC
+    /// STRUCTURE, read back), the write speed asked (SET STREAMING), the image written from sector 0 by WRITE (10) (the
+    /// drive goes on to layer 1 where layer 0 ends), the drive's cache flushed (SYNCHRONIZE CACHE), the track closed
+    /// and the disc finalized with the minimal radius (CLOSE TRACK SESSION 001b, then 101b, which MMC-5 recommends for
+    /// DVD players: it writes the lead-in, both middle zones and the lead-out). IMAPI2's own `Write` set the disc's
+    /// layer 0 to half the image after DiscCraft had set it, and gave up on a command the drive did not answer in time
+    /// (M9.45).
+    ///
+    /// A formatted BD-RE (M9.159): the image written over what is there from sector 0, and the drive's cache flushed.
+    /// Nothing is closed: the disc is complete once it is formatted.
+    #[allow(clippy::too_many_arguments)]
+    fn write_here(
         recorder: &IDiscRecorder2,
+        kind: MediaKind,
         file: File,
         sectors: u32,
         request: &BurnRequest,
         layer_break: Option<u32>,
         progress: &Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
         cancel: &Arc<AtomicBool>,
+        log: &mut BurnLog,
     ) -> Result<(), BurnError> {
-        let mut log = BurnLog::open(&request.image);
         log.line(&format!(
-            "DVD+R DL: {} ({sectors} sectors), layer break {layer_break:?}, speed {:?} sectors/s",
+            "{}: {} ({sectors} sectors), layer break {layer_break:?}, speed {:?} sectors/s",
+            kind.name(),
             request.image.display(),
             request.speed
         ));
         // M9.47: which drive, and which disc (a drive writes each media ID as its maker taught it).
-        // SAFETY: plain COM calls on the live recorder.
-        let (vendor, product, revision) = unsafe {
-            (
-                recorder.VendorId(),
-                recorder.ProductId(),
-                recorder.ProductRevision(),
-            )
-        };
+        // SAFETY: a plain COM call on the live recorder.
+        let revision = unsafe { recorder.ProductRevision() };
         log.line(&format!(
-            "recorder: {} {} {}, disc: {}",
-            vendor
-                .map(|text| text.to_string())
-                .unwrap_or_default()
-                .trim(),
-            product
-                .map(|text| text.to_string())
-                .unwrap_or_default()
-                .trim(),
+            "recorder: {} {}, disc: {}",
+            name_of(recorder, &request.recorder),
             revision
                 .map(|text| text.to_string())
                 .unwrap_or_default()
                 .trim(),
-            media_id(recorder, MediaKind::DvdPlusRDualLayer)
-                .map_or_else(|| "no media ID".to_owned(), |id| id.to_string())
+            media_id(recorder, kind).map_or_else(|| "no media ID".to_owned(), |id| id.to_string())
         ));
         let device: IDiscRecorder2Ex = recorder.cast().map_err(|failure| error(&failure))?;
         // SAFETY: plain COM calls on the live recorder.
@@ -1792,16 +1983,17 @@ mod imp {
                 .map_err(|failure| error(&failure))?;
             let _ = recorder.DisableMcn();
         }
-        let written = write_dual_layer_held(
+        let written = write_here_held(
             recorder,
             &device,
+            kind,
             file,
             sectors,
             request,
             layer_break,
             progress,
             cancel,
-            &mut log,
+            log,
         );
         // SAFETY: plain COM calls on the live recorder, undoing the two above.
         unsafe {
@@ -1815,11 +2007,12 @@ mod imp {
         written
     }
 
-    /// [`write_dual_layer`] while the recorder is held.
+    /// [`write_here`] while the recorder is held.
     #[allow(clippy::too_many_arguments)]
-    fn write_dual_layer_held(
+    fn write_here_held(
         recorder: &IDiscRecorder2,
         device: &IDiscRecorder2Ex,
+        kind: MediaKind,
         file: File,
         sectors: u32,
         request: &BurnRequest,
@@ -1830,10 +2023,12 @@ mod imp {
     ) -> Result<(), BurnError> {
         // A drive still telling of an earlier reset or disc change says so here, not to the first WRITE.
         wait_ready(device, "the drive before writing", WRITE_BUSY_LIMIT, log)?;
-        log.line(&format!("layer 0 before: {:?}", layer_boundary(recorder)));
-        if let Some(wanted) = layer_break {
-            place_layer_break(recorder, wanted, true)?;
-            log.line(&format!("layer 0 set: {:?}", layer_boundary(recorder)));
+        if kind.dual_layer() {
+            log.line(&format!("layer 0 before: {:?}", layer_boundary(recorder)));
+            if let Some(wanted) = layer_break {
+                place_layer_break(recorder, wanted, true)?;
+                log.line(&format!("layer 0 set: {:?}", layer_boundary(recorder)));
+            }
         }
         if let Some(speed) = request.speed {
             let kilobytes = crate::mmc::kilobytes_per_second(speed);
@@ -1871,7 +2066,7 @@ mod imp {
                     "it ends within sector {lba}, before its {sectors} sectors"
                 )));
             }
-            write_sectors(recorder, device, (lba, count), chunk, log)?;
+            write_sectors(recorder, device, kind, (lba, count), chunk, log)?;
             let done = lba.saturating_add(u32::from(count));
             let fraction = f64::from(done) / total;
             // `as` is exact enough for a fraction.
@@ -1882,7 +2077,7 @@ mod imp {
                 log.line(&format!(
                     "{:.0} % written (to sector {done}): {:.2}x",
                     fraction * 100.0,
-                    rate / f64::from(MediaKind::DvdPlusRDualLayer.sectors_per_second_at_1x())
+                    rate / f64::from(kind.sectors_per_second_at_1x())
                 ));
                 last_note = (Instant::now(), done);
                 next_note += 0.05;
@@ -1895,6 +2090,27 @@ mod imp {
             "SYNCHRONIZE CACHE",
             log,
         )?;
+        if kind == MediaKind::DvdPlusRDualLayer {
+            close_dual_layer(recorder, device, progress, log)?;
+        }
+        // M9.48: the speed asked for writing held for reading too; the disc is verified (and played) at the drive's
+        // own speed. A drive that does not take it reads as it did.
+        if request.speed.is_some() {
+            log.line(&format!(
+                "SET STREAMING the drive's defaults: {}",
+                set_streaming(device, &crate::mmc::performance_defaults())
+            ));
+        }
+        Ok(())
+    }
+
+    /// Closes the written track of a DVD+R DL and finalizes the disc.
+    fn close_dual_layer(
+        recorder: &IDiscRecorder2,
+        device: &IDiscRecorder2Ex,
+        progress: &Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
+        log: &mut BurnLog,
+    ) -> Result<(), BurnError> {
         let track = incomplete_track(recorder);
         log.line(&format!("written track: {track:?}"));
         let number = track.map_or(1, |track| track.track);
@@ -1916,14 +2132,6 @@ mod imp {
             layer_boundary(recorder),
             written_layer0(recorder)
         ));
-        // M9.48: the speed asked for writing held for reading too; the disc is verified (and played) at the drive's
-        // own speed. A drive that does not take it reads as it did.
-        if request.speed.is_some() {
-            log.line(&format!(
-                "SET STREAMING the drive's defaults: {}",
-                set_streaming(device, &crate::mmc::performance_defaults())
-            ));
-        }
         Ok(())
     }
 
@@ -2541,6 +2749,69 @@ mod tests {
         assert_eq!(MediaKind::DvdRom.name(), "DVD-ROM");
         assert!(MediaKind::DvdRom.is_dvd() && MediaKind::BdRom.is_blu_ray());
         assert!(!MediaKind::DvdMinusR.read_only() && !MediaKind::Other.read_only());
+    }
+
+    /// M9.159: a drive in a USB case whose vendor and product IMAPI2 leaves empty is named from its id; an id without
+    /// them names nothing.
+    #[test]
+    fn a_recorder_without_a_name_is_named_from_its_id() {
+        let id = r"\\?\usbstor#cdrom&ven_pioneer&prod_bd-rw___bdr-212m&rev_1.00#0001&0#{53f56308}";
+        assert_eq!(
+            super::name_in_id(id).as_deref(),
+            Some("PIONEER BD-RW BDR-212M")
+        );
+        assert_eq!(super::name_in_id("disk"), None);
+        assert_eq!(super::name_in_id(r"\\?\scsi#cdrom&rev_1.00#1"), None);
+    }
+
+    /// M9.159: what the system's disc writing can put on a BD-RE is its formatted size, 24.22 GB of the 25.03 GB that
+    /// an unformatted one offers; formatted without spare areas it holds all of them. A disc of another kind is as the
+    /// system sees it.
+    #[test]
+    fn a_bd_re_holds_what_it_is_formatted_to() {
+        use crate::mmc::{DiscFormat, FormatCapacities};
+        let way = |kind: u8, blocks: u32| DiscFormat {
+            blocks,
+            kind,
+            parameter: 2048,
+        };
+        let mut formats = FormatCapacities {
+            blocks: 12_219_392,
+            formatted: false,
+            formats: vec![
+                way(0x00, 11_826_176),
+                way(0x30, 11_826_176),
+                way(0x30, 12_088_320),
+                way(0x31, 12_219_392),
+            ],
+        };
+        let room = |kind: MediaKind, formats: &FormatCapacities, seen: u64| {
+            let room = super::room_when_formatted(kind, formats, seen);
+            (room.system, room.as_it_is, room.most)
+        };
+        let whole = 25_025_314_816;
+        let usual = 24_220_008_448;
+        assert_eq!(
+            room(MediaKind::BdRe, &formats, whole),
+            (usual, usual, whole)
+        );
+        // Formatted without spare areas before: the system's disc writing still sees the usual size.
+        formats.formatted = true;
+        assert_eq!(
+            room(MediaKind::BdRe, &formats, usual),
+            (usual, whole, whole)
+        );
+        // A drive that lists no way to format holds what it has.
+        formats.blocks = 11_826_176;
+        formats.formats.clear();
+        assert_eq!(room(MediaKind::BdRe, &formats, 0), (usual, usual, usual));
+        // A closed DVD-RW that the system sees as full can be erased to all of its size.
+        formats.blocks = 100;
+        formats.formats = vec![way(0x00, 2_295_104)];
+        assert_eq!(
+            room(MediaKind::DvdMinusRw, &formats, 5000),
+            (5000, 5000, 4_700_372_992)
+        );
     }
 
     /// The recorders are listed without failing on any computer (none on one without a recorder; a virtual drive

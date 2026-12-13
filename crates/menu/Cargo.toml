@@ -11,6 +11,7 @@ publish.workspace = true
 disccraft-project.workspace = true
 disccraft-photo.workspace = true
 encoding_rs.workspace = true
+chardetng.workspace = true
 filmcraft-text.workspace = true
 # M6.566: the subtitle formats read with craft-libs' caption files.
 craft-captions.workspace = true

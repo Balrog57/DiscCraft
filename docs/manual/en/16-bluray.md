@@ -82,7 +82,7 @@ button brings it up and takes it away; use it, for example, to choose another ch
    ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Only menus set as pop-ups are listed. A pop-up menu that
    no timeline chooses does not appear on the disc (the project check warns about it). The pop-up appears wherever the
    title is played from (a chapter, after a pop-up button jumps to a chapter, a resumed title): the player loads it
-   before the title plays.
+   before the title plays. It appears over the timeline's chapter playlists too.
 4. **Background Timeline** and **Background Frame** on the menu's **Pop-up** tab choose the video shown behind the menu
    in the Menu Viewer. The list holds the timelines that chose this menu in step 3. They are for seeing how the menu
    looks over the video, and do not go onto the disc. A menu with pages gets the same video on every page.

@@ -501,7 +501,6 @@ fn cut_and_joined(
     let own = picture_hashes(ffmpeg, &whole)?.0;
     assert_eq!(own.len(), 100);
     let at = |part: usize| packets.len() / packet * part / 100 * packet;
-    // (None of them in the last row of slices of a picture: a program stream does not tell that one from a whole one.)
     let cases: [&[(usize, usize)]; 4] = [
         &[(0, 58)],
         &[(0, 71)],

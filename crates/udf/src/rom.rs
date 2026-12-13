@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::desc::{self, Extent, Fid};
 use crate::image::UdfError;
 use crate::iso9660::{self, DirEntry, PathEntry};
-use crate::tree::TreeFile;
+use crate::tree::TreeContent;
 
 const SECTOR: u64 = 2048;
 /// The longest file an ISO 9660 directory record describes (a 32-bit data length).
@@ -149,63 +149,32 @@ fn unique_iso_name(wanted: &str, taken: &BTreeSet<String>) -> String {
     wanted.to_string()
 }
 
+/// (parent, name) to the folder's index.
+type DirIndex = BTreeMap<(Option<usize>, String), usize>;
+
 impl RomTree {
-    /// The tree of `files` (paths with `/` between the names). `reserved` are the root's own names (`VIDEO_TS`),
+    /// The tree of `content` (paths with `/` between the names). `reserved` are the root's own names (`VIDEO_TS`),
     /// which the content may not use.
     ///
     /// # Errors
     ///
     /// A name that cannot be written, the same path twice, a folder and a file of one name, a path deeper than
     /// ISO 9660 allows, a file of 4 GiB or more, too many entries, or a file that cannot be read.
-    pub(crate) fn build(files: &[TreeFile], reserved: &[&str]) -> Result<Self, UdfError> {
+    pub(crate) fn build(content: &TreeContent, reserved: &[&str]) -> Result<Self, UdfError> {
         let mut tree = RomTree::default();
+        let files = &content.files;
         if files.len() > MAX_ENTRIES {
             return Err(invalid("DVD-ROM content: too many files"));
         }
-        // (parent, name) to the folder's index; the names of each folder's files.
-        let mut dir_index: BTreeMap<(Option<usize>, String), usize> = BTreeMap::new();
+        let mut dir_index = DirIndex::new();
+        // The names of each folder's files.
         let mut file_names: BTreeSet<(Option<usize>, String)> = BTreeSet::new();
         for file in files {
             let names: Vec<&str> = file.path.split('/').collect();
             let Some((file_name, folders)) = names.split_last() else {
                 continue;
             };
-            if folders.len() > MAX_DEPTH {
-                return Err(invalid(format!(
-                    "DVD-ROM content: \"{}\" is more than {MAX_DEPTH} folders deep",
-                    file.path
-                )));
-            }
-            let mut parent = None;
-            for folder in folders {
-                check_name(folder, &file.path)?;
-                let key = (parent, (*folder).to_string());
-                let index = match dir_index.get(&key) {
-                    Some(index) => *index,
-                    None => {
-                        let index = tree.dirs.len();
-                        if index >= MAX_ENTRIES {
-                            return Err(invalid("DVD-ROM content: too many folders"));
-                        }
-                        tree.dirs.push(RomDir {
-                            name: (*folder).to_string(),
-                            iso_name: String::new(),
-                            parent,
-                            dirs: Vec::new(),
-                            files: Vec::new(),
-                            fe_lbn: 0,
-                            fids_lbn: 0,
-                            fids_len: 0,
-                            iso_lbn: 0,
-                            iso_size: 0,
-                            unique_id: 0,
-                        });
-                        let _ = dir_index.insert(key, index);
-                        index
-                    }
-                };
-                parent = Some(index);
-            }
+            let parent = tree.folder_at(&mut dir_index, folders, &file.path)?;
             check_name(file_name, &file.path)?;
             if !file_names.insert((parent, (*file_name).to_string())) {
                 return Err(invalid(format!(
@@ -237,6 +206,10 @@ impl RomTree {
                 unique_id: 0,
             });
         }
+        for folder in &content.folders {
+            let names: Vec<&str> = folder.split('/').collect();
+            let _ = tree.folder_at(&mut dir_index, &names, folder)?;
+        }
         for (parent, name) in &file_names {
             if dir_index.contains_key(&(*parent, name.clone())) {
                 return Err(invalid(format!(
@@ -246,6 +219,52 @@ impl RomTree {
         }
         tree.link(reserved)?;
         Ok(tree)
+    }
+
+    /// The folder `folders` (its names from the root down), made with those above it when it is not there yet;
+    /// `None` is the root. `path` is what an error names.
+    fn folder_at(
+        &mut self,
+        dir_index: &mut DirIndex,
+        folders: &[&str],
+        path: &str,
+    ) -> Result<Option<usize>, UdfError> {
+        if folders.len() > MAX_DEPTH {
+            return Err(invalid(format!(
+                "DVD-ROM content: \"{path}\" is more than {MAX_DEPTH} folders deep"
+            )));
+        }
+        let mut parent = None;
+        for folder in folders {
+            check_name(folder, path)?;
+            let key = (parent, (*folder).to_string());
+            let index = match dir_index.get(&key) {
+                Some(index) => *index,
+                None => {
+                    let index = self.dirs.len();
+                    if index >= MAX_ENTRIES {
+                        return Err(invalid("DVD-ROM content: too many folders"));
+                    }
+                    self.dirs.push(RomDir {
+                        name: (*folder).to_string(),
+                        iso_name: String::new(),
+                        parent,
+                        dirs: Vec::new(),
+                        files: Vec::new(),
+                        fe_lbn: 0,
+                        fids_lbn: 0,
+                        fids_len: 0,
+                        iso_lbn: 0,
+                        iso_size: 0,
+                        unique_id: 0,
+                    });
+                    let _ = dir_index.insert(key, index);
+                    index
+                }
+            };
+            parent = Some(index);
+        }
+        Ok(parent)
     }
 
     /// Fills each folder's lists (by name), the ISO 9660 names and the sizes that follow from the names.
@@ -621,7 +640,7 @@ pub(crate) fn file_extents(lbn: u32, size: u64) -> Result<Vec<Extent>, UdfError>
 #[cfg(test)]
 mod tests {
     use super::{RomTree, file_extents, fits_iso9660, unique_iso_name};
-    use crate::tree::TreeFile;
+    use crate::tree::{TreeContent, TreeFile};
     use std::collections::BTreeSet;
 
     /// M6.706: an ISO 9660 directory record holds a 32-bit length, so a file of 4 GiB - 1 bytes fits and one of
@@ -638,17 +657,20 @@ mod tests {
         );
     }
 
-    fn files(dir: &std::path::Path, paths: &[&str]) -> Vec<TreeFile> {
+    fn files(dir: &std::path::Path, paths: &[&str]) -> TreeContent {
         std::fs::create_dir_all(dir).unwrap();
         let source = dir.join("data.bin");
         std::fs::write(&source, vec![7_u8; 3000]).unwrap();
-        paths
-            .iter()
-            .map(|path| TreeFile {
-                path: (*path).to_string(),
-                source: source.clone(),
-            })
-            .collect()
+        TreeContent {
+            files: paths
+                .iter()
+                .map(|path| TreeFile {
+                    path: (*path).to_string(),
+                    source: source.clone(),
+                })
+                .collect(),
+            folders: Vec::new(),
+        }
     }
 
     fn temp(name: &str) -> std::path::PathBuf {
@@ -690,6 +712,13 @@ mod tests {
         ] {
             let result = RomTree::build(&files(&dir, paths), &["VIDEO_TS"]);
             assert!(result.is_err(), "{paths:?}");
+        }
+        // So is a folder the content cannot have (M6.791): the disc's own, one named as a file, one too deep.
+        for folder in ["VIDEO_TS", "a.txt", "1/2/3/4/5/6/7/8", "a//b", ".."] {
+            let mut content = files(&dir, &["a.txt"]);
+            content.folders.push(folder.to_string());
+            let result = RomTree::build(&content, &["VIDEO_TS"]);
+            assert!(result.is_err(), "{folder}");
         }
         // Seven folders deep is the limit, and fine.
         assert!(RomTree::build(&files(&dir, &["1/2/3/4/5/6/7/ok.txt"]), &["VIDEO_TS"]).is_ok());

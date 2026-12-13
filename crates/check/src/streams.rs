@@ -4,7 +4,8 @@ use crate::warning;
 use disccraft_dvd::TimelineRate;
 use disccraft_project::{DiscKind, Problem, Project};
 
-/// Appends the timelines whose streams ask more of a DVD than it plays, and the subtitles whose text does not fit.
+/// Appends the timelines whose streams ask more of a DVD than it plays, and the subtitles whose text does not fit or
+/// cannot be drawn.
 pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     if project.settings.kind == DiscKind::Dvd {
         for rate in disccraft_dvd::timeline_rates(project) {
@@ -12,8 +13,16 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
                 problems.push(problem);
             }
         }
+        // (One over the limit is said above, and one that cannot be sent at all stops the build.)
+        let barely = disccraft_dvd::barely_sent(project).into_iter();
+        problems.extend(
+            barely
+                .filter(|rate| rate.total() <= TimelineRate::LIMIT)
+                .map(|rate| too_high(&rate)),
+        );
     }
     check_gaps(project, problems);
+    check_characters(project, problems);
     for overflow in disccraft_dvd::streams::overflowing_subtitles(project) {
         // One result a subtitle, with its track and its in and out points, as Encore lists them.
         let place = match overflow.span {
@@ -30,6 +39,60 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
             format!(
                 "{} {} subtitle overflow: {place}",
                 overflow.kind, overflow.id
+            ),
+        ));
+    }
+}
+
+/// The most characters a problem names.
+const MOST_CHARACTERS: usize = 8;
+
+/// Characters with their numbers, as a window has no font for them either; the first few.
+fn named(characters: &[char]) -> String {
+    let mut named: Vec<String> = characters
+        .iter()
+        .take(MOST_CHARACTERS)
+        .map(|c| format!("{c} (U+{:04X})", u32::from(*c)))
+        .collect();
+    if characters.len() > MOST_CHARACTERS {
+        named.push("...".to_owned());
+    }
+    named.join(" ")
+}
+
+/// M6.822: the subtitles with characters that no font of this computer has, which are boxes on the disc; M6.835: and
+/// the menus with such characters.
+fn check_characters(project: &Project, problems: &mut Vec<Problem>) {
+    for menu in project.menus.values() {
+        let characters = disccraft_menu::menu_characters_without_a_font(menu);
+        if !characters.is_empty() {
+            problems.push(warning(
+                "menuCharacters",
+                format!(
+                    "menu {} has characters without a font: {}",
+                    menu.id.0,
+                    named(&characters)
+                ),
+            ));
+        }
+    }
+    for missing in disccraft_dvd::streams::characters_without_a_font(project) {
+        let place = if missing.track > 0 {
+            format!(
+                "subtitle track {}, {}",
+                missing.track,
+                disccraft_project::format_time(missing.start, &project.settings)
+            )
+        } else {
+            format!("slide {}", missing.slide)
+        };
+        problems.push(warning(
+            "subtitleCharacters",
+            format!(
+                "{} {} subtitles have characters without a font: {place}: {}",
+                missing.kind,
+                missing.id,
+                named(&missing.characters)
             ),
         ));
     }
@@ -54,25 +117,104 @@ pub(crate) fn check_gaps(project: &Project, problems: &mut Vec<Problem>) {
 
 /// A timeline whose video (used as it is) and audio together are over the DVD's limit.
 fn rate_problem(rate: &TimelineRate) -> Option<Problem> {
-    (rate.total() > TimelineRate::LIMIT).then(|| {
-        warning(
-            "timelineBitrateTooHigh",
-            format!(
-                "timeline {} bit rate {} exceeds {} bits per second (video {}, audio {})",
-                rate.timeline,
-                rate.total(),
-                TimelineRate::LIMIT,
-                rate.video,
-                rate.audio
-            ),
-        )
-    })
+    (rate.total() > TimelineRate::LIMIT).then(|| too_high(rate))
+}
+
+fn too_high(rate: &TimelineRate) -> Problem {
+    warning(
+        "timelineBitrateTooHigh",
+        format!("timeline {} {}", rate.timeline, rate.problem()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::rate_problem;
+    use super::{check_characters, rate_problem};
     use disccraft_dvd::TimelineRate;
+    use disccraft_project::{Project, SubtitleCue, SubtitleTrack, Tick};
+
+    /// M6.835: the characters of a menu that no font has are named once a menu; those of a hidden button are not.
+    #[test]
+    fn menu_characters_without_a_font_are_named() {
+        use disccraft_project::Link;
+        let mut project = Project::default();
+        let menu = project.add_menu(None).unwrap();
+        for label in ["\u{f0000}\u{f0000}", "\u{f0001}"] {
+            project
+                .add_button(menu, label.to_owned(), None, Link::NotSet)
+                .unwrap();
+        }
+        let mut problems = Vec::new();
+        check_characters(&project, &mut problems);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let problem = problems.first().unwrap();
+        assert_eq!(problem.code, "menuCharacters");
+        assert!(
+            problem.message.starts_with(&format!("menu {} has", menu.0))
+                && problem
+                    .message
+                    .ends_with("\u{f0000} (U+F0000) \u{f0001} (U+F0001)"),
+            "{}",
+            problem.message
+        );
+        for button in &mut project.menus.get_mut(&menu).unwrap().buttons {
+            button.hidden = true;
+        }
+        problems.clear();
+        check_characters(&project, &mut problems);
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// M6.822: characters that would be boxes on the disc are named once a track, with the first subtitle's time.
+    #[test]
+    fn characters_without_a_font_are_named() {
+        let mut project = Project::default();
+        let cue = |second: i64, text: &str| SubtitleCue {
+            start: Tick(second * 254_016_000_000),
+            end: Tick((second + 1) * 254_016_000_000),
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let asset = project
+            .add_asset(std::path::Path::new("movie.srt"))
+            .unwrap();
+        // Private use characters, which no font has.
+        project.assets.get_mut(&asset).unwrap().cues = Some(vec![
+            cue(1, "ABC"),
+            cue(4, "\u{f0000}A\u{f0001}"),
+            cue(6, "<i>\u{f0000}</i>"),
+        ]);
+        let timeline = project.add_empty_timeline(None).unwrap();
+        project
+            .timeline_mut(timeline)
+            .unwrap()
+            .subtitles
+            .push(SubtitleTrack {
+                stream: 0,
+                asset,
+                language: "en".to_owned(),
+                group: 0,
+                spans: Vec::new(),
+            });
+        let mut problems = Vec::new();
+        check_characters(&project, &mut problems);
+        assert_eq!(problems.len(), 1);
+        let problem = problems.first().unwrap();
+        assert_eq!(problem.code, "subtitleCharacters");
+        let (place, characters) = problem
+            .message
+            .split_once("without a font: ")
+            .unwrap()
+            .1
+            .split_once(": ")
+            .unwrap();
+        // (A computer without any font lacks the letters too.)
+        if cfg!(windows) {
+            assert_eq!(characters, "\u{f0000} (U+F0000) \u{f0001} (U+F0001)");
+            assert_eq!(place, "subtitle track 1, 00;00;04;00");
+        }
+    }
 
     /// Video and audio together over 9.8 Mbit/s are reported; at the limit they are not.
     #[test]

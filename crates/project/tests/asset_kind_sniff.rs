@@ -70,6 +70,23 @@ fn kind(head: &[u8], name: &str) -> AssetKind {
     AssetKind::from_contents(head, path, AssetKind::guess_from_path(path))
 }
 
+/// M6.797: GIF, WebP, HEIC and AVIF files are pictures by their first bytes, and every picture DiscCraft reads by its
+/// name.
+#[test]
+fn pictures_of_phones_and_of_the_web_are_pictures() {
+    for picture in [
+        b"GIF89a\x01\x00\x01\x00".to_vec(),
+        b"RIFF\x1a\x00\x00\x00WEBPVP8L".to_vec(),
+        ftyp(b"heic"),
+        ftyp(b"avif"),
+    ] {
+        assert_eq!(kind(&picture, "notes.dat"), AssetKind::Image);
+    }
+    for extension in disccraft_project::IMAGE_EXTENSIONS {
+        assert_eq!(kind(&[], &format!("picture.{extension}")), AssetKind::Image);
+    }
+}
+
 /// The decision from the first bytes and the name, file by file.
 #[test]
 fn the_first_bytes_decide_where_they_name_a_format_disccraft_reads() {
@@ -95,20 +112,13 @@ fn the_first_bytes_decide_where_they_name_a_format_disccraft_reads() {
     assert_eq!(kind(&png(), "composition.ecproj"), AssetKind::Video);
     assert_eq!(kind(&wav(), "session.scraft"), AssetKind::Audio);
     assert_eq!(kind(b"PK\x03\x04", "picture.pcraft"), AssetKind::Image);
-    // No signature DiscCraft reads: the name decides (raw AC-3, a GIF, a ZIP, nothing at all).
+    // No signature DiscCraft reads: the name decides (raw AC-3, a ZIP, nothing at all).
     assert_eq!(
         kind(&[0x0B, 0x77, 0x12, 0x34], "sound.ac3"),
         AssetKind::Audio
     );
-    assert_eq!(
-        kind(b"GIF89a\x01\x00\x01\x00", "picture.png"),
-        AssetKind::Image
-    );
     assert_eq!(kind(b"PK\x03\x04", "clip.mp4"), AssetKind::Video);
-    assert_eq!(
-        kind(b"GIF89a\x01\x00\x01\x00", "notes.dat"),
-        AssetKind::Other
-    );
+    assert_eq!(kind(b"PK\x03\x04", "notes.dat"), AssetKind::Other);
     assert_eq!(kind(&[], "clip.mov"), AssetKind::Video);
     assert_eq!(kind(&[], "notes.docx"), AssetKind::Other);
     // Hostile bytes: some kind, never a panic.

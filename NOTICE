@@ -71,7 +71,9 @@ mcp`, with craft-jsonrpc; the same revision), craft-color-ui (the colour wells a
 craft-automation (the control channel of `disccraft --control`
 the Crafting Apps share: its loopback server and sign-in, its UI-thread channel and its synthetic input, and the client of
 `disccraft-cli mcp --bridge`; the same revision), craft-sniff (an imported file's kind from its first
-bytes; the same revision), craft-settings (the settings file, config.toml, as the Crafting Apps keep theirs; the
+bytes; the same revision), craft-image-codecs and craft-cms (photos with a colour profile of their own, HEIC and AVIF
+pictures; revision f8b06067d2eaad5253971e5210f02a0081750147, the one PhotoCraft uses; HEIC through the heic-rs crate,
+licensed under the MIT License or the Apache License 2.0), craft-settings (the settings file, config.toml, as the Crafting Apps keep theirs; the
 same revision), craft-dialogs (native file dialogs that never hold up a frame; the same
 revision), craft-update (Help > Check for Updates...: finding, downloading and installing a newer release; the
 same revision), craft-platform (the autosave timer and recovery folder, the log file and the crash log; the same

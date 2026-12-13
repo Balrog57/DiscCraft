@@ -37,8 +37,8 @@
   >   in the same position, highlighted with the disc's highlight shape, and linked to that chapter. Buttons that only
   >   change settings (subtitles, commentary, pages) are not placed. The disc starts from that menu, and titles return
   >   to the menu. Adjust buttons manually or with an AI agent (MCP).
-  > - SD discs that put MPEG-2 directly onto a DVD may have chapters that do not start at closed GOPs. This appears in
-  >   the project check (that video will be transcoded).
+  > - The MPEG-2 of SD discs goes onto a DVD as it is, and its chapters start at its GOPs. Two chapters in one GOP
+  >   appear in the project check.
 - **File ▸ Import ▸ Menu… / Pop-up Menu… / Menu Page…** (Shift+Ctrl+I / Shift+Ctrl+K / Shift+Ctrl+U): Converts layered
   PSD files (or PhotoCraft `.pcraft` files) into menus. Only the menu appears in the Project panel (the PSD is part of
   the menu, not listed as an asset; deleting the menu deletes the PSD). Projects from previous versions that listed such
@@ -61,9 +61,10 @@ and size estimates are filled in.
 
 ### Interlaced Video
 
-Interlaced video from camcorders or recorders (1080i, 576i / 480i; MPEG-2 or H.264) can also be read. If it matches the
-frame rate of the DVD, the two fields are kept separate when placed on the DVD, preserving the smooth motion of the
-original. Progressive 59.94p or 50p video also keeps the smooth motion of the original on a DVD or a 1080i Blu-ray.
+Interlaced video from camcorders, recorders or editing software (1080i, 576i / 480i; MPEG-2, H.264, ProRes and others)
+can also be read. If it matches the frame rate of the DVD, the two fields are kept separate when placed on the DVD,
+preserving the smooth motion of the original. Progressive 59.94p or 50p video also keeps the smooth motion of the
+original on a DVD or a 1080i Blu-ray.
 
 > **Details**
 >
@@ -119,6 +120,7 @@ all the following conditions (preserving picture quality and speeding up builds)
 - The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
   for the entire file.
 - The video starts no more than a second after the sound.
+- The video is not marked to be shown turned (as that of a phone held upright is): it is converted, the right way up.
 - For 1080i, the timeline contains only that single clip.
 
 Recordings that start in the middle of a GOP or end in the middle of a picture (a broadcast recording, a file split by
@@ -127,9 +129,13 @@ and the last one, cut short, is left out. Such recordings joined into one transp
 when they were all made the same way. The same goes for files whose video
 starts up to a second after the sound (an MP4 or MKV cut without conversion, for example).
 
+An MP4 or MOV cut without conversion in the middle of a GOP (with `ffmpeg -ss … -c copy`, for example) hides the pictures
+before the cut. Only the pictures from the cut to the start of the next GOP are converted, and the rest goes onto the disc
+directly. With **Keep source video** on, the build refuses such a file.
+
 Such clips go onto the disc directly even if trimmed. In and out points snap to the nearest start of a GOP (out points
-to the end of the file too), and the file's own audio is cut to the same range. For files that show B-pictures before the
-I-picture a GOP starts with (open GOP), the clip ends a few frames earlier.
+to the end of the file too), and the file's own audio is cut to the same range. In front of a GOP that shows B-pictures
+before its I-picture (open GOP), the out point is on the first of those, a few frames before the GOP's in point.
 
 ### HD MPEG-2 for Direct Inclusion in HD Blu-ray
 
@@ -170,8 +176,8 @@ extension decides.
 | Type | Extensions |
 |---|---|
 | Video | mp4, mov, m4v, avi, mkv, webm, mxf, m2v, m1v, mpg, mpeg, vob, m2ts, mts, m2t, ts, dv, dif, ogv, 3gp, 3g2 |
-| Audio | wav, ac3, eac3, ec3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff |
-| Image | png, jpg, jpeg, bmp, tif, tiff, psd, psb, pcraft, svg |
+| Audio | wav, ac3, eac3, ec3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff, caf |
+| Image | png, jpg, jpeg, jpe, bmp, tif, tiff, heic, heif, hif, avif, webp, gif, tga, psd, psb, pcraft, svg |
 | Subtitle | srt, vtt, txt, ass, ssa, scc, mcc, stl, ttml, dfxp, smi, sami, idx (VobSub), sup (PGS) |
 | Menu Design | psd, pcraft |
 | Craft Documents | `.scraft` (SoundCraft session → audio), `.ecproj` (EffectCraft project → video), `.fcproj` (FilmCraft sequence → timeline) |
@@ -183,7 +189,10 @@ not at 48 kHz is brought to 48 kHz by a conversion that keeps the treble (band-l
 with five to eight channels stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s (5.0 gets a silent LFE; the side and
 back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back center of 6.1 into both at −3 dB). Other
 converted sound becomes stereo at 192 kbit/s. Menu and slideshow sound stays stereo, with the surrounds mixed into their
-sides too (the center and the surrounds at −3 dB; the LFE is left out). Sound that an older version converted to stereo
+sides too (the center and the surrounds at −3 dB; the LFE is left out). The channels go to the speakers the file names
+(the channel mask of a WAV or a FLAC, for example), else to the usual ones for their number. A recording whose sound
+changes on the way (from stereo to 5.1, for example) has the channels of its largest part, silent where they are not
+used. Sound that an older version converted to stereo
 stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next build convert it again.
 
 > **Details**
@@ -199,6 +208,10 @@ stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next
 >   down). Larger audio reduces the peak video bitrate (stream limit is 48 Mbps).
 > - On PAL DVDs, 48 kHz MPEG-1 Layer II (`.mp2`, `.mpa`) also goes in directly. On NTSC DVDs and Blu-rays, it is
 >   converted (NTSC players may not support MPEG audio).
+> - The sound of old digital cameras, voice recorders and telephone recordings (G.711 µ-law and A-law, IMA and Microsoft
+>   ADPCM) is read too, in a WAV file or as the sound of an AVI, MOV or MKV video. So is a WAV file that holds MP3.
+> - A CAF file (sound from a Mac or an iPhone) can be PCM, Apple Lossless, G.711 or IMA ADPCM. Apple Lossless and FLAC
+>   are read at 96 or 192 kHz too, in an MP4, M4A or MKV file.
 > - A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time.
 
 On Blu-ray, a whole standalone FLAC track with a compatible 48, 96 or 192 kHz layout is decoded to LPCM without
@@ -230,12 +243,32 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 >   audio stream. For DVCPRO50, CH3 / CH4 is the second stream. For DVCPRO HD, the pairs CH1 / CH2 to CH7 / CH8 are
 >   the first to fourth streams.
 
+### Photos and Images
+
+Photos are shown in the colors their files say. An iPhone's photos (Display P3), those of a camera set to Adobe RGB and
+pictures saved by Photoshop are converted so that they look the same in the disc's video, and they have the same colors
+in slideshows and in menus.
+
+> **Details**
+>
+> - Color profiles (ICC) are read from JPEG, PNG, TIFF, WebP, HEIC and AVIF files and from RGB Photoshop documents
+>   (PSD). A camera's JPEG that has no profile and says Adobe RGB only in its Exif data is read as Adobe RGB too.
+> - CMYK pictures for print are converted by their profile; without one, they are taken as print on coated paper.
+> - Photos taken with the camera held upright are shown upright (the Exif orientation of a JPEG, the rotation of a
+>   HEIC).
+> - HEIC files (`.heic`, `.heif`, `.hif`) are read as smartphones write them. The 4:2:2 `.hif` files of some cameras and
+>   files that hold a burst of pictures cannot be read: export them as JPEG and import those.
+> - The first picture of a GIF is used as an image.
+
 ### Other Files
 
 - MPEG-1 / MPEG-2 video inside AVI files (written by capture cards or conversion software) is read along with the AVI
   audio and converted for the disc.
+- Video stored without loss in an older format is read too: QuickTime Animation in a `.mov`, HuffYUV, UT Video (8-bit)
+  and FFV1 in an `.avi`, `.mkv` or `.mov`.
 - SVG is drawn at the display size, so it does not blur.
-- Subtitle text supports UTF-8 / UTF-16 / Shift_JIS.
+- Subtitle text supports UTF-8 / UTF-16 / Shift_JIS, and the older encodings of other languages (Windows-1252, GBK and
+  so on), which are recognized from the text.
 - If an EffectCraft project (`.ecproj`) has multiple compositions, choose the one to use in the asset's **Composition**
   property (if none is chosen, the composition open in EffectCraft is used). Importing the same file again allows using
   different compositions for each asset.
@@ -254,7 +287,9 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 
 - The Project panel rows show dimensions, frame rate, length, and whether conversion is needed.
 - Assets that do not match standards are automatically converted during the build. Audio becomes Dolby Digital (AC-3) at
-  192 kbps (448 kbps for 5.1); video bitrate is determined by capacity (default up to 9.8 Mbps).
+  192 kbps (448 kbps for 5.1); video bitrate is determined by capacity (default up to 9.8 Mbps). When the pictures around
+  a cut between the clips of a DVD timeline are too large to be read in time with the sound, the build converts the clips
+  of that timeline once more at a lower peak.
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
 - The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
@@ -263,9 +298,11 @@ DV is read using DiscCraft's own decoder. Supported formats include AVI captured
 > - Direct-use MPEG-2: Elementary stream (`.m2v`), program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the
 >   like) with combined video and audio (AC-3 audio also goes in directly), and video at 704×480, 352×480, or 352×240
 >   (PAL: 576 / 288 lines).
-> - The **Field Type** in video properties uses the same terms as Encore: **No Fields (Progressive Scan)**, **Odd Field
->   First**, **Even Field First** (read from MPEG-2 and H.264 headers; for H.264, from the first picture's header.
->   Interlaced H.264 in MP4 and MKV is reported as Odd Field First).
+> - The **Field Type** in video properties uses the same terms as Encore: **No Fields (Progressive Scan)**,
+>   **Odd Field First**, **Even Field First**. It is read from the headers of the video itself for MPEG-2, H.264, DV,
+>   ProRes and FFV1 (and HEVC, where they say), and from those of the file (MOV, MP4, MKV, MXF or AVI) for the others,
+>   such as DNxHD, UT Video, HuffYUV and uncompressed video. A DNxHD `.mov` does not always say it there: such a file is taken for
+>   progressive video. Where an H.264 file's own headers contradict each other about the order, its moving pictures decide.
 
 ### Editing and Replacing
 
@@ -407,8 +444,9 @@ horizontally.
 >   16:9 (1.4587), Anamorphic 2:1 (2.0), HD Anamorphic 1080 (1.333), DVCPRO HD (1.5).
 > - Thumbnails, monitor, and conversions all follow the selected shape; completed conversions are recreated. New
 >   timelines created from this video become 16:9 or 4:3 based on the selected shape.
-> - Videos going directly onto the disc (MPEG-2 for DVD) are not transcoded but enter with the timeline's declared shape
->   (using a copy in the build cache with only header bits changed).
+> - Videos going directly onto the disc (MPEG-2 for DVD) are not transcoded for the shape you choose but enter declaring
+>   it (using a copy in the build cache with only header bits changed). One of another shape than its timeline (a 4:3
+>   video on a 16:9 timeline, for example) is transcoded like any other video, with black bars to keep its shape.
 > - For still images, **Ignore alpha channel** is also available (draws colors as-is without using transparency; useful
 >   for broken alpha channels). If nothing is selected, still images at DVD frame sizes (720×480, 720×486, 720×576) use
 >   SD pixels; other sizes use Square Pixels.

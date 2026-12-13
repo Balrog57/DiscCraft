@@ -4,6 +4,7 @@ use crate::ids::{AssetId, TimelineId};
 use crate::io::ProjectError;
 use crate::link::Link;
 use crate::model::{AssetKind, Project};
+use crate::user_ops::UserOp;
 use filmcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
@@ -435,6 +436,16 @@ pub struct Slideshow {
     /// Action at slideshow end.
     #[serde(default)]
     pub end_action: Link,
+    /// Where to go when the title the end action plays is over (Encore's Override, M6.873).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_link: Option<Link>,
+    /// Where the remote's Menu key goes while the slideshow plays from a DVD (M6.873; the last menu, as a new
+    /// timeline's, unless it is set).
+    #[serde(default = "last_menu", skip_serializing_if = "is_last_menu")]
+    pub menu_remote: Link,
+    /// Remote operations prohibited while the slideshow plays, besides the disc's (M6.873).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prohibited_ops: Vec<UserOp>,
     /// The title's own parental level (M6.363): `None` the disc's, `Some(0)` none, `Some(1..=8)` that level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parental_level: Option<u8>,
@@ -459,6 +470,14 @@ pub struct Slideshow {
     /// Encore's "Random Pan & Zoom": every slide without an effect of its own gets one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub random_pan_zoom: bool,
+}
+
+fn last_menu() -> Link {
+    Link::LastMenu
+}
+
+fn is_last_menu(link: &Link) -> bool {
+    *link == Link::LastMenu
 }
 
 fn is_no_transition(kind: &TransitionKind) -> bool {
@@ -619,6 +638,9 @@ impl Project {
                 slides: Vec::new(),
                 audio: None,
                 end_action: Link::NotSet,
+                override_link: None,
+                menu_remote: Link::LastMenu,
+                prohibited_ops: Vec::new(),
                 description: String::new(),
                 // Encore counts them in timecode: 00;00;06;00 and 00;00;02;00 at the disc's rate.
                 slide_duration: timecode_seconds(&self.settings, DEFAULT_SLIDE_SECONDS),
@@ -1100,6 +1122,41 @@ mod tests {
     use super::{Link, Playlist, PlaylistItem};
     use std::error::Error;
     use std::path::Path;
+
+    /// M6.873: a slideshow's remote menu is the last menu unless it is set (older files have none), and its links follow
+    /// what they name.
+    #[test]
+    fn a_slideshows_links_are_kept_copied_and_cleared() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let show = project.add_slideshow(None)?;
+        let written = serde_json::to_string(&project)?;
+        assert!(!written.contains("menuRemote") && !written.contains("overrideLink"));
+        let read: Project = serde_json::from_str(&written)?;
+        let found = read.slideshow(show).ok_or("no slideshow")?;
+        assert_eq!(found.menu_remote, Link::LastMenu);
+
+        let itself = Link::Slideshow { id: show };
+        let found = project.slideshow_mut(show).ok_or("no slideshow")?;
+        found.menu_remote = itself.clone();
+        found.override_link = Some(itself.clone());
+        let read: Project = serde_json::from_str(&serde_json::to_string(&project)?)?;
+        assert_eq!(read, project);
+        let crate::Duplicate::Slideshow(twin) =
+            project.duplicate(crate::Duplicate::Slideshow(show))?
+        else {
+            return Err("not a slideshow".into());
+        };
+        let copy = project.slideshow(twin).ok_or("no copy")?;
+        assert_eq!(copy.menu_remote, Link::Slideshow { id: twin });
+        // The original goes: nothing points at it any more.
+        let found = project.slideshow_mut(twin).ok_or("no copy")?;
+        (found.menu_remote, found.override_link) = (itself.clone(), Some(itself));
+        project.remove_slideshow(show)?;
+        let left = project.slideshow(twin).ok_or("no copy")?;
+        assert_eq!(left.menu_remote, Link::NotSet);
+        assert_eq!(left.override_link, Some(Link::NotSet));
+        Ok(())
+    }
 
     #[test]
     fn a_new_slideshow_counts_its_lengths_in_timecode() -> Result<(), Box<dyn Error>> {

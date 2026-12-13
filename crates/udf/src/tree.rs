@@ -29,6 +29,16 @@ pub struct TreeFile {
     pub source: PathBuf,
 }
 
+/// What an image holds beside the disc's own folders (its DVD-ROM / BD-ROM content).
+#[derive(Debug, Clone, Default)]
+pub struct TreeContent {
+    /// The files.
+    pub files: Vec<TreeFile>,
+    /// Folders (paths inside the image) that are there whether files are in them or not (M6.791: a folder without
+    /// files was left out). One the files' paths make may be among them.
+    pub folders: Vec<String>,
+}
+
 /// A node in the image tree.
 struct Node {
     /// Whether this node is a directory.

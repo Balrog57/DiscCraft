@@ -1,5 +1,5 @@
 //! Subtitle files: SRT, WebVTT and timecoded text scripts (one cue per line: start, end, text), in UTF-8, UTF-16
-//! (with a byte-order mark) or Shift_JIS (common for Japanese SRT files).
+//! (with a byte-order mark), Shift_JIS (common for Japanese SRT files) or another older encoding ([`decode_text`]).
 //!
 //! The formats follow their public descriptions: SRT (numbered blocks, `HH:MM:SS,mmm --> HH:MM:SS,mmm`), WebVTT
 //! (W3C WebVTT: a `WEBVTT` header, optional cue identifiers, `[HH:]MM:SS.mmm --> ...`, `NOTE` / `STYLE` /
@@ -13,13 +13,15 @@
 //! (2005), "Structure of image scripts", "Structure of FAB image scripts" and "Importing image-based subtitle
 //! scripts" (the colour mapping); no other reader of these scripts was looked at (AGENTS.md rule 3).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 use disccraft_project::{DiscSettings, Tick, format_time, parse_time};
 
 use crate::MenuError;
 use crate::subtitle::{
-    Cue, MAX_CUES, MAX_SRT_BYTES, parse_srt, parse_srt_time_ticks, process_block, strip_tags_text,
+    Cue, MAX_CUES, MAX_SRT_BYTES, override_look, parse_srt, parse_srt_time_ticks, process_block,
+    strip_tags_text, with_line_feeds, without_overrides,
 };
 
 /// The caption files read with craft-captions, by extension (M6.566).
@@ -102,6 +104,28 @@ pub fn asset_cues(
     }
 }
 
+/// The subtitles of a timeline's `track`, whose asset is `asset`, at their times on the timeline (M6.820: the file's
+/// times, moved with the timeline's clips), each with its number among the asset's ([`asset_cues`]). Those in a part
+/// that was cut out of the timeline are left out.
+///
+/// # Errors
+///
+/// As [`asset_cues`].
+pub fn track_cues(
+    track: &disccraft_project::SubtitleTrack,
+    asset: &disccraft_project::Asset,
+    settings: &DiscSettings,
+) -> Result<Vec<(usize, Cue)>, MenuError> {
+    Ok(asset_cues(asset, settings)?
+        .into_iter()
+        .enumerate()
+        .filter_map(|(number, mut cue)| {
+            (cue.start, cue.end) = track.on_timeline(cue.start, cue.end)?;
+            Some((number, cue))
+        })
+        .collect())
+}
+
 /// Reads a subtitle file into cues sorted by start time. Timecodes in a text script use the project's frame rate.
 pub fn read_subtitles(path: &Path, settings: &DiscSettings) -> Result<Vec<Cue>, MenuError> {
     let display = path.display();
@@ -123,7 +147,16 @@ pub fn read_subtitles(path: &Path, settings: &DiscSettings) -> Result<Vec<Cue>, 
         SubtitleFormat::Captions(craft_captions::Format::Stl) => {
             caption_cues(&bytes, craft_captions::Format::Stl)
         }
-        SubtitleFormat::Captions(format) => caption_cues(text.as_bytes(), format),
+        SubtitleFormat::Captions(format) => {
+            let cues = caption_cues(text.as_bytes(), format);
+            match format {
+                craft_captions::Format::Ass => cues.map(|mut cues| {
+                    place_ass_cues(&mut cues, &text);
+                    cues
+                }),
+                _ => cues,
+            }
+        }
     };
     cues.map_err(|e| MenuError::Invalid(format!("{display}: {e}")))
 }
@@ -155,6 +188,84 @@ fn caption_cues(bytes: &[u8], format: craft_captions::Format) -> Result<Vec<Cue>
     Ok(cues)
 }
 
+/// M6.834: gives `cues`, read from the ASS / SSA script `text`, the places that the script's styles and the events'
+/// own tags give them. Each is the event that begins with it (to a hundredth of a second, as the script's times are)
+/// and has its text.
+fn place_ass_cues(cues: &mut [Cue], text: &str) {
+    let places = disccraft_project::AssPlaces::of_script(text);
+    // Without the tags, line breaks and spaces, which the two readings may leave otherwise.
+    let bare = |text: &str| -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, tags)) = rest.split_once('{') {
+            let Some((_, behind)) = tags.split_once('}') else {
+                break;
+            };
+            out.push_str(before);
+            rest = behind;
+        }
+        out.push_str(rest);
+        for space in ["\\N", "\\n", "\\h"] {
+            out = out.replace(space, "\n");
+        }
+        let mut out = strip_tags_text(&out);
+        out.retain(|c| !c.is_whitespace());
+        out
+    };
+    let mut events: BTreeMap<(i64, String), VecDeque<u8>> = BTreeMap::new();
+    let mut inside = false;
+    // How many fields an event has, the last its text, and which are its start and its style.
+    let (mut fields, mut start, mut style) = (10usize, 1usize, 3usize);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':').filter(|_| inside) else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("Format") {
+            let names: Vec<&str> = value.split(',').map(str::trim).collect();
+            let field = |name: &str| names.iter().position(|one| one.eq_ignore_ascii_case(name));
+            if let (Some(starts), Some(styled)) = (field("Start"), field("Style")) {
+                (fields, start, style) = (names.len(), starts, styled);
+            }
+        } else if key.trim().eq_ignore_ascii_case("Dialogue") {
+            let values: Vec<&str> = value.splitn(fields, ',').collect();
+            if let (Some(at), Some(style), Some(text)) =
+                (values.get(start), values.get(style), values.last())
+                && let Some(at) = hundredths(at)
+            {
+                events
+                    .entry((at, bare(text)))
+                    .or_default()
+                    .push_back(places.alignment(style, text));
+            }
+        }
+    }
+    for cue in cues {
+        let at = cue.start.0.saturating_add(TICKS_PER_SECOND / 200) / (TICKS_PER_SECOND / 100);
+        let event = events.get_mut(&(at, bare(&cue.text)));
+        if let Some(alignment) = event.and_then(VecDeque::pop_front) {
+            cue.look = override_look(&[&format!("{{\\an{alignment}}}")]);
+        }
+    }
+}
+
+/// An ASS time (`H:MM:SS.cc`) in hundredths of a second.
+fn hundredths(text: &str) -> Option<i64> {
+    let mut parts = text.trim().splitn(3, ':');
+    let hours = parts.next()?.trim().parse::<u16>().ok()?;
+    let minutes = parts.next()?.parse::<u16>().ok()?;
+    let seconds = parts.next()?.parse::<f64>().ok()?;
+    if !(0.0..=3600.0).contains(&seconds) {
+        return None;
+    }
+    let whole = i64::from(hours) * 3600 + i64::from(minutes) * 60;
+    // `as` on at most 360000.
+    Some(whole * 100 + (seconds * 100.0).round() as i64)
+}
+
 /// A craft-captions time as DiscCraft's (the two count the same ticks a second today; the product keeps a time
 /// exact if they ever differ).
 fn ticks(time: craft_captions::Tick) -> Tick {
@@ -163,28 +274,70 @@ fn ticks(time: craft_captions::Tick) -> Tick {
     Tick(i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX }))
 }
 
-/// Decodes subtitle bytes: UTF-8 or UTF-16 with a byte-order mark, UTF-8, otherwise Shift_JIS.
+/// Decodes subtitle bytes: UTF-8 or UTF-16 with a byte-order mark, UTF-8 (also with a few damaged characters),
+/// otherwise the older encoding they look to be in: Shift_JIS ([`reads_as_shift_jis`]), else what chardetng takes
+/// them for (Windows-1252 for Western European languages, Windows-1251 for Russian, GBK, Big5, EUC-KR, EUC-JP and so
+/// on). M6.808: everything else was read as Shift_JIS, which turns an accented letter and the letter behind it into
+/// a Chinese character.
 pub fn decode_text(bytes: &[u8]) -> String {
     if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
         let (text, _) = encoding.decode_with_bom_removal(bytes);
         return text.into_owned();
     }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_owned(),
-        Err(_) => {
-            let (text, _) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(bytes);
-            text.into_owned()
+    let text = String::from_utf8_lossy(bytes);
+    let (mut damaged, mut whole) = (0usize, 0usize);
+    for c in text.chars().filter(|c| !c.is_ascii()) {
+        match c {
+            char::REPLACEMENT_CHARACTER => damaged = damaged.saturating_add(1),
+            _ => whole = whole.saturating_add(1),
         }
     }
+    if damaged == 0 || whole > damaged.saturating_mul(10) {
+        return text.into_owned();
+    }
+    let encoding = if reads_as_shift_jis(bytes) {
+        encoding_rs::SHIFT_JIS
+    } else {
+        let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+        detector.feed(bytes, true);
+        detector.guess(None, chardetng::Utf8Detection::Deny)
+    };
+    let (text, _) = encoding.decode_without_bom_handling(bytes);
+    text.into_owned()
 }
 
-/// Parses WebVTT: the header, `NOTE`, `STYLE` and `REGION` blocks are skipped; cue settings after the end time are
-/// ignored; hours may be left out.
+/// Whether bytes are Japanese in Shift_JIS: at least a third of the characters outside ASCII are kana (which begin
+/// with the byte 82 or 83) or kanji of everyday use (88 to 9F) whose second byte is no ASCII one either. The other
+/// encodings have quotation marks, dashes and rare letters there, with ASCII letters behind them. A guess from
+/// statistics needs more text than a file of a few short subtitles has.
+fn reads_as_shift_jis(bytes: &[u8]) -> bool {
+    let (mut japanese, mut others) = (0usize, 0usize);
+    let mut rest = bytes;
+    while let Some((&lead, behind)) = rest.split_first() {
+        let trail = behind.first().copied().unwrap_or(0);
+        let pair = matches!(lead, 0x81..=0x9F | 0xE0..=0xFC) && trail >= 0x40;
+        if matches!(lead, 0x82 | 0x83 | 0x88..=0x9F) && trail >= 0x80 {
+            japanese = japanese.saturating_add(1);
+        } else if !lead.is_ascii() {
+            others = others.saturating_add(1);
+        }
+        rest = if pair {
+            behind.get(1..).unwrap_or_default()
+        } else {
+            behind
+        };
+    }
+    japanese > 0 && japanese.saturating_mul(2) >= others
+}
+
+/// Parses WebVTT: the header, `NOTE`, `STYLE` and `REGION` blocks are skipped; hours may be left out. Of the settings
+/// after the end time, those of a cue's place are read (M6.834). The text loses its tags ([`vtt_line`]).
 pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
     if text.len() > MAX_SRT_BYTES {
         return Err(MenuError::Invalid("vtt input is too large".to_string()));
     }
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = &*with_line_feeds(body);
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     let mut block_no = 1usize;
@@ -197,7 +350,7 @@ pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
         let result = if skip {
             Ok(())
         } else {
-            process_block(block, *block_no, cues)
+            process_block(block, *block_no, cues, vtt_line)
         };
         *block_no = block_no.saturating_add(1);
         block.clear();
@@ -219,6 +372,66 @@ pub fn parse_vtt(text: &str) -> Result<Vec<Cue>, MenuError> {
     crate::subtitle::keep_shown(&mut cues);
     cues.sort_by_key(|cue| cue.start);
     Ok(cues)
+}
+
+/// A line of a WebVTT cue as plain text (W3C WebVTT, "WebVTT cue text"): without its tags (`<i>`, `<v Speaker>`,
+/// `<c.class>`, `<lang en>`, a time in `<...>`), ruby text (`<rt>`) in parentheses behind what it stands over, and
+/// the characters its references (`&amp;`) stand for.
+fn vtt_line(line: &str) -> String {
+    let line = without_overrides(line);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = &*line;
+    while let Some(at) = rest.find(['<', '&']) {
+        let (before, after) = rest.split_at_checked(at).unwrap_or((rest, ""));
+        out.push_str(before);
+        let tag = after
+            .strip_prefix('<')
+            // `a < b` is wrong in WebVTT, but it is no tag.
+            .filter(|tag| tag.starts_with(|c: char| c.is_ascii_alphanumeric() || "/.".contains(c)))
+            .and_then(|tag| tag.split_once('>'));
+        if let Some((tag, behind)) = tag {
+            match tag.split(['.', ' ', '\t']).next().unwrap_or_default() {
+                "rt" => out.push('('),
+                "/rt" => out.push(')'),
+                _ => {}
+            }
+            rest = behind;
+        } else if let Some((character, behind)) = character_reference(after) {
+            out.push(character);
+            rest = behind;
+        } else {
+            let mut characters = after.chars();
+            out.extend(characters.next());
+            rest = characters.as_str();
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character the reference at the start of `text` stands for, and the text behind it: those WebVTT names, and
+/// any by its number (`&#233;`, `&#xe9;`).
+fn character_reference(text: &str) -> Option<(char, &str)> {
+    let (name, behind) = text.strip_prefix('&')?.split_once(';')?;
+    let character = match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => '\u{a0}',
+        "lrm" => '\u{200e}',
+        "rlm" => '\u{200f}',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16),
+                None => number.parse(),
+            };
+            char::from_u32(code.ok()?).filter(|c| !c.is_control())?
+        }
+    };
+    Some((character, behind))
 }
 
 /// Parses a text script: each cue line holds a start and an end timecode (`HH:MM:SS:FF`, `HH;MM;SS;FF` at the
@@ -553,7 +766,8 @@ fn unquoted(text: &str) -> &str {
 
 /// Writes cues as SRT (subtitle export). Picture subtitles have no text and are left out. M6.746: an empty line
 /// ends a cue in SRT, so a cue's empty lines are left out (as reading an SRT leaves them out), and a cue with no
-/// text is not written; they split the cue in two, and the file did not read back.
+/// text is not written; they split the cue in two, and the file did not read back. M6.834: a cue's own place goes in
+/// front of its text (`{\an8}`: at the top).
 pub fn write_srt(cues: &[Cue]) -> String {
     let mut out = String::new();
     let mut number = 0usize;
@@ -568,9 +782,10 @@ pub fn write_srt(cues: &[Cue]) -> String {
         }
         number = number.saturating_add(1);
         out.push_str(&format!(
-            "{number}\r\n{} --> {}\r\n{}\r\n\r\n",
+            "{number}\r\n{} --> {}\r\n{}{}\r\n\r\n",
             srt_time(cue.start),
             srt_time(cue.end),
+            crate::subtitle::place_tag(&cue.look),
             lines.join("\r\n")
         ));
     }
@@ -875,6 +1090,90 @@ mod tests {
         // UTF-16LE with a byte-order mark.
         assert_eq!(decode_text(&[0xFF, 0xFE, 0x57, 0x5B, 0x55, 0x5E]), "字幕");
         assert_eq!(decode_text("字幕".as_bytes()), "字幕");
+    }
+
+    /// M6.808: the older encodings of other languages were all read as Shift_JIS.
+    #[test]
+    fn older_encodings_are_told_apart() {
+        let srt = |lines: &[&str]| {
+            let mut file = String::new();
+            for (index, line) in lines.iter().enumerate() {
+                file.push_str(&format!(
+                    "{}\r\n00:00:0{index},000 --> 00:00:0{index},900\r\n{line}\r\n\r\n",
+                    index + 1
+                ));
+            }
+            file
+        };
+        use encoding_rs as e;
+        for (encoding, lines) in [
+            (
+                e::WINDOWS_1252,
+                ["Où étiez-vous hier soir ?", "J'étais à la fête, voilà."],
+            ),
+            (
+                e::WINDOWS_1252,
+                ["Ich möchte nach Hause.", "Das heißt, später natürlich."],
+            ),
+            (
+                e::WINDOWS_1252,
+                ["¿Dónde está el niño?", "Mañana será otro día."],
+            ),
+            (
+                e::WINDOWS_1251,
+                ["Где ты был вчера вечером?", "Я был дома, смотрел кино."],
+            ),
+            (e::GBK, ["你昨天晚上去哪里了？", "我在家里看了一部电影。"]),
+            (e::BIG5, ["你昨天晚上去哪裡了？", "我在家裡看了一部電影。"]),
+            (
+                e::EUC_KR,
+                ["어젯밤에 어디 있었어요?", "집에서 영화를 봤습니다."],
+            ),
+            (
+                e::EUC_JP,
+                ["昨日の夜はどこにいたの？", "家で映画を見ていました。"],
+            ),
+            (
+                e::SHIFT_JIS,
+                ["昨日の夜はどこにいたの？", "家で映画を見ていました。"],
+            ),
+            (e::SHIFT_JIS, ["ハイ", "1234567890 abcdefghijklmn"]),
+            (e::SHIFT_JIS, ["東京駅", "第一章"]),
+            (
+                e::WINDOWS_1252,
+                ["“It’s fine,” he said…", "Don’t – please."],
+            ),
+        ] {
+            let text = srt(&lines);
+            let (bytes, _, lost) = encoding.encode(&text);
+            assert!(!lost);
+            assert_eq!(decode_text(&bytes), text, "{}", encoding.name());
+        }
+        // One damaged character does not make a UTF-8 file one in another encoding.
+        let mut bytes = srt(&["昨日の夜はどこにいたの？", "家で映画を見ていました。"]).into_bytes();
+        bytes.extend_from_slice(b"\xE3\x81");
+        assert!(decode_text(&bytes).contains("家で映画を見ていました。"));
+    }
+
+    /// M6.808: WebVTT's tags and character references came out as text.
+    #[test]
+    fn webvtt_text_loses_its_tags() -> Result<(), Box<dyn Error>> {
+        let cues = parse_vtt(
+            "WEBVTT\n\n00:01.000 --> 00:02.000 line:0 align:start\n\
+             <v Bob>Hi &amp; <c.red.big>bye</c></v> &lt;3\n<00:01.500><i>later</i> a < b && c\n\n\
+             00:03.000 --> 00:04.000\n<ruby>漢字<rt>かんじ</rt></ruby>&nbsp;&#233;&#xe9; &unknown;\n\
+             00:05.000 --> 00:06.000\n<lang en>no empty line</lang>\n",
+        )?;
+        let texts: Vec<&str> = cues.iter().map(|cue| cue.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Hi & bye <3\nlater a < b && c",
+                "漢字(かんじ)\u{a0}éé &unknown;",
+                "no empty line"
+            ]
+        );
+        Ok(())
     }
 
     #[test]

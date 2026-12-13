@@ -102,14 +102,6 @@ fn check_subtitle_order(sub: &Subtitle, previous_end: Option<u64>) -> Result<(),
     Ok(())
 }
 
-fn composition_numbers(index: usize) -> Result<(u16, u16), PgsError> {
-    let number = u16::try_from(index).map_err(|_| err("too many subtitles"))?;
-    let next_number = number
-        .checked_add(1)
-        .ok_or_else(|| err("composition number overflow"))?;
-    Ok((number, next_number))
-}
-
 fn validate_geometry(sub: &Subtitle, video_width: u16, video_height: u16) -> Result<(), PgsError> {
     let x_end = u32::from(sub.x)
         .checked_add(u32::from(sub.width))
@@ -201,7 +193,9 @@ fn end_set(
 
 /// Encode a subtitle track: for each subtitle, at `start` a display set PCS (epoch start, composition number n, one object at x/y
 /// in window 0) + WDS (window 0 = the bitmap rectangle) + PDS (palette 0, version 0) + ODS (object 0, version 0) + END; at `end` a
-/// display set PCS (normal state 0x00, next composition number, no objects) + WDS (same window) + END. pts = dts for every segment.
+/// display set PCS (normal state 0x00, next composition number, no objects) + WDS (same window) + END, left out when the next
+/// subtitle starts there: its epoch takes the place of what is shown. The composition number counts the display sets (and wraps at
+/// 16 bits). pts = dts for every segment.
 /// Subtitles must be sorted and not overlap (else Err); the bitmap must lie inside the video size.
 pub fn encode_subtitles(
     subtitles: &[Subtitle],
@@ -210,17 +204,22 @@ pub fn encode_subtitles(
 ) -> Result<Vec<TimedSegment>, PgsError> {
     let mut output = Vec::new();
     let mut previous_end: Option<u64> = None;
+    let mut number = 0u16;
 
     for (index, sub) in subtitles.iter().enumerate() {
         check_subtitle_order(sub, previous_end)?;
-        let (number, next_number) = composition_numbers(index)?;
         validate_geometry(sub, video_width, video_height)?;
 
         let mut start = start_set(sub, number, video_width, video_height)?;
         output.append(&mut start);
+        number = number.wrapping_add(1);
 
-        let mut end = end_set(sub, next_number, video_width, video_height)?;
-        output.append(&mut end);
+        let next = subtitles.get(index.saturating_add(1));
+        if next.is_none_or(|next| next.start != sub.end) {
+            let mut end = end_set(sub, number, video_width, video_height)?;
+            output.append(&mut end);
+            number = number.wrapping_add(1);
+        }
 
         previous_end = Some(sub.end);
     }
@@ -272,34 +271,62 @@ mod tests {
         }
     }
 
+    /// The segment types, times and composition numbers (a PCS's) of `segments`.
+    fn listed(segments: &[TimedSegment]) -> Vec<(u8, u64, Option<u16>)> {
+        segments
+            .iter()
+            .map(|segment| {
+                let kind = segment.data.first().copied().unwrap_or(0);
+                // Type (1), length (2), width (2), height (2), frame rate (1), then the composition number.
+                let number = match (kind, segment.data.get(8..10)) {
+                    (0x16, Some(&[high, low])) => Some(u16::from_be_bytes([high, low])),
+                    _ => None,
+                };
+                (kind, segment.pts, number)
+            })
+            .collect()
+    }
+
     #[test]
     fn two_subtitles_emit_start_and_end_sets() {
+        let subtitles = vec![sample_subtitle(0, 100), sample_subtitle(150, 200)];
+        let segments = encode_subtitles(&subtitles, 4, 4).unwrap_or_default();
+        // Each subtitle emits five start segments and three end segments; the display sets are counted.
+        assert_eq!(
+            listed(&segments),
+            [
+                (0x16, 0, Some(0)),
+                (0x17, 0, None),
+                (0x14, 0, None),
+                (0x15, 0, None),
+                (0x80, 0, None),
+                (0x16, 100, Some(1)),
+                (0x17, 100, None),
+                (0x80, 100, None),
+                (0x16, 150, Some(2)),
+                (0x17, 150, None),
+                (0x14, 150, None),
+                (0x15, 150, None),
+                (0x80, 150, None),
+                (0x16, 200, Some(3)),
+                (0x17, 200, None),
+                (0x80, 200, None),
+            ]
+        );
+    }
+
+    // M6.805: two display sets at the same time (one that clears the screen, one that fills it) would leave it to
+    // the player which of them is seen, and a line that both subtitles show would blink.
+    #[test]
+    fn a_subtitle_that_follows_at_once_replaces_the_one_before() {
         let subtitles = vec![sample_subtitle(0, 100), sample_subtitle(100, 200)];
         let segments = encode_subtitles(&subtitles, 4, 4).unwrap_or_default();
-
-        // Each subtitle emits five start segments and three end segments.
-        assert_eq!(segments.len(), 16);
-
-        let expected_types = [
-            0x16u8, 0x17, 0x14, 0x15, 0x80, // first start
-            0x16, 0x17, 0x80, // first end
-            0x16, 0x17, 0x14, 0x15, 0x80, // second start
-            0x16, 0x17, 0x80, // second end
-        ];
-
-        for (index, expected) in expected_types.iter().enumerate() {
-            assert_eq!(
-                segments
-                    .get(index)
-                    .and_then(|segment| segment.data.first().copied()),
-                Some(*expected)
-            );
-        }
-
-        assert_eq!(segments.first().map(|segment| segment.pts), Some(0));
-        assert_eq!(segments.get(5).map(|segment| segment.pts), Some(100));
-        assert_eq!(segments.get(8).map(|segment| segment.pts), Some(100));
-        assert_eq!(segments.get(13).map(|segment| segment.pts), Some(200));
+        let sets: Vec<_> = listed(&segments)
+            .into_iter()
+            .filter(|(kind, _, _)| *kind == 0x16)
+            .map(|(_, pts, number)| (pts, number))
+            .collect();
+        assert_eq!(sets, [(0, Some(0)), (100, Some(1)), (200, Some(2))]);
     }
 
     #[test]

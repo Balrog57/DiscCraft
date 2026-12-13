@@ -45,6 +45,9 @@ pub enum ProjectError {
     Invalid(String),
 }
 
+/// What the envelope says when the project's `menuFile` marks are right as they are: every file saved since M6.865.
+const MENU_FILES_KNOWN: &str = "menuFilesKnown";
+
 /// Serialize a project to the canonical JSON envelope.
 pub fn to_json(p: &Project) -> Result<String, ProjectError> {
     pretty(&envelope(p)?)
@@ -56,6 +59,7 @@ fn envelope(p: &Project) -> Result<Value, ProjectError> {
     let mut root = Map::new();
     root.insert("format".to_string(), Value::String(FORMAT.to_string()));
     root.insert("version".to_string(), Value::from(SCHEMA_VERSION));
+    root.insert(MENU_FILES_KNOWN.to_string(), Value::Bool(true));
     root.insert("project".to_string(), project);
     Ok(Value::Object(root))
 }
@@ -136,9 +140,13 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     if let Some(folder) = folder_of(path) {
         find_moved_assets(&mut value, &folder);
     }
+    let menu_files_known = value.get(MENU_FILES_KNOWN).is_some();
     let mut project = from_value(value)?;
-    // A menu's PSD a project from before M6.399 lists among its assets is the menu's own file (M6.400).
-    project.mark_menu_files();
+    // A menu's PSD a project from before M6.399 lists among its assets is the menu's own file (M6.400). In one saved
+    // since M6.865 it is one that was imported as an asset and given to a menu, and stays in the Project panel.
+    if !menu_files_known {
+        project.mark_menu_files();
+    }
     Ok(project)
 }
 
@@ -198,10 +206,12 @@ fn settings_mut(value: &mut Value) -> Option<&mut Map<String, Value>> {
 }
 
 /// Writes each asset's path relative to `folder` ("relativePath"; left out when there is none, such as a file on
-/// another drive), and the disc label's ("relativeDiscLabel", M6.509).
+/// another drive), and the disc label's ("relativeDiscLabel", M6.509) and the ROM content folder's
+/// ("relativeRomContent", M6.864).
 fn add_relative_paths(value: &mut Value, folder: &Path) {
     if let Some(settings) = settings_mut(value) {
         set_relative(settings, "discLabel", "relativeDiscLabel", folder);
+        set_relative(settings, "romContent", "relativeRomContent", folder);
         // The dual-layer image built from the project (M6.515).
         if let Some(image) = settings
             .get_mut("imageLayerBreak")
@@ -241,8 +251,8 @@ fn set_relative(object: &mut Map<String, Value>, key: &str, relative_key: &str, 
     }
 }
 
-/// Points `object[key]` at the file its relative path from `folder` names, when the recorded file is gone and that
-/// one is there.
+/// Points `object[key]` at the file (or folder) its relative path from `folder` names, when the recorded one is gone
+/// and that one is there.
 fn find_moved(object: &mut Map<String, Value>, key: &str, relative_key: &str, folder: &Path) {
     let gone = object
         .get(key)
@@ -255,7 +265,10 @@ fn find_moved(object: &mut Map<String, Value>, key: &str, relative_key: &str, fo
         .get(relative_key)
         .and_then(Value::as_str)
         .and_then(|relative| resolve_relative(folder, relative))
-        .filter(|candidate| candidate.is_file())
+        .filter(|candidate| match key {
+            "romContent" => candidate.is_dir(),
+            _ => candidate.is_file(),
+        })
     {
         object.insert(
             key.to_string(),
@@ -271,6 +284,7 @@ fn find_moved_assets(value: &mut Value, folder: &Path) {
     // The disc label (M6.509), likewise.
     if let Some(settings) = settings_mut(value) {
         find_moved(settings, "discLabel", "relativeDiscLabel", folder);
+        find_moved(settings, "romContent", "relativeRomContent", folder);
         if let Some(image) = settings
             .get_mut("imageLayerBreak")
             .and_then(Value::as_object_mut)
@@ -338,8 +352,8 @@ fn move_cue_pictures(cues: &mut [Value], old: &Path, new: &Path) {
     }
 }
 
-/// `target` relative to the folder `base`, with forward slashes ("media/clip.m2v", "../shared/logo.png"). `None`
-/// when either is not absolute or they are on different drives.
+/// `target` relative to the folder `base`, with forward slashes ("media/clip.m2v", "../shared/logo.png"; "." for the
+/// folder itself). `None` when either is not absolute or they are on different drives.
 pub(crate) fn relative_path(base: &Path, target: &Path) -> Option<String> {
     if !base.is_absolute() || !target.is_absolute() {
         return None;
@@ -380,7 +394,11 @@ pub(crate) fn relative_path(base: &Path, target: &Path) -> Option<String> {
             _ => return None,
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    if parts.is_empty() {
+        // The folder itself (the project beside the files that go on the disc's data part).
+        return Some(".".to_string());
+    }
+    Some(parts.join("/"))
 }
 
 /// `relative` (forward slashes) from the folder `base`. `None` for anything that is not a plain relative path
@@ -693,6 +711,36 @@ mod tests {
             moved.join("subs").join("pics").join("001.png")
         );
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    /// M6.864: so is the folder of the disc's computer files, also when the project itself is in it.
+    #[test]
+    fn a_moved_project_finds_its_rom_content() -> Result<(), Box<dyn Error>> {
+        for inside in ["For computers", ""] {
+            let root = temp_folder("moved-rom")?;
+            let first = root.join("sample");
+            fs::create_dir_all(first.join(inside))?;
+            let mut project = Project::default();
+            let folder = match inside {
+                "" => first.clone(),
+                name => first.join(name),
+            };
+            project.settings.rom_content = Some(folder.to_string_lossy().into_owned());
+            save(&project, &first.join("sample.dcproj"))?;
+            let moved = root.join("elsewhere");
+            fs::rename(&first, &moved)?;
+            let loaded = load(&moved.join("sample.dcproj"))?;
+            assert_eq!(
+                loaded
+                    .settings
+                    .rom_content
+                    .as_deref()
+                    .map(std::path::Path::new),
+                Some(moved.join(inside).as_path())
+            );
+            fs::remove_dir_all(&root)?;
+        }
         Ok(())
     }
 

@@ -78,6 +78,14 @@ impl Timeline {
         })
     }
 
+    /// M6.814: this timeline on a disc of film's own rate ([`film_times`]); `None` for one without film.
+    pub(crate) fn as_film(&self) -> Option<Self> {
+        Some(Self {
+            starts: film_times(&self.starts)?,
+            duration: self.duration,
+        })
+    }
+
     /// Whether the frames are spaced unevenly enough at `rate` to matter: a frame starts more than half a frame from
     /// where an even spacing puts it, or the length differs by more than one frame. Evenly spaced video is left to
     /// FilmCraft as it is.
@@ -92,6 +100,125 @@ impl Timeline {
                 .enumerate()
                 .any(|(index, &start)| off(start, rate.tick_of(index as i64)) * 2 > frame)
     }
+}
+
+/// Whether a disc of `rate` (numerator, denominator) pictures a second shows film a picture at a time.
+pub(crate) fn is_film_rate(rate: (u32, u32)) -> bool {
+    matches!(rate, (24_000, 1001) | (24, 1))
+}
+
+/// A field of NTSC video in ticks.
+const FIELD: i64 = TICKS_PER_SECOND / 60_000 * 1001;
+/// The fewest pictures shown for two and three fields in turn that are taken for film.
+const FEWEST_FILM: usize = 8;
+/// How much earlier than its time a film picture counts as shown: a millisecond, for times that are rounded.
+const EARLY: i64 = TICKS_PER_SECOND / 1000;
+
+/// M6.814: when pictures shown at `starts` start on a disc of film's own rate (23.976 or 24 pictures a second). Film on
+/// NTSC video (3:2 pulldown) shows its pictures for two and three fields in turn: each second one starts half a field
+/// later than evenly spaced ones would. A disc's pictures at that spacing took up to every second one twice and left the
+/// next one out. Here those pictures start as they do in the film, up to half a field sooner; the others where they were.
+/// `None` without any such.
+pub(crate) fn film_times(starts: &[Tick]) -> Option<Vec<Tick>> {
+    let fields = |index: usize| -> Option<i64> {
+        let next = starts.get(index.checked_add(1)?)?;
+        let long = next.0.checked_sub(starts.get(index)?.0)?;
+        let fields = long.checked_add(FIELD / 2)?.div_euclid(FIELD);
+        let off = long.checked_sub(fields.checked_mul(FIELD)?)?;
+        (matches!(fields, 2 | 3) && off.abs() <= FIELD / 8).then_some(fields)
+    };
+    let mut times = starts.to_vec();
+    let mut found = false;
+    let mut first = 0;
+    while first < starts.len() {
+        let mut last = first;
+        let mut long = fields(first);
+        while let Some(now) = long {
+            last += 1;
+            long = fields(last).filter(|next| now + next == 5);
+        }
+        if last - first >= FEWEST_FILM
+            && let Some(lead) = fields(first)
+        {
+            found = true;
+            let mut short = lead == 2;
+            for time in times.get_mut(first..=last).unwrap_or_default() {
+                let sooner = if short { FIELD / 2 } else { 0 };
+                *time = Tick(time.0.saturating_sub(sooner + EARLY));
+                short = !short;
+            }
+        }
+        first = last + 1;
+    }
+    found.then_some(times)
+}
+
+/// M6.814: `presented`, when the frames of an MPEG-2 program or transport stream of NTSC video (`rate`) are shown (90 kHz,
+/// display order), with those of film between the times the stream says (`stamped`, in order) spaced as film. A stream
+/// need not say more than one time in 0.7 s (ITU-T H.222.0, 2.7.4), and one of film can say those of its I pictures only;
+/// the media reader counts a frame for each of the others, whatever its
+/// fields: twelve pictures of film took 24 fields, and the last of them was shown for eight. `None` when there are none.
+pub(crate) fn film_between_times(
+    presented: &[Option<i64>],
+    stamped: &[i64],
+    rate: FrameRate,
+) -> Option<Vec<Option<i64>>> {
+    /// A field in 90 kHz.
+    const FIELD_90K: f64 = 1501.5;
+    if !matches!((rate.num, rate.den), (24_000 | 30_000, 1001)) {
+        return None;
+    }
+    let mut times = presented.iter().copied().collect::<Option<Vec<i64>>>()?;
+    let said: Vec<usize> = times
+        .iter()
+        .enumerate()
+        .filter(|(_, time)| stamped.binary_search(time).is_ok())
+        .map(|(at, _)| at)
+        .collect();
+    // How many fields the pictures of a stretch take, and how many pictures it has.
+    let mut pace: Option<(usize, usize)> = None;
+    let mut changed = false;
+    // Whether the picture before this one is shown for three fields.
+    let mut long = false;
+    let ends = said.iter().copied().skip(1).map(Some).chain([None]);
+    for (from, to) in said.iter().copied().zip(ends) {
+        let start = *times.get(from)?;
+        let pictures = to.unwrap_or(times.len()).checked_sub(from)?;
+        if let Some(to) = to {
+            let fields = (times.get(to)?.checked_sub(start)? as f64 / FIELD_90K).round();
+            if pictures == 1 {
+                let is_film = fields == 3.0 || (long && fields == 2.0);
+                pace = is_film.then_some((5, 2));
+                long = fields == 3.0;
+                continue;
+            }
+            let is_film =
+                fields * 10.0 >= pictures as f64 * 22.0 && fields <= pictures as f64 * 3.0;
+            pace = is_film.then_some((fields as usize, pictures));
+        } else if pace.is_some() {
+            // Nothing says when the last ones end: as film does.
+            pace = Some((5, 2));
+        }
+        let Some((fields, of)) = pace else {
+            long = false;
+            continue;
+        };
+        // The nearest field; of two as near, the one that has two and three fields in turn.
+        let begin = |picture: usize| {
+            let twice = picture.saturating_mul(fields).saturating_mul(2);
+            let up = if long { of.saturating_sub(1) } else { of };
+            twice.saturating_add(up) / of.saturating_mul(2).max(1)
+        };
+        for picture in 1..pictures {
+            let time = start.checked_add((begin(picture) as f64 * FIELD_90K).round() as i64)?;
+            if let Some(slot) = times.get_mut(from + picture) {
+                changed |= (*slot - time).abs() > 2;
+                *slot = time;
+            }
+        }
+        long = begin(pictures).saturating_sub(begin(pictures - 1)) == 3;
+    }
+    changed.then(|| times.into_iter().map(Some).collect())
 }
 
 /// The start of field `field` at frame rate `rate` (two fields a frame).
@@ -321,7 +448,9 @@ impl Scanner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Picture, Timeline, presented_fields};
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::{FIELD, Picture, Timeline, film_between_times, film_times, presented_fields};
     use filmcraft_time::{FrameRate, Tick};
 
     const NTSC: FrameRate = FrameRate {
@@ -425,5 +554,124 @@ mod tests {
         // Display order: I(2) B(3) B(4) P(5).
         assert_eq!(presented_fields(&pictures), vec![3, 3, 2, 2]);
         assert!(presented_fields(&[picture(true, 0, false, 2)]).is_empty());
+    }
+
+    /// The frames a disc of 23.976 pictures a second shows of a video whose frames are shown for `fields`, from field
+    /// `from` on.
+    fn on_a_film_disc(fields: &[u32], from: i64) -> Vec<usize> {
+        let timeline = Timeline::from_fields(fields, NTSC).unwrap();
+        let film = timeline.as_film().unwrap();
+        assert_eq!(film.duration(), timeline.duration());
+        (0..)
+            .map(|picture| Tick(from * FIELD + picture * FIELD * 5 / 2))
+            .take_while(|time| time.0 < timeline.duration().0)
+            .map(|time| film.frame_at(time))
+            .collect()
+    }
+
+    /// M6.814: whichever of two and three fields comes first, and from whatever frame of the video on, a disc of film's
+    /// rate shows each picture of the film once, also where an edit of the video broke the turns.
+    #[test]
+    fn film_on_a_film_disc_shows_each_picture_once() {
+        let turns = |first: u32, pictures: usize| -> Vec<u32> {
+            (0..pictures)
+                .map(|index| if index % 2 == 0 { first } else { 5 - first })
+                .collect()
+        };
+        let all: Vec<usize> = (0..48).collect();
+        assert_eq!(on_a_film_disc(&turns(2, 48), 0), all);
+        assert_eq!(on_a_film_disc(&turns(3, 48), 0), all);
+        for from in (0..20).step_by(2) {
+            for first in [2, 3] {
+                // (The last one is also there for what is left of it.)
+                let mut shown = on_a_film_disc(&turns(first, 48), from);
+                let _ = shown.pop();
+                assert!(
+                    shown.windows(2).all(|pair| pair[1] == pair[0] + 1),
+                    "{first} fields first, from field {from}: {shown:?}"
+                );
+            }
+        }
+        // Two threes in a row: half a picture later from there on.
+        let edited = [turns(2, 20), turns(3, 20)].concat();
+        let shown = on_a_film_disc(&edited, 0);
+        assert!(
+            shown.windows(2).all(|pair| pair[1] - pair[0] <= 1),
+            "{shown:?}"
+        );
+        assert!(shown.windows(2).filter(|pair| pair[1] == pair[0]).count() <= 1);
+    }
+
+    /// Frames of 29.97 a second, and a few pictures of two and three fields among them, stay where they were.
+    #[test]
+    fn video_is_not_film() {
+        let even = |fields: &[u32]| Timeline::from_fields(fields, NTSC).unwrap().as_film();
+        assert_eq!(even(&[2; 40]), None);
+        assert_eq!(even(&[2, 3, 2, 3, 2, 2, 2, 2, 2, 3, 2, 2]), None);
+        assert_eq!(film_times(&[]), None);
+        assert_eq!(film_times(&[Tick(i64::MIN), Tick(i64::MAX), Tick(0)]), None);
+        let mixed = [vec![2; 10], vec![3, 2, 3, 2, 3, 2, 3, 2, 3, 2], vec![2; 10]].concat();
+        let timeline = Timeline::from_fields(&mixed, NTSC).unwrap();
+        let film = timeline.as_film().unwrap();
+        assert_eq!(film.starts[..10], timeline.starts[..10]);
+        assert_eq!(film.starts[21..], timeline.starts[21..]);
+        assert_ne!(film.starts[10..21], timeline.starts[10..21]);
+    }
+
+    /// The fields from one to the next of pictures that take `fields`, as a stream that says the times of those of
+    /// `said` only is read: the reader counts two fields for each of the others.
+    fn read_back(fields: &[i64], said: impl Fn(usize) -> bool) -> Option<Vec<i64>> {
+        let at = |field: i64| 900_000 + field * 3003 / 2;
+        let (mut stamped, mut presented, mut start) = (Vec::new(), Vec::new(), 0);
+        for (index, fields) in fields.iter().enumerate() {
+            if said(index) {
+                stamped.push(at(start));
+                presented.push(Some(at(start)));
+            } else {
+                presented.push(presented.last().copied().flatten().map(|time| time + 3003));
+            }
+            start += fields;
+        }
+        let times = film_between_times(&presented, &stamped, NTSC)?;
+        Some(
+            times
+                .windows(2)
+                .map(|pair| (pair[1].unwrap() - pair[0].unwrap() + 750) * 2 / 3003)
+                .collect(),
+        )
+    }
+
+    /// M6.814: film whose stream says when some of its pictures are shown has all of them at their fields: with a time
+    /// for each group of twelve, for each I and P picture, and for all but one here and there.
+    #[test]
+    fn film_between_the_times_a_stream_says_is_spaced_as_film() {
+        for first in [2, 3] {
+            let film: Vec<i64> = (0..60)
+                .map(|index| if index % 2 == 0 { first } else { 5 - first })
+                .collect();
+            // Nothing tells which of two and three fields comes first in a group: three.
+            let groups = read_back(&film, |index| index % 12 == 0).unwrap();
+            let three_first: Vec<i64> = (0..59).map(|index| 3 - index % 2).collect();
+            assert_eq!(groups, three_first);
+            assert_eq!(
+                read_back(&film, |index| index % 3 == 0).unwrap(),
+                film[..59]
+            );
+            assert_eq!(
+                read_back(&film, |index| index % 13 != 5).unwrap(),
+                film[..59]
+            );
+            // Every one said: nothing to do.
+            assert_eq!(read_back(&film, |_| true), None);
+        }
+        // Video (two fields a picture), and video with a picture missing, stay as they are read.
+        let mut video = vec![2; 60];
+        assert_eq!(read_back(&video, |index| index % 12 == 0), None);
+        video[20] = 4;
+        assert_eq!(read_back(&video, |index| index % 12 == 0), None);
+        assert_eq!(film_between_times(&[], &[], NTSC), None);
+        assert_eq!(film_between_times(&[Some(1), None], &[1], NTSC), None);
+        let odd = [Some(i64::MIN), Some(0), Some(i64::MAX)];
+        assert_eq!(film_between_times(&odd, &[i64::MIN, i64::MAX], NTSC), None);
     }
 }

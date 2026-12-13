@@ -32,6 +32,13 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Prints a line of a command's result as [`say`] does, in a function that returns `Result<(), String>`.
+macro_rules! tell {
+    ($($text:tt)*) => {
+        say(&format!($($text)*))?
+    };
+}
+
 const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Parser)]
@@ -395,7 +402,7 @@ fn verify_disc(image: &Path, wanted: Option<&str>) -> Result<(), String> {
     );
     eprintln!();
     result.map_err(|error| error.to_string())?;
-    println!("the disc in {} is the same as the image", recorder.label());
+    tell!("the disc in {} is the same as the image", recorder.label());
     Ok(())
 }
 
@@ -470,7 +477,7 @@ fn disc_label(
         .is_some_and(|extension| extension.eq_ignore_ascii_case("psd"));
     if psd {
         label::export_disc_label_psd(&made, out).map_err(|error| error.to_string())?;
-        println!(
+        tell!(
             "wrote {}: the disc 120 mm across at {dpi:.0} dpi, printable from {inner_mm} to {outer_mm} mm, {count} chapters",
             out.display()
         );
@@ -487,7 +494,7 @@ fn disc_label(
             Some(points) => format!("{count} chapters at {points} pt"),
             None => "no chapters".to_owned(),
         };
-        println!(
+        tell!(
             "wrote {}: the disc 120 mm across, printable from {inner_mm} to {outer_mm} mm, {chapters}",
             out.display()
         );
@@ -498,7 +505,7 @@ fn disc_label(
             &serde_json::json!({ "path": out.to_string_lossy() }),
         )?;
         let saved = session.save(None)?;
-        println!("linked it to {}", saved.display());
+        tell!("linked it to {}", saved.display());
     }
     Ok(())
 }
@@ -508,13 +515,13 @@ fn disc_info(wanted: Option<&str>) -> Result<(), String> {
     use disccraft_platform::burn;
     let recorder = find_recorder(wanted)?;
     let report = burn::disc_report(&recorder.id).map_err(|error| error.to_string())?;
-    println!("{}: {}", recorder.label(), report.kind.name());
+    tell!("{}: {}", recorder.label(), report.kind.name());
     // M9.47: who made the disc, as the drive reads it (a DVD+R's or DVD+RW's).
     if let Some(id) = &report.media_id {
-        println!("media ID: {id}");
+        tell!("media ID: {id}");
     }
     match &report.disc {
-        Ok(disc) => println!(
+        Ok(disc) => tell!(
             "disc: {}, last session {}, {} session(s), tracks {}..{} in the last session, last possible lead-out at {}{}",
             match disc.status {
                 0 => "empty",
@@ -534,11 +541,11 @@ fn disc_info(wanted: Option<&str>) -> Result<(), String> {
             disc.last_possible_lead_out,
             if disc.erasable { ", erasable" } else { "" }
         ),
-        Err(error) => println!("disc: {error}"),
+        Err(error) => tell!("disc: {error}"),
     }
     for track in &report.tracks {
         match track {
-            Ok(track) => println!(
+            Ok(track) => tell!(
                 "track {} (session {}): start {}, size {}, free {}{}{}, next writable {}, last recorded {}",
                 track.track,
                 track.session,
@@ -554,11 +561,11 @@ fn disc_info(wanted: Option<&str>) -> Result<(), String> {
                     .last_recorded
                     .map_or_else(|| "-".to_owned(), |lba| lba.to_string()),
             ),
-            Err(error) => println!("track: {error}"),
+            Err(error) => tell!("track: {error}"),
         }
     }
     if let Some(boundary) = report.layer_boundary {
-        println!(
+        tell!(
             "layer 0: {} sectors ({})",
             boundary.layer0_sectors,
             if boundary.fixed {
@@ -572,13 +579,37 @@ fn disc_info(wanted: Option<&str>) -> Result<(), String> {
             && report.kind == burn::MediaKind::DvdPlusRDualLayer
             && report.disc.as_ref().is_ok_and(|disc| disc.status == 0)
         {
-            println!(
+            tell!(
                 "a writing stopped on this disc before: the drive calls it empty, but part of it may be written"
             );
         }
     }
     if let Some(written) = report.written_layer0 {
-        println!("written layer 0 ends after {written} sectors");
+        tell!("written layer 0 ends after {written} sectors");
+    }
+    // M9.159: how a rewritable disc is formatted, and the sizes that the drive could format it to.
+    match &report.formats {
+        None => {}
+        Some(Err(error)) => tell!("format: {error}"),
+        Some(Ok(told)) => {
+            tell!(
+                "format: {}, {} sectors",
+                if told.formatted {
+                    "formatted"
+                } else {
+                    "not formatted"
+                },
+                told.blocks
+            );
+            for format in &told.formats {
+                tell!(
+                    "  can be formatted to {} sectors (type {:02X}h, parameter {})",
+                    format.blocks,
+                    format.kind,
+                    format.parameter
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -588,19 +619,19 @@ fn list_recorders() -> Result<(), String> {
     use disccraft_platform::burn;
     let recorders = burn::recorders().map_err(|error| error.to_string())?;
     if recorders.is_empty() {
-        println!("no recorder found");
+        tell!("no recorder found");
     }
     for recorder in &recorders {
-        println!("{}\t{}", recorder.id, recorder.label());
+        tell!("{}\t{}", recorder.id, recorder.label());
         match burn::media(&recorder.id) {
-            Ok(None) => println!("\tno disc"),
+            Ok(None) => tell!("\tno disc"),
             Ok(Some(media)) => {
                 let speeds: Vec<String> = media
                     .write_speeds
                     .iter()
                     .map(|speed| format!("{}x", media.kind.speed_factor(*speed)))
                     .collect();
-                println!(
+                tell!(
                     "\t{}{}{}, {} of {} bytes free, speeds {}",
                     media.kind.name(),
                     if media.supported {
@@ -621,7 +652,7 @@ fn list_recorders() -> Result<(), String> {
                 );
                 // M9.42: where a dual-layer disc's first layer ends, and whether it can still be set.
                 if let Some(boundary) = media.layer_boundary {
-                    println!(
+                    tell!(
                         "	layer 0: {} sectors ({})",
                         boundary.layer0_sectors,
                         if boundary.fixed {
@@ -632,7 +663,7 @@ fn list_recorders() -> Result<(), String> {
                     );
                 }
             }
-            Err(error) => println!("\t{error}"),
+            Err(error) => tell!("\t{error}"),
         }
     }
     Ok(())
@@ -677,6 +708,7 @@ fn burn_image(
         use std::io::Write;
         let what = match step {
             BurnStep::Erasing => "erasing",
+            BurnStep::Formatting => "formatting",
             BurnStep::Writing => "writing",
             BurnStep::Closing => "closing",
             BurnStep::Verifying => "verifying",
@@ -691,7 +723,7 @@ fn burn_image(
     burn::burn(&request, progress, Arc::new(AtomicBool::new(false)))
         .map_err(|error| error.to_string())?;
     eprintln!();
-    println!(
+    tell!(
         "written to {}{}",
         recorder.label(),
         if verify {

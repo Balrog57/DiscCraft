@@ -79,9 +79,15 @@ impl Session {
     /// Opens a project file.
     pub fn open(path: &Path) -> Result<Self, String> {
         let project = load(path).map_err(|error| error.to_string())?;
-        Ok(Self {
+        Ok(Self::of(project, Some(path.to_path_buf())))
+    }
+
+    /// A session of `project`, read from a project file (that at `path`, or a copy of it).
+    pub fn of(mut project: Project, path: Option<PathBuf>) -> Self {
+        crate::old_lengths::keep(&mut project);
+        let mut session = Self {
             project,
-            path: Some(path.to_path_buf()),
+            path,
             dirty: false,
             revision: 0,
             document: next_document(),
@@ -95,7 +101,9 @@ impl Session {
             redo_details: Vec::new(),
             words: disccraft_project::Words::default(),
             group: None,
-        })
+        };
+        crate::old_lengths::end_with_pictures(&mut session);
+        session
     }
 
     /// Makes up the project's words (default names, a menu's PSD layers) in `words`: the display language.
@@ -656,7 +664,7 @@ mod tests {
             "timeline.addChapter",
             &obj(&[
                 ("timeline", Value::from(99_u64)),
-                ("time", Value::from(100_i64)),
+                ("time", Value::from(254_016_000_000_i64)),
             ]),
         );
         assert!(result.is_err());
@@ -669,7 +677,7 @@ mod tests {
             "timeline.addChapter",
             &obj(&[
                 ("timeline", Value::from(2_u64)),
-                ("time", Value::from(100_i64)),
+                ("time", Value::from(254_016_000_000_i64)),
             ]),
         )?;
 
@@ -678,7 +686,7 @@ mod tests {
             "timeline.addChapter",
             &obj(&[
                 ("timeline", Value::from(2_u64)),
-                ("time", Value::from(100_i64)),
+                ("time", Value::from(254_016_000_000_i64)),
             ]),
         );
         assert!(result.is_err());
@@ -736,7 +744,8 @@ mod tests {
     fn null_params_work_for_project_check() -> Result<(), Box<dyn Error>> {
         let mut session = Session::new();
         let result = session.execute("project.check", &Value::Null)?;
-        assert_eq!(result.get("errors").and_then(Value::as_u64), Some(0));
+        // (There is nothing to put on a disc.)
+        assert_eq!(result.get("errors").and_then(Value::as_u64), Some(1));
         Ok(())
     }
 }

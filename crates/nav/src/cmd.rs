@@ -33,6 +33,11 @@ pub fn jump_tt(t: u8) -> Cmd {
     [0x30, 0x02, 0x00, 0x00, 0x00, t, 0x00, 0x00]
 }
 
+/// Constructs `JumpVTS_TT t`: title `t` of the title set that plays.
+pub fn jump_vts_tt(t: u8) -> Cmd {
+    [0x30, 0x03, 0x00, 0x00, 0x00, t, 0x00, 0x00]
+}
+
 /// Constructs `JumpSS VMGM pgcn p`.
 pub fn jump_ss_vmgm_pgcn(p: u16) -> Cmd {
     [0x30, 0x06, hi(p), lo(p), 0x00, 0xC0, 0x00, 0x00]
@@ -227,8 +232,8 @@ pub fn if_eq_regs_jump_tt(a: u8, b: u8, t: u8) -> Cmd {
 mod tests {
     use super::{
         call_ss_vmgm_pgcn, exit, if_eq_link_pgcn, if_eq_link_pgn, if_eq_regs_jump_tt,
-        if_ne_regs_call_ss_vmgm_pgcn, jump_ss_vmgm_pgcn, jump_tt, link_pgcn, link_pgn, mov_gprm,
-        set_gprm, set_hl_btnn,
+        if_ne_regs_call_ss_vmgm_pgcn, jump_ss_vmgm_pgcn, jump_tt, jump_vts_tt, link_pgcn, link_pgn,
+        mov_gprm, set_gprm, set_hl_btnn,
     };
 
     #[test]
@@ -251,6 +256,10 @@ mod tests {
     fn constructors_match_document() {
         assert_eq!(exit(), [0x30, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(jump_tt(2), [0x30, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]);
+        assert_eq!(
+            jump_vts_tt(2),
+            [0x30, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]
+        );
         assert_eq!(
             jump_ss_vmgm_pgcn(0x0102),
             [0x30, 0x06, 0x01, 0x02, 0x00, 0xC0, 0x00, 0x00]

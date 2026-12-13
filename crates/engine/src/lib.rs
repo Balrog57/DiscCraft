@@ -20,6 +20,7 @@ mod commands;
 mod gop;
 pub mod metadata;
 pub mod metadata_edit;
+mod old_lengths;
 mod params;
 mod player;
 mod session;

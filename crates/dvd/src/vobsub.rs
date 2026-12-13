@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::DvdError;
 
-/// The first stream of a VobSub: its palette (RGB), language, and subpicture units with their times (ms from the
+/// One stream of a VobSub: its palette (RGB), language, and subpicture units with their times (ms from the
 /// video's first picture, the file's delay and time offset applied).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VobSub {
@@ -21,30 +21,91 @@ fn invalid(path: &Path, what: &str) -> DvdError {
     DvdError::Invalid(format!("{}: {what}", path.display()))
 }
 
-/// Reads a VobSub's first stream from its `.idx` (and the `.sub` beside it).
+/// Reads a VobSub's stream `stream` (from 0, in the file's order) from its `.idx` (and the `.sub` beside it).
 ///
 /// # Errors
 ///
-/// When either file cannot be read or is not VobSub.
-pub(crate) fn read_vobsub(idx: &Path) -> Result<VobSub, DvdError> {
-    let text = std::fs::read_to_string(idx).map_err(|err| crate::io_error(idx, err))?;
+/// When either file cannot be read or is not VobSub, or has no such stream.
+pub(crate) fn read_vobsub(idx: &Path, stream: u8) -> Result<VobSub, DvdError> {
+    // Plain ASCII but for the comments and the streams' names (`alt: Français`), which tools write in the encoding of
+    // their computer.
+    let text = crate::sup::read_file(idx)?;
+    let text = String::from_utf8_lossy(&text);
     let sub_path: PathBuf = idx.with_extension("sub");
-    let sub = std::fs::read(&sub_path).map_err(|err| crate::io_error(&sub_path, err))?;
-    parse_vobsub(&text, &sub, idx)
+    let sub = crate::sup::read_file(&sub_path)?;
+    parse_vobsub(&text, &sub, (idx, stream))
 }
 
-/// [`read_vobsub`] of the `.idx`'s `text` and the `.sub`'s bytes (`idx` names the file in errors). Both come from
+/// M6.834: the subtitle streams of the VobSub `idx` that hold subtitles: the number of each (what a track names it by)
+/// and the language the file gives it (a two-letter code). Empty for a file that cannot be read or is no VobSub.
+#[must_use]
+pub fn vobsub_streams(idx: &Path) -> Vec<(u8, Option<String>)> {
+    let Ok(text) = crate::sup::read_file(idx) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&text);
+    let mut streams: Vec<(Option<String>, bool)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("id:") {
+            let language = rest
+                .split(',')
+                .next()
+                .and_then(|code| parse_language(code.trim()));
+            let language = language.map(|code| code.map(char::from).iter().collect());
+            streams.push((language, false));
+        } else if line.starts_with("timestamp:")
+            && let Some((_, used)) = streams.last_mut()
+        {
+            *used = true;
+        }
+    }
+    (0u8..=u8::MAX)
+        .zip(streams)
+        .filter_map(|(number, (language, used))| used.then_some((number, language)))
+        .collect()
+}
+
+/// The VobSub `idx` as the units of `track` on a DVD whose frame is `frame`: at their times on its timeline, placed in
+/// that frame.
+///
+/// # Errors
+///
+/// When the files cannot be read or are not VobSub.
+pub(crate) fn vobsub_for_dvd(
+    idx: &Path,
+    frame: (u16, u16),
+    track: &disccraft_project::SubtitleTrack,
+) -> Result<VobSub, DvdError> {
+    let mut vobsub = read_vobsub(idx, track.stream)?;
+    on_timeline(&mut vobsub, track);
+    units_for_dvd(&mut vobsub, frame);
+    Ok(vobsub)
+}
+
+/// [`read_vobsub`] of the `.idx`'s `text` and the `.sub`'s bytes (`idx` names the file in errors): the stream
+/// `wanted`, whose lines begin at the `wanted`th `id:` line and end at the next. Both come from
 /// outside (AGENTS.md rule 1, M6.678): times add without overflowing, a stream index past the 32 subpicture streams
 /// is refused, and each subpicture is looked for only near its file position ([`units_of`]).
-fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> {
+fn parse_vobsub(text: &str, sub: &[u8], (idx, wanted): (&Path, u8)) -> Result<VobSub, DvdError> {
     let sub_path: PathBuf = idx.with_extension("sub");
     let mut palette = None;
     let mut size = None;
     let mut language = None;
     let mut stream: Option<u8> = None;
     let mut offset_ms = 0i64;
+    // How many `id:` lines of streams before the wanted one are still to come.
+    let mut before = wanted;
     let mut entries: Vec<(i64, usize)> = Vec::new();
+    // In the lines of a stream before the wanted one.
+    let mut skipping = false;
     for line in text.lines().map(str::trim) {
+        if skipping
+            && !["id:", "palette:", "size:"]
+                .iter()
+                .any(|kind| line.starts_with(kind))
+        {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("palette:") {
             palette = Some(parse_palette(rest).ok_or_else(|| invalid(idx, "bad palette"))?);
         } else if let Some(rest) = line.strip_prefix("size:") {
@@ -54,10 +115,16 @@ fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> 
         } else if let Some(rest) = line.strip_prefix("time offset:") {
             offset_ms = parse_signed_ms(rest).ok_or_else(|| invalid(idx, "bad time offset"))?;
         } else if let Some(rest) = line.strip_prefix("id:") {
-            // Only the first stream: `id: en, index: 0`.
+            // `id: en, index: 0`.
             if stream.is_some() {
                 break;
             }
+            if let Some(left) = before.checked_sub(1) {
+                before = left;
+                skipping = true;
+                continue;
+            }
+            skipping = false;
             let (lang, index) = rest
                 .split_once(", index:")
                 .ok_or_else(|| invalid(idx, "bad id line"))?;
@@ -84,12 +151,18 @@ fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> 
     let palette = palette.ok_or_else(|| invalid(idx, "no palette"))?;
     // Subpicture streams are 0x20 to 0x3F of private stream 1: 32 of them.
     let substream = stream
-        .ok_or_else(|| invalid(idx, "no stream"))?
+        .ok_or_else(|| match wanted.checked_add(1) {
+            Some(number) if wanted > 0 => {
+                invalid(idx, &format!("the file has no subtitle stream {number}"))
+            }
+            _ => invalid(idx, "no stream"),
+        })?
         .checked_add(0x20)
         .filter(|substream| *substream <= 0x3F)
         .ok_or_else(|| invalid(idx, "bad stream index"))?;
     let units = units_of(sub, entries, substream)
         .map_err(|pos| invalid(&sub_path, &format!("no subpicture at {pos:#x}")))?;
+    let units = from_the_start(units);
     Ok(VobSub {
         palette,
         language,
@@ -98,10 +171,153 @@ fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> 
     })
 }
 
+/// The units in time order, from the video's first picture on (M6.809: a file whose lines are out of order, or with a
+/// delay that takes the first subtitles before the start, stopped a DVD build). Of the units before the start only the
+/// last can still be up at it: it is shown from there, for the time it has left.
+fn from_the_start(mut units: Vec<(i64, Vec<u8>)>) -> Vec<(i64, Vec<u8>)> {
+    units.sort_by_key(|(ms, _)| *ms);
+    let inside = units.partition_point(|(ms, _)| *ms < 0);
+    let mut kept = units.split_off(inside);
+    if let Some((ms, spu)) = units.pop()
+        && kept.first().is_none_or(|(next, _)| *next > 0)
+        && let Some(spu) = without_the_first(&spu, ms.saturating_neg())
+    {
+        kept.insert(0, (0, spu));
+    }
+    kept
+}
+
+/// The unit without its first `ms` milliseconds; `None` when nothing is left (or it does not say when it ends).
+fn without_the_first(spu: &[u8], ms: i64) -> Option<Vec<u8>> {
+    let mut spu = disccraft_spu::decode_spu(spu).ok()?;
+    // A stop time counts 1024 / 90000 seconds.
+    let left = i64::from(spu.params.stop_delay?).saturating_sub(ms.saturating_mul(90) / 1024);
+    spu.params.stop_delay = Some(u16::try_from(left).ok().filter(|left| *left > 0)?);
+    spu.encode().ok()
+}
+
+/// The unit shown for `ms` milliseconds (a stop time reaches 12 minutes); `None` when it does not decode.
+fn shown_for(spu: &[u8], ms: i64) -> Option<Vec<u8>> {
+    let mut spu = disccraft_spu::decode_spu(spu).ok()?;
+    let steps = ms.saturating_mul(90) / 1024;
+    spu.params.stop_delay = Some(u16::try_from(steps.max(1)).unwrap_or(u16::MAX));
+    spu.encode().ok()
+}
+
+/// M6.820: the units at their times on the timeline of `track`: moved with its clips, those in a part that was cut out
+/// gone, one of which a part is left shown for that long. A unit that is whole stays byte for byte.
+fn on_timeline(vobsub: &mut VobSub, track: &disccraft_project::SubtitleTrack) {
+    if track.spans.is_empty() {
+        return;
+    }
+    /// Ticks in a millisecond.
+    const MS: i64 = 254_016_000;
+    let tick = |ms: i64| disccraft_project::Tick(ms.saturating_mul(MS));
+    let nearest = |tick: disccraft_project::Tick| tick.0.saturating_add(MS / 2) / MS;
+    let units = std::mem::take(&mut vobsub.units);
+    let starts: Vec<i64> = units.iter().map(|(ms, _)| *ms).collect();
+    for (at, (ms, spu)) in units.into_iter().enumerate() {
+        let next = starts.get(at.saturating_add(1)).copied();
+        let stop = disccraft_spu::decode_spu(&spu)
+            .ok()
+            .and_then(|spu| spu.params.stop_delay)
+            .map(|delay| ms.saturating_add(i64::from(delay) * 1024 / 90));
+        // Without a stop time it shows until the next one (the last: five seconds, as on a Blu-ray).
+        let end = match (stop, next) {
+            (Some(stop), Some(next)) => stop.min(next),
+            (Some(end), None) | (None, Some(end)) => end,
+            (None, None) => ms.saturating_add(5000),
+        };
+        let Some((from, to)) = track.on_timeline(tick(ms), tick(end.max(ms.saturating_add(1))))
+        else {
+            continue;
+        };
+        let (from, to) = (nearest(from), nearest(to));
+        let whole = to - from >= end - ms && stop.is_some();
+        let spu = match whole {
+            true => spu,
+            false => shown_for(&spu, to - from).unwrap_or(spu),
+        };
+        vobsub.units.push((from, spu));
+    }
+}
+
+/// The frame a VobSub's units are placed in: the file's `size:`, else a DVD's (576 lines when a unit reaches past
+/// 480).
+fn frame_of(size: Option<(u16, u16)>, decoded: &[&disccraft_spu::DecodedSpu]) -> (u16, u16) {
+    size.unwrap_or_else(|| {
+        let bottom = decoded
+            .iter()
+            .map(|spu| u32::from(spu.params.y) + u32::from(spu.bitmap.height))
+            .max()
+            .unwrap_or(0);
+        (720, if bottom > 480 { 576 } else { 480 })
+    })
+}
+
+/// M6.809: the units of a VobSub for a DVD whose frame is `frame`: as they are when the file is for that frame, else
+/// (a PAL disc's on an NTSC one, where they lay below the picture, or the other way around) drawn anew at its size.
+/// A unit that does not decode stays as it is.
+pub(crate) fn units_for_dvd(vobsub: &mut VobSub, frame: (u16, u16)) {
+    let decoded: Vec<Option<disccraft_spu::DecodedSpu>> = vobsub
+        .units
+        .iter()
+        .map(|(_, spu)| disccraft_spu::decode_spu(spu).ok())
+        .collect();
+    let source = frame_of(vobsub.size, &decoded.iter().flatten().collect::<Vec<_>>());
+    // Without its size, a file with nothing below line 480 may be for either.
+    if source == frame
+        || source.0 == 0
+        || source.1 == 0
+        || (vobsub.size.is_none() && source.1 < frame.1)
+    {
+        return;
+    }
+    let scale = (
+        f64::from(frame.0) / f64::from(source.0),
+        f64::from(frame.1) / f64::from(source.1),
+    );
+    for ((_, unit), spu) in vobsub.units.iter_mut().zip(decoded) {
+        let scaled = spu.and_then(|spu| {
+            let picture = scaled_picture(&spu, &spu.bitmap.pixels, scale, frame)?;
+            let moved = picture.y;
+            let mut bitmap = disccraft_spu::Bitmap {
+                width: picture.width,
+                height: picture.height,
+                pixels: picture.pixels,
+            };
+            // Two fields: an even number of lines.
+            if !bitmap.height.is_multiple_of(2) {
+                bitmap.height = bitmap.height.checked_add(1)?;
+                bitmap
+                    .pixels
+                    .extend(std::iter::repeat_n(0, usize::from(bitmap.width)));
+            }
+            let params = disccraft_spu::SpuParams {
+                x: picture.x,
+                y: picture.y.min(frame.1.saturating_sub(bitmap.height)),
+                ..spu.params
+            };
+            crate::fit_subpicture(&mut bitmap, params.y, frame.1);
+            let changes = scaled_changes(&spu.changes, scale, moved.saturating_sub(params.y));
+            let scaled = disccraft_spu::DecodedSpu {
+                bitmap,
+                params,
+                changes,
+            };
+            scaled.encode().ok()
+        });
+        if let Some(scaled) = scaled {
+            *unit = scaled;
+        }
+    }
+}
+
 /// M6.546: a VobSub on a Blu-ray: each subpicture unit as a PGS subtitle (its four colours and contrasts as the
 /// palette, its picture scaled from the VobSub's frame to the title's `frame` by the nearest pixel), written by
 /// `disccraft-pgs` as the segments of display sets (90 kHz from the video's first picture). A unit that does not
-/// decode is left out; one without a stop time shows until the next (at most five seconds).
+/// decode is left out; one without a stop time shows until the next (at most five seconds). The times are those on the
+/// timeline of `track` ([`on_timeline`]).
 ///
 /// # Errors
 ///
@@ -109,8 +325,11 @@ fn parse_vobsub(text: &str, sub: &[u8], idx: &Path) -> Result<VobSub, DvdError> 
 pub(crate) fn vobsub_as_pgs(
     idx: &Path,
     (width, height): (u16, u16),
+    track: &disccraft_project::SubtitleTrack,
 ) -> Result<Vec<crate::PgSegment>, DvdError> {
-    pgs_of(&read_vobsub(idx)?, idx, (width, height))
+    let mut vobsub = read_vobsub(idx, track.stream)?;
+    on_timeline(&mut vobsub, track);
+    pgs_of(&vobsub, idx, (width, height))
 }
 
 /// [`vobsub_as_pgs`] of a VobSub already read (`idx` names the file in errors).
@@ -124,15 +343,10 @@ fn pgs_of(
         .iter()
         .filter_map(|(ms, spu)| Some((ms.saturating_mul(90), disccraft_spu::decode_spu(spu).ok()?)))
         .collect();
-    // The frame the units are placed in: the file's, else a DVD's (576 lines when a unit reaches past 480).
-    let (source_width, source_height) = vobsub.size.unwrap_or_else(|| {
-        let bottom = decoded
-            .iter()
-            .map(|(_, spu)| u32::from(spu.params.y) + u32::from(spu.bitmap.height))
-            .max()
-            .unwrap_or(0);
-        (720, if bottom > 480 { 576 } else { 480 })
-    });
+    let (source_width, source_height) = frame_of(
+        vobsub.size,
+        &decoded.iter().map(|(_, spu)| spu).collect::<Vec<_>>(),
+    );
     if source_width == 0 || source_height == 0 {
         return Err(invalid(idx, "bad size"));
     }
@@ -178,15 +392,51 @@ fn pgs_of(
         .collect())
 }
 
-/// A decoded subpicture unit as a PGS subtitle (no times yet): its picture scaled by `(sx, sy)` by the nearest pixel
-/// and kept inside the `frame`, its four values the palette entries 0 to 3 (each value's colour of the VobSub's
-/// `palette`, its contrast as the alpha). `None` for a picture with nothing left.
-fn scaled_subtitle(
+/// A subpicture's picture for another frame.
+struct ScaledPicture {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+}
+
+/// M6.833: the colour changes of a unit whose picture is scaled by `(sx, sy)` ([`scaled_picture`]) and then moved up
+/// by `up` lines: each line and column of the new picture changes as the one it is taken from.
+fn scaled_changes(
+    changes: &[disccraft_spu::LineChange],
+    (sx, sy): (f64, f64),
+    up: u16,
+) -> Vec<disccraft_spu::LineChange> {
+    // The first line (or column) whose centre lies at or after the start of `from`. `as` saturates.
+    let start = |from: f64, scale: f64| (from * scale - 0.5).ceil().max(0.0) as u16;
+    changes
+        .iter()
+        .filter_map(|change| {
+            let first = start(f64::from(change.first), sy);
+            let last = start(f64::from(change.last) + 1.0, sy).checked_sub(1)?;
+            let columns = change.columns.iter().map(|column| {
+                let mut column = column.clone();
+                column.column = start(f64::from(column.column), sx);
+                column
+            });
+            (first <= last).then(|| disccraft_spu::LineChange {
+                first: first.saturating_sub(up),
+                last: last.saturating_sub(up),
+                columns: columns.collect(),
+            })
+        })
+        .collect()
+}
+
+/// A decoded subpicture unit's picture (`pixels`, one byte each) scaled by `(sx, sy)` by the nearest pixel and kept
+/// inside the `frame`. `None` for a picture with nothing left.
+fn scaled_picture(
     spu: &disccraft_spu::DecodedSpu,
-    palette: &[[u8; 3]; 16],
+    source: &[u8],
     (sx, sy): (f64, f64),
     (width, height): (u16, u16),
-) -> Option<disccraft_pgs::Subtitle> {
+) -> Option<ScaledPicture> {
     let bitmap = &spu.bitmap;
     // `as` on values inside the frame.
     let x = (f64::from(spu.params.x) * sx).floor() as u32;
@@ -211,8 +461,7 @@ fn scaled_subtitle(
             } else {
                 let (r, c) = (source_row as usize, source_column as usize);
                 if r < usize::from(bitmap.height) && c < usize::from(bitmap.width) {
-                    bitmap
-                        .pixels
+                    source
                         .get(r * usize::from(bitmap.width) + c)
                         .copied()
                         .unwrap_or(0)
@@ -223,23 +472,59 @@ fn scaled_subtitle(
             pixels.push(value);
         }
     }
-    let entries = (0u8..4)
-        .map(|value| {
-            let index = usize::from(spu.params.colors[usize::from(value)] & 15);
+    Some(ScaledPicture {
+        x: u16::try_from(x).ok()?,
+        y: u16::try_from(y).ok()?,
+        width: u16::try_from(out_width).ok()?,
+        height: u16::try_from(out_height).ok()?,
+        pixels,
+    })
+}
+
+/// A decoded subpicture unit as a PGS subtitle (no times yet): its [`scaled_picture`], its four values the palette
+/// entries 0 to 3 (each value's colour of the VobSub's `palette`, its contrast as the alpha). In a unit that changes
+/// its colours inside the picture (M6.833) each colour and contrast it shows is an entry.
+fn scaled_subtitle(
+    spu: &disccraft_spu::DecodedSpu,
+    palette: &[[u8; 3]; 16],
+    scale: (f64, f64),
+    frame: (u16, u16),
+) -> Option<disccraft_pgs::Subtitle> {
+    let (picture, shown) = if spu.changes.is_empty() {
+        let shown =
+            |value: usize| (spu.params.colors[value] & 15) << 4 | spu.params.alpha[value].min(15);
+        let picture = scaled_picture(spu, &spu.bitmap.pixels, scale, frame)?;
+        (picture, [0, 1, 2, 3].map(shown).to_vec())
+    } else {
+        let mut picture = scaled_picture(spu, &spu.shown(), scale, frame)?;
+        // What has no contrast is one entry, whatever its colour: at most 1 + 16 x 15 of the 255.
+        let visible = |shown: u8| if shown & 15 == 0 { 0 } else { shown };
+        let shown: std::collections::BTreeSet<u8> =
+            picture.pixels.iter().map(|shown| visible(*shown)).collect();
+        let shown: Vec<u8> = shown.into_iter().collect();
+        for pixel in &mut picture.pixels {
+            let entry = shown.binary_search(&visible(*pixel)).unwrap_or(0);
+            *pixel = u8::try_from(entry).unwrap_or(0);
+        }
+        (picture, shown)
+    };
+    let entries = (0u8..)
+        .zip(shown)
+        .map(|(value, shown)| {
+            let index = usize::from(shown >> 4);
             let [r, g, b] = palette.get(index).copied().unwrap_or([0, 0, 0]);
-            let alpha = spu.params.alpha[usize::from(value)].min(15) * 17;
-            disccraft_pgs::rgba_to_entry(value, r, g, b, alpha)
+            disccraft_pgs::rgba_to_entry(value, [r, g, b, (shown & 15) * 17], frame.1)
         })
         .collect();
     Some(disccraft_pgs::Subtitle {
         forced: spu.params.forced,
         start: 0,
         end: 0,
-        x: u16::try_from(x).ok()?,
-        y: u16::try_from(y).ok()?,
-        width: u16::try_from(out_width).ok()?,
-        height: u16::try_from(out_height).ok()?,
-        pixels,
+        x: picture.x,
+        y: picture.y,
+        width: picture.width,
+        height: picture.height,
+        pixels: picture.pixels,
         palette: entries,
     })
 }
@@ -449,8 +734,9 @@ fn pes_pts(body: &[u8]) -> Option<u64> {
 /// 2,048 bytes a 64 KB unit can take.
 const MOST_UNIT_SPAN: usize = 32 * 33 * 2048;
 
-/// The colour indices a subpicture unit sets (its SET_COLOR commands, `0x03`), with where each is in the unit, so
-/// they can be moved to other palette entries: (byte offset, high nibble?) for each of the four.
+/// Where a subpicture unit names its four colours, so that they can be moved to other palette entries: the two bytes
+/// of each SET_COLOR command (`0x03`), and those of each change inside the picture (CHG_COLCON, `0x07`; M6.833: a
+/// player showed the changed part in whatever the title's palette had at the numbers of the old one).
 fn colour_positions(spu: &[u8]) -> Vec<usize> {
     let mut positions = Vec::new();
     let Some(mut dcsq) = spu
@@ -477,7 +763,11 @@ fn colour_positions(spu: &[u8]) -> Vec<usize> {
                 0x06 => p += 4,
                 0x07 => {
                     let Some(len) = spu.get(p..p + 2) else { break };
-                    p += usize::from(u16::from_be_bytes([len[0], len[1]]));
+                    let end = p + usize::from(u16::from_be_bytes([len[0], len[1]])).max(2);
+                    let area = spu.get(p..end.min(spu.len())).unwrap_or_default();
+                    let changed = disccraft_spu::changed_color_positions(area);
+                    positions.extend(changed.into_iter().map(|at| p + at));
+                    p = end;
                 }
                 _ => break,
             }
@@ -487,70 +777,96 @@ fn colour_positions(spu: &[u8]) -> Vec<usize> {
     positions
 }
 
-/// A title's palette (16 entries, `00 Y Cr Cb`) built from the colours its subtitles use: SRT tracks' fixed
-/// entries, then each VobSub's colours, the same colour sharing an entry.
+/// A title's palette (16 entries, `00 Y Cr Cb`) built from the colours its subtitles use: the fixed entries of the
+/// colour groups that drawn text is in, then each VobSub's colours, the same colour sharing an entry.
+///
+/// M6.822: when the subtitles have more than 16 colours together (tracks of several discs, speakers in colours of
+/// their own), what comes after the palette is full takes the nearest colour there is; the title was refused before.
 #[derive(Debug, Clone)]
 pub(crate) struct PaletteBuilder {
-    entries: Vec<u32>,
+    entries: [u32; 16],
+    /// Which entries a subtitle uses.
+    taken: [bool; 16],
 }
 
 impl PaletteBuilder {
-    /// The number of entries drawn text uses: black, then fill, stroke and anti-alias of the three colour groups.
-    const TEXT_ENTRIES: usize = 10;
+    /// The first entry after those of drawn text: black, then fill, stroke and anti-alias of the three colour groups.
+    const AFTER_TEXT: usize = 10;
 
-    /// With the entries drawn text uses (the first ten of the title's colour set table) when the title has any.
-    pub(crate) fn new(text: Option<[u32; 16]>) -> Self {
-        let entries = text.map_or_else(Vec::new, |table| {
-            table.iter().copied().take(Self::TEXT_ENTRIES).collect()
-        });
-        Self { entries }
+    /// With the entries of the title's colour set table that drawn text in `groups` uses (black and three a group).
+    pub(crate) fn new(text: [u32; 16], groups: [bool; 3]) -> Self {
+        if groups == [false; 3] {
+            return Self {
+                entries: [0x0010_8080; 16],
+                taken: [false; 16],
+            };
+        }
+        let mut taken = [false; 16];
+        for (index, taken) in taken.iter_mut().enumerate() {
+            *taken = match index.checked_sub(1) {
+                None => true,
+                Some(entry) => groups.get(entry / 3).copied().unwrap_or(false),
+            };
+        }
+        Self {
+            entries: text,
+            taken,
+        }
     }
 
-    /// The 16 entries (unused ones black).
+    /// The 16 entries (unused ones black, or a colour group's that no subtitle is in).
     pub(crate) fn palette(&self) -> [u32; 16] {
-        let mut palette = [0x0010_8080u32; 16];
-        for (slot, entry) in palette.iter_mut().zip(&self.entries) {
-            *slot = *entry;
-        }
-        palette
+        self.entries
+    }
+
+    /// The 16 entries as RGB.
+    pub(crate) fn rgb(&self) -> [[u8; 3]; 16] {
+        self.entries.map(|entry| {
+            let [_, y, cr, cb] = entry.to_be_bytes();
+            let [r, g, b, _] = crate::pgs_spu::rgba([y, cr, cb, 255], false);
+            [r, g, b]
+        })
     }
 
     /// Moves `spu`'s colour indices (into `source`, a VobSub's RGB palette) to this palette's entries.
-    ///
-    /// # Errors
-    ///
-    /// When the title's subtitles use more than 16 colours together.
-    pub(crate) fn remap(&mut self, spu: &mut [u8], source: &[[u8; 3]; 16]) -> Result<(), DvdError> {
+    pub(crate) fn remap(&mut self, spu: &mut [u8], source: &[[u8; 3]; 16]) {
         for pos in colour_positions(spu) {
             let Some(bytes) = spu.get_mut(pos..pos + 2) else {
                 continue;
             };
             let nibbles = [bytes[0] >> 4, bytes[0] & 15, bytes[1] >> 4, bytes[1] & 15];
-            let mut mapped = [0u8; 4];
-            for (out, &index) in mapped.iter_mut().zip(&nibbles) {
-                *out = self.entry_for(ycrcb(source[usize::from(index)]))?;
-            }
+            let mapped = nibbles.map(|index| self.entry_for(ycrcb(source[usize::from(index)])));
             bytes[0] = (mapped[0] << 4) | mapped[1];
             bytes[1] = (mapped[2] << 4) | mapped[3];
         }
-        Ok(())
     }
 
-    fn entry_for(&mut self, colour: u32) -> Result<u8, DvdError> {
-        let index = match self.entries.iter().position(|&entry| entry == colour) {
-            Some(index) => index,
-            None if self.entries.len() < 16 => {
-                self.entries.push(colour);
-                self.entries.len() - 1
-            }
-            None => {
-                return Err(DvdError::Unsupported(
-                    "the title's subtitles use more than the 16 colours a DVD title has"
-                        .to_string(),
-                ));
-            }
+    /// The entry of `colour`: the one that has it, else a free one (those of the colour groups last), else the
+    /// nearest.
+    fn entry_for(&mut self, colour: u32) -> u8 {
+        let distance = |entry: u32| -> u32 {
+            [16, 8, 0]
+                .into_iter()
+                .map(|shift| {
+                    ((entry >> shift) & 255)
+                        .abs_diff((colour >> shift) & 255)
+                        .pow(2)
+                })
+                .sum()
         };
-        u8::try_from(index).map_err(|_| DvdError::Invalid("palette index".to_string()))
+        let free = |index: &usize| !self.taken[*index];
+        let text = self.taken.contains(&true) && self.taken[0];
+        let first = if text { Self::AFTER_TEXT } else { 0 };
+        let index = (0..16)
+            .find(|index| self.entries[*index] == colour)
+            .or_else(|| (first..16).chain(0..first).find(free))
+            .or_else(|| (0..16).min_by_key(|index| distance(self.entries[*index])))
+            .unwrap_or(0);
+        if !self.taken[index] {
+            self.entries[index] = colour;
+            self.taken[index] = true;
+        }
+        u8::try_from(index).unwrap_or(0)
     }
 }
 
@@ -566,7 +882,151 @@ fn ycrcb([r, g, b]: [u8; 3]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaletteBuilder, colour_positions, parse_palette, parse_signed_ms, read_units};
+    use super::{
+        PaletteBuilder, VobSub, colour_positions, from_the_start, parse_palette, parse_signed_ms,
+        read_units, read_vobsub, units_for_dvd,
+    };
+
+    /// A subpicture of `lines` lines at `y`, shown for `steps` of 1024 / 90000 seconds.
+    fn drawn(y: u16, lines: u16, steps: u16) -> Vec<u8> {
+        disccraft_spu::encode_spu(
+            &disccraft_spu::Bitmap {
+                width: 40,
+                height: lines,
+                pixels: vec![1; 40 * usize::from(lines)],
+            },
+            &disccraft_spu::SpuParams {
+                x: 300,
+                y,
+                colors: [0, 1, 2, 3],
+                alpha: [0, 15, 15, 15],
+                forced: true,
+                stop_delay: Some(steps),
+            },
+        )
+        .unwrap()
+    }
+
+    /// A track that shows its whole file at its own times.
+    fn whole_file() -> disccraft_project::SubtitleTrack {
+        disccraft_project::SubtitleTrack {
+            stream: 0,
+            asset: disccraft_project::AssetId(1),
+            language: String::new(),
+            group: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    /// M6.820: after the first five seconds of the timeline were trimmed off, the units before them are gone, the one
+    /// that is up there is shown for the time it has left, and the others are five seconds earlier, byte for byte.
+    #[test]
+    fn a_vobsub_follows_its_timelines_trimmed_head() {
+        // 88 steps are 1.001 seconds.
+        let unit = drawn(400, 30, 88);
+        let units = |track: &disccraft_project::SubtitleTrack| {
+            let mut vobsub = VobSub {
+                palette: [[0; 3]; 16],
+                language: None,
+                units: [1000, 4500, 9000].map(|ms| (ms, unit.clone())).to_vec(),
+                size: None,
+            };
+            super::on_timeline(&mut vobsub, track);
+            vobsub.units
+        };
+        let mut track = whole_file();
+        assert_eq!(units(&track).len(), 3);
+        let seconds = |count: i64| disccraft_project::Tick(count * 254_016_000_000);
+        track.spans = vec![disccraft_project::SubtitleSpan {
+            start: seconds(5),
+            end: None,
+            offset: seconds(-5),
+        }];
+        let trimmed = units(&track);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].0, 0);
+        let first = disccraft_spu::decode_spu(&trimmed[0].1).unwrap();
+        // 0.501 seconds.
+        assert_eq!(first.params.stop_delay, Some(44));
+        assert_eq!(first.params.y, 400);
+        assert_eq!(trimmed[1], (4000, unit.clone()));
+    }
+
+    /// M6.809: a PAL disc's subtitles on an NTSC DVD lay below its 480 lines; they are scaled to the disc's frame, and
+    /// those of the disc's own frame stay byte for byte.
+    #[test]
+    fn a_vobsub_of_the_other_standard_is_scaled_to_the_dvds_frame() {
+        let placed = |size, units: &[Vec<u8>], frame| {
+            let mut vobsub = VobSub {
+                palette: [[0; 3]; 16],
+                language: None,
+                units: units.iter().map(|unit| (0, unit.clone())).collect(),
+                size,
+            };
+            units_for_dvd(&mut vobsub, frame);
+            let places: Vec<(u16, u16)> = vobsub
+                .units
+                .iter()
+                .map(|(_, unit)| {
+                    let spu = disccraft_spu::decode_spu(unit).unwrap();
+                    assert!(spu.params.forced && spu.params.stop_delay == Some(100));
+                    assert_eq!((spu.params.x, spu.bitmap.width), (300, 40));
+                    (spu.params.y, spu.bitmap.height)
+                })
+                .collect();
+            let same = vobsub.units.iter().map(|(_, unit)| unit).eq(units);
+            (places, same)
+        };
+        let (pal, ntsc) = ((720, 576), (720, 480));
+        let low = [drawn(504, 36, 100)];
+        assert_eq!(placed(Some(pal), &low, ntsc), (vec![(420, 30)], false));
+        assert_eq!(placed(Some(pal), &low, pal), (vec![(504, 36)], true));
+        // Without a size, only lines past the 480th say that it is PAL.
+        assert_eq!(placed(None, &low, ntsc), (vec![(420, 30)], false));
+        let high = [drawn(400, 30, 100)];
+        assert_eq!(placed(None, &high, pal), (vec![(400, 30)], true));
+        assert_eq!(placed(Some(ntsc), &high, pal), (vec![(480, 36)], false));
+    }
+
+    /// M6.809: lines out of order and times before the start (a delay in the file) stopped a DVD build.
+    #[test]
+    fn units_are_put_in_order_from_the_start() {
+        // 88 steps are 1.001 seconds.
+        let unit = drawn(400, 30, 88);
+        let times = |times: &[i64]| -> Vec<(i64, u16)> {
+            from_the_start(times.iter().map(|ms| (*ms, unit.clone())).collect())
+                .iter()
+                .map(|(ms, unit)| {
+                    let spu = disccraft_spu::decode_spu(unit).unwrap();
+                    assert_eq!((spu.params.y, spu.bitmap.height), (400, 30));
+                    (*ms, spu.params.stop_delay.unwrap())
+                })
+                .collect()
+        };
+        assert_eq!(
+            times(&[3000, 1000, 2000]),
+            [(1000, 88), (2000, 88), (3000, 88)]
+        );
+        assert_eq!(times(&[-5000, -1500, 4000]), [(4000, 88)]);
+        // One half of a second is 43 steps.
+        assert_eq!(times(&[-5000, -500, 4000]), [(0, 45), (4000, 88)]);
+        assert_eq!(times(&[-500, 0, 4000]), [(0, 88), (4000, 88)]);
+        assert_eq!(times(&[-500]), [(0, 45)]);
+        assert!(times(&[]).is_empty());
+    }
+
+    /// M6.809: a stream's name in the encoding of the computer that wrote the file made the `.idx` unreadable.
+    #[test]
+    fn an_idx_with_a_name_in_an_older_encoding_is_read() {
+        let folder = disccraft_test_support::TempDir::new("vobsub-name").unwrap();
+        let idx = folder.path().join("names.idx");
+        let (text, sub) = files("0", 1, 0);
+        let mut bytes = b"# alt: Fran\xE7ais\n".to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        std::fs::write(&idx, bytes).unwrap();
+        std::fs::write(idx.with_extension("sub"), sub).unwrap();
+        assert_eq!(read_vobsub(&idx, 0).unwrap().units.len(), 1);
+    }
 
     /// A minimal SPU: header, 4 bytes of "pixels", a DCSQ with SET_COLOR 0x1234, then end.
     fn spu() -> Vec<u8> {
@@ -598,13 +1058,165 @@ mod tests {
         // A text table with white letters: black at 0, white at 1, the rest of its ten entries black.
         let mut table = [0x0010_8080u32; 16];
         table[1] = 0x00EB_8080;
-        let mut builder = PaletteBuilder::new(Some(table));
-        builder.remap(&mut unit, &source).unwrap();
+        let mut builder = PaletteBuilder::new(table, [true, false, false]);
+        builder.remap(&mut unit, &source);
         // White and black are the text entries 1 and 0; red is new, after the ten text entries (10); the other
         // white shares entry 1.
         assert_eq!(&unit[13..15], &[0x10, 0xA1]);
         assert_eq!(&unit[..13], &spu()[..13]);
         assert_eq!(builder.palette()[10], super::ycrcb([255, 0, 0]));
+    }
+
+    /// M6.822: text and VobSubs with more than 16 colours together refused the DVD.
+    #[test]
+    fn more_than_sixteen_colours_take_the_nearest() {
+        // `count` units of four colours each, all different.
+        let colour = |n: u8| [n.wrapping_mul(67), n.wrapping_mul(29), 255 - n * 3];
+        let mut builder = PaletteBuilder::new(
+            crate::source::subtitle_palette(&disccraft_project::SubtitleColorSet::default()),
+            [false, true, false],
+        );
+        let text = builder.palette();
+        let mut shown = Vec::new();
+        for unit in 0..6u8 {
+            let mut source = [[0; 3]; 16];
+            for (index, entry) in source.iter_mut().enumerate() {
+                *entry = colour(unit * 4 + index as u8 % 4);
+            }
+            let mut spu = spu();
+            builder.remap(&mut spu, &source);
+            shown.push((source, spu));
+        }
+        let palette = builder.palette();
+        // The group that text is in keeps its entries.
+        assert_eq!(palette[0], text[0]);
+        assert_eq!(palette[4..7], text[4..7]);
+        for (unit, (source, spu)) in shown.iter().enumerate() {
+            let written = [spu[13] >> 4, spu[13] & 15, spu[14] >> 4, spu[14] & 15];
+            for (entry, index) in written.into_iter().zip([1usize, 2, 3, 4]) {
+                let wanted = super::ycrcb(source[index]);
+                let there = palette[usize::from(entry)];
+                // Twelve entries are free: the first three units have their own colours, the others the nearest.
+                if unit < 3 {
+                    assert_eq!(there, wanted, "unit {unit}");
+                } else {
+                    let far = |entry: u32| -> u32 {
+                        (0..3)
+                            .map(|n| {
+                                ((entry >> (n * 8)) & 255)
+                                    .abs_diff((wanted >> (n * 8)) & 255)
+                                    .pow(2)
+                            })
+                            .sum()
+                    };
+                    assert!(palette.iter().all(|other| far(there) <= far(*other)));
+                }
+            }
+        }
+    }
+
+    /// M6.833: a unit whose colours change inside the picture (CHG_COLCON, a word in another colour): a DVD showed
+    /// the changed part in whatever the title's palette had at the old numbers, and a Blu-ray left the subtitle out.
+    /// On both, every pixel has the colour and the contrast that the file gives it; also in a frame of another size
+    /// and for a part of its time.
+    #[test]
+    fn colours_that_change_inside_a_picture_are_the_files() {
+        let mut source = [[0u8; 3]; 16];
+        (source[3], source[7], source[12]) = ([255, 255, 255], [200, 30, 30], [30, 30, 200]);
+        let column = |column, color, contrast| disccraft_spu::ColumnChange {
+            column,
+            colors: [0, color, 0, 0],
+            alpha: [0, contrast, 0, 0],
+        };
+        // 40 x 10 at (100, 400), white but for lines 403 to 406: red from column 110 on, half blue from 130 on.
+        let mut unit = disccraft_spu::decode_spu(&drawn(400, 10, 100)).unwrap();
+        (unit.params.x, unit.params.colors) = (100, [0, 3, 0, 0]);
+        unit.params.alpha = [0, 15, 0, 0];
+        unit.changes = vec![disccraft_spu::LineChange {
+            first: 403,
+            last: 406,
+            columns: vec![column(110, 7, 15), column(130, 12, 8)],
+        }];
+        // The middle of a pixel, in the file's frame.
+        let wanted = |x: f64, y: f64| -> ([u8; 3], u8) {
+            match ((403.0..407.0).contains(&y), x) {
+                (true, 130.0..) => ([30, 30, 200], 8),
+                (true, 110.0..) => ([200, 30, 30], 15),
+                _ => ([255, 255, 255], 15),
+            }
+        };
+        let vobsub = || VobSub {
+            palette: source,
+            language: None,
+            units: vec![(1000, unit.encode().unwrap())],
+            size: Some((720, 576)),
+        };
+        let mut part = whole_file();
+        part.spans = vec![disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(254_016_000_000 * 3 / 2),
+            end: None,
+            offset: disccraft_project::Tick(0),
+        }];
+
+        // A DVD: the colour numbers are the title palette's, where the file's colours stand.
+        for (frame, track) in [
+            ((720, 576), whole_file()),
+            ((720, 480), whole_file()),
+            ((720, 576), part),
+        ] {
+            let mut found = vobsub();
+            super::on_timeline(&mut found, &track);
+            units_for_dvd(&mut found, frame);
+            let mut builder = PaletteBuilder::new([0x0010_8080; 16], [false; 3]);
+            let bytes = &mut found.units[0].1;
+            builder.remap(bytes, &source);
+            let palette = builder.palette();
+            let shown = disccraft_spu::decode_spu(bytes).unwrap();
+            let sy = f64::from(frame.1) / 576.0;
+            for (at, pixel) in shown.shown().into_iter().enumerate() {
+                let column = at % usize::from(shown.bitmap.width) + usize::from(shown.params.x);
+                let line = at / usize::from(shown.bitmap.width) + usize::from(shown.params.y);
+                let middle = (line as f64 + 0.5) / sy;
+                // What the fields' even number of lines adds below is empty.
+                if middle >= 410.0 {
+                    continue;
+                }
+                let (colour, contrast) = wanted(column as f64 + 0.5, middle);
+                let entry = palette[usize::from(pixel >> 4)];
+                assert_eq!(
+                    (entry, pixel & 15),
+                    (super::ycrcb(colour), contrast),
+                    "{column} {line}"
+                );
+            }
+        }
+
+        // A Blu-ray: 8/3 as wide, 15/8 as high.
+        let frame = (1920, 1080);
+        let segments = super::pgs_of(&vobsub(), std::path::Path::new("a.idx"), frame).unwrap();
+        let screens = crate::pgs_spu::screens(&segments);
+        assert_eq!(screens.len(), 1);
+        let picture =
+            crate::pgs_spu::screen(&segments[screens[0].segments.clone()], frame).unwrap();
+        assert_eq!((picture.width, picture.height), (108, 19));
+        for (at, pixel) in picture.rgba.iter().enumerate() {
+            let column = at % usize::from(picture.width) + usize::from(picture.x);
+            let line = at / usize::from(picture.width) + usize::from(picture.y);
+            let (colour, contrast) = wanted(
+                (column as f64 + 0.5) * 3.0 / 8.0,
+                (line as f64 + 0.5) * 8.0 / 15.0,
+            );
+            let outside = !(100.0..140.0).contains(&((column as f64 + 0.5) * 3.0 / 8.0));
+            if outside {
+                assert_eq!(pixel[3], 0);
+                continue;
+            }
+            let near = pixel.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 4);
+            assert!(
+                near && pixel[3] == contrast * 17,
+                "{column} {line} {pixel:?}"
+            );
+        }
     }
 
     #[test]
@@ -658,7 +1270,7 @@ mod tests {
         let path = dir.join("movie.idx");
         std::fs::write(&path, idx).unwrap();
         std::fs::write(path.with_extension("sub"), sub).unwrap();
-        let segments = super::vobsub_as_pgs(&path, (1920, 1080)).unwrap();
+        let segments = super::vobsub_as_pgs(&path, (1920, 1080), &whole_file()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         // Each PCS with an object: (its time, the object's flags). The body is 11 bytes before the objects (after the
         // 3-byte segment header), and the flags follow the object id and the window id.
@@ -701,7 +1313,7 @@ mod tests {
         let path = dir.join("movie.1.jpn.idx");
         std::fs::write(&path, idx).unwrap();
         std::fs::write(path.with_extension("sub"), sub).unwrap();
-        let segments = super::vobsub_as_pgs(&path, (1920, 1080)).unwrap();
+        let segments = super::vobsub_as_pgs(&path, (1920, 1080), &whole_file()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         // The PCS that shows it at two seconds, and the one that clears it at its stop time (a second in the unit's
         // steps of 1024 / 90000 s: 87 of them).
@@ -759,7 +1371,7 @@ mod tests {
         let path = dir.join("movie.1.jpn.idx");
         std::fs::write(&path, idx).unwrap();
         std::fs::write(path.with_extension("sub"), sub).unwrap();
-        let vobsub = super::read_vobsub(&path).unwrap();
+        let vobsub = super::read_vobsub(&path, 0).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(vobsub.units, vec![(500, spu()), (3250, large)]);
         assert_eq!(vobsub.language, Some(*b"ja"));
@@ -807,16 +1419,54 @@ id: en, index: {index}
         (text, sub)
     }
 
+    /// M6.834: a disc's subtitles in several languages are one `.idx`, a stream each; only the first was read. Every
+    /// one of them has its own pictures, times and delay; a stream without subtitles is not offered.
+    #[test]
+    fn every_language_of_a_vobsub_is_read() {
+        let dir = disccraft_test_support::TempDir::new("vobsub-languages").unwrap();
+        let path = dir.path().join("film.idx");
+        let units = [drawn(400, 10, 100), drawn(300, 20, 50)];
+        // Each unit in a pack of its own, the second stream's first.
+        let mut sub = pack(&[(0x22, 0, &units[1])]);
+        let second = sub.len();
+        sub.extend(pack(&[(0x20, 0, &units[0])]));
+        let colours = ["000000"; 16].join(", ");
+        let text = format!(
+            "time offset: 00:00:01:000\npalette: {colours}\n\
+             id: en, index: 0\ntimestamp: 00:00:02:000, filepos: {second:09x}\n\
+             id: de, index: 1\n\
+             id: fr, index: 2\ndelay: 00:00:00:500\ntimestamp: 00:00:04:000, filepos: 000000000\n\
+             timestamp: 00:00:09:000, filepos: ffffffffff\n"
+        );
+        std::fs::write(&path, &text).unwrap();
+        std::fs::write(path.with_extension("sub"), &sub).unwrap();
+        let streams = super::vobsub_streams(&path);
+        assert_eq!(
+            streams,
+            [(0, Some("en".to_owned())), (2, Some("fr".to_owned()))]
+        );
+        let read = |stream| read_vobsub(&path, stream);
+        assert_eq!(read(0).unwrap().units, [(3000, units[0].clone())]);
+        let french = read(2).unwrap();
+        assert_eq!(french.units, [(5500, units[1].clone())]);
+        assert_eq!(french.language, Some(*b"fr"));
+        assert_eq!(read(1).unwrap().units, []);
+        for missing in [3, 255] {
+            assert!(read(missing).is_err());
+        }
+        assert!(super::vobsub_streams(std::path::Path::new("none.idx")).is_empty());
+    }
+
     /// M6.678: a stream index past the 32 subpicture streams is refused (0x20 + 250 overflowed a byte before), and a
     /// file position past the end reads as no unit (it overflowed `usize` before).
     #[test]
     fn a_stream_or_position_out_of_range_is_refused() {
         let path = std::path::Path::new("hostile.idx");
         let (text, sub) = files("250", 1, 0);
-        assert!(super::parse_vobsub(&text, &sub, path).is_err());
+        assert!(super::parse_vobsub(&text, &sub, (path, 0)).is_err());
         let (text, sub) = files("0", 1, 0);
         assert_eq!(
-            super::parse_vobsub(&text, &sub, path)
+            super::parse_vobsub(&text, &sub, (path, 0))
                 .map(|vobsub| vobsub.units.len())
                 .ok(),
             Some(1)
@@ -830,7 +1480,7 @@ id: en, index: {index}
     fn timestamps_do_not_each_read_the_whole_sub() {
         let (text, sub) = files("0", 3_000, 4 * 1024 * 1024);
         let start = std::time::Instant::now();
-        let read = super::parse_vobsub(&text, &sub, std::path::Path::new("long.idx"));
+        let read = super::parse_vobsub(&text, &sub, (std::path::Path::new("long.idx"), 0));
         assert!(read.is_err());
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
@@ -881,7 +1531,7 @@ id: en, index: 0
 "
             ));
         }
-        super::parse_vobsub(&text, sub, std::path::Path::new("t.idx"))
+        super::parse_vobsub(&text, sub, (std::path::Path::new("t.idx"), 0))
             .ok()
             .map(|vobsub| vobsub.units)
     }
@@ -971,7 +1621,7 @@ id: en, index: 0
         let path = std::path::Path::new("hostile.idx");
         let (text, sub) = files("0", 3, 64);
         let convert = |text: &str, sub: &[u8]| {
-            if let Ok(vobsub) = super::parse_vobsub(text, sub, path) {
+            if let Ok(vobsub) = super::parse_vobsub(text, sub, (path, 0)) {
                 let _ = super::pgs_of(&vobsub, path, (1920, 1080));
             }
         };

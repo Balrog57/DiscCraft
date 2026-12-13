@@ -22,12 +22,18 @@ fn dv_fixture(
     aspect: &str,
     format: &str,
 ) -> PathBuf {
+    // One at a time: a fixture that two tests share was made twice, and the second took the first's place while it was read
+    // (a file of another time is converted again).
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = fixtures().join(name);
     if path.is_file() {
         return path;
     }
     std::fs::create_dir_all(fixtures()).unwrap();
-    // Made beside it and moved into place: two tests share a fixture, and one must not read it half written.
+    // Made beside it and moved into place, so nothing reads it half written.
     let part = disccraft_test_support::temp_path(&path);
     let ok = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -221,15 +227,17 @@ fn a_dv_avi_counting_600_chunks_a_second_is_as_long_as_its_frames() {
     );
     let video = fixtures().join("dv_ntsc_600.avi");
     if !video.is_file() {
+        let part = disccraft_test_support::temp_path(&video);
         let ok = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-i"])
             .arg(&raw)
             .args(["-c", "copy"])
-            .arg(&video)
+            .arg(&part)
             .status()
             .unwrap()
             .success();
         assert!(ok, "ffmpeg could not copy the DV into an AVI");
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     let probe = disccraft_transcode::probe_video(&video).unwrap();
     let own = disccraft_transcode::probe_video(&raw).unwrap();

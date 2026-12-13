@@ -26,7 +26,8 @@ use disccraft_bdmv::outline::{
     Outline, OutlineItem, OutlineMark, OutlineStream, clip_presentation, read_outline, video_format,
 };
 use disccraft_project::{
-    AssetId, AudioClip, AudioTrack, ClipTrim, FrameRate, MAX_TIMELINE_CLIPS, Tick, TimelineId,
+    AssetId, AudioClip, AudioTrack, ClipTrim, FrameRate, MAX_AUDIO_TRACKS, MAX_TIMELINE_CLIPS,
+    Tick, TimelineId,
 };
 use serde_json::Value;
 
@@ -38,8 +39,6 @@ const MAX_PLAYLISTS: usize = 2_000;
 const MAX_SIZE: u64 = 4 * 1024 * 1024;
 /// The largest disc metadata file read for the disc's title.
 const MAX_META: u64 = 256 * 1024;
-/// The audio tracks a timeline takes (a DVD's eight).
-const MAX_AUDIO_TRACKS: usize = 8;
 /// Ticks in one 45 kHz unit (254 016 000 000 / 45 000).
 const TICKS_PER_45K: i64 = 5_644_800;
 
@@ -1081,9 +1080,11 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
         .timeline_mut(job.timeline)
         .ok_or_else(missing)?;
     found.subtitles.push(disccraft_project::SubtitleTrack {
+        stream: 0,
         asset,
         language: job.language.clone(),
         group: 0,
+        spans: Vec::new(),
     });
     Ok((asset, found.subtitles.len().saturating_sub(1)))
 }

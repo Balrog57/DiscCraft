@@ -91,9 +91,11 @@ fn project(video: &PathBuf) -> Project {
         .unwrap()
         .subtitles
         .push(SubtitleTrack {
+            stream: 0,
             asset: sub,
             language: "en".to_string(),
             group: 1,
+            spans: Vec::new(),
         });
     let menu = p.add_menu(Some("Main menu".to_string())).unwrap();
     p.add_button(

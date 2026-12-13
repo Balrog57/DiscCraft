@@ -3,8 +3,14 @@
 //! stopped at the picture that is cut ("CABAC read past end of slice data"). Needs ffmpeg with libx264 (and libx265 for
 //! HEVC); skipped without.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
+use craft_media::mpegts::Kind;
 use disccraft_test_support::{TempDir, ffmpeg};
 use std::path::Path;
 use std::process::Command;
@@ -78,5 +84,63 @@ fn a_stream_cut_in_a_picture_ends_with_the_last_whole_one() {
                 );
             }
         }
+    }
+}
+
+/// The coded pictures of `file` that go onto a disc as they are.
+fn coded_pictures(file: &Path) -> Vec<Vec<u8>> {
+    let (source, index) = disccraft_transcode::ts_index::open(file).unwrap();
+    let video = index.find(Kind::Video, |_| true).unwrap();
+    (0..index.streams[video].units.len())
+        .map(|unit| index.read_unit(&source, video, unit).unwrap())
+        .collect()
+}
+
+/// M6.787: MPEG-2 cut anywhere in a picture, its last row of slices too, in a transport stream and in a program stream:
+/// the picture is not there, or it is whole.
+#[test]
+fn mpeg2_cut_in_the_last_row_of_a_picture_ends_with_the_one_before() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("cut-rows").unwrap();
+    for (name, format, packet) in [("ts", "mpegts", PACKET), ("mpg", "vob", 2048)] {
+        let whole = dir.join(format!("whole.{name}"));
+        // Noise, so that a row takes several packs.
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "testsrc2=size=720x576:rate={RATE},noise=alls=30:allf=t,format=yuv420p"
+            ))
+            .args(["-t", "1", "-c:v", "mpeg2video", "-q:v", "6", "-g", "12"])
+            .args(["-bf", "0", "-f", format])
+            .arg(&whole)
+            .status();
+        assert!(made.is_ok_and(|status| status.success()), "{name}");
+        let pictures = coded_pictures(&whole);
+        assert_eq!(pictures.len(), RATE, "{name}");
+        let bytes = std::fs::read(&whole).unwrap();
+        let packets = bytes.len() / packet;
+        let cut = dir.join(format!("cut.{name}"));
+        // Over the length of three pictures, in steps of less than a row.
+        let step = (packets / pictures.len() / 90).max(1);
+        let mut lengths = Vec::new();
+        for at in (packets * 13 / RATE..packets * 16 / RATE).step_by(step) {
+            std::fs::write(&cut, &bytes[..at * packet]).unwrap();
+            let left = coded_pictures(&cut);
+            assert!((11..=17).contains(&left.len()), "{name} {at}");
+            for (number, picture) in left.iter().enumerate() {
+                assert!(
+                    *picture == pictures[number],
+                    "{name} {at} of {packets}: {number} of {}",
+                    left.len()
+                );
+            }
+            lengths.push(left.len());
+        }
+        assert!(lengths.is_sorted(), "{name}: {lengths:?}");
+        lengths.dedup();
+        assert!(lengths.len() >= 3, "{name}: {lengths:?}");
     }
 }

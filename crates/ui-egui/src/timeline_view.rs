@@ -1312,7 +1312,7 @@ impl DiscCraftApp {
                 language: track.language.clone(),
                 clip: name(&track.asset),
                 subtitle: true,
-                cues: self.cached_cues(track.asset),
+                cues: self.cached_cues(timeline.id, index),
                 asset: track.asset,
                 peaks: None,
                 start: 0.0,
@@ -2013,18 +2013,19 @@ impl DiscCraftApp {
                 // A press and release without moving is a click (it selects the clip), not a move.
                 if (now_x - pressed_x).abs() >= 3.0
                     && let Some((_, _, start, end)) = self.cue_drag_result(frame, state)
-                    && let Some(asset) = frame
+                    && let Some(number) = frame
                         .snapshot
                         .tracks
                         .iter()
                         .find(|row| row.subtitle && row.index == track)
-                        .map(|row| row.asset)
+                        .and_then(|row| row.cues.as_ref()?.get(cue))
+                        .map(|cue| cue.number)
                 {
-                    let _ = self.run_command(
+                    let _ = self.run_track_command(
                         "subtitle.setCue",
-                        json!({
-                            "asset": asset.0,
-                            "cue": cue,
+                        (TimelineId(frame.snapshot.id), track),
+                        &json!({
+                            "cue": number,
                             "start": seconds_to_ticks(start),
                             "end": seconds_to_ticks(end),
                         }),

@@ -17,6 +17,10 @@
 //! Manufacturer ID in bytes 19 to 26, the Media Type ID in bytes 27 to 29 (both ECMA-43 G0 characters and spaces,
 //! unused bytes 00h) and the product revision number in bits 5 to 0 of byte 30 (ECMA-364 3rd edition, December 2007,
 //! 14.4.2, Table 3; bytes 0 to 30 are the same on both layers).
+//!
+//! How a BD-RE is formatted (M9.159) is from T10 document 04-328r2, "Rewritable Blu-ray Disc Multi-Media Command Set
+//! Description" version 0.81 (READ FORMAT CAPACITIES, 6.16 with Tables 39 to 41; FORMAT UNIT, 6.2 with Tables 12, 13
+//! and 16).
 
 use std::fmt;
 
@@ -69,6 +73,123 @@ pub fn capacity_blocks(data: &[u8]) -> Option<u64> {
     (length > 0 && last != u32::MAX).then(|| u64::from(last) + 1)
 }
 
+/// The bytes asked of READ FORMAT CAPACITIES: its four-byte header and the longest list that one byte can tell, 31
+/// descriptors of eight bytes.
+pub const FORMAT_CAPACITIES_BYTES: u16 = 4 + 31 * 8;
+
+/// READ FORMAT CAPACITIES (operation code 23h), `length` bytes: how the disc is formatted and how it could be.
+#[must_use]
+pub fn read_format_capacities(length: u16) -> [u8; 10] {
+    let [high, low] = length.to_be_bytes();
+    [0x23, 0, 0, 0, 0, 0, 0, high, low, 0]
+}
+
+/// A way the drive can format the disc (Table 40).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscFormat {
+    /// The blocks the disc then has.
+    pub blocks: u32,
+    /// The Format Type ([`Self::WITH_SPARES`], [`Self::WITHOUT_SPARES`] and others).
+    pub kind: u8,
+    /// The Type Dependent Parameter: the spare clusters of [`Self::WITH_SPARES`], else the block length.
+    pub parameter: u32,
+}
+
+impl DiscFormat {
+    /// A BD-RE with spare areas of the size `parameter` tells, in clusters of 32 blocks.
+    pub const WITH_SPARES: u8 = 0x30;
+    /// A BD-RE without spare areas: all of the disc for the data.
+    pub const WITHOUT_SPARES: u8 = 0x31;
+
+    /// The eight bytes at the start of `data` as a Formattable Capacity Descriptor.
+    fn parse(data: &[u8]) -> Option<Self> {
+        let kind = data.get(4)? >> 2;
+        Some(Self {
+            blocks: be32(data, 0)?,
+            kind,
+            parameter: be32(data, 4)? & 0x00FF_FFFF,
+        })
+    }
+}
+
+/// What READ FORMAT CAPACITIES tells (M9.159).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatCapacities {
+    /// The blocks of the disc as it is formatted, or the most an unformatted one can have.
+    pub blocks: u32,
+    /// The disc is formatted (Descriptor Type 10b).
+    pub formatted: bool,
+    /// The ways the drive can format it.
+    pub formats: Vec<DiscFormat>,
+}
+
+impl FormatCapacities {
+    /// The Capacity List in `data`: the header's fourth byte is the length of the descriptors after it, the first of
+    /// which is the disc as it is.
+    #[must_use]
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let length = usize::from(*data.get(3)?);
+        let list = data.get(4..)?;
+        let list = list.get(..length).unwrap_or(list);
+        let (current, formats) = list.split_at_checked(8)?;
+        Some(Self {
+            blocks: be32(current, 0)?,
+            formatted: current.get(4)? & 0b11 == 0b10,
+            formats: formats
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter_map(|data| DiscFormat::parse(data))
+                .collect(),
+        })
+    }
+
+    /// The way to format a BD-RE that holds `blocks` blocks and keeps the most spare area (which a drive uses to
+    /// replace what it finds defective), or none when no way holds them.
+    #[must_use]
+    pub fn bd_re_format_for(&self, blocks: u32) -> Option<DiscFormat> {
+        self.formats
+            .iter()
+            .copied()
+            .filter(|format| {
+                matches!(
+                    format.kind,
+                    DiscFormat::WITH_SPARES | DiscFormat::WITHOUT_SPARES
+                ) && format.blocks >= blocks
+            })
+            .min_by_key(|format| format.blocks)
+    }
+}
+
+/// FORMAT UNIT (operation code 04h): with a parameter list (FmtData) of the format code 001b.
+#[must_use]
+pub fn format_unit() -> [u8; 6] {
+    [0x04, 0x11, 0, 0, 0, 0]
+}
+
+/// FORMAT UNIT's parameter list: the header, with FOV and IMMED (the drive answers at once and formats on), and one
+/// Format Descriptor of eight bytes, `format` with the sub-type 00b (a quick format).
+#[must_use]
+pub fn format_parameters(format: DiscFormat) -> [u8; 12] {
+    let [b0, b1, b2, b3] = format.blocks.to_be_bytes();
+    let [_, p0, p1, p2] = format.parameter.to_be_bytes();
+    [
+        0,
+        0b1000_0010,
+        0,
+        8,
+        b0,
+        b1,
+        b2,
+        b3,
+        format.kind << 2,
+        p0,
+        p1,
+        p2,
+    ]
+}
+
+/// TEST UNIT READY.
 #[must_use]
 pub fn test_unit_ready() -> [u8; 6] {
     [0; 6]
@@ -438,7 +559,67 @@ mod tests {
         set_streaming, synchronize_cache, write10, writes,
     };
 
-    /// M9.47: REQUEST SENSE asks for the fixed format's 18 bytes.
+    /// M9.159: READ FORMAT CAPACITIES of an unformatted BD-RE, the descriptors that T10 04-328r2 lists for one: the way
+    /// with the most spare area that still holds the image is taken, and none when the image is larger than the disc.
+    #[test]
+    fn a_bd_re_is_formatted_with_the_spare_area_that_the_image_leaves() {
+        assert_eq!(
+            super::read_format_capacities(super::FORMAT_CAPACITIES_BYTES),
+            [0x23, 0, 0, 0, 0, 0, 0, 0, 252, 0]
+        );
+        let descriptor = |blocks: u32, last: u32| {
+            let mut bytes = blocks.to_be_bytes().to_vec();
+            bytes.extend(last.to_be_bytes());
+            bytes
+        };
+        let way = |blocks: u32, kind: u8, parameter: u32| {
+            descriptor(blocks, u32::from(kind) << 26 | parameter)
+        };
+        let mut data = vec![0, 0, 0, 48];
+        data.extend(descriptor(12_219_392, 0x0100_0000 | 2048));
+        data.extend(way(11_826_176, 0x00, 2048));
+        data.extend(way(11_826_176, 0x30, 12_288));
+        data.extend(way(11_564_032, 0x30, 20_480));
+        data.extend(way(12_088_320, 0x30, 4096));
+        data.extend(way(12_219_392, 0x31, 2048));
+        // What the buffer holds past the list is no descriptor.
+        data.extend([0xFF; 16]);
+        let Some(told) = super::FormatCapacities::parse(&data) else {
+            panic!("the list is read");
+        };
+        assert!(!told.formatted);
+        assert_eq!((told.blocks, told.formats.len()), (12_219_392, 5));
+        let for_image = |blocks: u32| {
+            told.bd_re_format_for(blocks)
+                .map(|format| (format.kind, format.blocks, format.parameter))
+        };
+        assert_eq!(for_image(1), Some((0x30, 11_564_032, 20_480)));
+        assert_eq!(for_image(11_826_176), Some((0x30, 11_826_176, 12_288)));
+        assert_eq!(for_image(11_826_177), Some((0x30, 12_088_320, 4096)));
+        assert_eq!(for_image(12_088_321), Some((0x31, 12_219_392, 2048)));
+        assert_eq!(for_image(12_219_393), None);
+        assert_eq!(super::FormatCapacities::parse(&data[..11]), None);
+        assert_eq!(super::FormatCapacities::parse(&[]), None);
+    }
+
+    /// M9.159: FORMAT UNIT with the format code 001b, and the descriptor of 04-328r2 Table 16: the blocks, the type in
+    /// the high six bits with the sub-type 00b, the block length.
+    #[test]
+    fn a_format_without_spare_areas_is_asked_for_in_twelve_bytes() {
+        assert_eq!(super::format_unit(), [0x04, 0x11, 0, 0, 0, 0]);
+        let format = super::DiscFormat {
+            blocks: 12_219_392,
+            kind: super::DiscFormat::WITHOUT_SPARES,
+            parameter: 2048,
+        };
+        assert_eq!(
+            super::format_parameters(format),
+            [
+                0, 0x82, 0, 8, 0x00, 0xBA, 0x74, 0x00, 0xC4, 0x00, 0x08, 0x00
+            ]
+        );
+    }
+
     /// M6.654: READ CAPACITY is 25h with no fields; its data is the last block address and the block length (a 25 GB
     /// BD-RE: 12,219,392 blocks of 2048 bytes); short data or no blocks are none.
     #[test]
@@ -455,6 +636,7 @@ mod tests {
         );
     }
 
+    /// M9.47: REQUEST SENSE asks for the fixed format's 18 bytes.
     #[test]
     fn request_sense_asks_for_the_fixed_format() {
         assert_eq!(request_sense(), [0x03, 0, 0, 0, 18, 0]);

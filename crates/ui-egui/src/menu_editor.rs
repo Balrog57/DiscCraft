@@ -783,7 +783,7 @@ impl DiscCraftApp {
                 && self
                     .session
                     .project
-                    .thumbnail_source(&button.link)
+                    .thumbnail_source(&button.link, &|_| None)
                     .is_none()
             {
                 let area = to_canvas(area, frame, canvas).shrink(1.0);
@@ -1274,9 +1274,7 @@ impl DiscCraftApp {
         cell: usize,
     ) -> Result<disccraft_menu::RenderedMenu, disccraft_menu::MenuError> {
         let frames: Vec<(usize, std::sync::Arc<Vec<u8>>, usize, usize)> = self
-            .session
-            .project
-            .menu_thumbnails(menu)
+            .menu_thumbnails_now(menu)
             .into_iter()
             .filter_map(|thumbnail| {
                 let (rgb, width, height) = if thumbnail.source.still {
@@ -1366,12 +1364,43 @@ impl DiscCraftApp {
         )
     }
 
+    /// How many of the disc's frames the video `asset` is shown for, when its file has been looked at.
+    fn known_frames(&self, asset: disccraft_project::AssetId) -> Option<i64> {
+        let seconds = self.durations.get(&asset.0)?.seconds?;
+        let rate = self.session.project.settings.frame_rate().as_f64();
+        // `as` saturates; a clip's length is far inside the range.
+        Some((seconds * rate).round() as i64)
+    }
+
+    /// The video thumbnails of `menu`, each from the clip that plays at its chapter (M6.863), as [`Self::picture_hash`]
+    /// counts them once the files whose lengths it takes are open.
+    fn menu_thumbnails_now(&mut self, menu: &Menu) -> Vec<disccraft_project::MenuThumbnail> {
+        loop {
+            let unknown = std::cell::RefCell::new(Vec::new());
+            let found = self.session.project.menu_thumbnails(menu, &|video| {
+                let frames = self.known_frames(video);
+                if frames.is_none() {
+                    unknown.borrow_mut().push(video);
+                }
+                frames
+            });
+            let known = self.durations.len();
+            for video in unknown.into_inner() {
+                let _ = self.asset_probe(video);
+            }
+            if self.durations.len() == known {
+                return found;
+            }
+        }
+    }
+
     /// メニューの絵を描き直すかどうかを決める値: メニューと、ビデオサムネールの絵の出どころ（リンク先の
     /// ポスターフレームを動かしても描き直す）。
     pub(crate) fn picture_hash(&self, menu: &Menu) -> u64 {
         let mut hasher = DefaultHasher::new();
         menu_hash(menu).hash(&mut hasher);
-        for thumbnail in self.session.project.menu_thumbnails(menu) {
+        let frames = |video| self.known_frames(video);
+        for thumbnail in self.session.project.menu_thumbnails(menu, &frames) {
             (
                 thumbnail.button,
                 thumbnail.source.asset.0,

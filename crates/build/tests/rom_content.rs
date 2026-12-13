@@ -7,7 +7,7 @@
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_project::{DiscKind, Link, Project};
 use disccraft_test_support::{ffmpeg, fixtures};
-use disccraft_udf::browse::{ImageSource, list_files};
+use disccraft_udf::browse::{ImageSource, list_all, list_files};
 use disccraft_udf::read::{list_iso9660, list_udf};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,6 +24,15 @@ fn content() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// The folders of the test content that hold no file (M6.791: they were left out of the disc).
+const EMPTY: [&str; 2] = ["Extras/Nothing yet", "\u{7a7a}"];
+
+/// The folders of the image `iso`.
+fn folders(iso: &Path) -> Vec<String> {
+    let source = ImageSource::open(&[iso.to_path_buf()]).unwrap();
+    list_all(&source).unwrap().folders
+}
+
 /// A project of one title with the test content in `dir/content`.
 fn project(dir: &Path, kind: DiscKind) -> Option<Project> {
     let video = fixtures().join("dvd_iso.m2v");
@@ -36,6 +45,9 @@ fn project(dir: &Path, kind: DiscKind) -> Option<Project> {
         let file = folder.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, bytes).unwrap();
+    }
+    for path in EMPTY {
+        std::fs::create_dir_all(folder.join(path)).unwrap();
     }
     let mut project = Project::default();
     project.settings.kind = kind;
@@ -114,6 +126,10 @@ fn a_dvd_image_holds_the_rom_content_beside_the_video() {
             "{path}: {iso9660:?}"
         );
     }
+    let listed = folders(&iso);
+    for path in EMPTY {
+        assert!(listed.iter().any(|folder| folder == path), "{listed:?}");
+    }
     // The video is where it is in an image without the content.
     let video = |listing: &[disccraft_udf::read::ListedFile]| -> Vec<(String, u32, u64)> {
         listing
@@ -165,10 +181,16 @@ fn a_folder_build_copies_the_rom_content_beside_the_video() {
             content_bytes += bytes.len() as u64;
         }
         assert!(report.total_bytes > content_bytes);
+        for path in EMPTY {
+            assert!(out.join(path).is_dir(), "{kind:?} {path}");
+        }
 
-        // The disc's own folder in the content is refused before anything is built.
+        // The disc's own folder in the content is refused before anything is built; without a file in it, it adds
+        // nothing and is no reason to refuse.
         let folder = PathBuf::from(project.settings.rom_content.clone().unwrap());
         std::fs::create_dir_all(folder.join(own.to_lowercase())).unwrap();
+        let again = build(&project, &options(OutputKind::Folder, &out)).unwrap();
+        assert_eq!(again.total_bytes, report.total_bytes);
         std::fs::write(folder.join(own.to_lowercase()).join("x.txt"), b"x").unwrap();
         let error =
             build(&project, &options(OutputKind::Folder, &dir.join("refused"))).unwrap_err();
@@ -212,6 +234,10 @@ fn a_blu_ray_image_holds_the_rom_content() {
         (38 * 2048..=512 * 2048).contains(&grown),
         "grew by {grown} bytes"
     );
+    let listed = folders(&iso);
+    for path in EMPTY {
+        assert!(listed.iter().any(|folder| folder == path), "{listed:?}");
+    }
     // The files are in the image whole (the booklet is 70,000 bytes of one value).
     let image = std::fs::read(&iso).unwrap();
     let booklet = vec![0x25_u8; 70_000];

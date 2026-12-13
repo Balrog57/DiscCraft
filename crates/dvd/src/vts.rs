@@ -70,7 +70,14 @@ pub(crate) fn build_title_set(
         } else {
             error.into()
         }
-    })?;
+    });
+    if let Err(DvdError::Late(_)) = layout {
+        // (The title may be made again, smaller.)
+        for file in sink.files() {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+    let layout = layout?;
 
     let vob_bytes = sum_sizes(&sink.files())?;
     let duration = layout

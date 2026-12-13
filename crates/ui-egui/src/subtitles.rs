@@ -11,12 +11,22 @@ use crate::track_dialog::TrackKind;
 
 use crate::file_dialogs::{Then, ask};
 use craft_dialogs::FileDialog;
-use disccraft_project::{AssetId, TimelineId};
+use disccraft_project::{AssetId, SubtitleColorSet, Tick, TimelineId};
 use serde_json::{Value, json};
+
+/// Whose subtitles are kept ([`DiscCraftApp::subtitle_cache`]): a file's at its own times, or a timeline's track's at
+/// their times on the timeline (M6.820: a trim or a move of its clips moves them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CueSource {
+    File(AssetId),
+    Track(TimelineId, usize),
+}
 
 /// 1 つの字幕（秒）。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SubtitleCue {
+    /// Its number among the file's (what the commands take): a timeline does not show the ones cut out of it.
+    pub(crate) number: usize,
     pub(crate) start: f64,
     pub(crate) end: f64,
     pub(crate) text: String,
@@ -26,13 +36,79 @@ pub(crate) struct SubtitleCue {
     pub(crate) image: Option<disccraft_project::CueImage>,
 }
 
-/// The subtitle shown over a picture: its text or its picture, and the colours and look it is drawn in.
+/// What a subtitle track shows over a picture: the subtitles that decide it, the moment, and their colours.
 #[derive(Clone, Debug)]
 pub(crate) struct ShownSubtitle {
-    pub(crate) text: String,
-    pub(crate) colors: disccraft_project::SubtitleGroup,
-    pub(crate) look: disccraft_project::CueLook,
-    pub(crate) image: Option<disccraft_project::CueImage>,
+    /// The subtitles shown then and those that they moved clear of (`disccraft_build::cues_drawn_at`).
+    pub(crate) cues: Vec<disccraft_menu::subtitle::Cue>,
+    /// When: the last time that a subtitle of the track appeared or went, as the picture stays until the next.
+    pub(crate) at: Tick,
+    pub(crate) colors: SubtitleColorSet,
+    /// The colour group (from 0) of the subtitles that have none of their own.
+    pub(crate) group: u8,
+    /// Its text can be changed: a picture subtitle has none (as in Encore).
+    pub(crate) editable: bool,
+    /// A picture of a disc's own (M6.830: a `.sup`'s or a VobSub's), shown instead of `cues`.
+    pub(crate) picture: Option<crate::picture_subtitles::ShownPicture>,
+}
+
+impl ShownSubtitle {
+    /// A picture of a track of a disc's own subtitle pictures.
+    pub(crate) fn of_picture(picture: crate::picture_subtitles::ShownPicture) -> Self {
+        Self {
+            cues: Vec::new(),
+            at: Tick(0),
+            colors: SubtitleColorSet::default(),
+            group: 0,
+            editable: false,
+            picture: Some(picture),
+        }
+    }
+
+    /// What a track of `cues` shows at `seconds`; `None` when no subtitle is shown then.
+    pub(crate) fn at(
+        cues: &[SubtitleCue],
+        seconds: f64,
+        (colors, group): (SubtitleColorSet, u8),
+    ) -> Option<Self> {
+        let editable = cue_at(cues, seconds)?.image.is_none();
+        let times: Vec<(Tick, Tick)> = cues
+            .iter()
+            .map(|cue| (tick(cue.start), tick(cue.end)))
+            .collect();
+        let now = tick(seconds);
+        let at = times
+            .iter()
+            .flat_map(|(start, end)| [*start, *end])
+            .filter(|time| *time <= now)
+            .max()?;
+        let cues = disccraft_build::cues_drawn_at(&times, at)
+            .into_iter()
+            .filter_map(|index| {
+                let (cue, (start, end)) = (cues.get(index)?, times.get(index)?);
+                Some(disccraft_menu::subtitle::Cue {
+                    start: *start,
+                    end: *end,
+                    text: cue.text.clone(),
+                    look: cue.look,
+                    image: cue.image.clone(),
+                })
+            })
+            .collect();
+        Some(Self {
+            cues,
+            at,
+            colors,
+            group,
+            editable,
+            picture: None,
+        })
+    }
+}
+
+/// The time `seconds` after the start.
+fn tick(seconds: f64) -> Tick {
+    Tick(crate::timeline_view::seconds_to_ticks(seconds))
 }
 
 /// A subtitle clip's name on the timeline: its first line, or a picture subtitle's file name.
@@ -84,17 +160,69 @@ pub(crate) fn cue_at(cues: &[SubtitleCue], seconds: f64) -> Option<&SubtitleCue>
 impl DiscCraftApp {
     /// 字幕アセットの字幕（読んだものを覚えておく。読めなかったときは空）。
     pub(crate) fn subtitle_cues(&mut self, asset: AssetId) -> Arc<Vec<SubtitleCue>> {
-        if let Some(cues) = self.subtitle_cache.get(&asset.0) {
+        self.cues_of(CueSource::File(asset), json!({ "asset": asset.0 }))
+    }
+
+    /// The subtitles that track `track` of `timeline` shows, at their times there (none for no such track).
+    pub(crate) fn track_cues(
+        &mut self,
+        timeline: TimelineId,
+        track: usize,
+    ) -> Arc<Vec<SubtitleCue>> {
+        let source = CueSource::Track(timeline, track);
+        // M6.830: a disc's own pictures have no text to list (asking for it filled the status bar with an error).
+        if !self.subtitle_cache.contains_key(&source)
+            && let Some(path) = self.picture_track_path(timeline, track)
+        {
+            self.look_at_picture_file(&path);
+            self.subtitle_cache.insert(source, Arc::default());
+        }
+        match self.track_params(timeline, track) {
+            Some(params) => self.cues_of(source, params),
+            None => Arc::default(),
+        }
+    }
+
+    /// The parameters that name subtitle track `track` of `timeline` to the subtitle commands: its asset, and that the
+    /// times are the timeline's.
+    pub(crate) fn track_params(&self, timeline: TimelineId, track: usize) -> Option<Value> {
+        let asset = self
+            .session
+            .project
+            .timeline(timeline)?
+            .subtitles
+            .get(track)?
+            .asset;
+        Some(json!({ "asset": asset.0, "timeline": timeline.0, "track": track }))
+    }
+
+    /// Runs the subtitle command `id` on track `track` of `timeline` with `extra` parameters.
+    pub(crate) fn run_track_command(
+        &mut self,
+        id: &str,
+        (timeline, track): (TimelineId, usize),
+        extra: &Value,
+    ) -> Option<Value> {
+        let mut params = self.track_params(timeline, track)?;
+        if let (Some(map), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            map.extend(extra.clone());
+        }
+        self.run_command(id, params)
+    }
+
+    fn cues_of(&mut self, source: CueSource, params: Value) -> Arc<Vec<SubtitleCue>> {
+        if let Some(cues) = self.subtitle_cache.get(&source) {
             return Arc::clone(cues);
         }
         // 読めなくても毎フレーム読み直さないように、空を覚える。理由はステータスに残る。
         let cues = self
-            .run_query("subtitle.cues", json!({ "asset": asset.0 }))
+            .run_query("subtitle.cues", params)
             .and_then(|value| value.get("cues").and_then(Value::as_array).cloned())
             .unwrap_or_default()
             .iter()
             .filter_map(|cue| {
                 Some(SubtitleCue {
+                    number: usize::try_from(cue.get("cue")?.as_u64()?).ok()?,
                     start: cue.get("start")?.as_f64()?,
                     end: cue.get("end")?.as_f64()?,
                     text: cue.get("text")?.as_str()?.to_owned(),
@@ -107,26 +235,31 @@ impl DiscCraftApp {
             })
             .collect();
         let cues = Arc::new(cues);
-        self.subtitle_cache.insert(asset.0, Arc::clone(&cues));
+        self.subtitle_cache.insert(source, Arc::clone(&cues));
         cues
     }
 
     /// タイムラインの字幕トラックの字幕を読んでおく（タイムラインビューアが描く前に）。
     pub(crate) fn load_timeline_cues(&mut self, timeline: TimelineId) {
-        let assets: Vec<AssetId> = self
+        let tracks = self
             .session
             .project
             .timeline(timeline)
-            .map(|timeline| timeline.subtitles.iter().map(|track| track.asset).collect())
-            .unwrap_or_default();
-        for asset in assets {
-            let _ = self.subtitle_cues(asset);
+            .map_or(0, |timeline| timeline.subtitles.len());
+        for track in 0..tracks {
+            let _ = self.track_cues(timeline, track);
         }
     }
 
     /// 読んである字幕（なければ `None`）。
-    pub(crate) fn cached_cues(&self, asset: AssetId) -> Option<Arc<Vec<SubtitleCue>>> {
-        self.subtitle_cache.get(&asset.0).map(Arc::clone)
+    pub(crate) fn cached_cues(
+        &self,
+        timeline: TimelineId,
+        track: usize,
+    ) -> Option<Arc<Vec<SubtitleCue>>> {
+        self.subtitle_cache
+            .get(&CueSource::Track(timeline, track))
+            .map(Arc::clone)
     }
 
     /// モニターに重ねる字幕: タイムラインの、モニターに出す字幕トラックの `seconds` に出ているもの。
@@ -136,26 +269,28 @@ impl DiscCraftApp {
         seconds: f64,
     ) -> Option<ShownSubtitle> {
         let track = self.shown_subtitle(timeline)?;
-        let asset = self
-            .session
-            .project
-            .timeline(timeline)?
-            .subtitles
-            .get(track)?
-            .asset;
-        let cues = self.subtitle_cues(asset);
-        let cue = cue_at(&cues, seconds)?;
-        Some(ShownSubtitle {
-            text: cue.text.clone(),
-            colors: self.cue_colors(timeline, track, cue.look),
-            look: cue.look,
-            image: cue.image.clone(),
-        })
+        self.track_subtitle(timeline, track, seconds)
     }
 
-    /// Draws `shown` over `frame` (the whole picture; drawing is cut to `clip`): a picture subtitle as the disc
-    /// shows it, its mapped colours in the colour group's at its place in the frame, else the text. Returns
-    /// where it is drawn.
+    /// What subtitle track `track` of `timeline` shows at `seconds`, in the timeline's colours.
+    pub(crate) fn track_subtitle(
+        &mut self,
+        timeline: TimelineId,
+        track: usize,
+        seconds: f64,
+    ) -> Option<ShownSubtitle> {
+        let cues = self.track_cues(timeline, track);
+        if let Some(path) = self.picture_track_path(timeline, track) {
+            return self.picture_subtitle((timeline, track), &path, seconds);
+        }
+        let found = self.session.project.timeline(timeline)?;
+        let group = found.subtitles.get(track)?.group;
+        let colors = found.subtitle_colors.unwrap_or_default();
+        ShownSubtitle::at(&cues, seconds, (colors, group))
+    }
+
+    /// Draws `shown` over `frame` (the whole picture; drawing is cut to `clip`) as the disc shows it (M6.821): the
+    /// same letters in the same place, broken into the same lines. Returns where it is drawn.
     pub(crate) fn draw_shown_subtitle(
         &mut self,
         ctx: &egui::Context,
@@ -163,24 +298,18 @@ impl DiscCraftApp {
         (frame, clip): (egui::Rect, egui::Rect),
         shown: &ShownSubtitle,
     ) -> egui::Rect {
-        let Some(image) = &shown.image else {
-            return crate::monitor::draw_subtitle(
-                painter,
-                frame.intersect(clip),
-                &shown.text,
-                (shown.colors, shown.look),
-            );
-        };
         let (width, height) = self.subtitle_frame();
-        let Some((texture, [x, y, w, h])) =
-            self.image_subtitle_texture(ctx, image, shown.colors, (width, height))
-        else {
-            return egui::Rect::NOTHING;
-        };
         let scale = egui::vec2(
             frame.width() / f32::from(width.max(1)),
             frame.height() / f32::from(height.max(1)),
         );
+        // An HD frame in a small Monitor: several of its pixels to one of the screen's.
+        let shrink = (1.0 / (scale.x * ctx.pixels_per_point()).max(0.01)).floor() as usize;
+        let Some((texture, [x, y, w, h])) =
+            self.subtitle_texture(ctx, shown, (width, height), shrink.clamp(1, 16))
+        else {
+            return egui::Rect::NOTHING;
+        };
         let at = egui::Rect::from_min_size(
             frame.min + egui::vec2(x * scale.x, y * scale.y),
             egui::vec2(w * scale.x, h * scale.y),
@@ -207,108 +336,69 @@ impl DiscCraftApp {
         }
     }
 
-    /// A picture subtitle drawn as on the disc (in the group's colours), as a texture, and where it stands in the
-    /// frame (x, y, width, height in the frame's pixels). Kept until the project changes; `None` (also kept)
-    /// when the picture cannot be drawn, with the reason in the status line.
-    fn image_subtitle_texture(
+    /// The picture of `shown` on a disc whose frame is `size` pixels, as a texture with `shrink` of them to one each
+    /// way, and where it stands in the frame (x, y, width, height in the frame's pixels). Kept while it is shown;
+    /// `None` (also kept) when there is nothing to show or it cannot be drawn, with the reason in the status line.
+    fn subtitle_texture(
         &mut self,
         ctx: &egui::Context,
-        image: &disccraft_project::CueImage,
-        colors: disccraft_project::SubtitleGroup,
-        (width, height): (u16, u16),
+        shown: &ShownSubtitle,
+        size: (u16, u16),
+        shrink: usize,
     ) -> Option<(egui::TextureHandle, [f32; 4])> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (&image.path, image.area, width, height).hash(&mut hasher);
-        let mapped = image.colors;
-        (mapped.background, mapped.fill, mapped.outline).hash(&mut hasher);
-        for color in [colors.fill, colors.stroke] {
-            (color.rgb, color.opacity).hash(&mut hasher);
-        }
+        format!("{shown:?} {size:?} {shrink}").hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(found) = self.image_subtitles.get(&key) {
+        if let Some(found) = self.drawn_subtitles.get(&key) {
             return found.clone();
         }
         // A handful of pictures are on screen at a time; the rest are drawn again when they come back.
-        if self.image_subtitles.len() >= 64 {
-            self.image_subtitles.clear();
+        if self.drawn_subtitles.len() >= 64 {
+            self.drawn_subtitles.clear();
         }
-        let made = match disccraft_menu::subtitle::render_image_cue(image, width, height) {
-            Ok(bitmap) => {
-                let (fill, stroke) = (
-                    crate::monitor::subtitle_color(colors.fill),
-                    crate::monitor::subtitle_color(colors.stroke),
-                );
-                let pixels: Vec<egui::Color32> = bitmap
-                    .pixels
+        let colors = (&shown.colors, shown.group);
+        let drawn = match &shown.picture {
+            Some(picture) => Ok(picture.track.picture(picture.number).map(|found| {
+                let dots = found
+                    .rgba
                     .iter()
-                    .map(|value| match *value {
-                        1 => fill,
-                        2 => stroke,
-                        _ => egui::Color32::TRANSPARENT,
+                    .map(|[r, g, b, a]| crate::theme::rgba_unmultiplied(*r, *g, *b, *a).to_array());
+                let shown = shrunk(dots, (found.width, found.height), shrink);
+                ([found.x, found.y], shown)
+            })),
+            None => disccraft_build::subtitle_picture(&shown.cues, shown.at, colors, size).map(
+                |found| {
+                    found.map(|(bitmap, colors)| {
+                        ([bitmap.x, bitmap.y], in_colors(&bitmap, &colors, shrink))
                     })
-                    .collect();
-                let picture = egui::ColorImage::new(
-                    [usize::from(bitmap.width), usize::from(bitmap.height)],
-                    pixels,
-                );
+                },
+            ),
+        };
+        let made = match drawn {
+            Ok(Some(([x, y], picture))) => {
+                let covered = |dots: usize| (dots * shrink) as f32;
+                let area = [
+                    f32::from(x),
+                    f32::from(y),
+                    covered(picture.width()),
+                    covered(picture.height()),
+                ];
                 let texture = ctx.load_texture(
-                    format!("image-subtitle-{key:016x}"),
+                    format!("subtitle-{key:016x}"),
                     picture,
-                    egui::TextureOptions::NEAREST,
+                    egui::TextureOptions::LINEAR,
                 );
-                Some((
-                    texture,
-                    [
-                        f32::from(bitmap.x),
-                        f32::from(bitmap.y),
-                        f32::from(bitmap.width),
-                        f32::from(bitmap.height),
-                    ],
-                ))
+                Some((texture, area))
             }
+            Ok(None) => None,
             Err(error) => {
                 self.status = error.to_string();
                 None
             }
         };
-        self.image_subtitles.insert(key, made.clone());
+        self.drawn_subtitles.insert(key, made.clone());
         made
-    }
-
-    /// 字幕の色: その字幕のグループ、なければトラックのグループの色。
-    pub(crate) fn cue_colors(
-        &self,
-        timeline: TimelineId,
-        track: usize,
-        look: disccraft_project::CueLook,
-    ) -> disccraft_project::SubtitleGroup {
-        match look.group {
-            Some(group) => self
-                .session
-                .project
-                .timeline_subtitle_colors(timeline)
-                .group(group),
-            None => self.subtitle_track_colors(timeline, track),
-        }
-    }
-
-    /// 字幕トラックのカラーグループの色（タイムラインのカラーセットから）。
-    pub(crate) fn subtitle_track_colors(
-        &self,
-        timeline: TimelineId,
-        track: usize,
-    ) -> disccraft_project::SubtitleGroup {
-        let group = self
-            .session
-            .project
-            .timeline(timeline)
-            .and_then(|found| found.subtitles.get(track))
-            .map_or(0, |track| track.group);
-        self.session
-            .project
-            .timeline_subtitle_colors(timeline)
-            .group(group)
     }
 
     /// モニターに出す字幕トラック（なければ `None`）。
@@ -355,7 +445,7 @@ impl DiscCraftApp {
             return;
         };
         // 読めるか先に確かめる（読めなければ理由がステータスに出る）。
-        self.subtitle_cache.remove(&asset.0);
+        self.subtitle_cache.remove(&CueSource::File(asset));
         let count = self.subtitle_cues(asset).len();
         if count == 0 {
             return;
@@ -366,12 +456,13 @@ impl DiscCraftApp {
     }
 
     /// タイムライン ▸ 字幕を書き出し ▸ トラック: SRT（UTF-8）で保存する。
-    pub(crate) fn export_subtitles(&mut self, asset: AssetId) {
+    pub(crate) fn export_subtitles(&mut self, timeline: TimelineId, track: usize) {
         let name = self
             .session
             .project
-            .assets
-            .get(&asset)
+            .timeline(timeline)
+            .and_then(|timeline| timeline.subtitles.get(track))
+            .and_then(|track| self.session.project.assets.get(&track.asset))
             .map(|asset| asset.name.clone())
             .unwrap_or_else(|| "subtitles".to_owned());
         ask(
@@ -380,20 +471,20 @@ impl DiscCraftApp {
                 // Encore の「字幕の書き出し ▸ テキストスクリプト」と同じ形式（Encore に読み込める）。
                 .filter(tl!("Text Script"), &["txt"])
                 .file_name(format!("{name}.srt")),
-            Then::ExportSubtitles(asset),
+            Then::ExportSubtitles(timeline, track),
         );
     }
 
-    /// Writes the subtitles of `asset` to the file chosen for Export Subtitles.
-    pub(crate) fn export_subtitles_to(&mut self, asset: AssetId, path: &Path) {
+    /// Writes the subtitles of the track, as its timeline shows them, to the file chosen for Export Subtitles.
+    pub(crate) fn export_subtitles_to(&mut self, timeline: TimelineId, track: usize, path: &Path) {
         let target = path.to_string_lossy().into_owned();
-        if self
-            .run_query(
-                "subtitle.exportSrt",
-                json!({ "asset": asset.0, "path": target }),
-            )
-            .is_some()
-        {
+        let Some(mut params) = self.track_params(timeline, track) else {
+            return;
+        };
+        if let Some(map) = params.as_object_mut() {
+            let _ = map.insert("path".to_owned(), json!(target));
+        }
+        if self.run_query("subtitle.exportSrt", params).is_some() {
             self.status = tlf!("Exported: {path}", path = target);
         }
     }
@@ -447,6 +538,7 @@ mod tests {
     fn the_cue_on_screen_is_found() {
         let cues = vec![
             SubtitleCue {
+                number: 0,
                 start: 1.0,
                 end: 2.0,
                 text: "a".to_owned(),
@@ -454,6 +546,7 @@ mod tests {
                 image: None,
             },
             SubtitleCue {
+                number: 1,
                 start: 3.0,
                 end: 4.0,
                 text: "b".to_owned(),
@@ -465,6 +558,57 @@ mod tests {
         assert_eq!(cue_at(&cues, 2.0), None);
         assert_eq!(cue_at(&cues, 3.0).map(|cue| cue.text.as_str()), Some("b"));
     }
+}
+
+/// A drawn subtitle in the colours of its pixel values, `shrink` x `shrink` of its pixels to a dot ([`shrunk`]).
+fn in_colors(
+    bitmap: &disccraft_menu::subtitle::CueBitmap,
+    colors: &disccraft_build::CueColors,
+    shrink: usize,
+) -> egui::ColorImage {
+    // Premultiplied, so that a transparent pixel has no colour to mix in.
+    let [letters, stroke, edge] =
+        colors.map(|[r, g, b, a]| crate::theme::rgba_unmultiplied(r, g, b, a).to_array());
+    let color = |value: u8| match value {
+        1 => letters,
+        2 => stroke,
+        3 => edge,
+        _ => [0; 4],
+    };
+    let dots = bitmap.pixels.iter().map(|value| color(*value));
+    shrunk(dots, (bitmap.width, bitmap.height), shrink)
+}
+
+/// A picture of `width` x `height` premultiplied `pixels`, each dot the mean of `shrink` x `shrink` of them (those past
+/// its edges are transparent).
+fn shrunk(
+    pixels: impl Iterator<Item = [u8; 4]>,
+    (width, height): (u16, u16),
+    shrink: usize,
+) -> egui::ColorImage {
+    let shrink = shrink.max(1);
+    let columns = usize::from(width).max(1);
+    let size = [
+        columns.div_ceil(shrink),
+        usize::from(height).div_ceil(shrink),
+    ];
+    let mut sums = vec![[0u32; 4]; size[0] * size[1]];
+    for (at, pixel) in pixels.enumerate() {
+        let (line, column) = (at / columns, at % columns);
+        let Some(sum) = sums.get_mut(line / shrink * size[0] + column / shrink) else {
+            continue;
+        };
+        for (to, part) in sum.iter_mut().zip(pixel) {
+            *to += u32::from(part);
+        }
+    }
+    let count = u32::try_from(shrink * shrink).unwrap_or(u32::MAX);
+    let mean = |sum: u32| u8::try_from((sum + count / 2) / count).unwrap_or(255);
+    let pixels = sums
+        .into_iter()
+        .map(|[r, g, b, a]| crate::theme::rgba_premultiplied(mean(r), mean(g), mean(b), mean(a)))
+        .collect();
+    egui::ColorImage::new(size, pixels)
 }
 
 #[cfg(test)]
@@ -479,7 +623,7 @@ mod window_tests {
     use crate::i18n::tlf;
     use crate::ui_test::Window;
     use craft_dialogs::{Answer, Request};
-    use disccraft_project::{AssetId, CueLook, SubtitleColor, SubtitleGroup};
+    use disccraft_project::{AssetId, SubtitleColor, SubtitleColorSet, SubtitleGroup};
     use serde_json::{Value, json};
 
     /// Red letters with a green outline, fully opaque.
@@ -529,13 +673,12 @@ mod window_tests {
         );
         let asset = AssetId(imported["asset"].as_u64().unwrap());
         let cues = window.app.subtitle_cues(asset);
-        let image = cues[0].image.clone().expect("a picture subtitle");
-        let shown = ShownSubtitle {
-            text: String::new(),
-            colors: red_and_green(),
-            look: CueLook::default(),
-            image: Some(image.clone()),
+        assert!(cues[0].image.is_some(), "a picture subtitle");
+        let colors = SubtitleColorSet {
+            groups: [red_and_green(); 3],
         };
+        let shown = ShownSubtitle::at(&cues, 1.5, (colors, 0)).unwrap();
+        assert!(!shown.editable);
         // The SD frame (720 x 480) drawn twice as large.
         let frame = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(1440.0, 960.0));
         let draw = |window: &mut Window, shown: &ShownSubtitle| {
@@ -578,15 +721,12 @@ mod window_tests {
                 .flat_map(|deltas| deltas.iter())
                 .all(|delta| delta.image.size() != [3, 2])
         );
-        assert_eq!(window.app.image_subtitles.len(), 1);
+        assert_eq!(window.app.drawn_subtitles.len(), 1);
 
         // A picture that is gone: nothing drawn, and the reason in the status line.
-        let mut gone = image;
-        gone.path = dir.join("gone.png").to_string_lossy().into_owned();
-        let missing = ShownSubtitle {
-            image: Some(gone),
-            ..shown
-        };
+        let mut missing = shown;
+        missing.cues[0].image.as_mut().unwrap().path =
+            dir.join("gone.png").to_string_lossy().into_owned();
         let (nothing, _) = draw(&mut window, &missing);
         assert_eq!(nothing, egui::Rect::NOTHING);
         assert!(
@@ -594,6 +734,136 @@ mod window_tests {
             "{}",
             window.app.status
         );
+    }
+
+    /// M6.820: the subtitles of a track that a trim moved are shown, and changed, at the timeline's times.
+    #[test]
+    fn a_moved_tracks_subtitles_are_shown_and_changed_where_they_are() {
+        let dir = disccraft_test_support::TempDir::new("moved-subtitles").unwrap();
+        let source = dir.join("movie.srt");
+        std::fs::write(
+            &source,
+            "1\n00:00:01,000 --> 00:00:02,000\nCut\n\n2\n00:00:08,000 --> 00:00:09,000\nStays\n",
+        )
+        .unwrap();
+        let mut window = Window::new();
+        let asset = AssetId(
+            window.run("asset.import", json!({ "path": source }))["asset"]
+                .as_u64()
+                .unwrap(),
+        );
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": asset.0 }),
+        );
+        let second = 254_016_000_000;
+        let found = window.app.session.project.timelines.get_mut(&timeline);
+        found.unwrap().subtitles[0].spans = vec![disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(5 * second),
+            end: None,
+            offset: disccraft_project::Tick(-5 * second),
+        }];
+        let cues = window.app.track_cues(timeline, 0);
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].number, cues[0].start, cues[0].end), (1, 3.0, 4.0));
+        assert!(window.app.monitor_subtitle(timeline, 1.5).is_none());
+        assert!(window.app.monitor_subtitle(timeline, 3.5).is_some());
+        window.app.edit_shown_subtitle(timeline, 3.5);
+        window.app.subtitle_edit.as_mut().unwrap().text = "Changed".to_owned();
+        window.app.finish_subtitle_edit();
+        assert_eq!(window.app.track_cues(timeline, 0)[0].text, "Changed");
+        // The file's own subtitles, at its own times.
+        let file = window.app.subtitle_cues(asset);
+        assert_eq!((file[0].text.as_str(), file[0].start), ("Cut", 1.0));
+        assert_eq!((file[1].text.as_str(), file[1].start), ("Changed", 8.0));
+    }
+
+    /// M6.821: text subtitles are drawn over the picture as the disc draws them: a long line broken, two at once
+    /// together, in their groups' colours, at their place in the frame.
+    #[test]
+    fn a_text_subtitle_is_drawn_as_on_the_disc() {
+        let cue = |number: usize, start: f64, end: f64, text: &str| super::SubtitleCue {
+            number,
+            start,
+            end,
+            text: text.to_owned(),
+            look: disccraft_project::CueLook::default(),
+            image: None,
+        };
+        let cues = [
+            cue(
+                0,
+                1.0,
+                5.0,
+                "A line much longer than the title-safe area, which the disc breaks into two lines",
+            ),
+            cue(1, 3.0, 6.0, "Together"),
+            cue(2, 8.0, 9.0, "\u{200b}"),
+        ];
+        let colors = SubtitleColorSet {
+            groups: [red_and_green(); 3],
+        };
+        let mut window = Window::new();
+        let frame = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(720.0, 480.0));
+        let draw = |window: &mut Window, seconds: f64, frame: egui::Rect| {
+            let shown = ShownSubtitle::at(&cues, seconds, (colors, 0)).expect("a subtitle");
+            let app = &mut window.app;
+            let mut at = egui::Rect::NOTHING;
+            let mut output = window.ctx.run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter().clone();
+                at = app.draw_shown_subtitle(ui.ctx(), &painter, (frame, frame), &shown);
+            });
+            output.textures_delta.clear();
+            at
+        };
+        let one = draw(&mut window, 2.0, frame);
+        let both = draw(&mut window, 4.0, frame);
+        let last = draw(&mut window, 5.5, frame);
+        // Two lines inside the title-safe area; the second subtitle above them, where it stays.
+        assert!(
+            one.width() <= 720.0 * 0.82 && one.height() > 40.0,
+            "{one:?}"
+        );
+        assert!(both.max.y >= one.max.y && both.min.y < one.min.y - 10.0);
+        assert_eq!(last.min.y, both.min.y);
+        assert!(last.max.y <= one.min.y);
+        assert!(ShownSubtitle::at(&cues, 0.5, (colors, 0)).is_none());
+        assert!(ShownSubtitle::at(&cues, 6.0, (colors, 0)).is_none());
+        // The same picture while nothing appears or goes; nothing for a subtitle with nothing to see.
+        assert_eq!(window.app.drawn_subtitles.len(), 3);
+        assert_eq!(draw(&mut window, 2.9, frame), one);
+        assert_eq!(window.app.drawn_subtitles.len(), 3);
+        assert_eq!(draw(&mut window, 8.5, frame), egui::Rect::NOTHING);
+        // A picture a third as large: made of fewer dots, over the same part of it.
+        let small = egui::Rect::from_min_size(frame.min, frame.size() / 3.0);
+        let there = draw(&mut window, 2.0, small);
+        assert!((there.min - one.min / 3.0).length() < 0.5, "{there:?}");
+        assert!(
+            (there.size() - one.size() / 3.0).length() < 2.0,
+            "{there:?}"
+        );
+    }
+
+    /// M6.821: a subtitle in fewer dots keeps its strokes: each dot is the mean of the pixels it stands for.
+    #[test]
+    fn fewer_dots_are_the_mean_of_the_pixels() {
+        let bitmap = disccraft_menu::subtitle::CueBitmap {
+            x: 0,
+            y: 0,
+            width: 3,
+            height: 2,
+            pixels: vec![1, 2, 1, 1, 2, 0],
+        };
+        let colors = [[200, 0, 0, 255], [0, 100, 0, 255], [9, 9, 9, 255]];
+        let whole = super::in_colors(&bitmap, &colors, 1);
+        assert_eq!(whole.size, [3, 2]);
+        assert_eq!(whole.pixels[1].to_array(), [0, 100, 0, 255]);
+        assert_eq!(whole.pixels[5].to_array(), [0, 0, 0, 0]);
+        let half = super::in_colors(&bitmap, &colors, 2);
+        assert_eq!(half.size, [2, 1]);
+        assert_eq!(half.pixels[0].to_array(), [100, 50, 0, 255]);
+        assert_eq!(half.pixels[1].to_array(), [50, 0, 0, 64]);
     }
 
     /// M6.641: Timeline ▸ Export Subtitles writes the track's subtitles as SRT where the save dialog says, and says
@@ -619,7 +889,12 @@ mod window_tests {
             },
             Request::Message(_) => Answer::Cancelled,
         });
-        window.app.export_subtitles(asset);
+        let timeline = window.app.session.project.add_empty_timeline(None).unwrap();
+        window.run(
+            "timeline.addSubtitleTrack",
+            json!({ "timeline": timeline.0, "asset": asset.0 }),
+        );
+        window.app.export_subtitles(timeline, 0);
         let _ = window.settle();
         let written = std::fs::read_to_string(&target).unwrap();
         assert!(

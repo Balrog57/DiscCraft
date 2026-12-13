@@ -162,14 +162,28 @@ impl<'a> BitReader<'a> {
     }
 
     pub(crate) fn bits(&mut self, count: u32) -> u32 {
-        let mut value = 0u32;
-        for _ in 0..count.min(32) {
-            let byte = self.data.get(self.bit / 8).copied().unwrap_or(0);
-            let one = (byte >> (7 - (self.bit % 8))) & 1;
-            value = (value << 1) | u32::from(one);
-            self.bit += 1;
-        }
+        let count = count.min(32);
+        let value = self.peek(count);
+        self.bit += count as usize;
         value
+    }
+
+    /// The next `count` bits (at most 32), not read yet.
+    fn peek(&self, count: u32) -> u32 {
+        let at = self.bit / 8;
+        let word = match self.data.get(at..).and_then(|rest| rest.first_chunk::<8>()) {
+            Some(bytes) => u64::from_be_bytes(*bytes),
+            None => {
+                let mut bytes = [0u8; 8];
+                let rest = self.data.get(at..).unwrap_or_default();
+                for (slot, byte) in bytes.iter_mut().zip(rest) {
+                    *slot = *byte;
+                }
+                u64::from_be_bytes(bytes)
+            }
+        };
+        // (In two steps: no bits at all would be a shift by the whole word.)
+        (((word << (self.bit % 8)) >> 1) >> (63 - count)) as u32
     }
 
     /// Whether the reader is past the end of its bytes (a hostile stream running on).
@@ -179,11 +193,12 @@ impl<'a> BitReader<'a> {
 
     /// An unsigned Golomb-Rice number with parameter `k`, or, after 12 zeros, `bits` bits plus 11 (Figure 26).
     pub(crate) fn unsigned_golomb(&mut self, k: u32, bits: u32) -> u32 {
-        for prefix in 0..12u32 {
-            if self.bits(1) == 1 {
-                return self.bits(k).wrapping_add(prefix << k.min(31));
-            }
+        let prefix = self.peek(12).leading_zeros() - 20;
+        if prefix < 12 {
+            self.bit += prefix as usize + 1;
+            return self.bits(k).wrapping_add(prefix << k.min(31));
         }
+        self.bit += 12;
         self.bits(bits).wrapping_add(11)
     }
 
@@ -294,6 +309,61 @@ mod tests {
         // The escape: 12 zeros, then 8 bits of 128, so 139 (unsigned).
         let mut reader = BitReader::new(&[0, 0b0000_1000, 0b0000_0000]);
         assert_eq!(reader.unsigned_golomb(3, 8), 139);
+    }
+
+    /// M12.74: bits read several at a time, and the zeros before a Golomb-Rice number counted at once, are those read one
+    /// by one, past the end of the bytes too.
+    #[test]
+    fn bits_read_together_are_those_read_alone() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..200 {
+            let sparse = random() % 2 == 0;
+            let data: Vec<u8> = (0..random() % 40)
+                .map(|_| {
+                    let byte = random() >> 24;
+                    (if sparse {
+                        byte & random() & random()
+                    } else {
+                        byte
+                    }) as u8
+                })
+                .collect();
+            let bit = |at: usize| data.get(at / 8).map_or(0, |byte| byte >> (7 - at % 8) & 1);
+            let bits = |at: usize, count: u32| {
+                (0..count as usize).fold(0u32, |value, i| value << 1 | u32::from(bit(at + i)))
+            };
+            let mut reader = BitReader::new(&data);
+            let mut at = 0;
+            while at < data.len() * 8 + 70 {
+                if random() % 2 == 0 {
+                    let count = random() % 33;
+                    assert_eq!(reader.bits(count), bits(at, count), "{count} at {at}");
+                    at += count as usize;
+                } else {
+                    let (k, escape) = (random() % 17, 8 + random() % 9);
+                    let zeros = (0..12).take_while(|i| bit(at + i) == 0).count();
+                    let wanted = if zeros < 12 {
+                        at += zeros + 1;
+                        let value = bits(at, k).wrapping_add((zeros as u32) << k);
+                        at += k as usize;
+                        value
+                    } else {
+                        at += 12;
+                        let value = bits(at, escape) + 11;
+                        at += escape as usize;
+                        value
+                    };
+                    assert_eq!(reader.unsigned_golomb(k, escape), wanted);
+                }
+                assert_eq!(reader.exhausted(), at > data.len() * 8);
+            }
+        }
     }
 
     #[test]

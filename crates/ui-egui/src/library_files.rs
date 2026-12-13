@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The files the Library takes (Encore's "library files", PhotoCraft's documents beside them; Encore's own `.em`
 /// is not read).
-pub(crate) const LIBRARY_EXTENSIONS: [&str; 11] = [
-    "psd", "psb", "pcraft", "png", "jpg", "jpeg", "jpe", "bmp", "gif", "tif", "tiff",
+pub(crate) const LIBRARY_EXTENSIONS: [&str; 17] = [
+    "psd", "psb", "pcraft", "png", "jpg", "jpeg", "jpe", "bmp", "gif", "tif", "tiff", "heic",
+    "heif", "hif", "avif", "webp", "tga",
 ];
 
 /// The most files one import takes.

@@ -1961,24 +1961,8 @@ impl Project {
 
     /// Removes a button.
     pub fn remove_button(&mut self, menu: MenuId, index: usize) -> Result<(), ProjectError> {
-        let menu = self
-            .menu_mut(menu)
-            .ok_or_else(|| ProjectError::Invalid("menu does not exist".to_string()))?;
-
-        if index >= menu.buttons.len() {
-            return Err(ProjectError::Invalid(
-                "button index out of range".to_string(),
-            ));
-        }
-
-        menu.buttons.remove(index);
-
-        let len = u32::try_from(menu.buttons.len()).unwrap_or(u32::MAX);
-        if menu.default_button >= len {
-            menu.default_button = 0;
-        }
-
-        Ok(())
+        // M6.860: as several at once: the default button, routes and links follow the buttons after it.
+        self.remove_buttons(menu, &[index])
     }
 }
 

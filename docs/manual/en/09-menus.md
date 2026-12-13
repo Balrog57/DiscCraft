@@ -268,6 +268,9 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   **Whole text** applies settings to all characters. Paragraph settings like alignment and leading always apply to the
   whole text. Larger characters increase line height; paragraph text wraps at the set character width (columns by
   character length for vertical). Typed characters inherit the previous character's formatting
+- **Characters the Font Lacks** (Japanese in Arial, for example, or Korean or pictographs in a Japanese font) are drawn
+  in a font of this computer that has them, in the editor and on the disc; also in button labels. Only characters that
+  none of its usual fonts has become boxes, and the Project Check names them ([12](12-check.md#12-checking-the-project))
 - Place **Images** and **Shapes** (Rectangle / Rounded Rectangle / Ellipse) from the **Library** using **Place**. You
   can also drag from the Library to the Menu Viewer: Buttons center on the drop position; images and shapes place their
   corner at the drop position (nudged inward if off-screen); backgrounds become the menu background. Manage stacking
@@ -292,7 +295,7 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   there), **Delete Set** (items move to **User** set, not lost), **Rename Set…**. Sets are saved with items in
   `library.json`
 - **File Items**: Use **Add Items from Files…** in the panel menu (Encore's Add Item…) to add PSD, PSB, .pcraft, and
-  images (PNG, JPEG, BMP, GIF, TIFF) to the current set (files copied to `items/` in Library folder).
+  images (PNG, JPEG, BMP, GIF, TIFF, HEIC, AVIF, WebP, TGA) to the current set (files copied to `items/` in Library folder).
 
   > **Details**
   >

@@ -179,13 +179,16 @@ pub struct DiscCraftApp {
     pub(crate) monitor_note: Option<String>,
     /// ツールバーの「メニューを PhotoCraft で編集」に描く PhotoCraft のアイコン（初めて描くときに読む）。
     pub(crate) photocraft_icon: Option<egui::TextureHandle>,
-    /// 読んだ字幕ファイルの字幕（アセットの id ごと）。
-    pub(crate) subtitle_cache: BTreeMap<u64, std::sync::Arc<Vec<crate::subtitles::SubtitleCue>>>,
-    /// Picture subtitles drawn as on the disc, by what they are drawn from (see `image_subtitle_texture`).
-    pub(crate) image_subtitles:
+    /// 読んだ字幕（ファイルのもの、タイムラインのトラックのもの）。
+    pub(crate) subtitle_cache:
+        BTreeMap<crate::subtitles::CueSource, std::sync::Arc<Vec<crate::subtitles::SubtitleCue>>>,
+    /// Subtitles drawn as on the disc, by what they are drawn from (see `subtitle_texture`).
+    pub(crate) drawn_subtitles:
         std::collections::HashMap<u64, Option<(egui::TextureHandle, [f32; 4])>>,
-    /// タイムライン ▸ 字幕を書き出し で選んだトラックのアセット（メニューを閉じてから保存する）。
-    pub(crate) subtitle_export: Option<AssetId>,
+    /// The subtitle tracks of a disc's own pictures read for the Monitor and the preview (M6.830).
+    pub(crate) picture_subtitles: crate::picture_subtitles::PictureSubtitles,
+    /// タイムライン ▸ 字幕を書き出し で選んだトラック（メニューを閉じてから保存する）。
+    pub(crate) subtitle_export: Option<(TimelineId, usize)>,
     /// The macOS menu bar (M16.4: craft-menu's native menus, as the other Crafting Apps have), when installed; the
     /// menus are drawn in the window otherwise.
     pub(crate) native_menu: Option<craft_menu::NativeMenu>,
@@ -696,7 +699,8 @@ impl DiscCraftApp {
                 .map(|(index, _)| index)
                 .collect(),
             subtitle_cache: BTreeMap::new(),
-            image_subtitles: std::collections::HashMap::new(),
+            drawn_subtitles: std::collections::HashMap::new(),
+            picture_subtitles: crate::picture_subtitles::PictureSubtitles::default(),
             subtitle_export: None,
             native_menu: None,
             menu_texture: None,
@@ -896,6 +900,7 @@ impl DiscCraftApp {
         self.clip_thumbs.set_paused(playing);
         self.poll_psd_writes(ui.ctx());
         self.poll_background(ui.ctx());
+        self.poll_picture_subtitles(ui.ctx());
         self.poll_external_edits(ui.ctx());
         self.draw_groups(ui);
         // Files dropped on the window while a build runs are not imported (the window waits for the build).
@@ -1408,7 +1413,8 @@ impl DiscCraftApp {
         self.flow_clicked = None;
         self.metadata_cache.clear();
         self.subtitle_cache.clear();
-        self.image_subtitles.clear();
+        self.drawn_subtitles.clear();
+        self.picture_subtitles = crate::picture_subtitles::PictureSubtitles::default();
         self.subtitle_edit = None;
         self.selected_buttons.clear();
         self.button_label_menu = None;
@@ -1581,7 +1587,11 @@ impl DiscCraftApp {
             Ok(value) => {
                 crate::help::log(id);
                 // 字幕の編集と取り消し / やり直しのあとは、覚えている字幕を読み直す（編集した字幕はプロジェクトにある）。
-                if id.starts_with("subtitle.") || id.starts_with("edit.") {
+                // タイムラインのクリップの編集も（字幕が一緒に動く。M6.820）、アセットとディスクの設定も。
+                if ["subtitle.", "edit.", "timeline.", "asset.", "disc."]
+                    .iter()
+                    .any(|kind| id.starts_with(kind))
+                {
                     self.subtitle_cache.clear();
                 }
                 self.status = summarize_result(&value);
@@ -1873,12 +1883,7 @@ impl DiscCraftApp {
         ask(
             FileDialog::open_many()
                 .title(tl!("Import as Slideshow"))
-                .filter(
-                    tl!("Image files"),
-                    &[
-                        "png", "jpg", "jpeg", "bmp", "tif", "tiff", "psd", "pcraft", "svg",
-                    ],
-                ),
+                .filter(tl!("Image files"), &disccraft_project::IMAGE_EXTENSIONS),
             Then::ImportSlideshow,
         );
     }

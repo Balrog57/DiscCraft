@@ -9,9 +9,11 @@
 //! DVD program chains). What only a Blu-ray does, a pop-up menu over the playing title, the preview adds on top.
 
 use disccraft_project::{DiscKind, Project};
-use disccraft_vm::{ButtonModel, DiscModel, MenuPgcModel, ParentalModel, TitleModel};
+use disccraft_vm::{
+    ButtonModel, DiscModel, MenuPgcModel, ParentalModel, TitleModel, TitleSetModel,
+};
 
-use disccraft_nav::compile;
+use disccraft_nav::{HiddenKind, compile};
 
 use crate::{DvdError, slideshow_ids};
 
@@ -84,8 +86,14 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
     let title_menu = nav
         .menus
         .iter()
-        .position(|menu| menu.title_menu)
-        .and_then(|index| u16::try_from(index.checked_add(1)?).ok());
+        .find(|menu| menu.title_menu)
+        .map(|menu| menu.pgcn)
+        .or_else(|| {
+            nav.hidden
+                .iter()
+                .find(|hidden| hidden.kind == HiddenKind::TitleButton)
+                .map(|hidden| hidden.pgcn)
+        });
 
     // Titles by number: each timeline, its chapter playlists (in its title set, sharing its root menu) and each
     // slideshow.
@@ -94,6 +102,8 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
     // M13.19: each title with parental chapters (a DVD's) and the parental IDs of its versions, as the build writes
     // its parental block (M13.17).
     let mut parental_titles: Vec<(u8, Vec<u16>)> = Vec::new();
+    // The title sets, in the order the build writes them.
+    let mut title_sets = Vec::new();
     let mut put = |title: u8, model: TitleModel| -> Result<(), DvdError> {
         let slot = usize::from(title)
             .checked_sub(1)
@@ -131,11 +141,13 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 cell_commands: Vec::new(),
             },
         )?;
+        let mut set = vec![title_nav.title];
         for extra in nav
             .chapter_playlists
             .iter()
             .filter(|extra| extra.timeline == timeline.id)
         {
+            set.push(extra.title);
             put(
                 extra.title,
                 TitleModel {
@@ -149,6 +161,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 },
             )?;
         }
+        title_sets.push(title_set(set));
     }
     for id in slideshow_ids(project) {
         let slideshow = project
@@ -163,6 +176,7 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
         if slideshow.slides.is_empty() {
             return Err(invalid("slideshow has no slides"));
         }
+        title_sets.push(title_set(vec![entry.title]));
         put(
             entry.title,
             TitleModel {
@@ -170,9 +184,8 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
                 post: entry.post.clone(),
                 chapters: u16::try_from(slideshow.slides.len())
                     .map_err(|_| DvdError::Unsupported("too many slides".to_string()))?,
-                // Slideshows have no menu remote.
-                menu_remote: Vec::new(),
-                prohibited_ops: 0,
+                menu_remote: entry.menu_remote.clone(),
+                prohibited_ops: entry.prohibited_ops,
                 cell_commands: Vec::new(),
             },
         )?;
@@ -206,9 +219,16 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
         first_play: nav.first_play.clone(),
         vmgm,
         titles,
-        // DiscCraft's title sets have only a command-only root menu (each title's menu remote).
-        title_sets: Vec::new(),
+        title_sets,
     })
+}
+
+/// A title set of `titles`: DiscCraft's have only a command-only root menu (each title's menu remote).
+fn title_set(titles: Vec<u8>) -> TitleSetModel {
+    TitleSetModel {
+        titles,
+        ..TitleSetModel::default()
+    }
 }
 
 /// A menu PGC's pre and post commands, as `build_menus` writes them: a still menu's own; a moving menu (video

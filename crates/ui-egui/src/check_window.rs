@@ -130,15 +130,17 @@ impl CheckCategory {
             "menuWithoutButtons" | "menuDuration" | "menuAspectMix" | "wideMenuButtons" => {
                 Self::MenuSize
             }
-            "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline" => Self::Chapters,
+            "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline"
+            | "chapterPastEnd" | "chaptersShareGop" | "trimNotAtGop" => Self::Chapters,
             "timelineBitrateTooHigh" => Self::TimelineBitrate,
-            "subtitleTextOverflow" => Self::SubtitleOverflow,
+            "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
             "playbackType" => Self::PlaybackType,
-            "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo" => {
-                Self::Media
+            "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
+            | "unreadableFile" | "romContent" => Self::Media,
+            "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
+                Self::StreamLimits
             }
-            "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" => Self::StreamLimits,
             "capacityExceeded" | "lowBitrate" | "layer0TooLarge" | "layer1LargerThanLayer0" => {
                 Self::Capacity
             }
@@ -418,6 +420,33 @@ fn problem_text(problem: &ProblemView) -> String {
         }
         "unreachableTimeline" => tl!("Orphaned timeline").to_owned(),
         "unreachableMenu" => tl!("Orphaned menu").to_owned(),
+        // M6.867: what stopped the build without a word here.
+        "noTitles" => tl!("There is no timeline or slideshow to put on the disc.").to_owned(),
+        "chapterPastEnd" => tlf!(
+            "Chapter {n} is past the end of the video.",
+            n = number_after(&problem.message, "chapter ")
+        ),
+        "chaptersShareGop" => tlf!(
+            "Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.",
+            a = number_after(&problem.message, "chapters "),
+            b = number_after(&problem.message, " and ")
+        ),
+        "trimNotAtGop" => tlf!(
+            "Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.",
+            n = number_after(&problem.message, "clip ")
+        ),
+        "layerBreakPastEnd" => tl!("The layer break is past the end of the video.").to_owned(),
+        "unreadableFile" => {
+            let reason = problem.message.split_once("cannot be read: ");
+            tlf!(
+                "The file cannot be read: {message}",
+                message = reason.map_or("", |(_, reason)| reason)
+            )
+        }
+        "romContent" => tlf!(
+            "The ROM content cannot go on the disc: {message}",
+            message = problem.message
+        ),
         "firstPlayNotSet" => tl!("First Play is not set.").to_owned(),
         "menuWithoutButtons" => tl!("The menu has no buttons.").to_owned(),
         "buttonsOverlap" => tl!("Buttons overlap.").to_owned(),
@@ -455,12 +484,20 @@ fn problem_text(problem: &ProblemView) -> String {
         "timelineBitrateTooHigh" => tl!("The timeline's bit rate is too high.").to_owned(),
         "subtitleTextOverflow" => overflow_text(&problem.message),
         "subtitleSpacing" => spacing_text(&problem.message),
+        "subtitleCharacters" => characters_text(&problem.message),
+        "menuCharacters" => {
+            let characters = problem.message.split_once("without a font: ");
+            tlf!(
+                "No font was found on this computer for some characters of the menu: {text}",
+                text = characters.map_or("", |(_, characters)| characters)
+            )
+        }
         "playbackType" => {
             tl!("On a DVD, random and shuffle play pick from the first 64 entries only.").to_owned()
         }
         // M15.30: the engine's other problems in the window's language (they showed its English message).
         "capacityExceeded" => match numbers(&problem.message)[..] {
-            [needed, capacity] => tlf!(
+            [needed, capacity] if problem.message.starts_with("estimated") => tlf!(
                 "The project needs about {needed}, more than the disc holds ({capacity}).",
                 needed = crate::build_panel::format_bytes(needed),
                 capacity = crate::build_panel::format_bytes(capacity)
@@ -524,6 +561,14 @@ fn problem_text(problem: &ProblemView) -> String {
     }
 }
 
+/// The number an engine message has after the first `words`.
+fn number_after(message: &str, words: &str) -> u64 {
+    message
+        .split_once(words)
+        .and_then(|(_, rest)| numbers(rest).first().copied())
+        .unwrap_or_default()
+}
+
 /// The whole numbers in an engine message, in order (the bytes and bit rates of the capacity problems).
 fn numbers(message: &str) -> Vec<u64> {
     message
@@ -561,6 +606,34 @@ fn overflow_text(message: &str) -> String {
     track
         .or(slide)
         .unwrap_or_else(|| tl!("Subtitle text does not fit.").to_owned())
+}
+
+/// The wording of subtitles with characters that no font has: the track with the first one's time, or the slide, and
+/// the characters.
+fn characters_text(message: &str) -> String {
+    let found = message
+        .split_once("without a font: ")
+        .and_then(|(_, place)| place.split_once(": "));
+    let track = found.and_then(|(place, characters)| {
+        let (track, start) = place.strip_prefix("subtitle track ")?.split_once(", ")?;
+        Some(tlf!(
+            "No font was found on this computer for some characters of subtitle track {n} (the first at {a}): {text}",
+            n = track,
+            a = start,
+            text = characters
+        ))
+    });
+    let slide = found.and_then(|(place, characters)| {
+        let slide = place.strip_prefix("slide ")?;
+        Some(tlf!(
+            "No font was found on this computer for some characters of the subtitle of slide {n}: {text}",
+            n = slide,
+            text = characters
+        ))
+    });
+    track.or(slide).unwrap_or_else(|| {
+        tl!("No font was found on this computer for some characters of the subtitles.").to_owned()
+    })
 }
 
 /// The wording of two subtitles that are too close on a Blu-ray disc: the track and where the gap is.
@@ -681,6 +754,42 @@ mod tests {
                 "subtitleCues",
                 "subtitle asset 3: subtitle 2 is out of order",
             ),
+            (
+                "subtitleCharacters",
+                "timeline 3 subtitles have characters without a font: subtitle track 1, 00;00;01;00: \u{e000} (U+E000)",
+            ),
+            (
+                "subtitleCharacters",
+                "slideshow 3 subtitles have characters without a font: slide 2: \u{e000} (U+E000)",
+            ),
+            (
+                "menuCharacters",
+                "menu 3 has characters without a font: \u{e000} (U+E000)",
+            ),
+            (
+                "noTitles",
+                "the project has no timeline or slideshow to put on a disc",
+            ),
+            (
+                "chapterPastEnd",
+                "timeline 2 chapter 3 (00;00;05;00) is past the end of the video (00;00;04;00)",
+            ),
+            (
+                "chaptersShareGop",
+                "timeline 2 chapters 1 and 2 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is",
+            ),
+            (
+                "trimNotAtGop",
+                "timeline 2 clip 1 is trimmed to a frame that starts no GOP of its video, which goes on the disc as it is",
+            ),
+            (
+                "layerBreakPastEnd",
+                "timeline 2 layer break (00;00;05;00) is past the end of the video (00;00;04;00)",
+            ),
+            (
+                "unreadableFile",
+                "asset 1 cannot be read: unsupported media: unrecognised format",
+            ),
             ("idMismatch", "asset key 3 does not match id 4"),
             ("nextId", "menu id 9 is not below next_id 4"),
             (
@@ -706,6 +815,31 @@ mod tests {
             text.contains("4.66 GiB") && text.contains("4.38 GiB"),
             "{text}"
         );
+        // (The estimate itself failed: its numbers are seconds and a bit rate.)
+        let text = super::problem_text(&view(
+            "capacityExceeded",
+            "invalid: the timelines are too long for the disc capacity (36000 s at 900 kbit/s)",
+        ));
+        assert!(text.contains("36000 s") && !text.contains('B'), "{text}");
+        // M6.867: the numbers of the chapters, not of the timeline.
+        for (code, message, numbers) in [
+            (
+                "chaptersShareGop",
+                "timeline 7 chapters 4 and 5 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is",
+                ["4", "5"],
+            ),
+            (
+                "chapterPastEnd",
+                "timeline 7 chapter 12 (00;00;05;00) is past the end of the video (00;00;04;00)",
+                ["12", ""],
+            ),
+        ] {
+            let text = super::problem_text(&view(code, message));
+            assert!(
+                numbers.iter().all(|number| text.contains(number)) && !text.contains('7'),
+                "{text}"
+            );
+        }
         let text = super::problem_text(&view(
             "lowBitrate",
             "video bitrate 1500000 is below 2000000 bits per second",

@@ -30,18 +30,20 @@ fn bar(ffmpeg: &Path, bottom_first: bool) -> Option<PathBuf> {
     let video = fixtures().join(name);
     if !video.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&video);
         let made = Command::new(ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg(format!("color=black:size=1920x1080:rate=60000/1001[bg];color=white:size=16x1080:rate=60000/1001[bar];[bg][bar]overlay=x='mod(n*48,1600)+100':y=0:shortest=1,tinterlace=mode={interleave},format=yuv420p"))
             .args(["-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "10"])
             .args(["-flags", "+ildct+ilme", "-x264-params", order])
             .args(["-aspect", "16:9", "-f", "mpegts"])
-            .arg(&video)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&video);
+            let _ = std::fs::remove_file(&part);
             return None;
         }
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     Some(video)
 }

@@ -75,6 +75,7 @@ mod orient;
 mod panels;
 mod photocraft;
 mod pickwhip;
+mod picture_subtitles;
 mod playback;
 mod popup_prepare;
 mod prefs;

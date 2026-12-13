@@ -213,7 +213,7 @@ impl DiscCraftApp {
             || matches!(self.disc.prompt, Some(WriterPrompt::Failed(_)));
         let progress = if self.disc.is_writing() {
             match self.disc.progress() {
-                Some((BurnStep::Closing | BurnStep::Erasing, _, _)) => {
+                Some((BurnStep::Closing | BurnStep::Erasing | BurnStep::Formatting, _, _)) => {
                     TaskbarProgress::Indeterminate
                 }
                 Some((_, fraction, _)) => TaskbarProgress::Normal(fraction),

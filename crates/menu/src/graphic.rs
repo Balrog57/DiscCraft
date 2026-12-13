@@ -260,7 +260,7 @@ fn paint_image(
         (dst_w, dst_h)
     };
     let reduced = (source.width > box_w || source.height > box_h)
-        .then(|| reduced_rgba(source, box_w, box_h))
+        .then(|| scaled_rgba(source, box_w, box_h))
         .flatten();
     let source = reduced.as_ref().unwrap_or(source);
     for y in y0..y1 {
@@ -338,12 +338,10 @@ fn shape_coverage(shape: ShapeKind, px: f32, py: f32, w: f32, h: f32) -> f32 {
     }
 }
 
-/// Bilinear sample of `src` scaled to `dst_w` x `dst_h`, at destination pixel `(dx, dy)`: straight colour and
-/// alpha (0 to 1).
 /// `src` made `width` x `height` (RGBA) with the shared filter's taps (`disccraft_photo::taps`; area averaged made
 /// smaller, Lanczos made larger), the colours weighted by their alpha and un-weighted after. `None` when the sizes do
 /// not fit.
-fn reduced_rgba(src: &SourceImage, width: usize, height: usize) -> Option<SourceImage> {
+pub(crate) fn scaled_rgba(src: &SourceImage, width: usize, height: usize) -> Option<SourceImage> {
     use disccraft_photo::taps::{Enlarge, ONE, axis_taps};
     if src.width == 0 || src.height == 0 || width == 0 || height == 0 {
         return None;
@@ -403,6 +401,8 @@ fn reduced_rgba(src: &SourceImage, width: usize, height: usize) -> Option<Source
     })
 }
 
+/// Bilinear sample of `src` scaled to `dst_w` x `dst_h`, at destination pixel `(dx, dy)`: straight colour and
+/// alpha (0 to 1).
 fn bilinear_rgba(
     src: &SourceImage,
     dx: usize,
@@ -502,7 +502,7 @@ mod tests {
 
 #[cfg(test)]
 mod reduce_tests {
-    use super::{SourceImage, reduced_rgba};
+    use super::{SourceImage, scaled_rgba};
 
     /// M6.652: a picture made smaller for its box averages its fine detail (a one-pixel checkerboard to grey), keeps
     /// a see-through half see-through and an opaque colour exact.
@@ -527,7 +527,7 @@ mod reduce_tests {
             height,
             channels: 4,
         };
-        let reduced = reduced_rgba(&source, 100, 75).unwrap();
+        let reduced = scaled_rgba(&source, 100, 75).unwrap();
         assert_eq!(
             (reduced.width, reduced.height, reduced.data.len()),
             (100, 75, 100 * 75 * 4)
@@ -545,7 +545,7 @@ mod reduce_tests {
             height: 48,
             channels: 4,
         };
-        let reduced = reduced_rgba(&flat, 16, 12).unwrap();
+        let reduced = scaled_rgba(&flat, 16, 12).unwrap();
         assert!(reduced.data.chunks(4).all(|p| p == [10, 200, 30, 255]));
     }
 }

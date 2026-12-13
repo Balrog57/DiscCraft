@@ -39,7 +39,7 @@ fn fixture(ffmpeg: &Path, name: &str, rate: u32, mono: bool, encode: &[&str]) ->
         .status()
         .unwrap();
     assert!(made.success(), "ffmpeg could not make {name}");
-    std::fs::rename(&part, &path).unwrap();
+    disccraft_test_support::into_place(&part, &path).unwrap();
     path
 }
 

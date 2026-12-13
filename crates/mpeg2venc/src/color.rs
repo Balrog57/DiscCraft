@@ -10,8 +10,9 @@ pub(crate) fn rgb_to_frame420(
 }
 
 /// [`rgb_to_frame420`], with `interlaced` the chroma of each field on its own (M12.26): chroma row `cy` belongs to
-/// the top field when even and the bottom one when odd (13818-2 6.1.1.8, figure 6-1), and is the mean of two lines
-/// of that field, so the colours of the two moments are not mixed.
+/// the top field when even and the bottom one when odd (13818-2 6.1.1.8, figure 6-1), and is made of two lines of
+/// that field, so the colours of the two moments are not mixed: three quarters of the one it lies nearer to (the top
+/// field's first, the bottom field's second) and one of the other (M6.795: it was their mean).
 pub(crate) fn rgb_to_frame420_as(
     width: u16,
     height: u16,
@@ -79,9 +80,10 @@ pub(crate) fn rgb_to_frame420_as(
 const BAND_ROWS: usize = 48;
 
 /// Converts the picture rows of the chroma rows from `first_cy` on: their luma into `y_band` (whole rows of
-/// `width`), their chroma into `cb_band` / `cr_band` (whole rows of half the width). A chroma sample is the mean
-/// of the chroma of the (up to four) pixels it covers, each worked out on its own, rounded half up; `interlaced`:
-/// of the two lines of its field ([`rgb_to_frame420_as`]).
+/// `width`), their chroma into `cb_band` / `cr_band` (whole rows of half the width). A chroma sample lies on every
+/// second pixel across (M6.795; 13818-2 6.1.1.8 and figure 6-1: with the luma's) and between two lines: it is half the
+/// chroma of that pixel and a quarter of each beside it, of the mean of the two lines; `interlaced`: of the two lines of
+/// its field ([`rgb_to_frame420_as`]). The picture's ends are repeated past them.
 fn convert_band(
     rgb: &[u8],
     (width, height, interlaced): (usize, usize, bool),
@@ -128,28 +130,33 @@ fn convert_band(
                 }
             }
         }
-        for (cx, (cb_slot, cr_slot)) in cb_row.iter_mut().zip(cr_row.iter_mut()).enumerate() {
-            let (mut sum_cb, mut sum_cr, mut count) = (0i32, 0i32, 0i32);
-            for row in field_rows.iter().flatten() {
-                for px in [cx * 2, cx * 2 + 1] {
-                    if px >= width {
-                        continue;
-                    }
-                    if let Some([r, g, b]) = row
-                        .get(px * 3..px * 3 + 3)
-                        .and_then(|p| <[u8; 3]>::try_from(p).ok())
-                    {
-                        let (cb, cr) = chroma_from_rgb(r, g, b);
-                        sum_cb += cb;
-                        sum_cr += cr;
-                        count += 1;
-                    }
-                }
-            }
-            if count > 0 {
-                *cb_slot = clamp_u8((sum_cb + count / 2) / count, 16, 240);
-                *cr_slot = clamp_u8((sum_cr + count / 2) / count, 16, 240);
-            }
+        let [Some(first), second] = field_rows else {
+            continue;
+        };
+        let second = second.unwrap_or(first);
+        let parts = line_parts(cy, interlaced);
+        // A pixel's colour between the two lines, in quarters.
+        let pixels = first
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(second.as_chunks::<3>().0);
+        let mut pixels = pixels.map(|(first, second)| -> [i32; 3] {
+            let [r0, g0, b0] = first.map(i32::from);
+            let [r1, g1, b1] = second.map(i32::from);
+            let (a, b) = parts;
+            [a * r0 + b * r1, a * g0 + b * g1, a * b0 + b * b1]
+        });
+        let mut before = None;
+        for (cb_slot, cr_slot) in cb_row.iter_mut().zip(cr_row.iter_mut()) {
+            let Some(own) = pixels.next() else {
+                break;
+            };
+            let after = pixels.next().unwrap_or(own);
+            let (cb, cr) = chroma_around(before.unwrap_or(own), own, after);
+            *cb_slot = cb;
+            *cr_slot = cr;
+            before = Some(after);
         }
     }
 }
@@ -163,10 +170,27 @@ fn luma_from_rgb(r: u8, g: u8, b: u8) -> u8 {
     clamp_u8(value, 16, 235)
 }
 
-fn chroma_from_rgb(r: u8, g: u8, b: u8) -> (i32, i32) {
-    let cb = ((-38 * i32::from(r) - 74 * i32::from(g) + 112 * i32::from(b) + 128) >> 8) + 128;
-    let cr = ((112 * i32::from(r) - 94 * i32::from(g) - 18 * i32::from(b) + 128) >> 8) + 128;
-    (cb, cr)
+/// What chroma row `row` takes of each of the two lines it lies between, in quarters.
+fn line_parts(row: usize, interlaced: bool) -> (i32, i32) {
+    match (interlaced, row.is_multiple_of(2)) {
+        (false, _) => (2, 2),
+        (true, true) => (3, 1),
+        (true, false) => (1, 3),
+    }
+}
+
+/// Cb and Cr of a sample on the pixel `own` from it and the pixels `before` and `after` it (R, G, B in quarters).
+fn chroma_around(before: [i32; 3], own: [i32; 3], after: [i32; 3]) -> (u8, u8) {
+    let [r0, g0, b0] = before;
+    let [r1, g1, b1] = own;
+    let [r2, g2, b2] = after;
+    // In sixteenths.
+    let (r, g, b) = (r0 + 2 * r1 + r2, g0 + 2 * g1 + g2, b0 + 2 * b1 + b2);
+    let value = |sum: i32| clamp_u8(((sum + 2048) >> 12) + 128, 16, 240);
+    (
+        value(-38 * r - 74 * g + 112 * b),
+        value(112 * r - 94 * g - 18 * b),
+    )
 }
 
 fn clamp_u8(value: i32, min: u8, max: u8) -> u8 {
@@ -185,7 +209,8 @@ fn clamp_u8(value: i32, min: u8, max: u8) -> u8 {
 mod tests {
     use super::rgb_to_frame420;
 
-    /// The conversion as it was before M6.365 (a pixel at a time): the new one gives the same bytes.
+    /// The conversion a pixel at a time, as it was before M6.365 (M6.795: with the chroma on every second pixel): the new
+    /// one gives the same bytes.
     fn reference(width: usize, height: usize, rgb: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let y: Vec<u8> = rgb
             .as_chunks::<3>()
@@ -197,27 +222,27 @@ mod tests {
         let (mut cb, mut cr) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
         for cy in 0..ch {
             for cx in 0..cw {
-                let (mut sum_cb, mut sum_cr, mut count) = (0i32, 0i32, 0i32);
-                for py in [cy * 2, cy * 2 + 1] {
-                    for px in [cx * 2, cx * 2 + 1] {
-                        if px < width
-                            && py < height
-                            && let Some([r, g, b]) = rgb
-                                .get((py * width + px) * 3..(py * width + px) * 3 + 3)
-                                .and_then(|p| <[u8; 3]>::try_from(p).ok())
+                let mut sums = [0i32; 3];
+                for py in [cy * 2, (cy * 2 + 1).min(height - 1)] {
+                    for (px, part) in [
+                        ((cx * 2).saturating_sub(1), 1),
+                        (cx * 2, 2),
+                        ((cx * 2 + 1).min(width - 1), 1),
+                    ] {
+                        let at = (py * width + px) * 3;
+                        for (sum, value) in sums.iter_mut().zip(rgb.get(at..at + 3).unwrap_or(&[]))
                         {
-                            let (c_b, c_r) = super::chroma_from_rgb(r, g, b);
-                            sum_cb += c_b;
-                            sum_cr += c_r;
-                            count += 1;
+                            *sum += 2 * part * i32::from(*value);
                         }
                     }
                 }
+                let [r, g, b] = sums;
+                let value = |sum: i32| super::clamp_u8(((sum + 2048) >> 12) + 128, 16, 240);
                 if let Some(slot) = cb.get_mut(cy * cw + cx) {
-                    *slot = super::clamp_u8((sum_cb + count / 2) / count, 16, 240);
+                    *slot = value(-38 * r - 74 * g + 112 * b);
                 }
                 if let Some(slot) = cr.get_mut(cy * cw + cx) {
-                    *slot = super::clamp_u8((sum_cr + count / 2) / count, 16, 240);
+                    *slot = value(112 * r - 94 * g - 18 * b);
                 }
             }
         }
@@ -293,6 +318,44 @@ mod tests {
         }
         // The luma is the same either way.
         assert_eq!(fields.y, frame.y);
+        Ok(())
+    }
+
+    /// M6.795: each chroma sample has the colour of the pixel it lies on (every second one, from the first) and of the
+    /// place between two lines, of the two lines of its field when interlaced: slopes across and down keep their places.
+    #[test]
+    fn chroma_lies_on_every_second_pixel() -> Result<(), String> {
+        let (width, height) = (32_usize, 64_usize);
+        // Cr of a red of `value` with no green or blue: 112 of 256 of it, over 128.
+        let cr = |value: f64| 128.0 + 112.0 * value / 256.0;
+        let slope = |value: &dyn Fn(usize, usize) -> usize| -> Vec<u8> {
+            (0..width * height)
+                .flat_map(|at| [value(at % width, at / width) as u8, 0, 0])
+                .collect()
+        };
+        let across = slope(&|x, _| 4 * x);
+        let down = slope(&|_, y| 4 * y);
+        for interlaced in [false, true] {
+            let frame = |rgb: &[u8]| {
+                super::rgb_to_frame420_as(width as u16, height as u16, rgb, interlaced)
+                    .map_err(|error| error.to_string())
+            };
+            let (across, down) = (frame(&across)?, frame(&down)?);
+            let at = |frame: &crate::Frame420, x: usize, y: usize| {
+                f64::from(frame.cr.get(y * width / 2 + x).copied().unwrap_or(0))
+            };
+            for x in 1..width / 2 - 1 {
+                let (value, expected) = (at(&across, x, 6), cr((4 * 2 * x) as f64));
+                assert!((value - expected).abs() <= 0.51, "{x}: {value} {expected}");
+            }
+            for y in 2..height / 2 - 2 {
+                let (value, expected) = (at(&down, 3, y), cr(4.0 * (2.0 * y as f64 + 0.5)));
+                assert!(
+                    (value - expected).abs() <= 0.51,
+                    "line {y}, interlaced {interlaced}: {value} {expected}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -491,6 +491,7 @@ fn dvcpro50s_second_pair_decodes_as_ffmpeg_decodes_it() {
     let path = fixtures().join("dv50_four.dv");
     if !path.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&path);
         let ok = Command::new(&ffmpeg)
             .args([
                 "-v",
@@ -524,11 +525,12 @@ fn dvcpro50s_second_pair_decodes_as_ffmpeg_decodes_it() {
                 "-f",
                 "dv",
             ])
-            .arg(&path)
+            .arg(&part)
             .status()
             .unwrap()
             .success();
         assert!(ok, "ffmpeg could not make the fixture");
+        disccraft_test_support::into_place(&part, &path).unwrap();
     }
     let bytes = std::fs::read(&path).unwrap();
     let theirs = ffmpeg_sound(&ffmpeg, &path, 1);

@@ -104,8 +104,8 @@ impl DiscCraftApp {
         for command in run {
             self.run_menu_command(ui, command);
         }
-        if let Some(asset) = self.subtitle_export.take() {
-            self.export_subtitles(asset);
+        if let Some((timeline, track)) = self.subtitle_export.take() {
+            self.export_subtitles(timeline, track);
         }
     }
 
@@ -187,7 +187,9 @@ impl DiscCraftApp {
             }
             MenuCommand::Render(what) => self.start_render(what),
             MenuCommand::CreateTimeline(asset) => self.create_timeline(asset),
-            MenuCommand::ExportSubtitles(asset) => self.subtitle_export = Some(asset),
+            MenuCommand::ExportSubtitles(timeline, track) => {
+                self.subtitle_export = Some((timeline, track));
+            }
         }
     }
 
@@ -665,7 +667,7 @@ impl DiscCraftApp {
 
     /// タイムライン ▸ 字幕を書き出し ▸ 字幕トラックの一覧。選ぶとメニューを閉じてから保存先を聞く。
     fn export_subtitles_menu(&self, m: &mut dyn MenuSink) {
-        let tracks: Vec<(String, disccraft_project::AssetId)> = self
+        let tracks: Vec<(String, disccraft_project::TimelineId, usize)> = self
             .selected_timeline()
             .and_then(|id| self.session.project.timeline(id))
             .map(|timeline| {
@@ -679,7 +681,7 @@ impl DiscCraftApp {
                             n = index.saturating_add(1),
                             language = track.language
                         );
-                        (label, track.asset)
+                        (label, timeline.id, index)
                     })
                     .collect()
             })
@@ -688,10 +690,10 @@ impl DiscCraftApp {
             if tracks.is_empty() {
                 m.note(tl!("(none)"));
             }
-            for (label, asset) in &tracks {
+            for (label, timeline, track) in &tracks {
                 m.command(
                     label.clone(),
-                    MenuCommand::ExportSubtitles(*asset),
+                    MenuCommand::ExportSubtitles(*timeline, *track),
                     true,
                     None,
                 );
@@ -824,6 +826,36 @@ impl DiscCraftApp {
         self.session.end_undo_group();
     }
 
+    /// Timeline ▸ Import Subtitles ▸ Subtitles in the Video, and what it did in the status line.
+    fn import_source_subtitles(&mut self) {
+        if let Some(timeline) = self.viewer_timeline() {
+            let result = self.run_command(
+                "timeline.importSourceSubtitles",
+                serde_json::json!({ "timeline": timeline.0 }),
+            );
+            let count = |key: &str| {
+                result
+                    .as_ref()
+                    .and_then(|value| value.get(key))
+                    .and_then(serde_json::Value::as_u64)
+            };
+            if let (Some(added), Some(extended)) = (count("added"), count("extended")) {
+                self.status = match (added, extended) {
+                    (0, 0) if count("there").is_some_and(|there| there > 0) => {
+                        tl!("The subtitles in the video are on the timeline already").to_string()
+                    }
+                    (0, 0) => tl!("The video has no subtitles to take").to_string(),
+                    (_, 0) => tlf!("Added {n} subtitle tracks from the video", n = added),
+                    _ => tlf!(
+                        "Subtitles of the other clips: {extended} tracks extended, {added} added",
+                        extended = extended,
+                        added = added
+                    ),
+                };
+            }
+        }
+    }
+
     /// [`Self::run_action`]'s action.
     fn run_action_once(&mut self, ui: &Ui, action: Action) {
         match action {
@@ -868,25 +900,7 @@ impl DiscCraftApp {
             Action::ImportFabImageScript => self.import_image_script(true),
             Action::ImportImageScript => self.import_image_script(false),
             Action::ImportFilmCraftMarkers => self.import_filmcraft_markers(),
-            Action::ImportSourceSubtitles => {
-                if let Some(timeline) = self.viewer_timeline() {
-                    let result = self.run_command(
-                        "timeline.importSourceSubtitles",
-                        serde_json::json!({ "timeline": timeline.0 }),
-                    );
-                    if let Some(added) = result
-                        .as_ref()
-                        .and_then(|value| value.get("added"))
-                        .and_then(serde_json::Value::as_u64)
-                    {
-                        self.status = if added == 0 {
-                            tl!("The video has no subtitles to take").to_string()
-                        } else {
-                            tlf!("Added {n} subtitle tracks from the video", n = added)
-                        };
-                    }
-                }
-            }
+            Action::ImportSourceSubtitles => self.import_source_subtitles(),
             Action::ImportSourceChapters => {
                 if let Some(timeline) = self.viewer_timeline() {
                     let result = self.run_command(

@@ -20,7 +20,7 @@ use crate::i18n::tl;
 use crate::timeline_view::{seconds_to_ticks, set_playhead_seconds, ticks_to_seconds};
 use crate::tool_icons::Glyph;
 use crate::widgets::CraftTips as _;
-use disccraft_project::{AssetId, TimelineId};
+use disccraft_project::TimelineId;
 use egui::{Rect, Ui, pos2};
 use serde_json::{Value, json};
 
@@ -159,7 +159,8 @@ pub(crate) fn frame_ticks(seconds: f64, num: u32, den: u32) -> i64 {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SubtitleEdit {
     pub(crate) timeline: TimelineId,
-    pub(crate) asset: AssetId,
+    pub(crate) track: usize,
+    /// Its number among the file's subtitles.
     pub(crate) cue: usize,
     pub(crate) text: String,
     /// The text before typing (Esc goes back to it; an unchanged text is not sent).
@@ -172,15 +173,15 @@ pub(crate) struct SubtitleEdit {
 
 impl DiscCraftApp {
     /// The subtitle track the Monitor's subtitle buttons act on: the one shown in the monitor, else the first.
-    pub(crate) fn subtitle_target(&self, timeline: TimelineId) -> Option<AssetId> {
+    pub(crate) fn subtitle_target(&self, timeline: TimelineId) -> Option<usize> {
         let tracks = &self.session.project.timeline(timeline)?.subtitles;
         let track = self.shown_subtitle(timeline).unwrap_or(0);
-        tracks.get(track).map(|track| track.asset)
+        (track < tracks.len()).then_some(track)
     }
 
-    /// A subtitle asset's cues as `(start, end)` ticks.
-    fn subtitle_spans(&mut self, asset: AssetId) -> Vec<(i64, i64)> {
-        self.subtitle_cues(asset)
+    /// A subtitle track's cues as `(start, end)` ticks on its timeline.
+    fn subtitle_spans(&mut self, timeline: TimelineId, track: usize) -> Vec<(i64, i64)> {
+        self.track_cues(timeline, track)
             .iter()
             .map(|cue| (seconds_to_ticks(cue.start), seconds_to_ticks(cue.end)))
             .collect()
@@ -198,7 +199,7 @@ impl DiscCraftApp {
     ) {
         let target = self.subtitle_target(id);
         let cues = target
-            .map(|asset| self.subtitle_spans(asset))
+            .map(|track| self.subtitle_spans(id, track))
             .unwrap_or_default();
         let now_ticks = frame_ticks(now, num, den);
         // One frame, and Encore's two seconds on the frame grid (60 frames in NTSC, 50 in PAL).
@@ -220,46 +221,51 @@ impl DiscCraftApp {
             let step = target
                 .and_then(|_| subtitle_step(button, &cues, now_ticks, (frame, added, shortest)));
             if subtitle_button(ui, rect, button, step.is_some())
-                && let (Some(asset), Some(step)) = (target, step)
+                && let (Some(track), Some(step)) = (target, step)
             {
-                pressed = Some((asset, step));
+                pressed = Some((track, step));
             }
         }
-        if let Some((asset, step)) = pressed {
-            self.run_subtitle_step(ui.ctx(), id, asset, step, now_ticks);
+        if let Some((track, step)) = pressed {
+            self.run_subtitle_step(ui.ctx(), (id, track), step, now_ticks);
         }
     }
 
     fn run_subtitle_step(
         &mut self,
         ctx: &egui::Context,
-        id: TimelineId,
-        asset: AssetId,
+        (id, track): (TimelineId, usize),
         step: SubtitleStep,
         now: i64,
     ) {
+        // The subtitle's number among the file's.
+        let cues = self.track_cues(id, track);
+        let number = |cue: usize| cues.get(cue).map(|cue| cue.number);
         match step {
             SubtitleStep::Seek(time) => {
                 self.playback = None;
                 set_playhead_seconds(ctx, id, ticks_to_seconds(time));
             }
             SubtitleStep::TrimIn(cue) => {
-                let _ = self.run_command(
+                let _ = self.run_track_command(
                     "subtitle.setCue",
-                    json!({ "asset": asset.0, "cue": cue, "start": now }),
+                    (id, track),
+                    &json!({ "cue": number(cue), "start": now }),
                 );
             }
             SubtitleStep::TrimOut(cue) => {
-                let _ = self.run_command(
+                let _ = self.run_track_command(
                     "subtitle.setCue",
-                    json!({ "asset": asset.0, "cue": cue, "end": now }),
+                    (id, track),
+                    &json!({ "cue": number(cue), "end": now }),
                 );
             }
             SubtitleStep::Add(end) => {
                 self.playback = None;
-                let added = self.run_command(
+                let added = self.run_track_command(
                     "subtitle.addCue",
-                    json!({ "asset": asset.0, "start": now, "end": end }),
+                    (id, track),
+                    &json!({ "start": now, "end": end }),
                 );
                 let cue = added
                     .as_ref()
@@ -271,7 +277,7 @@ impl DiscCraftApp {
                     set_playhead_seconds(ctx, id, ticks_to_seconds(now));
                     self.subtitle_edit = Some(SubtitleEdit {
                         timeline: id,
-                        asset,
+                        track,
                         cue,
                         text: String::new(),
                         original: String::new(),
@@ -285,22 +291,19 @@ impl DiscCraftApp {
 
     /// Starts typing the subtitle shown at `seconds` on timeline `id` (a double-click on it in the monitor).
     pub(crate) fn edit_shown_subtitle(&mut self, id: TimelineId, seconds: f64) {
-        let Some(asset) = self.subtitle_target(id) else {
+        let Some(track) = self.subtitle_target(id) else {
             return;
         };
-        let cues = self.subtitle_cues(asset);
-        let Some((cue, text)) = cues
-            .iter()
-            .enumerate()
-            .find(|(_, cue)| cue.start <= seconds && seconds < cue.end)
-            .map(|(index, cue)| (index, cue.text.clone()))
+        let cues = self.track_cues(id, track);
+        let Some((cue, text)) =
+            crate::subtitles::cue_at(&cues, seconds).map(|cue| (cue.number, cue.text.clone()))
         else {
             return;
         };
         self.playback = None;
         self.subtitle_edit = Some(SubtitleEdit {
             timeline: id,
-            asset,
+            track,
             cue,
             original: text.clone(),
             text,
@@ -360,14 +363,15 @@ impl DiscCraftApp {
     }
 
     /// Keeps the typed text (when it changed) and stops typing.
-    fn finish_subtitle_edit(&mut self) {
+    pub(crate) fn finish_subtitle_edit(&mut self) {
         let Some(edit) = self.subtitle_edit.take() else {
             return;
         };
         if edit.text != edit.original {
-            let _ = self.run_command(
+            let _ = self.run_track_command(
                 "subtitle.setCue",
-                json!({ "asset": edit.asset.0, "cue": edit.cue, "text": edit.text }),
+                (edit.timeline, edit.track),
+                &json!({ "cue": edit.cue, "text": edit.text }),
             );
         }
     }

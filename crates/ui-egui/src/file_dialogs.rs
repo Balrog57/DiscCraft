@@ -97,7 +97,7 @@ pub(crate) enum Then {
     /// Timeline ▸ Import Subtitles ▸ Text Script… for this timeline.
     ImportSubtitles(TimelineId),
     /// Timeline ▸ Export Subtitles of this asset.
-    ExportSubtitles(AssetId),
+    ExportSubtitles(TimelineId, usize),
 }
 
 thread_local! {
@@ -227,7 +227,9 @@ impl DiscCraftApp {
                 self.subtitle_colors_file(owner, id, export, &first);
             }
             Then::ImportSubtitles(timeline) => self.import_subtitles_from(timeline, &first),
-            Then::ExportSubtitles(asset) => self.export_subtitles_to(asset, &first),
+            Then::ExportSubtitles(timeline, track) => {
+                self.export_subtitles_to(timeline, track, &first);
+            }
         }
     }
 }

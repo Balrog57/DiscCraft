@@ -125,7 +125,7 @@ pub fn is_joined(path: &Path) -> bool {
 /// picture: its streams are right only as its index has them. The answer is remembered.
 #[must_use]
 pub fn is_in_pieces(path: &Path) -> bool {
-    const FACT: &str = "in pieces 2";
+    const FACT: &str = "in pieces 3";
     if !crate::ts_probe::looks_like_ps(path) {
         return false;
     }

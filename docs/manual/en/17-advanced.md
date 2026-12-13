@@ -44,6 +44,8 @@ Things to know:
 - For MPEG-2 that goes directly onto the disc, chapter points can only be placed at the start of a Group of Pictures
   (GOP). If you place one where you want, DiscCraft snaps it to the nearest available GOP start, so points placed inside
   a GOP do not stay there. Trimming uses the same snapping.
+- In video that is converted, a chapter can be on any frame, and the disc gets an I-picture there, so a player starts
+  exactly on it. Moving a chapter on an HD Blu-ray converts only the second or so around it again, not the whole video.
 - A still thumbnail without a poster frame displays the first bright (non-black) frame of the chapter. Even for scenes
   that fade in from black, the button will not remain empty.
 - DVD allows 99 chapters per title. A single page of the Chapter Index can hold 18 chapter buttons (6 per page if using

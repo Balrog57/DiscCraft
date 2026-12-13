@@ -10,7 +10,9 @@ use craft_media::isobmff::{self, CodecConfig, Mp4File, TrackKind};
 
 use crate::DvdError;
 use crate::demux::{BdVideoFormat, sps_fits};
-use crate::demux_mkv::{Config, H264Samples, Picture, Pictures, demux_pictures, nal_type, nals};
+use crate::demux_mkv::{
+    Config, H264Samples, Late, Picture, Pictures, demux_pictures, nal_type, nals,
+};
 use disccraft_transcode::h264_sps;
 
 /// The most parameter-set bytes taken from a track's configuration record.
@@ -25,8 +27,10 @@ struct Fit {
     bytes: u64,
     /// The media time of the first shown picture.
     origin: i64,
-    /// How many frames after the file's start that is ([`crate::demux_mkv::frames_late`]).
-    late: i64,
+    /// When the file shows that one ([`crate::demux_mkv::frames_late`]).
+    late: Late,
+    /// The disc's frame rate.
+    rate: (u32, u32),
     /// The sample read next.
     next: usize,
 }
@@ -103,7 +107,7 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
     {
         return None;
     }
-    // The track plays from its first picture: no edit that cuts into it or holds it back behind the sound.
+    // The track plays from its first picture, or (M6.788) from one after it on: no more edits than that one.
     if info
         .edits
         .iter()
@@ -127,6 +131,7 @@ fn fit(path: &Path, format: BdVideoFormat) -> Option<Fit> {
         bytes,
         origin,
         late,
+        rate: format.rate,
         next: 0,
     })
 }
@@ -229,8 +234,9 @@ impl Pictures for Fit {
         self.bytes
     }
 
-    fn late(&self) -> i64 {
-        self.late
+    fn late(&self, first: i64) -> Late {
+        // (The first sample shown may be the second field of a frame: ffmpeg gives those the time they are decoded at.)
+        self.late.after(first, self.rate)
     }
 
     fn next(&mut self) -> Result<Option<Picture>, String> {

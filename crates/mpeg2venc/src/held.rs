@@ -42,7 +42,7 @@ pub fn hold_start(
         return None;
     }
     let mut pictures: Vec<Vec<u8>> = gop.iter().take(count).map(|unit| unit.to_vec()).collect();
-    for (picture, made) in pictures.iter_mut().zip(close_first_gop(gop)?) {
+    for (picture, made) in pictures.iter_mut().zip(close_first_gop(gop, false)?) {
         *picture = made;
     }
     let intra_unit = pictures.first()?.clone();

@@ -13,6 +13,11 @@ use std::process::Command;
 /// Three seconds of interlaced 1080i H.264 with a key picture every second (closed GOPs, B pictures), and a tone
 /// that is 440 Hz in the first second, 880 Hz in the second and 1320 Hz in the third.
 fn fixture(ffmpeg: &Path, container: &str) -> Option<PathBuf> {
+    // (Two tests use the transport stream: one makes it, the other waits.)
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _made_alone = MAKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let video = fixtures().join(format!("h264_1080i_tones.{container}"));
     if video.is_file() {
         return Some(video);
@@ -356,6 +361,7 @@ fn hd_mpeg2_in_a_transport_stream_goes_on_the_disc_as_it_is() {
         let video = fixtures().join(format!("mpeg2_{width}x1080i.m2ts"));
         if !video.is_file() {
             std::fs::create_dir_all(fixtures()).unwrap();
+            let part = disccraft_test_support::temp_path(&video);
             let made = Command::new(&ffmpeg)
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
                 .arg(format!("testsrc2=size={width}x1080:rate=30000/1001"))
@@ -369,13 +375,14 @@ fn hd_mpeg2_in_a_transport_stream_goes_on_the_disc_as_it_is() {
                 .args(["-bf", "2", "-g", "15"])
                 .args(["-aspect", "16:9", "-ac", "2", "-c:a", "ac3", "-b:a", "192k"])
                 .args(["-f", "mpegts", "-mpegts_m2ts_mode", "1"])
-                .arg(&video)
+                .arg(&part)
                 .status();
             if !made.is_ok_and(|status| status.success()) {
-                let _ = std::fs::remove_file(&video);
+                let _ = std::fs::remove_file(&part);
                 eprintln!("ffmpeg cannot make the fixture; skipping");
                 return;
             }
+            disccraft_test_support::into_place(&part, &video).unwrap();
         }
         let mut p = Project::default();
         p.settings.kind = DiscKind::BluRay;
@@ -472,6 +479,7 @@ fn an_hd_mpeg2_elementary_stream_goes_on_the_disc_as_it_is() {
     let video = fixtures().join("mpeg2_1920x1080i.m2v");
     if !video.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&video);
         let made = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("testsrc2=size=1920x1080:rate=30000/1001")
@@ -489,13 +497,14 @@ fn an_hd_mpeg2_elementary_stream_goes_on_the_disc_as_it_is() {
                 "-f",
                 "mpeg2video",
             ])
-            .arg(&video)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&video);
+            let _ = std::fs::remove_file(&part);
             eprintln!("ffmpeg cannot make the fixture; skipping");
             return;
         }
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     let mut p = Project::default();
     p.settings.kind = DiscKind::BluRay;
@@ -567,7 +576,7 @@ fn frame_md5s(ffmpeg: &Path, file: &Path) -> Vec<String> {
 }
 
 /// M6.385: HD MPEG-2 of the disc's size goes on a 1080i title as it is beside another clip, and trimmed at its
-/// GOPs: two clips of the 1920 x 1080i transport stream, the first cut to its GOPs from frame 15 to 60, decode
+/// GOPs: two clips of the 1920 x 1080i transport stream, the first cut to its GOPs from frame 15 to 58, decode
 /// without errors as the source's pictures, with nothing encoded.
 #[test]
 fn hd_mpeg2_is_trimmed_and_joined_as_it_is() {
@@ -595,15 +604,16 @@ fn trimmed_and_joined(width: u32) {
     p.settings.bd_video = BdVideo::Hd1080i59;
     let v = p.add_asset(&video).unwrap();
     let t = p.add_timeline(v, Some("Joined".to_string())).unwrap();
-    // The first clip from frame 15 to 60 (GOPs of 15), then the whole file again.
+    // The first clip from frame 15 (GOPs of 15) to 58, where the two pictures begin that the open GOP of frame 60 shows
+    // before its I picture (M6.789), then the whole file again.
     let frame = 8_475_667_200_i64;
     let _ = p
-        .append_timeline_video(t, v, disccraft_project::Tick(45 * frame))
+        .append_timeline_video(t, v, disccraft_project::Tick(43 * frame))
         .unwrap();
     if let Some(timeline) = p.timeline_mut(t) {
         timeline.video_trims = vec![disccraft_project::ClipTrim {
             start: 15,
-            end: Some(60),
+            end: Some(58),
         }];
     }
     p.settings.first_play = Link::Timeline { id: t, chapter: 0 };
@@ -614,6 +624,7 @@ fn trimmed_and_joined(width: u32) {
     for (asked, found) in [(0, 0), (9, 15), (21, 15), (30, 30), (50, 45)] {
         assert_eq!(cut.nearest(asked, true, &|_| true), Some(found), "{asked}");
     }
+    assert_eq!(cut.nearest(60, false, &|_| true), Some(58));
     // Nothing to encode: the estimate counts both clips as they are.
     let estimate = disccraft_dvd::estimate(&p).unwrap();
     assert!(estimate.passthrough_bytes > 0, "{width}: {estimate:?}");
@@ -649,10 +660,9 @@ fn trimmed_and_joined(width: u32) {
     assert_eq!((probe.width, probe.height), (width, 1080));
     let source = frame_md5s(&ffmpeg, &video);
     let disc = frame_md5s(&ffmpeg, &stream);
-    // The first part: the source's pictures from frame 15 on, as many as the GOPs up to frame 60 show (an open
-    // GOP's last B pictures belong to the next GOP); then the whole source.
+    // The first part: the source's pictures from frame 15 to 58; then the whole source.
     let first = disc.len() - source.len();
-    assert!((40..=45).contains(&first), "{first} of {}", disc.len());
+    assert_eq!(first, 43, "of {}", disc.len());
     assert_eq!(disc[..first], source[15..15 + first]);
     assert_eq!(disc[first..], source[..]);
     if std::env::var_os("DISCCRAFT_KEEP_OUTPUT").is_none() {
@@ -751,7 +761,7 @@ fn an_hdv_clip_joins_a_clip_encoded_at_1440() {
     let b = p.add_asset(&sd).unwrap();
     let t = p.add_timeline(a, Some("Main".to_string())).unwrap();
     let _ = p
-        .append_timeline_video(t, b, disccraft_project::Tick(599 * 8_475_667_200_i64))
+        .append_timeline_video(t, b, disccraft_project::Tick(90 * 8_475_667_200_i64))
         .unwrap();
     // The SD clip's first 26 frames (two GOPs of 13).
     p.timeline_mut(t).unwrap().video_trims = vec![
@@ -846,17 +856,19 @@ fn hd_mpeg2_in_a_program_stream_goes_on_the_disc_as_it_is() {
     }
     let video = fixtures().join("mpeg2_1920x1080i_ps.mpg");
     if !video.is_file() {
+        let part = disccraft_test_support::temp_path(&video);
         let made = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-i"])
             .arg(&source)
             .args(["-c", "copy", "-f", "vob"])
-            .arg(&video)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&video);
+            let _ = std::fs::remove_file(&part);
             eprintln!("ffmpeg cannot make the fixture; skipping");
             return;
         }
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     let format = disccraft_dvd::BdVideoFormat::of_video(BdVideo::Hd1080i59).unwrap();
     assert!(disccraft_dvd::mpeg2_fits_bd(&video, format));

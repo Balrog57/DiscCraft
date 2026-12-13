@@ -75,6 +75,6 @@ Reading the entire disc as pages (First Play, menus returning to higher levels, 
 | Location | What is determined |
 |---|---|
 | Button | Link (destination when pressed), Override (destination after the linked item ends), Route (arrow key movement) |
-| Timeline | End Action, Override, Remote Menu |
+| Timeline, slideshow | End Action, Override, Remote Menu |
 | Menu | End Action (destination on timeout), Override, Duration |
 | Disc | Override (default destination for the disc) |

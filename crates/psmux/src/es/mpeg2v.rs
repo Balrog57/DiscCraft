@@ -197,6 +197,113 @@ pub fn frame_duration(frame_rate_code: u8) -> Option<i64> {
     }
 }
 
+/// M6.812: follows an MPEG-2 (or MPEG-1) video stream as its bytes come and counts the frames its pictures are shown
+/// for, which is not how many there are (ISO/IEC 13818-2, 6.3.10): a picture with repeat_first_field is shown for three
+/// fields (the film of a DVD with soft pulldown: four pictures in five frames), and a field picture for one.
+#[derive(Debug, Clone)]
+pub struct FrameCounter {
+    /// The last four bytes, to find start codes.
+    last: u32,
+    fields: u64,
+    progressive_sequence: bool,
+    frame_rate_code: u8,
+    /// The header being read (its start code, and the bytes of it seen); `None` between those that matter.
+    header: Option<(u8, u8)>,
+    /// The extension being read, and the structure of its picture.
+    extension: u8,
+    structure: u8,
+}
+
+impl Default for FrameCounter {
+    fn default() -> Self {
+        Self {
+            last: u32::MAX,
+            fields: 0,
+            progressive_sequence: false,
+            frame_rate_code: 0,
+            header: None,
+            extension: 0,
+            structure: 3,
+        }
+    }
+}
+
+impl FrameCounter {
+    /// Takes the stream's next byte: the start code's last one when it ends a start code (`00 00 01 xx`). A picture is
+    /// counted from its start code on.
+    pub fn feed(&mut self, byte: u8) -> Option<u8> {
+        self.last = self.last << 8 | u32::from(byte);
+        if self.last & 0xFFFF_FF00 == 0x0000_0100 {
+            if byte == 0x00 {
+                self.fields = self.fields.saturating_add(2);
+            }
+            self.header = matches!(byte, 0xB3 | 0xB5).then_some((byte, 0));
+            return Some(byte);
+        }
+        if let Some((code, at)) = self.header {
+            self.header = self
+                .read(code, at, byte)
+                .then(|| (code, at.saturating_add(1)));
+        }
+        None
+    }
+
+    /// Reads byte `at` of the header after start code `code`; whether more of it is wanted.
+    fn read(&mut self, code: u8, at: u8, byte: u8) -> bool {
+        match (code, at) {
+            // The sequence header: the sizes, then the aspect ratio and the frame rate.
+            (0xB3, 3) => self.frame_rate_code = byte & 0x0F,
+            (0xB5, 0) => {
+                self.extension = byte >> 4;
+                return matches!(self.extension, 1 | 8);
+            }
+            // The sequence extension.
+            (0xB5, 1) if self.extension == 1 => self.progressive_sequence = byte & 0x08 != 0,
+            // The picture coding extension.
+            (0xB5, 2) => {
+                self.structure = byte & 0x03;
+                return true;
+            }
+            (0xB5, 3) => {
+                let (top_field_first, repeated) = (byte & 0x80 != 0, byte & 0x02 != 0);
+                self.fields = if self.structure != 3 {
+                    self.fields.saturating_sub(1)
+                } else {
+                    self.fields
+                        .saturating_add(match (repeated, self.progressive_sequence) {
+                            (false, _) => 0,
+                            (true, false) => 1,
+                            // A whole frame repeated once, or twice.
+                            (true, true) if top_field_first => 4,
+                            (true, true) => 2,
+                        })
+                };
+            }
+            (0xB3 | 0xB5, 0..3) => return true,
+            _ => {}
+        }
+        false
+    }
+
+    /// The fields the pictures so far are shown for.
+    #[must_use]
+    pub fn fields(&self) -> u64 {
+        self.fields
+    }
+
+    /// The frames the pictures so far are shown for (half a one counts as one).
+    #[must_use]
+    pub fn frames(&self) -> u64 {
+        self.fields.div_ceil(2)
+    }
+
+    /// How long a frame is, in 27 MHz units, as the last sequence header has it.
+    #[must_use]
+    pub fn frame_duration(&self) -> Option<i64> {
+        frame_duration(self.frame_rate_code)
+    }
+}
+
 fn es_err(msg: &str) -> EsError {
     EsError(msg.to_string())
 }
@@ -928,8 +1035,8 @@ impl VideoParser {
 #[cfg(test)]
 mod tests {
     use super::{
-        HEADER_WINDOW, PictureType, VideoParser, frame_duration, parse_cut_video_reader,
-        parse_video, parse_video_head, starts_whole,
+        FrameCounter, HEADER_WINDOW, PictureType, VideoParser, frame_duration,
+        parse_cut_video_reader, parse_video, parse_video_head, starts_whole,
     };
 
     struct BitWriter {
@@ -1160,6 +1267,81 @@ mod tests {
         // The rest of a GOP.
         let picture = data.windows(4).position(|code| code == [0, 0, 1, 0]);
         assert!(!starts_whole(&data[picture.unwrap()..]));
+    }
+
+    /// M6.812: pictures are counted by how long they are shown.
+    #[test]
+    fn pictures_are_counted_by_their_fields() {
+        // A picture coding extension of this structure, with these flags (0x80 top_field_first, 0x02 repeat_first_field).
+        let picture = |structure: u8, flags: u8| {
+            vec![
+                0,
+                0,
+                1,
+                0,
+                0,
+                0x0F,
+                0xFF,
+                0xF8,
+                0,
+                0,
+                1,
+                0xB5,
+                0x8F,
+                0xFF,
+                0xF0 | structure,
+                flags,
+                0x80,
+                0,
+                0,
+                1,
+                1,
+                0x13,
+                0xF8,
+            ]
+        };
+        let frames = |progressive: u32, pictures: &[Vec<u8>]| {
+            let mut bytes = Vec::new();
+            write_sequence_header(&mut bytes);
+            write_sequence_extension(&mut bytes, progressive);
+            bytes.extend(pictures.concat());
+            let mut counter = FrameCounter::default();
+            let codes = bytes.iter().filter_map(|byte| counter.feed(*byte)).count();
+            assert_eq!(codes, 2 + 3 * pictures.len());
+            assert_eq!(counter.frame_duration(), Some(900_900));
+            (counter.fields(), counter.frames())
+        };
+        assert_eq!(frames(0, &[]), (0, 0));
+        assert_eq!(frames(0, &[picture(3, 0x80), picture(3, 0)]), (4, 2));
+        // Film: four pictures in five frames; after one and after two of them, half a frame more counts as one.
+        let film = [
+            picture(3, 0x82),
+            picture(3, 0),
+            picture(3, 0x02),
+            picture(3, 0x80),
+        ];
+        assert_eq!(frames(0, &film), (10, 5));
+        assert_eq!(frames(0, &film[..1]), (3, 2));
+        assert_eq!(frames(0, &film[..2]), (5, 3));
+        // Two field pictures are a frame.
+        assert_eq!(
+            frames(0, &[picture(1, 0), picture(2, 0), picture(3, 0)]),
+            (4, 2)
+        );
+        // A progressive sequence shows whole frames twice, or three times.
+        assert_eq!(frames(1, &[picture(3, 0), picture(3, 0x02)]), (6, 3));
+        assert_eq!(frames(1, &[picture(3, 0x82)]), (6, 3));
+        // MPEG-1 has no extensions.
+        let mut counter = FrameCounter::default();
+        for byte in [
+            0, 0, 1, 0xB3, 0x16, 0, 0xF0, 0x15, 0, 0, 1, 0, 0, 8, 0, 0, 1, 0, 0, 16,
+        ] {
+            let _ = counter.feed(byte);
+        }
+        assert_eq!(
+            (counter.frames(), counter.frame_duration()),
+            (2, Some(900_000))
+        );
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::path::Path;
 use disccraft_project::{Project, Timeline, TimelineId, VideoStandard};
 
 use super::{
-    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, asset_path, audio_bitrate_for_title,
-    capacity_bits, positive_seconds, slide_seconds,
+    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, asset_path, capacity_bits, positive_seconds,
+    slideshow_seconds, title_sound,
 };
 
 /// The usual target and peak bitrate of H.264 HD video, kilobits per second (Encore's default A/V maximum is
@@ -33,6 +33,10 @@ const STEP_KBPS: u32 = 500;
 const H264_RAISED_KBPS: u32 = 25_000;
 /// The highest raised target of MPEG-2 HD video, kilobits per second.
 const MPEG2_RAISED_KBPS: u32 = 32_000;
+/// What else than its streams takes a part of a transport stream (M6.857), bits a second: the tables, the clock and the
+/// headers of the video, and for each sound the room its packets leave empty (a sixth of 48 kHz stereo LPCM).
+const TABLES_BITRATE: u32 = 300_000;
+const PER_SOUND_BITRATE: u32 = 250_000;
 /// The share of the disc's room a raised target plans with: the rate control lands near the target, not on it.
 const RAISE_SHARE: f64 = 0.95;
 /// The fastest a Blu-ray's video peaks, kilobits per second.
@@ -198,19 +202,20 @@ fn hd_budget_with(
             timeline_seconds(project, timeline, probe, kept, title_mpeg2)?;
         let encoded = encoded * weight;
         let kept_bits = kept_bytes as f64 * 8.0;
-        let sound = audio_bitrate_for_title(project, timeline, seconds)?;
-        most_sound = most_sound.max(sound);
-        let bits = f64::from(sound) * seconds + kept_bits;
+        let sound = title_sound(project, timeline, seconds)?;
+        let sounds = u32::try_from(timeline.audio.len().max(1)).unwrap_or(u32::MAX);
+        let playing = sound
+            .playing
+            .saturating_add(PER_SOUND_BITRATE.saturating_mul(sounds));
+        most_sound = most_sound.max(playing);
+        let bits = f64::from(sound.average) * seconds + kept_bits;
         video_seconds += encoded;
         audio_bits += bits;
         passthrough_bits += kept_bits;
         timelines.push((timeline.id, encoded, bits));
     }
     for slideshow in project.slideshows.values() {
-        let mut seconds = 0.0_f64;
-        for slide in &slideshow.slides {
-            seconds += slide_seconds(slide.duration)?;
-        }
+        let seconds = slideshow_seconds(project, slideshow)?;
         video_seconds += seconds;
         audio_bits += f64::from(AC3_STEREO_BITRATE) * seconds;
     }
@@ -226,7 +231,10 @@ fn hd_budget_with(
     };
     // The video's peak and the sound go in the transport stream together (M6.347): much sound (many channels of
     // 24-bit 192 kHz LPCM) leaves the video less.
-    let room_kbps = BD_STREAMS_BITRATE.saturating_sub(most_sound) / 1000;
+    let room_kbps = BD_STREAMS_BITRATE
+        .saturating_sub(TABLES_BITRATE)
+        .saturating_sub(most_sound)
+        / 1000;
     if room_kbps < floor {
         return Err(DvdError::Invalid(format!(
             "the sound ({most_sound} bit/s) leaves the HD video too little of the Blu-ray's stream ({room_kbps} \
@@ -570,6 +578,51 @@ mod tests {
         );
         assert_eq!(between.target_kbps % 500, 0);
         assert!(between.estimated_bytes() <= Capacity::Bd50.bytes() / 100 * 96);
+        Ok(())
+    }
+
+    /// M6.857: the video's peak and the sound go into the transport stream with what their packets leave empty: 5.1 at 96
+    /// kHz and 24 bits took the stream's whole rate with a peak of 32.2 Mbit/s, and the build stopped at late packets.
+    #[test]
+    fn much_sound_leaves_the_video_what_its_packets_do() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("hd-budget-sound")?;
+        let wav = |channels: u16, rate: u32, name: &str| -> std::io::Result<std::path::PathBuf> {
+            let block = channels * 3;
+            let mut head = [b"RIFF", &[0xFF; 4][..], b"WAVEfmt "].concat();
+            head.extend(40_u32.to_le_bytes());
+            head.extend([0xFFFE, channels].map(u16::to_le_bytes).as_flattened());
+            head.extend(
+                [rate, rate * u32::from(block)]
+                    .map(u32::to_le_bytes)
+                    .as_flattened(),
+            );
+            head.extend([block, 24, 22, 24].map(u16::to_le_bytes).as_flattened());
+            head.extend(if channels == 6 { 0x3F_u32 } else { 3 }.to_le_bytes());
+            head.extend([
+                1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+            ]);
+            head.extend([b"data", &(u32::from(block) * rate).to_le_bytes()[..]].concat());
+            head.resize(head.len() + usize::from(block) * rate as usize, 0);
+            let path = dir.join(name);
+            std::fs::write(&path, head)?;
+            Ok(path)
+        };
+        for (channels, rate, peak) in [
+            (6, 96_000, 31_626),
+            (6, 192_000, 17_802),
+            (2, 48_000, 40_000),
+        ] {
+            let mut project = project(BdVideo::Hd1080i59)?;
+            let sound =
+                project.add_asset(&wav(channels, rate, &format!("{channels}-{rate}.wav"))?)?;
+            let movie = project.add_asset(Path::new("with-sound.mp4"))?;
+            let title = project.add_timeline(movie, None)?;
+            let title = project.timeline_mut(title).ok_or("no timeline")?;
+            title.audio.push(disccraft_project::AudioTrack::of(sound));
+            let budget = budget(&project, 600.0)?.ok_or("no budget")?;
+            assert_eq!(budget.max_kbps, peak, "{channels} {rate}: {budget:?}");
+            assert!(budget.target_kbps <= peak, "{budget:?}");
+        }
         Ok(())
     }
 

@@ -70,8 +70,8 @@ fn named_buttons(project: &Project) -> BTreeMap<MenuId, BTreeSet<usize>> {
 }
 
 /// Every link of the project: first play and its override, the title button, menus' end actions, overrides and
-/// buttons, timelines' end actions, remotes, pop-up menus, overrides and parental alternatives, slideshows', playlists'
-/// and chapter playlists' end actions (and the chapter playlists' overrides).
+/// buttons, timelines' end actions, remotes, pop-up menus, overrides and parental alternatives, slideshows' end actions,
+/// remotes and overrides, playlists' and chapter playlists' end actions (and the chapter playlists' overrides).
 fn every_link(project: &Project) -> Vec<&Link> {
     let mut links = vec![&project.settings.first_play, &project.settings.title_remote];
     links.extend(project.settings.first_play_override.as_ref());
@@ -92,7 +92,10 @@ fn every_link(project: &Project) -> Vec<&Link> {
         ]);
         links.extend(timeline.override_link.as_ref());
     }
-    links.extend(project.slideshows.values().map(|show| &show.end_action));
+    for show in project.slideshows.values() {
+        links.extend([&show.end_action, &show.menu_remote]);
+        links.extend(show.override_link.as_ref());
+    }
     links.extend(project.playlists.values().map(|list| &list.end_action));
     for list in project.chapter_playlists.values() {
         links.push(&list.end_action);

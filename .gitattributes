@@ -24,3 +24,5 @@
 *.otf binary
 *.ico binary
 *.icns binary
+*.heic binary
+*.avif binary

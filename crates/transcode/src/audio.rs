@@ -3,14 +3,12 @@ use std::path::{Path, PathBuf};
 use filmcraft_frame::AudioBuffer;
 
 use crate::source::Source;
+use crate::speakers::Mix;
 use crate::wav::{MAX_DATA_BYTES, MAX_FRAMES, WavWriter};
 use crate::{Standard, TranscodeError};
 
 pub(crate) const SAMPLE_RATE: u32 = 48_000;
 const CHUNK_FRAMES: usize = 48_000;
-const CENTER_WEIGHT: f32 = 0.707;
-/// A surround channel's part of its side of the stereo: −3 dB, as the centre (ITU-R BS.775's Lo / Ro downmix).
-const SURROUND_WEIGHT: f32 = 0.707;
 
 /// The channels of a converted sound's WAV (M6.725).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +132,7 @@ fn write_audio_samples(
     }
 
     let channels = wav_channels(source.audio_channels(), fold);
+    let mix = Mix::into(channels, &source.speakers());
     let mut writer = WavWriter::new(output_path, channels)?;
     let mut produced: u64 = 0;
 
@@ -149,7 +148,7 @@ fn write_audio_samples(
             .map_err(|_| TranscodeError::Unsupported("audio start too large".to_string()))?;
 
         let buffer = source.audio(start, request, SAMPLE_RATE)?;
-        let written = write_audio_buffer(&mut writer, &buffer, remaining, channels)?;
+        let written = write_audio_buffer(&mut writer, &buffer, remaining, &mix)?;
 
         if written == 0 {
             write_silence(&mut writer, remaining, channels)?;
@@ -190,6 +189,7 @@ pub(crate) fn write_audio_sequence(
     'passes: while produced < sample_frames && !clips.is_empty() {
         let before_pass = produced;
         for source in &clips {
+            let mix = Mix::into(2, &source.speakers());
             let mut position: u64 = 0;
             loop {
                 crate::check_stop()?;
@@ -204,8 +204,8 @@ pub(crate) fn write_audio_sequence(
                 let start = i64::try_from(position).map_err(|_| {
                     TranscodeError::Unsupported("audio start too large".to_string())
                 })?;
-                let buffer = source.audio(start, request, SAMPLE_RATE)?;
-                let written = write_audio_buffer(&mut writer, &buffer, remaining, 2)?;
+                let buffer = source.audio_to_the_end(start, request, SAMPLE_RATE)?;
+                let written = write_audio_buffer(&mut writer, &buffer, remaining, &mix)?;
                 if written == 0 {
                     // The end of this clip.
                     break;
@@ -245,12 +245,12 @@ fn target_sample_frames(frames: u64, standard: Standard, film: bool) -> Option<u
     }
 }
 
-/// Writes up to `limit` frames of `buffer` as `channels` channels (2, or 6: [`five_one_at`]); the frames written.
+/// Writes up to `limit` frames of `buffer` as `mix` has them; the frames written.
 fn write_audio_buffer(
     writer: &mut WavWriter,
     buffer: &AudioBuffer,
     limit: u64,
-    channels: u16,
+    mix: &Mix,
 ) -> Result<u64, TranscodeError> {
     let available = u64::try_from(buffer.frames())
         .map_err(|_| TranscodeError::Unsupported("audio frame count too large".to_string()))?;
@@ -260,20 +260,13 @@ fn write_audio_buffer(
         return Ok(0);
     }
 
-    let count_usize = usize::try_from(count)
+    let frames = usize::try_from(count)
         .map_err(|_| TranscodeError::Unsupported("audio chunk too large".to_string()))?;
-    let capacity = count_usize
-        .checked_mul(usize::from(channels))
-        .ok_or_else(|| TranscodeError::Unsupported("audio sample count overflow".to_string()))?;
-
-    let mut samples = Vec::with_capacity(capacity);
-    for frame in 0..count_usize {
-        if channels == 6 {
-            samples.extend(five_one_at(buffer, frame).map(sample_to_i16));
-        } else {
-            samples.extend(stereo_at(buffer, frame).map(sample_to_i16));
-        }
-    }
+    let samples: Vec<i16> = mix
+        .interleaved(buffer, frames)
+        .into_iter()
+        .map(sample_to_i16)
+        .collect();
 
     writer.write_samples(&samples)?;
     Ok(count)
@@ -302,121 +295,6 @@ fn write_silence(writer: &mut WavWriter, frames: u64, channels: u16) -> Result<(
     Ok(())
 }
 
-/// The buffer as interleaved stereo (left, right), downmixed as the DVD audio is.
-pub(crate) fn interleaved_stereo(buffer: &AudioBuffer) -> Vec<f32> {
-    if buffer.channels.is_empty() {
-        return Vec::new();
-    }
-    let frames = buffer.frames();
-    let mut samples = Vec::with_capacity(frames.saturating_mul(2));
-    for frame in 0..frames {
-        let [left, right] = stereo_at(buffer, frame);
-        samples.push(left);
-        samples.push(right);
-    }
-    samples
-}
-
-fn stereo_at(buffer: &AudioBuffer, frame: usize) -> [f32; 2] {
-    match buffer.channels.len() {
-        0 => [0.0, 0.0],
-        1 => {
-            let value = channel(buffer, 0, frame);
-            [value, value]
-        }
-        2 => [channel(buffer, 0, frame), channel(buffer, 1, frame)],
-        count => {
-            let centre = CENTER_WEIGHT * channel(buffer, 2, frame);
-            let mut left = channel(buffer, 0, frame) + centre;
-            let mut right = channel(buffer, 1, frame) + centre;
-            // The gain of a full-scale sound in every channel of one side, which the sum is divided by so it never
-            // clips (as before for the centre alone).
-            let mut gain = 1.0 + CENTER_WEIGHT;
-            let (pairs, back_centre) = surrounds(count);
-            // Two pairs (7.1's back and side) share one surround's part.
-            let share = if pairs.len() > 1 {
-                SURROUND_WEIGHT * std::f32::consts::FRAC_1_SQRT_2
-            } else {
-                SURROUND_WEIGHT
-            };
-            for &(on_left, on_right) in pairs {
-                left += share * channel(buffer, on_left, frame);
-                right += share * channel(buffer, on_right, frame);
-                gain += share;
-            }
-            if let Some(index) = back_centre {
-                let value = share * std::f32::consts::FRAC_1_SQRT_2 * channel(buffer, index, frame);
-                left += value;
-                right += value;
-                gain += share * std::f32::consts::FRAC_1_SQRT_2;
-            }
-            [left / gain, right / gain]
-        }
-    }
-}
-
-/// M6.724: the surround channels of a source of `count` channels, as pairs (left, right), and the back centre of 6.1,
-/// in the order the decoders give the channels: WAV's (front left, front right, centre, LFE, then the back and the
-/// side ones). Measured for WAV, FLAC, ALAC, AAC, Opus, Vorbis and AC-3 in Matroska and MP4 (the test
-/// `a_five_one_source_keeps_its_surrounds_in_stereo`). Before, the stereo took only the fronts and the centre: the
-/// surrounds were lost. Three and four channels do not tell which they are (2.1 or 3.0, quad or 3.1), so of them only
-/// the third is taken, as the centre, as before. The LFE is left out, as ITU-R BS.775's downmix does.
-fn surrounds(count: usize) -> (&'static [(usize, usize)], Option<usize>) {
-    match count {
-        // 5.0: front left, front right, centre, back left, back right.
-        5 => (&[(3, 4)], None),
-        // 5.1.
-        6 => (&[(4, 5)], None),
-        // 6.1: the back centre, then the sides.
-        7 => (&[(5, 6)], Some(4)),
-        // 7.1: the backs, then the sides.
-        8 => (&[(4, 5), (6, 7)], None),
-        _ => (&[], None),
-    }
-}
-
-/// M6.725: frame `frame` of a source of five to eight channels as 5.1, in WAV's order (front left, front right,
-/// centre, LFE, surround left, surround right). The fronts, the centre and the LFE stay as they are (5.0 has no LFE: it
-/// is silent); the surrounds are [`surrounds`]' pairs, two of them (7.1's back and side) each at −3 dB, and 6.1's back
-/// centre goes into both at −3 dB, as in the stereo fold ([`stereo_at`]). Nothing is scaled down for the rare moment
-/// two full-scale surrounds add up past full scale: the sample is clamped then ([`sample_to_i16`]). A buffer of
-/// another count (its stream said otherwise) puts its stereo on the fronts.
-fn five_one_at(buffer: &AudioBuffer, frame: usize) -> [f32; 6] {
-    let at = |index: usize| channel(buffer, index, frame);
-    let count = buffer.channels.len();
-    if !(5..=8).contains(&count) {
-        let [left, right] = stereo_at(buffer, frame);
-        return [left, right, 0.0, 0.0, 0.0, 0.0];
-    }
-    let (pairs, back_centre) = surrounds(count);
-    let share = if pairs.len() > 1 {
-        std::f32::consts::FRAC_1_SQRT_2
-    } else {
-        1.0
-    };
-    let (mut left, mut right) = (0.0_f32, 0.0_f32);
-    for &(on_left, on_right) in pairs {
-        left += share * at(on_left);
-        right += share * at(on_right);
-    }
-    if let Some(index) = back_centre {
-        let value = std::f32::consts::FRAC_1_SQRT_2 * at(index);
-        left += value;
-        right += value;
-    }
-    // 5.0's fourth channel is a surround, not the LFE.
-    let lfe = if count >= 6 { at(3) } else { 0.0 };
-    [at(0), at(1), at(2), lfe, left, right]
-}
-
-fn channel(buffer: &AudioBuffer, index: usize, frame: usize) -> f32 {
-    buffer
-        .channels
-        .get(index)
-        .and_then(|data| data.get(frame).copied())
-        .unwrap_or(0.0)
-}
-
 /// A sample (1.0 = full scale) as 16-bit PCM. The scale is 32768, the one the decoders and the AC-3
 /// encoder read 16-bit samples with, so a 16-bit source comes back bit-exact (M6.720: it was 32767,
 /// which took 1 off every sample above half scale).
@@ -432,10 +310,23 @@ pub(crate) fn sample_to_i16(value: f32) -> i16 {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    use super::{
-        Fold, five_one_at, sample_frames_from_ticks, sample_to_i16, stereo_at, wav_channels,
-    };
+    use super::{Fold, sample_frames_from_ticks, sample_to_i16, wav_channels};
+    use crate::speakers::{Mix, usual};
     use filmcraft_frame::AudioBuffer;
+
+    /// Frame `frame` of a sound of the usual layout of its channels as `mix` has it.
+    fn mixed<const N: usize>(mix: &Mix, buffer: &AudioBuffer, frame: usize) -> [f32; N] {
+        let samples = mix.interleaved(buffer, buffer.frames());
+        std::array::from_fn(|out| samples[frame * N + out])
+    }
+
+    fn stereo_at(buffer: &AudioBuffer, frame: usize) -> [f32; 2] {
+        mixed(&Mix::stereo(&usual(buffer.channels.len())), buffer, frame)
+    }
+
+    fn five_one_at(buffer: &AudioBuffer, frame: usize) -> [f32; 6] {
+        mixed(&Mix::five_one(&usual(buffer.channels.len())), buffer, frame)
+    }
 
     /// Sound longer than 25 minutes was refused ("audio duration out of range"): ticks times the sample rate
     /// overflowed 64 bits.
@@ -549,7 +440,7 @@ mod tests {
 
     /// M6.724: a 5.1 source made by ffmpeg (the oracle) in the formats whose decoders give its channels: each
     /// surround's tone comes out on its own side of the converted stereo, with the front's, and the centre's on both.
-    /// Checks the channel order [`super::surrounds`] counts on.
+    /// Checks the channel order [`usual`] counts on.
     #[test]
     fn a_five_one_source_keeps_its_surrounds_in_stereo() {
         let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {

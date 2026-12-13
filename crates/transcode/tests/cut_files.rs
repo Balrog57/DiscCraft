@@ -47,7 +47,7 @@ fn whole(ffmpeg: &Path, name: &str, options: &[&str]) -> PathBuf {
         .status()
         .unwrap();
     assert!(status.success(), "ffmpeg could not make {name}");
-    std::fs::rename(&part, &path).unwrap();
+    disccraft_test_support::into_place(&part, &path).unwrap();
     path
 }
 
@@ -242,7 +242,7 @@ fn check_sound(name: &str, options: &[&str]) {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg could not make {name}");
-        std::fs::rename(&part, &path).unwrap();
+        disccraft_test_support::into_place(&part, &path).unwrap();
     }
     let dir = TempDir::new("cut-sound").unwrap();
     let cut = dir.path().join(name);
