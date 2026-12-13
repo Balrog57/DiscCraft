@@ -74,7 +74,7 @@ fn parse_wav_for(data: &[u8], disc: Disc) -> Result<LpcmStream, EsError> {
     let (fmt, chunk) = parse_chunks(data, limit, disc)?;
     let fmt = fmt.ok_or_else(|| EsError("missing fmt chunk".to_string()))?;
     let chunk = chunk.ok_or_else(|| EsError("missing data chunk".to_string()))?;
-    let samples = convert_samples(data, &chunk, &fmt)?;
+    let samples = convert_samples(data, &chunk, &fmt, disc)?;
     let frame_bytes = frame_bytes(&fmt)?;
     Ok(LpcmStream {
         sample_rate: fmt.sample_rate,
@@ -230,10 +230,15 @@ fn parse_fmt(body: &[u8], disc: Disc) -> Result<FmtInfo, EsError> {
     })
 }
 
-fn convert_samples(data: &[u8], chunk: &DataChunk, fmt: &FmtInfo) -> Result<Vec<u8>, EsError> {
+fn convert_samples(
+    data: &[u8],
+    chunk: &DataChunk,
+    fmt: &FmtInfo,
+    disc: Disc,
+) -> Result<Vec<u8>, EsError> {
     let channels = fmt.channels;
     if fmt.bits == 24 {
-        return convert_samples_24(data, chunk, channels);
+        return convert_samples_24(data, chunk, channels, disc);
     }
     let end = chunk
         .start
@@ -265,8 +270,13 @@ fn convert_samples(data: &[u8], chunk: &DataChunk, fmt: &FmtInfo) -> Result<Vec<
 
 /// 24-bit samples (little-endian in the WAV) in the DVD's order: for every two samples a channel (that is,
 /// `2 * channels` samples in the order they play), the two high bytes of each sample, then the low byte of each.
-/// A last single sample frame that fills no group is left out.
-fn convert_samples_24(data: &[u8], chunk: &DataChunk, channels: u8) -> Result<Vec<u8>, EsError> {
+/// Blu-ray pads its last unit with silence. Keep an unpaired frame by completing its pair here.
+fn convert_samples_24(
+    data: &[u8],
+    chunk: &DataChunk,
+    channels: u8,
+    disc: Disc,
+) -> Result<Vec<u8>, EsError> {
     let end = chunk
         .start
         .checked_add(chunk.len)
@@ -278,9 +288,9 @@ fn convert_samples_24(data: &[u8], chunk: &DataChunk, channels: u8) -> Result<Ve
         .checked_mul(2 * 3)
         .filter(|group| *group > 0)
         .ok_or_else(|| EsError("frame size overflow".to_string()))?;
-    let usable = raw.len() - (raw.len() % group);
-    let mut out = Vec::with_capacity(usable);
-    for samples in raw.get(..usable).unwrap_or_default().chunks_exact(group) {
+    let mut pairs = raw.chunks_exact(group);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut append = |samples: &[u8]| {
         let (samples, _) = samples.as_chunks::<3>();
         for [_, mid, high] in samples {
             out.push(*high);
@@ -289,6 +299,17 @@ fn convert_samples_24(data: &[u8], chunk: &DataChunk, channels: u8) -> Result<Ve
         for [low, _, _] in samples {
             out.push(*low);
         }
+    };
+    for pair in pairs.by_ref() {
+        append(pair);
+    }
+    if disc == Disc::BluRay
+        && let Some(last) = pairs.remainder().get(..group / 2)
+    {
+        let mut pair = Vec::with_capacity(group);
+        pair.extend_from_slice(last);
+        pair.resize(group, 0);
+        append(&pair);
     }
     Ok(out)
 }
@@ -546,5 +567,23 @@ mod tests {
         assert_eq!(lpcm_frame_pts(100, 2), 90_100);
         assert_eq!(lpcm_frame_pts(i64::MAX, 1), i64::MAX);
         assert_eq!(lpcm_frame_pts(i64::MIN, -1), i64::MIN);
+    }
+
+    #[test]
+    fn bd_keeps_the_last_unpaired_24_bit_frame() -> Result<(), EsError> {
+        for channels in [1u16, 2, 6] {
+            let count = usize::from(channels);
+            let mut samples = vec![0x123456; 3 * count];
+            let odd = pcm_wav(48_000, 24, channels, &samples);
+            samples.resize(4 * count, 0);
+            let padded = pcm_wav(48_000, 24, channels, &samples);
+            let stream = parse_wav_for_bd(&odd)?;
+            assert_eq!(stream.data.len(), 12 * count);
+            assert_eq!(stream.data, parse_wav_for_bd(&padded)?.data);
+            if channels == 2 {
+                assert_eq!(parse_wav(&odd)?.data.len(), 6 * count);
+            }
+        }
+        Ok(())
     }
 }
