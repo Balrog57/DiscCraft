@@ -1,4 +1,4 @@
-use crate::params::{opt_str, opt_u64, req_str, req_u64};
+use crate::params::{opt_bool, opt_str, opt_u64, req_str, req_u64};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{AssetId, AssetKind};
 use serde_json::{Map, Number, Value};
@@ -23,7 +23,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Replace Asset File",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"asset": id, "path": "file"}"#,
+        params: r#"{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}"#,
         enabled: always_enabled,
         run: run_set_path,
         journal: true,
@@ -662,15 +662,28 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
     Ok(object(&[("asset", Value::from(id.0))]))
 }
 
-/// Points an asset at another file of the same kind (Encore's アセットを置き換え / アセットを検索).
+/// Points an asset at another file of the same kind (Encore's アセットを置き換え / アセットを検索). With `others`, the
+/// project's other files that are gone are looked for where they stood beside the old one (M6.885): `found` in the
+/// answer lists their assets.
 fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
-    let id = req_u64(params, "asset")?;
+    let id = AssetId(req_u64(params, "asset")?);
     let path = req_str(params, "path")?;
-    session
-        .project
-        .relink_asset(AssetId(id), Path::new(&path))
+    let others = opt_bool(params, "others")?.unwrap_or(false);
+    let project = &mut session.project;
+    let old = project.assets.get(&id).map(|asset| asset.path.clone());
+    project
+        .relink_asset(id, Path::new(&path))
         .map_err(|error| error.to_string())?;
-    Ok(empty_object())
+    if !others {
+        return Ok(empty_object());
+    }
+    let new = project.assets.get(&id).map(|asset| asset.path.clone());
+    let found = match (old, new) {
+        (Some(old), Some(new)) => project.find_moved_with(Path::new(&old), Path::new(&new)),
+        _ => Vec::new(),
+    };
+    let found = found.iter().map(|asset| Value::from(asset.0)).collect();
+    Ok(object(&[("found", Value::Array(found))]))
 }
 
 /// Lists all assets in the project.
@@ -1426,6 +1439,27 @@ mod tests {
             .get(&AssetId(id))
             .ok_or("missing asset")?;
         assert!(asset.path.ends_with("a.png"));
+
+        // M6.885: with `others`, the other files that moved with it are found, in one step to undo.
+        let moved = dir.join("moved");
+        std::fs::create_dir_all(&moved)?;
+        let other = session.execute("asset.import", &json!({"path": second.to_string_lossy()}))?;
+        let other = other.get("asset").and_then(Value::as_u64).ok_or("no id")?;
+        std::fs::rename(&first, moved.join("a.png"))?;
+        std::fs::rename(&second, moved.join("b.png"))?;
+        let to = moved.join("a.png");
+        let answer = session.execute(
+            "asset.setPath",
+            &json!({"asset": id, "path": to.to_string_lossy(), "others": true}),
+        )?;
+        assert_eq!(answer, json!({"found": [other]}));
+        let path = |session: &Session| {
+            let asset = session.project.assets.get(&AssetId(other));
+            asset.map(|asset| asset.path.clone()).unwrap_or_default()
+        };
+        assert_eq!(std::path::Path::new(&path(&session)), moved.join("b.png"));
+        session.undo()?;
+        assert_eq!(std::path::Path::new(&path(&session)), second);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

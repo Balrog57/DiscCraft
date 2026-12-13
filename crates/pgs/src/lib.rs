@@ -18,11 +18,14 @@ pub mod ig;
 pub mod read;
 mod rle;
 mod segment;
+mod timing;
 
 pub use rle::{rle_decode, rle_encode};
 pub use segment::{
-    Composition, CompositionObject, PaletteEntry, Window, end, ods, pcs, pds, rgba_to_entry, wds,
+    Composition, CompositionObject, PaletteEntry, Window, end, entry_to_rgba, name_frame_rate, ods,
+    pcs, pds, rgba_to_entry, wds,
 };
+pub use timing::time_display_sets;
 
 /// PGS encoding error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,7 +198,7 @@ fn end_set(
 /// in window 0) + WDS (window 0 = the bitmap rectangle) + PDS (palette 0, version 0) + ODS (object 0, version 0) + END; at `end` a
 /// display set PCS (normal state 0x00, next composition number, no objects) + WDS (same window) + END, left out when the next
 /// subtitle starts there: its epoch takes the place of what is shown. The composition number counts the display sets (and wraps at
-/// 16 bits). pts = dts for every segment.
+/// 16 bits). pts = dts for every segment: when they are decoded is [`time_display_sets`]' to say.
 /// Subtitles must be sorted and not overlap (else Err); the bitmap must lie inside the video size.
 pub fn encode_subtitles(
     subtitles: &[Subtitle],

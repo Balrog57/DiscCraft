@@ -801,7 +801,22 @@ impl DiscCraftApp {
         self.reset_state();
         self.preload_viewers();
         self.welcome = Welcome::default();
-        self.status = tlf!("Opened: {path}", path = path.display());
+        // M6.885: the files that are gone are told, and what brings them back.
+        let mut missing = self
+            .session
+            .project
+            .assets
+            .values()
+            .filter(|asset| asset.offline);
+        self.status = match missing.next() {
+            None => tlf!("Opened: {path}", path = path.display()),
+            Some(first) => tlf!(
+                "Opened: {path}. Files not found: {count} ({name} first). Choose Replace Asset… for one, and the others that moved with it are found too.",
+                path = path.display(),
+                count = 1 + missing.count(),
+                name = first.name
+            ),
+        };
         self.remember(path);
         Ok(())
     }
@@ -1789,13 +1804,12 @@ impl DiscCraftApp {
                 // M6.515: a DVD image's layer break goes into the project (saved with it).
                 if self.build_job.output_kind == Some(disccraft_build::OutputKind::Iso)
                     && self.session.project.settings.kind == disccraft_project::DiscKind::Dvd
-                    && self.session.project.note_built_image(
+                {
+                    self.session.note_built_image(
                         &report.output,
                         report.total_bytes,
-                        report.layer_break.clone(),
-                    )
-                {
-                    self.session.changed();
+                        report.layer_break.as_ref(),
+                    );
                 }
                 self.last_build = Some(report);
                 self.last_output_kind = self.build_job.output_kind;
@@ -1936,18 +1950,30 @@ impl DiscCraftApp {
 
     /// The file chosen to replace asset `id`'s.
     pub(crate) fn relink_asset_to(&mut self, id: AssetId, path: &Path) {
-        if self
-            .run_command(
-                "asset.setPath",
-                serde_json::json!({ "asset": id.0, "path": path.to_string_lossy() }),
-            )
-            .is_some()
-        {
-            let _ = self.durations.remove(&id.0);
-            let _ = self.thumbnails.remove(&id.0);
-            self.menu_thumbnails.clear();
-            self.monitor_frame = None;
-            self.transcode_dirty = true;
+        let Some(answer) = self.run_command(
+            "asset.setPath",
+            serde_json::json!({ "asset": id.0, "path": path.to_string_lossy(), "others": true }),
+        ) else {
+            return;
+        };
+        // M6.885: the others that had moved with it.
+        let found: Vec<u64> = answer
+            .get("found")
+            .and_then(Value::as_array)
+            .map(|found| found.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        for id in found.iter().chain(std::iter::once(&id.0)) {
+            let _ = self.durations.remove(id);
+            let _ = self.thumbnails.remove(id);
+        }
+        self.menu_thumbnails.clear();
+        self.monitor_frame = None;
+        self.transcode_dirty = true;
+        if !found.is_empty() {
+            self.status = tlf!(
+                "Other files found that had moved with it: {count}",
+                count = found.len()
+            );
         }
     }
 

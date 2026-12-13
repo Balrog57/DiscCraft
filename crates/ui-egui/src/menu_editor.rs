@@ -1304,19 +1304,9 @@ impl DiscCraftApp {
                 },
             )
             .collect();
-        let popup_picture = if menu.popup
-            && let Some(background) = menu.popup_background
-            && let Some(video) = self
-                .session
-                .project
-                .timelines
-                .get(&background.timeline)
-                .map(|timeline| timeline.video)
-        {
-            self.video_frame_at(video, background.time)
-        } else {
-            None
-        };
+        let popup_picture = self
+            .with_known_lengths(|project, frames| project.popup_picture(menu, frames))
+            .and_then(|(video, time)| self.video_frame_at(video, time));
         // Blu-ray のポップアップの背景はディスクに出ない（下にタイトルが流れる）。背景タイムラインがなければ、Encore と
         // 同じく透明（市松）の上に描く（M6.407）。
         let popup_picture = popup_picture.or_else(|| {
@@ -1375,9 +1365,17 @@ impl DiscCraftApp {
     /// The video thumbnails of `menu`, each from the clip that plays at its chapter (M6.863), as [`Self::picture_hash`]
     /// counts them once the files whose lengths it takes are open.
     fn menu_thumbnails_now(&mut self, menu: &Menu) -> Vec<disccraft_project::MenuThumbnail> {
+        self.with_known_lengths(|project, frames| project.menu_thumbnails(menu, frames))
+    }
+
+    /// What `find` finds in the project once the lengths of the videos it asks for are known (their files are opened).
+    fn with_known_lengths<T>(
+        &mut self,
+        find: impl Fn(&disccraft_project::Project, disccraft_project::ClipFrames<'_>) -> T,
+    ) -> T {
         loop {
             let unknown = std::cell::RefCell::new(Vec::new());
-            let found = self.session.project.menu_thumbnails(menu, &|video| {
+            let found = find(&self.session.project, &|video| {
                 let frames = self.known_frames(video);
                 if frames.is_none() {
                     unknown.borrow_mut().push(video);
@@ -1407,6 +1405,10 @@ impl DiscCraftApp {
                 thumbnail.source.start.0,
             )
                 .hash(&mut hasher);
+        }
+        // M6.893: the video behind a pop-up menu, when the clips of its timeline change.
+        if let Some((video, time)) = self.session.project.popup_picture(menu, &frames) {
+            (video.0, time.0).hash(&mut hasher);
         }
         hasher.finish()
     }

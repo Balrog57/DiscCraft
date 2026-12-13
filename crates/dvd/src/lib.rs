@@ -45,10 +45,10 @@ pub use demux_mkv::H264Samples;
 pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points};
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
-    Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate, TimelineRate, TranscodeStatus,
-    asset_goes_as_is, container_gop_starts, encode_hd_slideshow, estimate, hd_budget,
-    hd_default_kbps, mux_bytes, timeline_rates, transcode_status, transcoded_video,
-    video_fits_as_is, video_fits_bluray_as, video_fits_disc,
+    ClipOverRoom, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate, TimelineRate,
+    TranscodeStatus, asset_goes_as_is, clips_over_room, container_gop_starts, encode_hd_slideshow,
+    estimate, hd_budget, hd_default_kbps, mux_bytes, timeline_rates, transcode_status,
+    transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
 };
 pub use sup::PgSegment;
 

@@ -33,6 +33,7 @@ mod attr;
 mod bytes;
 mod menu;
 mod pgc;
+mod places;
 mod vmgi;
 mod vtsi;
 mod vtsm;
@@ -41,6 +42,7 @@ pub use attr::{AudioAttr, AudioCoding, BcdTime, Resolution, Standard, VideoAttr,
 pub use bytes::SECTOR;
 pub use menu::CellAddress;
 pub use pgc::{Cell, Pgc, read_pgc, write_pgc};
+pub use places::{ManagerPlaces, SetPlaces, read_manager_places, read_title_set_places};
 pub use vmgi::{
     MenuPgc, ParentalTable, TitleEntry, VmgMenus, Vmgi, read_vmgi, vmgi_sectors, write_vmgi,
 };

@@ -79,6 +79,8 @@ pub struct DirEntry {
     pub size: u64,
     /// Whether the entry is a directory.
     pub is_dir: bool,
+    /// The date of its record, when it is not the directory's (M6.902: a DVD-ROM file's own).
+    pub date: Option<[u8; 7]>,
 }
 
 /// One path table entry.
@@ -296,7 +298,13 @@ pub fn directory_records(
         push_record(
             &mut out,
             &mut cursor,
-            &directory_record(&entry.name, entry.extent, entry.size, entry.is_dir, date),
+            &directory_record(
+                &entry.name,
+                entry.extent,
+                entry.size,
+                entry.is_dir,
+                entry.date.unwrap_or(date),
+            ),
         );
     }
 
@@ -742,6 +750,7 @@ mod tests {
             extent: 262,
             size: 1024,
             is_dir: false,
+            date: None,
         }];
 
         let data = directory_records(259, 34, 259, 34, &entries, date);

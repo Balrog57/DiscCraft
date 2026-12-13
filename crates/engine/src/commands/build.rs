@@ -197,13 +197,12 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
     // M6.515: a DVD image's layer break goes into the project (saved with it).
     if output == OutputKind::Iso
         && session.project.settings.kind == disccraft_project::DiscKind::Dvd
-        && session.project.note_built_image(
+    {
+        session.note_built_image(
             &report.output,
             report.total_bytes,
-            report.layer_break.clone(),
-        )
-    {
-        session.changed();
+            report.layer_break.as_ref(),
+        );
     }
     let titles =
         u64::try_from(report.titles).map_err(|_| "title count is too large".to_string())?;

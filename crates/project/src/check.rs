@@ -52,6 +52,7 @@ impl Project {
         self.check_ids(&mut problems);
         self.check_timelines(&mut problems);
         self.check_links(&mut problems);
+        self.check_link_buttons(&mut problems);
         self.check_disc_limits(&mut problems);
         self.check_warnings(&mut problems);
         self.check_layer_break(&mut problems);
@@ -255,6 +256,85 @@ impl Project {
         for playlist in self.chapter_playlists.values() {
             if let Some(link) = &playlist.override_link {
                 self.check_link(link, problems);
+            }
+        }
+    }
+
+    /// M6.892: links other than a button's own that choose a button their menu does not have. The menu opens on its
+    /// default button, so it is a warning. (A button's own link is an error, as a link to a menu that is not there:
+    /// `check_menu_target`.)
+    fn check_link_buttons(&self, problems: &mut Vec<Problem>) {
+        let mut links: Vec<(String, &Link)> = vec![
+            ("First Play".to_owned(), &self.settings.first_play),
+            ("the Title Button".to_owned(), &self.settings.title_remote),
+        ];
+        if let Some(link) = &self.settings.first_play_override {
+            links.push(("First Play (override)".to_owned(), link));
+        }
+        for (id, menu) in &self.menus {
+            links.push((format!("menu {id} (end action)"), &menu.end_action));
+            if let Some(link) = &menu.override_link {
+                links.push((format!("menu {id} (override)"), link));
+            }
+            for (index, button) in menu.buttons.iter().enumerate() {
+                if let Some(link) = &button.override_link {
+                    links.push((format!("menu {id} button {index} (override)"), link));
+                }
+            }
+        }
+        for (id, timeline) in &self.timelines {
+            links.push((format!("timeline {id} (end action)"), &timeline.end_action));
+            links.push((
+                format!("timeline {id} (menu remote)"),
+                &timeline.menu_remote,
+            ));
+            if let Some(link) = &timeline.override_link {
+                links.push((format!("timeline {id} (override)"), link));
+            }
+        }
+        for (id, slideshow) in &self.slideshows {
+            links.push((
+                format!("slideshow {id} (end action)"),
+                &slideshow.end_action,
+            ));
+            links.push((
+                format!("slideshow {id} (menu remote)"),
+                &slideshow.menu_remote,
+            ));
+            if let Some(link) = &slideshow.override_link {
+                links.push((format!("slideshow {id} (override)"), link));
+            }
+        }
+        for (id, playlist) in &self.playlists {
+            links.push((format!("playlist {id} (end action)"), &playlist.end_action));
+        }
+        for (id, playlist) in &self.chapter_playlists {
+            links.push((
+                format!("chapter playlist {id} (end action)"),
+                &playlist.end_action,
+            ));
+            if let Some(link) = &playlist.override_link {
+                links.push((format!("chapter playlist {id} (override)"), link));
+            }
+        }
+        for (what, link) in links {
+            let Link::Menu {
+                id,
+                button: Some(button),
+            } = link
+            else {
+                continue;
+            };
+            let buttons = self.menus.get(id).map_or(0, |menu| menu.buttons.len());
+            // (A menu that is not there, or has no buttons at all, has an error of its own.)
+            if buttons > 0 && usize::try_from(*button).map_or(true, |button| button >= buttons) {
+                problems.push(warning(
+                    "missingButton",
+                    format!(
+                        "{what} chooses button {} of menu {id}, which has {buttons}: the menu opens on its default button",
+                        u64::from(*button) + 1
+                    ),
+                ));
             }
         }
     }
@@ -685,6 +765,48 @@ mod tests {
         };
         let problems = p.check();
         assert!(has_code(&problems, "missingTarget"));
+        Ok(())
+    }
+
+    /// M6.892: a link that chooses a button its menu does not have opens the menu on its default button: a warning,
+    /// for every link but a button's own.
+    #[test]
+    fn a_link_to_a_button_the_menu_does_not_have() -> Result<(), Box<dyn Error>> {
+        let mut p = valid_project()?;
+        let menu = p.add_menu(None)?;
+        let _ = p.add_button(menu, "Play".to_owned(), None, Link::Stop)?;
+        let wrong = |p: &Project| -> Vec<String> {
+            let mut found = p.check();
+            found.retain(|problem| problem.code == "missingButton");
+            assert!(found.iter().all(|p| p.severity == Severity::Warning));
+            found.into_iter().map(|problem| problem.message).collect()
+        };
+        let to = |button| Link::Menu {
+            id: menu,
+            button: Some(button),
+        };
+        p.settings.first_play = to(0);
+        p.timeline_mut(TimelineId(2)).ok_or("missing")?.end_action = to(0);
+        assert_eq!(wrong(&p), Vec::<String>::new());
+
+        p.settings.first_play = to(1);
+        p.timeline_mut(TimelineId(2)).ok_or("missing")?.end_action = to(u32::MAX);
+        let menu_at = p.menu_mut(menu).ok_or("missing menu")?;
+        menu_at.buttons[0].override_link = Some(to(4));
+        let m = menu.0;
+        let opens = "the menu opens on its default button";
+        assert_eq!(
+            wrong(&p),
+            [
+                format!("First Play chooses button 2 of menu {m}, which has 1: {opens}"),
+                format!(
+                    "menu {m} button 0 (override) chooses button 5 of menu {m}, which has 1: {opens}"
+                ),
+                format!(
+                    "timeline 2 (end action) chooses button 4294967296 of menu {m}, which has 1: {opens}"
+                ),
+            ]
+        );
         Ok(())
     }
 

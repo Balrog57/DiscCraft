@@ -56,10 +56,33 @@ pub(crate) fn layer_break(
     Ok(Some(found))
 }
 
-/// Moves the title sets from `from_vts` on `sectors` later in `VIDEO_TS.IFO` and `VIDEO_TS.BUP`: their start sectors
-/// in the title search pointer table (VMGI_MAT 0x0C4 gives its sector; each 12-byte entry has its title set at 6
-/// and the set's start at 8). For a gap left before that title set in the image.
+/// Moves the title sets from `from_vts` on `sectors` later in `VIDEO_TS.IFO` and `VIDEO_TS.BUP`, for a gap left before
+/// that title set in the image.
 pub(crate) fn shift_title_sets(video_ts: &Path, from_vts: u8, sectors: u32) -> Result<(), String> {
+    edit_title_set_starts(video_ts, |vts, start| {
+        if vts < from_vts {
+            Some(start)
+        } else {
+            start.checked_add(sectors)
+        }
+    })
+}
+
+/// Writes where the title sets `starts` are into `VIDEO_TS.IFO` and `VIDEO_TS.BUP` (M6.900).
+pub(crate) fn set_title_set_starts(video_ts: &Path, starts: &[(u8, u32)]) -> Result<(), String> {
+    edit_title_set_starts(video_ts, |vts, start| {
+        let moved = starts.iter().find(|(set, _)| *set == vts);
+        Some(moved.map_or(start, |(_, start)| *start))
+    })
+}
+
+/// Changes the title sets' start sectors in `VIDEO_TS.IFO` and `VIDEO_TS.BUP` to what `edit` makes of a title set and
+/// its start: in the title search pointer table (VMGI_MAT 0x0C4 gives its sector; each 12-byte entry has its title set
+/// at 6 and the set's start at 8).
+fn edit_title_set_starts(
+    video_ts: &Path,
+    edit: impl Fn(u8, u32) -> Option<u32>,
+) -> Result<(), String> {
     for name in ["VIDEO_TS.IFO", "VIDEO_TS.BUP"] {
         let path = video_ts.join(name);
         let mut data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -82,12 +105,9 @@ pub(crate) fn shift_title_sets(video_ts: &Path, from_vts: u8, sectors: u32) -> R
                 .and_then(|offset| table.checked_add(8)?.checked_add(offset))
                 .ok_or_else(bad)?;
             let vts = data.get(entry.saturating_add(6)).copied().ok_or_else(bad)?;
-            if vts < from_vts {
-                continue;
-            }
             let at = entry.saturating_add(8);
             let start = u32_at(&data, at)
-                .and_then(|start| start.checked_add(sectors))
+                .and_then(|start| edit(vts, start))
                 .ok_or_else(bad)?;
             data.get_mut(at..at.saturating_add(4))
                 .ok_or_else(bad)?

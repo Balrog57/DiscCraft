@@ -27,9 +27,13 @@
   >   carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD stream without Dolby Digital
   >   in it is not imported, and the status bar says so. DTS-HD LBR is not imported; its name appears in the status
   >   bar.
+  > - The audio and the subtitles are those of the playlist's longest clip. Audio that a short logo in front of it has
+  >   not got starts after the logo (DTS cannot start partway: it is left out, and the status bar names it).
   > - Subtitles (PG) are imported as subtitle tracks. They are extracted in the background after the timeline is
   >   created and while you continue working (this can take a few minutes for discs in a drive). In a DVD project the
   >   build turns them into DVD subtitles (four-color pictures).
+  > - A damaged playlist or clip information file is read from its copy in `BDMV/BACKUP`. A clip file that is cut short
+  >   (its copy was not finished) is not imported, and the message names it.
   > - Encrypted discs cannot be read. Clips open in the background, so it may take about a minute for the picture to
   >   appear.
   > - **Make the disc's menu a menu too** (on by default): Uses the first menu displayed by the disc as a draft for the
@@ -308,8 +312,10 @@ in slideshows and in menus.
 
 - **Edit ▸ Edit Original** (Ctrl+E): Opens the asset in the application that created it (images in PhotoCraft, audio in
   SoundCraft, video in FilmCraft or EffectCraft). It reloads automatically upon saving.
-- Right-click in the Project panel and choose **Replace Asset…**: Specify the location for offline assets. **Show in
-  Explorer** is also available.
+- Right-click in the Project panel and choose **Replace Asset…**: Specify the location for offline assets. If you moved
+  or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
+  (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
+  their old place are left alone. **Show in Explorer** is also available.
 - Assets in use cannot be deleted. Removing them from items resets links to those items to unset.
 
 ### Pre-converting
@@ -417,6 +423,10 @@ DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PC
 >   PAL: the same items excluding 23.976 variants. Followed by your presets and **Automatic**.
 > - 23.976 presets apply film treatment: Video becomes progressive at 23.976 fps, displayed with 3:2 pull-down (the disc
 >   plays at 29.97, reducing picture count to 4/5ths and increasing bits per picture).
+> - **Automatic** does the same with a progressive video of 23.976 or 24 pictures a second, such as a movie. It moves as
+>   smoothly as a movie DVD from a shop, and a player and a TV that can show 24 frames show the movie's own. With
+>   another preset or with **Use Frame Blending**, the video is made 29.97 pictures a second (one picture in four is
+>   shown twice in a row). So is a file whose frame rate changes on the way.
 > - High / Low quality refers to the encoder's motion search effort (Encore quality levels 5 and 2). Low is faster; at
 >   the same bitrate, pictures are slightly coarser.
 > - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs. A new GOP (an I picture) starts

@@ -1494,7 +1494,8 @@ impl DiscCraftApp {
                 }
             }
         });
-        if !still && !animated && menu.end_action == Link::NotSet {
+        // A menu with audio plays again when the time is up (the Loop # row says so).
+        if !still && !animated && menu.audio.is_none() && menu.end_action == Link::NotSet {
             ui.weak(tl!(
                 "Set an end action to leave the menu when the time is up."
             ));

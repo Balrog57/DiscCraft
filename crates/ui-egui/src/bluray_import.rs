@@ -132,6 +132,24 @@ fn not_taken(name: String, outcome: &Result<(), String>) -> String {
     }
 }
 
+/// How the status bar names a stream the import left out (`text`, as the import does): M6.901: with the clip that has
+/// not got it, in the display language.
+fn left_out_text(text: &str) -> String {
+    match text
+        .strip_suffix(')')
+        .and_then(|text| text.split_once(disccraft_engine::NOT_IN_CLIP))
+    {
+        Some((stream, clip)) => {
+            tlf!(
+                "{stream} (not in clip {clip})",
+                stream = stream,
+                clip = clip
+            )
+        }
+        None => text.to_owned(),
+    }
+}
+
 /// `seconds` as `H:MM:SS`.
 fn length_text(seconds: f64) -> String {
     // `as` saturates; a playlist is hours long at most.
@@ -414,7 +432,7 @@ impl DiscCraftApp {
             .filter_map(|key| imported.get(*key).and_then(Value::as_array))
             .flatten()
             .filter_map(Value::as_str)
-            .map(str::to_owned)
+            .map(left_out_text)
             .collect();
         self.status = if left_out.is_empty() {
             tlf!(
@@ -544,7 +562,7 @@ impl DiscCraftApp {
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]
 mod tests {
-    use super::{length_text, not_taken, rows};
+    use super::{left_out_text, length_text, not_taken, rows};
     use crate::i18n::{tl, tlf};
     use serde_json::json;
 
@@ -606,6 +624,21 @@ mod tests {
         assert_ne!(not_taken(name(), &none), name());
         assert_eq!(not_taken(name(), &Err("unreadable".to_owned())), name());
         assert_eq!(not_taken(name(), &Ok(())), name());
+    }
+
+    /// M6.901: a stream a clip has not got is named with that clip.
+    #[test]
+    fn a_stream_not_in_a_clip_says_which() {
+        let text = format!("jpn DTS{}00002)", disccraft_engine::NOT_IN_CLIP);
+        assert_eq!(
+            left_out_text(&text),
+            tlf!(
+                "{stream} (not in clip {clip})",
+                stream = "jpn DTS",
+                clip = "00002"
+            )
+        );
+        assert_eq!(left_out_text("jpn PG"), "jpn PG");
     }
 
     /// The texts painted in a frame and where.

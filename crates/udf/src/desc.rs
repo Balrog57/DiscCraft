@@ -659,6 +659,53 @@ fn floor_div(a: i64, b: i64) -> i64 {
     }
 }
 
+/// The UNIX seconds of a 12-byte timestamp (ECMA-167 1/7.3): its time zone (minutes east of UTC in the low 12 bits of
+/// the first word; -2047 says none) taken off. `None` when its date is none.
+pub(crate) fn read_timestamp(ts: &[u8]) -> Option<i64> {
+    let [z0, z1, y0, y1, month, day, hour, minute, second, ..] = *ts.first_chunk::<12>()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    let zone = i64::from(u16::from_le_bytes([z0, z1]) & 0x0FFF);
+    let zone = if zone >= 0x800 { zone - 0x1000 } else { zone };
+    let zone = if zone == -2047 { 0 } else { zone };
+    let days = days_from_civil(
+        i64::from(i16::from_le_bytes([y0, y1])),
+        i64::from(month),
+        i64::from(day),
+    );
+    Some(
+        days * 86_400
+            + i64::from(hour) * 3_600
+            + i64::from(minute) * 60
+            + i64::from(second.min(59))
+            - zone * 60,
+    )
+}
+
+/// Days since 1970-01-01 of a civil date (the other way round of [`civil_from_days`]), counted in eras of 400 years that
+/// start on 1 March.
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}
+
+/// When the file `data` is of was last changed, as UNIX seconds, for an image to say of it (M6.902); `None` when the
+/// system does not say, or says a year that ISO 9660 cannot (its directory records hold 1900 to 2155, ECMA-119 9.1.5).
+pub(crate) fn modified(data: &std::fs::Metadata) -> Option<i64> {
+    let time = data.modified().ok()?;
+    let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()).ok()?,
+        Err(before) => -i64::try_from(before.duration().as_secs()).ok()?,
+    };
+    let first = days_from_civil(1900, 1, 1) * 86_400;
+    let end = days_from_civil(2156, 1, 1) * 86_400;
+    (first..end).contains(&seconds).then_some(seconds)
+}
+
 /// Convert days since 1970-01-01 to a civil date.
 fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let z = days.saturating_add(719468);
@@ -820,6 +867,34 @@ mod tests {
         assert_eq!(ts[9], 0);
         assert_eq!(ts[10], 0);
         assert_eq!(ts[11], 0);
+    }
+
+    /// M6.902: a timestamp reads back, with its time zone taken off; one that is no date does not.
+    #[test]
+    fn timestamps_read_back() {
+        for seconds in [
+            0,
+            1,
+            -1,
+            951_782_400,
+            951_868_799,
+            1_700_000_000,
+            4_102_444_800,
+        ] {
+            assert_eq!(super::read_timestamp(&timestamp(seconds)), Some(seconds));
+        }
+        // 2012-07-08 09:10:11 in Japan (UTC + 540 minutes), and with no time zone given.
+        let mut japan = timestamp(1_341_738_611);
+        japan[..2].copy_from_slice(&(0x1000_u16 | 540).to_le_bytes());
+        assert_eq!(
+            super::read_timestamp(&japan),
+            Some(1_341_738_611 - 540 * 60)
+        );
+        japan[..2].copy_from_slice(&(0x1000_u16 | (0x1000 - 2047)).to_le_bytes());
+        assert_eq!(super::read_timestamp(&japan), Some(1_341_738_611));
+        assert_eq!(super::read_timestamp(&[0; 12]), None);
+        assert_eq!(super::read_timestamp(&[0xFF; 12]), None);
+        assert_eq!(super::read_timestamp(&[]), None);
     }
 
     #[test]

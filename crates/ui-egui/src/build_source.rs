@@ -162,14 +162,9 @@ mod tests {
         let dir = TempDir::new("build-source")?;
         let video_ts = dir.path().join("made").join("VIDEO_TS");
         std::fs::create_dir_all(&video_ts)?;
-        for (name, bytes) in [
-            ("VIDEO_TS.IFO", 4096),
-            ("VIDEO_TS.BUP", 4096),
-            ("VTS_01_0.IFO", 2048),
-            ("VTS_01_1.VOB", 70_000),
-            ("VTS_01_0.BUP", 2048),
-        ] {
-            std::fs::write(video_ts.join(name), vec![0x5a_u8; bytes])?;
+        let files = disccraft_test_support::dvd_files();
+        for (name, bytes) in &files {
+            std::fs::write(video_ts.join(name), bytes)?;
         }
         let mut app = DiscCraftApp::new(&egui::Context::default());
         app.session.project = Project::default();
@@ -199,10 +194,13 @@ mod tests {
         wait_for_build(&mut app);
         let report = app.last_build.clone().ok_or_else(|| app.status.clone())?;
         assert_eq!(report.output, out);
-        assert_eq!(
-            std::fs::read(out.join("VIDEO_TS").join("VTS_01_1.VOB"))?,
-            vec![0x5a_u8; 70_000]
-        );
+        for (name, bytes) in &files {
+            assert_eq!(
+                &std::fs::read(out.join("VIDEO_TS").join(name))?,
+                bytes,
+                "{name}"
+            );
+        }
         Ok(())
     }
 }

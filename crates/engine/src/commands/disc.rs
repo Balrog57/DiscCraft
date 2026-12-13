@@ -418,7 +418,7 @@ fn run_set_standard(session: &mut Session, params: &Value) -> CommandResult {
         .map_err(|error| format!("parameter \"standard\" must be \"ntsc\" or \"pal\": {error}"))?;
 
     let before = session.project.settings.clone();
-    session.project.settings.standard = standard;
+    session.project.set_standard(standard);
     session.project.retarget_menus(&before);
     Ok(empty_object())
 }
@@ -590,6 +590,36 @@ mod tests {
     use crate::Session;
     use serde_json::json;
     use std::error::Error;
+
+    /// M6.905: the timelines keep their times under the other standard (until then the chapters stood between two of its
+    /// frames, and a cut 150 frames in was a second later), and undo brings back the frames.
+    #[test]
+    fn the_standard_changed_keeps_the_timelines_times() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let asset = session
+            .project
+            .add_asset(std::path::Path::new("movie.mkv"))?;
+        let timeline = session.project.add_timeline(asset, None)?;
+        let found = session.project.timeline_mut(timeline).ok_or("timeline")?;
+        found.video_trims = vec![disccraft_project::ClipTrim {
+            start: 150,
+            end: Some(450),
+        }];
+        session.execute(
+            "timeline.addChapter",
+            &json!({"timeline": timeline.0, "timecode": "00;00;05;00"}),
+        )?;
+        let before = session.project.clone();
+        session.execute("disc.setStandard", &json!({"standard": "pal"}))?;
+        let found = session.project.timeline(timeline).ok_or("timeline")?;
+        let trim = found.video_trim(0);
+        assert_eq!((trim.start, trim.end), (125, Some(375)));
+        // Five seconds of 25 frames.
+        assert_eq!(found.chapters[1].time.0, 5 * 254_016_000_000);
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(session.project, before);
+        Ok(())
+    }
 
     /// M14.2: the manual layer break takes a timeline and a time (ticks or a timecode), checks them, goes back to
     /// automatic with `null`, and undoes.

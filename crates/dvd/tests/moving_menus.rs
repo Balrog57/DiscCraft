@@ -147,6 +147,56 @@ fn later_plays_start_on_the_loop_points_picture() {
     }
 }
 
+/// M6.890: the buttons' highlight is a subpicture, and a player has none after a jump until it reads one: the cell the
+/// later plays start in has its own, for the wide and the letterboxed picture, at the loop point's picture. (VLC showed
+/// no selected button from the loop point on.)
+#[test]
+fn the_highlight_is_read_again_at_the_loop_point() {
+    for (wide, streams) in [(false, vec![0x20_u8]), (true, vec![0x20, 0x21])] {
+        let dir = TempDir::new("moving-menus-highlight").unwrap();
+        let (mut project, menu, _) = project(&dir, VideoStandard::Ntsc, 3, 38);
+        project.menu_mut(menu).unwrap().widescreen = wide;
+        build_video_ts(&project, &dir.join("disc")).unwrap();
+        let video_ts = dir.join("disc").join("VIDEO_TS");
+        let ifo = std::fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap();
+        let vob = std::fs::read(video_ts.join("VIDEO_TS.VOB")).unwrap();
+        let menus = disccraft_ifo::read_vmgi(&ifo).unwrap().menus.unwrap();
+        let cells = &menus.pgcs[0].pgc.cells;
+        assert_eq!(cells.len(), 2);
+        let mut starts = Vec::new();
+        for cell in cells {
+            let sectors = cell.first_sector as usize..=cell.last_sector as usize;
+            let mut found: Vec<(u8, u64)> = sectors
+                .filter_map(|sector| subpicture_start(&vob[sector * 2048..][..2048]))
+                .collect();
+            found.sort_unstable();
+            let subs: Vec<u8> = found.iter().map(|(sub, _)| *sub).collect();
+            assert_eq!(subs, streams, "wide {wide}, cell {}", cell.cell_id);
+            assert!(found.iter().all(|(_, pts)| *pts == found[0].1));
+            starts.push(found[0].1);
+        }
+        assert_eq!(starts[1] - starts[0], 38 * 3003);
+    }
+}
+
+/// The sub stream and the time stamp (90 kHz) of the subpicture that starts in a VOB sector.
+fn subpicture_start(sector: &[u8]) -> Option<(u8, u64)> {
+    // A pack of one private stream 1 packet whose header has a time stamp.
+    if sector[14..18] != [0, 0, 1, 0xBD] || sector[21] & 0x80 == 0 {
+        return None;
+    }
+    let sub = sector[23 + usize::from(sector[22])];
+    let [a, b, c, d, e] = sector[23..28] else {
+        return None;
+    };
+    let pts = (u64::from(a >> 1) & 7) << 30
+        | u64::from(b) << 22
+        | u64::from(c >> 1) << 15
+        | u64::from(d) << 7
+        | u64::from(e >> 1);
+    (0x20..0x40).contains(&sub).then_some((sub, pts))
+}
+
 /// The same menu drawn again gives the same bytes, however its pictures are shared out over the threads.
 #[test]
 fn a_play_is_the_same_every_time() {

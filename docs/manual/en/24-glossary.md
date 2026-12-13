@@ -550,7 +550,8 @@ and frame rate.
 *オフライン*
 
 The state where an asset's file cannot be found in its original location. This happens if you move or rename the file.
-Right-click in the Project panel and choose **Replace Asset…** to specify the new location.
+Right-click in the Project panel and choose **Replace Asset…** to specify the new location; the other files that moved
+with it are then found too.
 
 → [2.3 Saving](02-getting-started.md#23-saving), [23. Troubleshooting](23-troubleshooting.md#23-troubleshooting) ·
 Related: [Asset](#asset)

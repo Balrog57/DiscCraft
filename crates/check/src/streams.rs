@@ -4,7 +4,7 @@ use crate::warning;
 use disccraft_dvd::TimelineRate;
 use disccraft_project::{DiscKind, Problem, Project};
 
-/// Appends the timelines whose streams ask more of a DVD than it plays, and the subtitles whose text does not fit or
+/// Appends the timelines whose streams ask more of a disc than it plays, and the subtitles whose text does not fit or
 /// cannot be drawn.
 pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     if project.settings.kind == DiscKind::Dvd {
@@ -21,6 +21,13 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
                 .map(|rate| too_high(&rate)),
         );
     }
+    let over = disccraft_dvd::clips_over_room(project).into_iter();
+    problems.extend(over.map(|over| {
+        warning(
+            "timelineBitrateTooHigh",
+            format!("timeline {} {}", over.timeline.0, over.problem()),
+        )
+    }));
     check_gaps(project, problems);
     check_characters(project, problems);
     for overflow in disccraft_dvd::streams::overflowing_subtitles(project) {
@@ -234,6 +241,61 @@ mod tests {
                 "timeline 7 bit rate 10536000 exceeds 9800000 bits per second (video 9000000, audio 1536000)"
                     .to_owned()
             ))
+        );
+    }
+
+    /// M6.909: a bit rate chosen for a clip of a Blu-ray that the stream has no room for beside the title's sound (5.1
+    /// LPCM at 96 kHz and 24 bits) is reported with the most there is room for; the Project Check said nothing, and a
+    /// long title's build stopped after the conversion.
+    #[test]
+    fn a_chosen_rate_over_the_blu_ray_stream_is_reported() {
+        use disccraft_project::{AudioTrack, BdVideo, BlurayTranscode, DiscKind};
+        let dir = disccraft_test_support::TempDir::new("check-chosen-rate").unwrap();
+        let mut wav = [b"RIFF", &[0xFF; 4][..], b"WAVEfmt "].concat();
+        wav.extend([40, 0, 0, 0, 0xFE, 0xFF, 6, 0]);
+        wav.extend(
+            [96_000_u32, 96_000 * 18]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        wav.extend([18, 0, 24, 0, 22, 0, 24, 0, 0x3F, 0, 0, 0]);
+        wav.extend([
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+        ]);
+        wav.extend([b"data", &(96_000_u32 * 18).to_le_bytes()[..]].concat());
+        wav.resize(wav.len() + 96_000 * 18, 0);
+        std::fs::write(dir.join("sound.wav"), wav).unwrap();
+
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        project.settings.bd_video = BdVideo::Hd1080p23;
+        let movie = project.add_asset(&dir.join("movie.mp4")).unwrap();
+        let sound = project.add_asset(&dir.join("sound.wav")).unwrap();
+        let title = project.add_timeline(movie, None).unwrap();
+        let timeline = project.timelines.get_mut(&title).unwrap();
+        timeline.audio.push(AudioTrack::of(sound));
+        let mut reported = |kbps| {
+            project.assets.get_mut(&movie).unwrap().bluray_transcode = Some(BlurayTranscode {
+                kbps,
+                max_kbps: 40_000,
+                preset: String::new(),
+                quality: disccraft_project::BEST_QUALITY,
+                mode: disccraft_project::TranscodeMode::Vbr,
+            });
+            let mut problems = Vec::new();
+            super::check(&project, &mut problems);
+            problems.retain(|problem| problem.code == "timelineBitrateTooHigh");
+            let messages = problems.into_iter().map(|problem| problem.message);
+            messages.collect::<Vec<_>>()
+        };
+        assert_eq!(reported(31_000), Vec::<String>::new());
+        assert_eq!(
+            reported(40_000),
+            [format!(
+                "timeline {} cannot send movie at its bit rate of 40000 kbit/s beside 13824 kbit/s of sound: a \
+                 Blu-ray's stream has room for 31626 kbit/s",
+                title.0
+            )]
         );
     }
 }

@@ -25,6 +25,7 @@ use crate::{CommandResult, CommandSpec, Session};
 use disccraft_bdmv::outline::{
     Outline, OutlineItem, OutlineMark, OutlineStream, clip_presentation, read_outline, video_format,
 };
+use disccraft_bdmv::whole::{NavFile, clip_source_packets};
 use disccraft_project::{
     AssetId, AudioClip, AudioTrack, ClipTrim, FrameRate, MAX_AUDIO_TRACKS, MAX_TIMELINE_CLIPS,
     Tick, TimelineId,
@@ -39,6 +40,8 @@ const MAX_PLAYLISTS: usize = 2_000;
 const MAX_SIZE: u64 = 4 * 1024 * 1024;
 /// The largest disc metadata file read for the disc's title.
 const MAX_META: u64 = 256 * 1024;
+/// A source packet of a clip's stream file.
+const SOURCE_PACKET_BYTES: u64 = 192;
 /// Ticks in one 45 kHz unit (254 016 000 000 / 45 000).
 const TICKS_PER_45K: i64 = 5_644_800;
 
@@ -120,9 +123,17 @@ pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
     let files: Vec<PathBuf> = match only {
         Some(file) => vec![file],
         None => {
-            let mut files: Vec<PathBuf> = std::fs::read_dir(bdmv.join("PLAYLIST"))
+            let folder = bdmv.join("PLAYLIST");
+            let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
                 .map_err(|error| format!("{}: {error}", bdmv.display()))?
                 .flatten()
+                // One that only its copy is left of is read from that (M6.904).
+                .chain(
+                    std::fs::read_dir(bdmv.join("BACKUP").join("PLAYLIST"))
+                        .into_iter()
+                        .flatten()
+                        .flatten(),
+                )
                 .map(|entry| entry.path())
                 .filter(|path| {
                     path.is_file()
@@ -130,9 +141,12 @@ pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
                             .extension()
                             .is_some_and(|extension| extension.eq_ignore_ascii_case("mpls"))
                 })
-                .take(MAX_PLAYLISTS)
+                .filter_map(|path| Some(folder.join(path.file_name()?)))
+                .take(2 * MAX_PLAYLISTS)
                 .collect();
             files.sort();
+            files.dedup();
+            files.truncate(MAX_PLAYLISTS);
             files
         }
     };
@@ -145,12 +159,25 @@ pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
                 .and_then(|stem| stem.parse::<u32>().ok())?;
             Some((
                 number,
-                read_small(file)
+                read_whole(&bdmv, "PLAYLIST", file, NavFile::PlayList)
                     .and_then(|data| read_outline(&data).map_err(|error| error.to_string())),
             ))
         })
         .collect();
     Ok(Disc { bdmv, playlists })
+}
+
+/// The playlist or clip information `file` of `bdmv`'s folder `folder`; its copy under `BACKUP` when `file` is missing
+/// or damaged and the copy is whole, as a player reads it (M6.904).
+fn read_whole(bdmv: &Path, folder: &str, file: &Path, kind: NavFile) -> Result<Vec<u8>, String> {
+    let read = read_small(file);
+    if read.as_ref().is_ok_and(|data| kind.is_whole(data)) {
+        return read;
+    }
+    file.file_name()
+        .and_then(|name| read_small(&bdmv.join("BACKUP").join(folder).join(name)).ok())
+        .filter(|data| kind.is_whole(data))
+        .map_or(read, Ok)
 }
 
 /// A small file whole (a playlist, a clip information file).
@@ -314,6 +341,33 @@ fn tell_probe(file: &Path, item: &OutlineItem, (start, end): (u32, u32)) {
     }
 }
 
+/// M6.901: the play item whose streams of a kind (`of`) a playlist's timeline gets: the longest that lists any (the
+/// first of equally long ones). A playlist may start with a short clip (a logo, a warning) that has one sound and no
+/// subtitles while the film after it has them all; until then the first play item's were taken.
+fn item_of_streams(
+    outline: &Outline,
+    of: fn(&OutlineItem) -> &[OutlineStream],
+) -> Option<&OutlineItem> {
+    outline
+        .items
+        .iter()
+        .filter(|item| !of(item).is_empty())
+        .fold(None::<&OutlineItem>, |best, item| match best {
+            Some(longest) if longest.length() >= item.length() => best,
+            _ => Some(item),
+        })
+}
+
+/// A play item's primary audio streams.
+fn audio_of(item: &OutlineItem) -> &[OutlineStream] {
+    &item.audio
+}
+
+/// A play item's subtitle streams.
+fn subtitles_of(item: &OutlineItem) -> &[OutlineStream] {
+    &item.subtitles
+}
+
 /// `bluray.playlists`: the playlists of the disc at `path`, with their lengths, chapters, clips and languages.
 fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
@@ -327,14 +381,15 @@ fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
                 let missing = clips
                     .iter()
                     .any(|clip| !clip_file(&disc.bdmv, clip).is_file());
-                let first = outline.items.first();
                 serde_json::json!({
                     "playlist": number,
                     "seconds": outline.length() as f64 / 45_000.0,
                     "chapters": outline.chapters().len(),
                     "clips": clips,
-                    "audio": first.map(|item| audio_list(&item.audio)).unwrap_or_default(),
-                    "subtitles": first
+                    "audio": item_of_streams(outline, audio_of)
+                        .map(|item| audio_list(&item.audio))
+                        .unwrap_or_default(),
+                    "subtitles": item_of_streams(outline, subtitles_of)
                         .map(|item| item.subtitles.iter().map(OutlineStream::language_code).collect::<Vec<_>>())
                         .unwrap_or_default(),
                     "missing": missing,
@@ -406,8 +461,8 @@ pub(crate) fn outline_of(disc: &Disc, number: u32) -> Result<Outline, String> {
 
 /// How `outline` lies on a timeline at `rate`: each play item's clip file trimmed from its IN time (on the clip's
 /// own time line, from the presentation start of its clip information file; a clip without one starts at the IN
-/// time) for its length. When `tell`, what the playlist and the clip information say of each clip is told to the
-/// probe.
+/// time) for its length. A clip file shorter than its clip information says is refused (M6.904). When `tell`, what
+/// the playlist and the clip information say of each clip is told to the probe.
 pub(crate) fn layout(
     rate: FrameRate,
     disc: &Disc,
@@ -420,15 +475,26 @@ pub(crate) fn layout(
         if !file.is_file() {
             return Err(format!("the clip file {} is missing", file.display()));
         }
-        let presentation = read_small(
-            &disc
-                .bdmv
-                .join("CLIPINF")
-                .join(format!("{}.clpi", item.clip)),
-        )
-        .ok()
-        .and_then(|data| clip_presentation(&data).ok())
-        .filter(|(start, _)| *start <= item.in_time);
+        let information = disc
+            .bdmv
+            .join("CLIPINF")
+            .join(format!("{}.clpi", item.clip));
+        let information = read_whole(&disc.bdmv, "CLIPINF", &information, NavFile::ClipInfo).ok();
+        let packets = information.as_deref().and_then(clip_source_packets);
+        let wanted = u64::from(packets.unwrap_or(0)) * SOURCE_PACKET_BYTES;
+        let size = std::fs::metadata(&file)
+            .map_err(|error| format!("{}: {error}", file.display()))?
+            .len();
+        // M6.904: the film would stop there, and nothing said so before the build.
+        if size < wanted {
+            return Err(format!(
+                "the clip file {} is cut short ({size} of {wanted} bytes): copy the disc again",
+                file.display()
+            ));
+        }
+        let presentation = information
+            .and_then(|data| clip_presentation(&data).ok())
+            .filter(|(start, _)| *start <= item.in_time);
         if tell && let Some(presentation) = presentation {
             tell_probe(&file, item, presentation);
         }
@@ -510,6 +576,118 @@ pub(crate) fn existing_timeline(session: &Session, layout: &Layout) -> Option<Ti
     })
 }
 
+/// How an import names a stream (`jpn AC-3`).
+fn stream_name(stream: &OutlineStream) -> String {
+    format!("{} {}", stream.language_code(), audio_format(stream.coding))
+}
+
+/// What stands between a stream's name and a clip's in the import's lists of what was left out, when that clip has the
+/// stream otherwise or not at all (M6.901: `jpn DTS (not in clip 00002)`). The window says it in its language.
+pub const NOT_IN_CLIP: &str = " (not in clip ";
+
+fn not_in_clip(name: &str, clip: &str) -> String {
+    format!("{name}{NOT_IN_CLIP}{clip})")
+}
+
+/// The sound streams of each clip file, as the media reader numbers them (their PIDs), read once.
+#[derive(Default)]
+struct StreamNumbers(std::collections::HashMap<PathBuf, Option<Vec<u16>>>);
+
+impl StreamNumbers {
+    /// The number of the sound stream on `pid` of the clip file `file` of `item`; for a file that is no transport
+    /// stream (or has no tables at its start), as many as the play item lists before it.
+    fn of(&mut self, file: &Path, item: &OutlineItem, pid: u16) -> Option<u32> {
+        let pids = self
+            .0
+            .entry(file.to_path_buf())
+            .or_insert_with(|| disccraft_transcode::ts_sound_pids(file));
+        let number = match pids {
+            Some(pids) => pids.iter().position(|found| *found == pid),
+            None => item
+                .audio
+                .iter()
+                .filter(|stream| readable(stream.coding))
+                .position(|stream| stream.pid == Some(pid)),
+        };
+        number.and_then(|number| u32::try_from(number).ok())
+    }
+}
+
+/// An audio track of `clips` (each a clip file's part and where it starts) in the sound stream `stream`.
+fn track_of<'a>(
+    clips: impl Iterator<Item = (&'a (AssetId, ClipTrim), &'a u32)>,
+    stream: u32,
+    language: String,
+) -> Option<AudioTrack> {
+    let mut clips = clips.map(|((asset, trim), start)| AudioClip {
+        asset: *asset,
+        start: *start,
+        trim_start: trim.start,
+        trim_end: trim.end,
+    });
+    let first = clips.next()?;
+    Some(AudioTrack {
+        asset: first.asset,
+        language,
+        stream,
+        start: first.start,
+        trim_start: first.trim_start,
+        trim_end: first.trim_end,
+        more: clips.collect(),
+    })
+}
+
+/// The audio track of the stream `stream`, the playlist's number `place` (M6.901): of each play item's clip, the
+/// stream the item lists at that place, as a player plays it. A track plays one number of its files' streams, so a
+/// clip that has it as another one is left out (the track is silent there), and so is one whose play item lists
+/// none there. Gives the track (`None` when no clip has the stream) and the clips left out, named.
+fn sound_track(
+    outline: &Outline,
+    (layout, clips): (&Layout, &[(AssetId, ClipTrim)]),
+    (place, stream): (usize, &OutlineStream),
+    numbers: &mut StreamNumbers,
+) -> (Option<AudioTrack>, Vec<String>) {
+    let name = stream_name(stream);
+    let mut found: Vec<Option<u32>> = Vec::with_capacity(outline.items.len());
+    let mut longest = None::<(u32, u32)>;
+    for (item, (file, _)) in outline.items.iter().zip(&layout.clips) {
+        let number = item
+            .audio
+            .get(place)
+            .filter(|stream| readable(stream.coding))
+            .and_then(|stream| numbers.of(file, item, stream.pid?));
+        if let Some(number) = number
+            && item.audio.get(place) == Some(stream)
+            && longest.is_none_or(|(_, length)| item.length() > length)
+        {
+            longest = Some((number, item.length()));
+        }
+        found.push(number);
+    }
+    let Some((number, _)) = longest else {
+        return (None, vec![name]);
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for (item, found) in outline.items.iter().zip(&found) {
+        if found.is_some_and(|found| found != number) {
+            let text = not_in_clip(&name, &item.clip);
+            if !missing.contains(&text) {
+                missing.push(text);
+            }
+        }
+    }
+    let language = disccraft_bdmv::iso639_1(&stream.language_code())
+        .unwrap_or_default()
+        .to_owned();
+    let has_it = clips
+        .iter()
+        .zip(&layout.starts)
+        .zip(&found)
+        .filter(|(_, found)| **found == Some(number))
+        .map(|(clip, _)| clip);
+    (track_of(has_it, number, language), missing)
+}
+
 /// What importing a playlist made.
 pub(crate) struct Imported {
     pub(crate) timeline: TimelineId,
@@ -575,7 +753,7 @@ pub(crate) fn import_playlist(
         Some(title) => format!("{title} {number:05}"),
         None => format!("Blu-ray {number:05}"),
     });
-    let Some(&(first, first_trim)) = clips.first() else {
+    let Some(&(first, _)) = clips.first() else {
         return Err(format!("playlist {number:05} plays nothing"));
     };
     let timeline = session
@@ -583,30 +761,27 @@ pub(crate) fn import_playlist(
         .add_timeline(first, Some(name))
         .map_err(|error| error.to_string())?;
 
-    // The sound: each primary audio stream DiscCraft reads a track of the clips' sound in it (the stream's number
-    // among the ones it reads in the file, as the playlist lists them in the order of their PIDs).
-    let first_item = outline.items.first();
-    let listed: Vec<OutlineStream> = first_item
+    // The sound: each primary audio stream DiscCraft reads a track of the clips' sound in it. M6.901: the stream is
+    // found by its PID among the ones it reads in the clip file: a playlist lists them in an order of its own, and not
+    // always all of them (counted as the playlist lists them, a track had another language's sound).
+    let listed: Vec<OutlineStream> = item_of_streams(&outline, audio_of)
         .map(|item| item.audio.clone())
         .unwrap_or_default();
-    let mut tracks: Vec<(usize, String)> = Vec::new();
+    let mut numbers = StreamNumbers::default();
+    let mut tracks: Vec<AudioTrack> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     // M6.591: DTS streams are taken out of the clips (each a job); M6.736: the Dolby Digital of TrueHD ones too.
     let mut taken_out: Vec<OutlineStream> = Vec::new();
-    for stream in &listed {
+    for (place, stream) in listed.iter().enumerate() {
         if (dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some() {
             taken_out.push(*stream);
         } else if readable(stream.coding) && tracks.len() < MAX_AUDIO_TRACKS {
-            let language = disccraft_bdmv::iso639_1(&stream.language_code())
-                .unwrap_or_default()
-                .to_owned();
-            tracks.push((tracks.len(), language));
+            let (track, missing) =
+                sound_track(&outline, (&layout, &clips), (place, stream), &mut numbers);
+            left_out.extend(missing);
+            tracks.extend(track);
         } else {
-            left_out.push(format!(
-                "{} {}",
-                stream.language_code(),
-                audio_format(stream.coding)
-            ));
+            left_out.push(stream_name(stream));
         }
     }
     let first_file = layout
@@ -618,9 +793,13 @@ pub(crate) fn import_playlist(
         // A playlist that lists no streams: as many as the first clip file has.
         let count = disccraft_transcode::audio_stream_count(&first_file);
         tracks = (0..count.min(MAX_AUDIO_TRACKS))
-            .map(|stream| (stream, String::new()))
+            .filter_map(|stream| {
+                let all = clips.iter().zip(&layout.starts);
+                track_of(all, u32::try_from(stream).ok()?, String::new())
+            })
             .collect();
     }
+    let track_count = tracks.len();
     let wide = disccraft_transcode::probe_video(&first_file)
         .ok()
         .map(|probe| probe.wide);
@@ -630,27 +809,7 @@ pub(crate) fn import_playlist(
         if wide.is_some() {
             found.widescreen = wide;
         }
-        for (stream, language) in &tracks {
-            found.audio.push(AudioTrack {
-                asset: first,
-                language: language.clone(),
-                stream: u32::try_from(*stream).unwrap_or(0),
-                start: 0,
-                trim_start: first_trim.start,
-                trim_end: first_trim.end,
-                more: clips
-                    .iter()
-                    .zip(&layout.starts)
-                    .skip(1)
-                    .map(|((asset, trim), start)| AudioClip {
-                        asset: *asset,
-                        start: *start,
-                        trim_start: trim.start,
-                        trim_end: trim.end,
-                    })
-                    .collect(),
-            });
-        }
+        found.audio.extend(tracks);
     }
 
     // The chapters: each entry mark at its play item's place plus its time into it.
@@ -688,7 +847,7 @@ pub(crate) fn import_playlist(
         timeline,
         clips: clips.len(),
         chapters,
-        tracks: tracks.len(),
+        tracks: track_count,
         left_out,
         subtitle_jobs: jobs,
         subtitles_left_out,
@@ -725,6 +884,15 @@ impl JobKind {
             Self::Ac3 => "ac3",
         }
     }
+
+    /// The stream coding types it takes its frames out of.
+    fn streams(self) -> fn(u8) -> bool {
+        match self {
+            Self::Subtitle => |coding| coding == 0x90,
+            Self::Dts => dts_core,
+            Self::Ac3 => dolby_digital_in,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -739,6 +907,8 @@ pub(crate) struct SubtitleJob {
     /// The `.sup` it goes into.
     file: PathBuf,
     parts: Vec<disccraft_transcode::BdSubtitlePart>,
+    /// Where the track starts on the timeline, in frames (M6.901: a Dolby Digital stream the first play items lack).
+    start: u32,
 }
 
 impl SubtitleJob {
@@ -769,6 +939,7 @@ impl SubtitleJob {
                 Value::from(self.file.to_string_lossy().into_owned()),
             ),
             ("parts", Value::from(parts)),
+            ("start", Value::from(self.start)),
         ])
     }
 
@@ -826,6 +997,12 @@ impl SubtitleJob {
             name: text(job, "name")?,
             file: PathBuf::from(text(job, "file")?),
             parts,
+            // A job from before M6.901 has none: from the timeline's start.
+            start: job
+                .get("start")
+                .and_then(Value::as_u64)
+                .and_then(|start| u32::try_from(start).ok())
+                .unwrap_or(0),
         })
     }
 
@@ -870,8 +1047,8 @@ pub fn take_bluray_subtitle(job: &Value, go_on: &dyn Fn() -> bool) -> Result<(),
     SubtitleJob::from_json(job)?.take(go_on)
 }
 
-/// M6.491: the playlist's presentation graphics subtitle streams (those of the main clips, as its first play item lists
-/// them) as jobs to take each out of the play items' clips into a `.sup` beside the project, its display sets moved to
+/// M6.491: the playlist's presentation graphics subtitle streams (those of the main clips, as its longest play item
+/// with subtitles lists them, M6.901) as jobs to take each out of the play items' clips into a `.sup` beside the project, its display sets moved to
 /// where each play item falls on the timeline, for a subtitle track in the disc's language. A DVD project's too
 /// (M6.590): its build draws a PGS track as subpictures (M6.541); until then a DVD left them all out. Text subtitle
 /// streams are left out. Gives the jobs and the streams left out (language and kind).
@@ -882,14 +1059,11 @@ fn subtitle_jobs(
     outline: &Outline,
     (layout, rate): (&Layout, FrameRate),
 ) -> (Vec<SubtitleJob>, Vec<String>) {
-    let streams: Vec<OutlineStream> = outline
-        .items
-        .first()
+    let streams: Vec<OutlineStream> = item_of_streams(outline, subtitles_of)
         .map(|item| item.subtitles.clone())
         .unwrap_or_default();
     let kind = |stream: &OutlineStream| if stream.coding == 0x92 { "text" } else { "PG" };
     let mut left_out = Vec::new();
-    let parts = play_parts(disc, outline, (layout, rate));
     let folder = super::timeline::subtitle_folder(session);
     let stem = job_stem(session, timeline);
     let mut room = session.project.timeline(timeline).map_or(0, |found| {
@@ -922,29 +1096,63 @@ fn subtitle_jobs(
                 .to_owned(),
             name,
             file,
-            parts: parts.clone(),
+            parts: play_parts(disc, outline, (layout, rate), 0, |item| {
+                lists(&item.subtitles, pid, JobKind::Subtitle.streams())
+            }),
+            start: 0,
         });
     }
     (jobs, left_out)
 }
 
-/// Where each play item of `outline` plays, as the jobs take its streams out of its clip.
+/// Whether `streams` has one on `pid` of a kind.
+fn lists(streams: &[OutlineStream], pid: u16, kind: fn(u8) -> bool) -> bool {
+    streams
+        .iter()
+        .any(|stream| stream.pid == Some(pid) && kind(stream.coding))
+}
+
+/// Where each play item of `outline` that `has` the stream plays, counted from the frame `from` of the timeline, as the
+/// jobs take its streams out of its clip. M6.901: a play item that does not list it adds nothing (a player does not
+/// show or play a stream its clip has and the play item does not name).
 fn play_parts(
     disc: &Disc,
     outline: &Outline,
     (layout, rate): (&Layout, FrameRate),
+    from: u32,
+    has: impl Fn(&OutlineItem) -> bool,
 ) -> Vec<disccraft_transcode::BdSubtitlePart> {
     outline
         .items
         .iter()
         .zip(&layout.starts)
+        .filter(|(item, _)| has(item))
         .map(|(item, start)| disccraft_transcode::BdSubtitlePart {
             file: clip_file(&disc.bdmv, &item.clip),
             from: i64::from(item.in_time) * 2,
             to: i64::from(item.out_time) * 2,
-            at: rate.tick_of(i64::from(*start)).0 / TICKS_PER_90K,
+            at: rate.tick_of(i64::from(start.saturating_sub(from))).0 / TICKS_PER_90K,
         })
         .collect()
+}
+
+/// Where the sound `kind` takes out on `pid` plays (M6.901): the first play item that lists it, and the clip it cannot
+/// be without: the frames taken out play one after another, so all the play items from there to the last that has the
+/// stream must have it (else what follows would play too early), and a DTS track, which cannot start later on a disc,
+/// must start with the first.
+fn sound_span(outline: &Outline, pid: u16, kind: JobKind) -> Result<usize, Option<String>> {
+    let has: Vec<bool> = outline
+        .items
+        .iter()
+        .map(|item| lists(&item.audio, pid, kind.streams()))
+        .collect();
+    let first = has.iter().position(|has| *has).ok_or(None)?;
+    let last = has.iter().rposition(|has| *has).ok_or(None)?;
+    let from = if kind == JobKind::Ac3 { first } else { 0 };
+    match (from..=last).find(|index| has.get(*index) == Some(&false)) {
+        Some(lacking) => Err(outline.items.get(lacking).map(|item| item.clip.clone())),
+        None => Ok(first),
+    }
 }
 
 /// The start of the names of the files a timeline's jobs write: its name in letters, digits and `-`.
@@ -981,7 +1189,7 @@ fn job_file(folder: &Path, base: &str, extension: &str, jobs: &[SubtitleJob]) ->
         .unwrap_or_else(|| folder.join(format!("{base}.{extension}")))
 }
 
-/// M6.591: the playlist's DTS streams (`streams`, as its first play item lists them) as jobs to take each one's core
+/// M6.591: the playlist's DTS streams (`streams`, as its longest play item lists them) as jobs to take each one's core
 /// frames out of the play items' clips into a `.dts` beside the project (in the subtitles' folder), for an audio track
 /// in the disc's language; M6.736: and its Dolby TrueHD streams, each one's Dolby Digital frames into a `.ac3`. Those
 /// the timeline has no room for are left out. Gives the jobs and the streams left out.
@@ -997,7 +1205,6 @@ fn sound_jobs(
     if streams.is_empty() {
         return (jobs, left_out);
     }
-    let parts = play_parts(disc, outline, (layout, rate));
     let folder = super::timeline::subtitle_folder(session);
     let stem = job_stem(session, timeline);
     let mut room = session.project.timeline(timeline).map_or(0, |found| {
@@ -1005,7 +1212,7 @@ fn sound_jobs(
     });
     for stream in streams {
         let language = stream.language_code();
-        let name = format!("{language} {}", audio_format(stream.coding));
+        let name = stream_name(stream);
         let Some(pid) = stream.pid else {
             left_out.push(name);
             continue;
@@ -1014,16 +1221,23 @@ fn sound_jobs(
             left_out.push(name);
             continue;
         }
-        room -= 1;
-        let safe: String = language
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
         let kind = if dolby_digital_in(stream.coding) {
             JobKind::Ac3
         } else {
             JobKind::Dts
         };
+        let start = match sound_span(outline, pid, kind) {
+            Ok(first) => layout.starts.get(first).copied().unwrap_or(0),
+            Err(clip) => {
+                left_out.push(clip.map_or_else(|| name.clone(), |clip| not_in_clip(&name, &clip)));
+                continue;
+            }
+        };
+        room -= 1;
+        let safe: String = language
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
         let file = job_file(
             &folder,
             &format!("{stem}.{pid:04x}.{safe}"),
@@ -1039,7 +1253,10 @@ fn sound_jobs(
                 .to_owned(),
             name,
             file,
-            parts: parts.clone(),
+            parts: play_parts(disc, outline, (layout, rate), start, |item| {
+                lists(&item.audio, pid, kind.streams())
+            }),
+            start,
         });
     }
     (jobs, left_out)
@@ -1064,6 +1281,7 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
             .ok_or_else(missing)?;
         found.audio.push(AudioTrack {
             language: job.language.clone(),
+            start: job.start,
             ..AudioTrack::of(asset)
         });
         return Ok((asset, found.audio.len().saturating_sub(1)));

@@ -7,6 +7,7 @@
 //! folders go on the disc with them, as they were on it.
 
 use crate::layer::{self, LayerBreak};
+use crate::placing::{Placing, place_files};
 use crate::{
     BD_ROOT_NAMES, BuildOptions, BuildReport, ECC_BLOCK_SECTORS, OutputKind, SINGLE_LAYER_SECTORS,
     STEP_IMAGE, check_output_path, check_rom_names, choose_layer_break, clear_ddp, collect_dirs,
@@ -17,6 +18,7 @@ use disccraft_project::{DiscKind, Project, VideoStandard};
 use disccraft_udf::browse::{DiscFile, ImageSource, Listing, list_all, list_files};
 use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order};
 use disccraft_udf::tree::{TreeContent, TreeFile, write_udf250_iso_with_dirs};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -382,6 +384,35 @@ fn dvd_files(video_ts: &Path) -> Result<Vec<ImageFile>, String> {
 /// folder goes when they do.
 struct ManagerCopies(PathBuf);
 
+/// The folder of `copies` of the `VIDEO_TS.IFO` and `.BUP` of `files` as `placing` has them, made when there are none
+/// yet, and put in the place of the two in `files`.
+fn copies_of(
+    copies: &mut Option<ManagerCopies>,
+    files: &mut Vec<ImageFile>,
+    placing: &Placing,
+) -> Result<PathBuf, String> {
+    if let Some(made) = copies {
+        return Ok(made.0.clone());
+    }
+    let made = ManagerCopies::new()?;
+    let dir = made.0.clone();
+    for name in ["VIDEO_TS.IFO", "VIDEO_TS.BUP"] {
+        let Some(file) = placing.files.iter().find(|file| file.name == name) else {
+            continue;
+        };
+        let copy = dir.join(name);
+        std::fs::copy(&file.source, &copy)
+            .map_err(|e| format!("{}: {e}", file.source.display()))?;
+        files.retain(|file| file.name != name);
+        files.push(ImageFile {
+            name: name.to_string(),
+            source: copy,
+        });
+    }
+    *copies = Some(made);
+    Ok(dir)
+}
+
 impl ManagerCopies {
     fn new() -> Result<Self, String> {
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -406,6 +437,7 @@ impl Drop for ManagerCopies {
 /// layer break when it needs two layers (written to `note`; an earlier note goes when it needs one layer). The break
 /// is at a cell's start as a build chooses it; when that is not the start of an ECC block, the title set holding it
 /// is moved later in the image as a build moves it, in copies of `VIDEO_TS.IFO` / `.BUP` (the folder stays as it is).
+/// The files are where the folder's IFOs say ([`place_files`], M6.900).
 fn dvd_image(
     folder: &DiscFolder,
     (content, label): (&TreeContent, &str),
@@ -413,11 +445,16 @@ fn dvd_image(
     note: &Path,
 ) -> Result<(u32, Option<LayerBreak>), String> {
     let mut files = dvd_files(&folder.main)?;
-    let mut gaps: Vec<(String, u32)> = Vec::new();
     let mut copies: Option<ManagerCopies> = None;
     // A move can make the automatic choice another cell; a few tries settle it.
     for _ in 0..4 {
-        let sectors = write_dvd_files(&files, content, label, image, &gaps)?;
+        let mut placing = place_files(&folder.main, &files)?;
+        if !placing.moved.is_empty() {
+            let dir = copies_of(&mut copies, &mut files, &placing)?;
+            layer::set_title_set_starts(&dir, &placing.moved)?;
+            placing = place_files(&folder.main, &files)?;
+        }
+        let sectors = write_dvd_files(&placing.files, content, label, image, &placing.before)?;
         if sectors <= SINGLE_LAYER_SECTORS {
             let _ = std::fs::remove_file(note);
             return Ok((sectors, None));
@@ -447,30 +484,8 @@ fn dvd_image(
             .find(|(_, start)| *start == sector)
             .map(|(vts, _)| *vts)
             .ok_or_else(|| "the layer break is at no title cell's start".to_string())?;
-        if copies.is_none() {
-            let made = ManagerCopies::new()?;
-            for file in files
-                .iter_mut()
-                .filter(|file| file.name == "VIDEO_TS.IFO" || file.name == "VIDEO_TS.BUP")
-            {
-                let copy = made.0.join(&file.name);
-                std::fs::copy(&file.source, &copy)
-                    .map_err(|e| format!("{}: {e}", file.source.display()))?;
-                file.source = copy;
-            }
-            copies = Some(made);
-        }
-        let dir = copies
-            .as_ref()
-            .map(|made| made.0.clone())
-            .ok_or_else(|| "the copies of VIDEO_TS.IFO were not made".to_string())?;
-        let gap = ECC_BLOCK_SECTORS - off;
-        layer::shift_title_sets(&dir, vts, gap)?;
-        let name = format!("VTS_{vts:02}_0.IFO");
-        match gaps.iter_mut().find(|(file, _)| *file == name) {
-            Some((_, sectors)) => *sectors = sectors.saturating_add(gap),
-            None => gaps.push((name, gap)),
-        }
+        let dir = copies_of(&mut copies, &mut files, &placing)?;
+        layer::shift_title_sets(&dir, vts, ECC_BLOCK_SECTORS - off)?;
     }
     Err("the layer break could not be put at the start of an ECC block".to_string())
 }
@@ -487,7 +502,8 @@ fn under_top(top: &str, files: Vec<TreeFile>) -> Vec<TreeFile> {
 }
 
 /// The Blu-ray image of `folder` (`BDMV` and `CERTIFICATE`, with their empty folders) with the drive's other files and
-/// folders `content`, labelled `label`, written to `image`; its sectors.
+/// folders `content`, labelled `label`, written to `image`; its sectors. The folder must be whole
+/// ([`crate::bd_folder`]).
 fn bd_image(
     folder: &DiscFolder,
     (content, label): (&TreeContent, &str),
@@ -507,12 +523,16 @@ fn bd_image(
         dirs.push(top.to_string());
         dirs.extend(inside.into_iter().map(|path| format!("{top}/{path}")));
     }
-    if !files.iter().any(|file| file.path == "BDMV/index.bdmv") {
+    if !["BDMV/index.bdmv", "BDMV/BACKUP/index.bdmv"]
+        .iter()
+        .any(|start| files.iter().any(|file| file.path == *start))
+    {
         return Err(format!(
             "{}: there is no index.bdmv, so it is no Blu-ray folder",
             folder.main.display()
         ));
     }
+    crate::bd_folder::complete(&folder.main, &mut files)?;
     files.extend(content.files.iter().cloned());
     dirs.extend(content.folders.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -550,6 +570,49 @@ fn image_files(kind: DiscKind, image: &Path) -> Result<(ImageSource, Listing), S
     Ok((source, listing))
 }
 
+/// Whether a name is longer than a folder takes: 255 UTF-16 units on Windows and macOS, 255 bytes elsewhere (M6.903: it
+/// was bytes everywhere, so a Japanese name of 86 characters, which an image holds, was refused).
+fn too_long(name: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        name.encode_utf16().count() > 255
+    } else {
+        name.len() > 255
+    }
+}
+
+/// Whether Windows takes a name for a device (what is written to `NUL` is gone).
+fn is_device(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")),
+            Some(number) if matches!(number.as_bytes(), [b'1'..=b'9'])
+        )
+}
+
+/// Whether the folder `root` takes two names that differ only in capital letters for the same one (Windows and macOS,
+/// but for folders set otherwise): asked of it with a file of its own.
+fn ignores_case(root: &Path) -> bool {
+    let [probe, other] = ["disccraft-case.part", "DISCCRAFT-CASE.part"].map(|name| root.join(name));
+    let new = !root.exists();
+    let made = std::fs::create_dir_all(root).and_then(|()| std::fs::write(&probe, b""));
+    let same = made.is_ok() && other.exists();
+    let _ = std::fs::remove_file(&probe);
+    if new {
+        let _ = std::fs::remove_dir(root);
+    }
+    same
+}
+
+/// Two of `files` whose paths differ only in capital letters.
+fn same_but_case(files: &[DiscFile]) -> Option<(&str, &str)> {
+    let mut seen: HashMap<String, &str> = HashMap::with_capacity(files.len());
+    files.iter().find_map(|file| {
+        seen.insert(file.path.to_lowercase(), &file.path)
+            .map(|first| (first, file.path.as_str()))
+    })
+}
+
 /// Where the image's file `path` goes in the folder `root`, when every name in it is one a folder can hold (an image
 /// names its files as it likes: none takes a file out of the folder or writes over the drive's).
 fn place_in(root: &Path, path: &str) -> Option<PathBuf> {
@@ -558,7 +621,8 @@ fn place_in(root: &Path, path: &str) -> Option<PathBuf> {
         let bad = name.is_empty()
             || name == "."
             || name == ".."
-            || name.len() > 255
+            || too_long(name)
+            || (cfg!(windows) && is_device(name))
             || name.ends_with('.')
             || name.ends_with(' ')
             || name.chars().any(|c| {
@@ -570,6 +634,16 @@ fn place_in(root: &Path, path: &str) -> Option<PathBuf> {
         place.push(name);
     }
     Some(place)
+}
+
+/// The time `seconds` after 1970 (before it, when negative).
+fn system_time(seconds: i64) -> Option<std::time::SystemTime> {
+    let apart = std::time::Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        std::time::UNIX_EPOCH.checked_sub(apart)
+    } else {
+        std::time::UNIX_EPOCH.checked_add(apart)
+    }
 }
 
 /// Writes the image's file `file` to `to`, telling `copied` the bytes as they go. A file that fails part way goes.
@@ -598,7 +672,12 @@ fn copy_out(
             offset = offset.saturating_add(len);
             copied(len);
         }
-        out.flush().map_err(|e| format!("{}: {e}", to.display()))
+        out.flush().map_err(|e| format!("{}: {e}", to.display()))?;
+        // M6.902: the date the image gives it; a file system that cannot hold it keeps today's.
+        if let Some(modified) = file.modified.and_then(system_time) {
+            let _ = out.get_ref().set_modified(modified);
+        }
+        Ok(())
     };
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(to);
@@ -636,6 +715,16 @@ fn folder_from_image(
     let mut plan = Vec::with_capacity(files.len());
     for file in &files {
         plan.push((place(&file.path)?, file));
+    }
+    // M6.903: one of them would be written over the other.
+    if let Some((first, second)) = same_but_case(&files)
+        && ignores_case(root)
+    {
+        return Err(format!(
+            "{}: \"{first}\" and \"{second}\" differ only in capital letters, and a folder here can hold only one of \
+             them",
+            image.display()
+        ));
     }
     // M6.791: the folders without files too (they were left out).
     let folders = folders

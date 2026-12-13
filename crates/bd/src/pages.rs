@@ -6,7 +6,7 @@
 //! picture of its own on its IG page (Encore leaves out a page's pictures that are not buttons; DiscCraft keeps
 //! them).
 //!
-//! A menu's pages are built so when they share the background: the same picture or video, sound, length and loops
+//! A menu's pages are built so when they share the background: the same picture or video, sound, length, loops and end
 //! (Encore's pages are one menu; DiscCraft's pages could differ). Otherwise, and for a pop-up menu or more than
 //! [`MAX_PAGES`] pages, each page is a menu of its own as before (and turning a page plays its own clip). However
 //! large its pictures, as Encore builds them (GitHub issue #13: a 9-page menu with 21.8 MB of objects).
@@ -15,7 +15,7 @@
 //! issue #13): there the title plays under them, so they need not share a background, and a link to another of its
 //! pages turns the page over the playing title.
 
-use disccraft_project::{Menu, MenuId, Project};
+use disccraft_project::{Link, Menu, MenuId, Project};
 
 use crate::nav::MenuPages;
 
@@ -144,6 +144,40 @@ fn shares_background(pages: &[&Menu]) -> bool {
             && page.loop_point == first.loop_point
             && page.widescreen == first.widescreen
             && page.is_motion() == first.is_motion()
+            // The composition ends as its first page: a page with an end action of its own is a menu of its own
+            // (M6.898: that action was left out).
+            && (page.end_action == Link::NotSet
+                || (&page.end_action, &page.override_link)
+                    == (&first.end_action, &first.override_link))
     };
     pages.iter().all(same)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_page_groups;
+    use disccraft_project::{DiscKind, Link, Project};
+
+    /// M6.898: pages are one composition when only the first has an end action, and menus of their own when a later one
+    /// ends otherwise.
+    #[test]
+    fn a_page_that_ends_otherwise_is_a_menu_of_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        let first = project.add_menu(None)?;
+        let second = project.add_menu_page(first)?;
+        for page in [first, second] {
+            let _ = project.add_button(page, "Play".to_owned(), None, Link::Stop)?;
+        }
+        let mut groups_with = |first_end: Link, second_end: Link| -> Option<usize> {
+            project.menu_mut(first)?.end_action = first_end;
+            project.menu_mut(second)?.end_action = second_end;
+            Some(menu_page_groups(&project).len())
+        };
+        assert_eq!(groups_with(Link::NotSet, Link::NotSet), Some(1));
+        assert_eq!(groups_with(Link::Stop, Link::NotSet), Some(1));
+        assert_eq!(groups_with(Link::Stop, Link::Stop), Some(1));
+        assert_eq!(groups_with(Link::NotSet, Link::Stop), Some(0));
+        Ok(())
+    }
 }

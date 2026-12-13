@@ -1929,7 +1929,6 @@ impl Project {
         Ok(id)
     }
 
-    /// Add an asset from a filesystem path.
     /// Points an asset at another file (Encore's "Replace Asset" and "Locate Asset"): the links, name and
     /// description stay; the file must be the same kind of media. An asset found again is no longer offline.
     pub fn relink_asset(&mut self, id: AssetId, path: &Path) -> Result<(), ProjectError> {
@@ -1955,6 +1954,7 @@ impl Project {
         Ok(())
     }
 
+    /// Add an asset from a filesystem path.
     pub fn add_asset(&mut self, path: &Path) -> Result<AssetId, ProjectError> {
         let id = crate::ids::AssetId(self.alloc_id()?);
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -2309,8 +2309,24 @@ impl Project {
             let _ = timeline.video_gaps.pop();
         }
         let end = span.0.0.saturating_add(span.1.0);
-        // M6.820: the subtitles shown while it plays go with it.
         let last = clip >= timeline.more_video.len();
+        // M6.881: the timeline ends with the last clip. Moved up, it leaves the chapters of the empty stretch that was in
+        // front of it behind that end: they go, as the stretch does.
+        let gone = |time: Tick| last && time < span.0 && time.0 >= end.saturating_add(by.0);
+        let behind: Vec<usize> = timeline
+            .chapters
+            .iter()
+            .enumerate()
+            .filter(|(at, chapter)| *at > 0 && gone(chapter.time))
+            .map(|(at, _)| at)
+            .collect();
+        for at in behind.into_iter().rev() {
+            self.remove_chapter(tl, at)?;
+        }
+        let Some(timeline) = self.timelines.get_mut(&tl) else {
+            return Ok(());
+        };
+        // M6.820: the subtitles shown while it plays go with it.
         let subtitles_end = Tick(if last { i64::MAX } else { end });
         for track in &mut timeline.subtitles {
             track.move_with_clip((span.0, subtitles_end), by);
@@ -2321,11 +2337,11 @@ impl Project {
             }
         }
         self.map_moments(tl, &|time| {
-            Some(if time >= span.0 && time.0 < end {
-                Tick(time.0.saturating_add(by.0).max(0))
+            if time >= span.0 && time.0 < end {
+                Some(Tick(time.0.saturating_add(by.0).max(0)))
             } else {
-                time
-            })
+                (!gone(time)).then_some(time)
+            }
         });
         // Back in time order, with what names the chapters following them (M6.428).
         self.sort_chapters(tl);
@@ -2412,8 +2428,9 @@ impl Project {
     }
 
     /// Puts what is at a moment of timeline `tl`'s video where `place` says its picture is after an edit (`None`: gone):
-    /// the chapters' poster frames (a chapter without one shows its own frame; M6.862) and the manual layer break
-    /// (without one it is chosen automatically; M6.864).
+    /// the chapters' poster frames (a chapter without one shows its own frame; M6.862), the manual layer break
+    /// (without one it is chosen automatically; M6.864) and the frame a pop-up menu is shown over in the editor (back
+    /// to the first; M6.893).
     fn map_moments(&mut self, tl: TimelineId, place: &dyn Fn(Tick) -> Option<Tick>) {
         if let Some(timeline) = self.timelines.get_mut(&tl) {
             for chapter in &mut timeline.chapters {
@@ -2425,6 +2442,14 @@ impl Project {
         {
             self.settings.layer_break =
                 place(point.time).map(|time| crate::LayerBreakPoint { time, ..point });
+        }
+        for background in self
+            .menus
+            .values_mut()
+            .filter_map(|menu| menu.popup_background.as_mut())
+            .filter(|background| background.timeline == tl)
+        {
+            background.time = place(background.time).unwrap_or(Tick::ZERO);
         }
     }
 

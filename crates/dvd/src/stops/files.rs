@@ -169,18 +169,43 @@ fn looks_whole(path: &Path) -> bool {
     })
 }
 
-/// Why the subtitles of the asset `id` cannot be drawn: their file is no text, or a picture one shows is not there.
-/// (A disc's own subtitles, of a VobSub or PGS file, are the build's to read.)
-fn subtitles_problem(project: &Project, id: AssetId) -> Option<String> {
-    let asset = project.assets.get(&id)?;
-    if subtitle_file(&asset.media_file()) != SubtitleFile::Text {
+/// Why a disc's own subtitles, the stream `stream` of the VobSub or the PGS file `path`, cannot be read (M6.907). That
+/// they can is remembered: they are read whole, and Project Check asks after every change.
+fn disc_subtitles_problem(path: &Path, kind: SubtitleFile, stream: u8) -> Option<String> {
+    let blob = format!("discsubtitles1s{stream}");
+    // A VobSub's subtitles are in the file beside the one the asset names.
+    let beside = (kind == SubtitleFile::VobSub).then(|| path.with_extension("sub"));
+    let files = || std::iter::once(path).chain(beside.as_deref());
+    if files().all(|file| disccraft_transcode::cached_blob(&blob, file).is_some()) {
         return None;
     }
+    let read = match kind {
+        SubtitleFile::VobSub => crate::vobsub::read_vobsub(path, stream).map(drop),
+        _ => crate::sup::read_sup(path).map(drop),
+    };
+    match read {
+        Ok(()) => {
+            files().for_each(|file| disccraft_transcode::store_blob(&blob, file, b"1"));
+            None
+        }
+        Err(reason) => Some(reason.to_string()),
+    }
+}
+
+/// Why the subtitles of the asset `id` cannot be drawn: their file is no text, or a picture one shows is not there; or
+/// it is no VobSub or PGS file though its name says so.
+fn subtitles_problem(project: &Project, id: AssetId) -> Option<String> {
+    let asset = project.assets.get(&id)?;
     let of_it = |track: &&SubtitleTrack| track.asset == id;
     let timelines = project.timelines.values();
     let mut tracks = timelines
         .flat_map(|timeline| timeline.subtitles.iter())
         .filter(of_it);
+    let media = asset.media_file();
+    let kind = subtitle_file(&media);
+    if kind != SubtitleFile::Text {
+        return tracks.find_map(|track| disc_subtitles_problem(&media, kind, track.stream));
+    }
     tracks.find_map(|track| {
         let cues = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings);
         match cues {

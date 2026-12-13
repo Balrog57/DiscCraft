@@ -113,8 +113,8 @@ impl CheckCategory {
     #[must_use]
     pub(crate) fn of_code(code: &str) -> Self {
         match code {
-            "missingTarget" | "buttonLinkNotSet" | "buttonOutOfFrame" | "badDefaultButton"
-            | "buttonUnreachable" | "menuWithoutExit" => Self::ButtonLinks,
+            "missingTarget" | "missingButton" | "buttonLinkNotSet" | "buttonOutOfFrame"
+            | "badDefaultButton" | "buttonUnreachable" | "menuWithoutExit" => Self::ButtonLinks,
             "firstPlayNotSet" => Self::FirstPlay,
             "unreachableMenu" | "unreachableTimeline" => Self::Orphans,
             "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
@@ -481,7 +481,7 @@ fn problem_text(problem: &ProblemView) -> String {
         "tooManySubtitles" => tl!("There are more than 32 subtitle tracks.").to_owned(),
         "firstChapter" => tl!("The first chapter is not at the start.").to_owned(),
         "chapterOrder" => tl!("The chapters are out of order.").to_owned(),
-        "timelineBitrateTooHigh" => tl!("The timeline's bit rate is too high.").to_owned(),
+        "timelineBitrateTooHigh" => bitrate_text(&problem.message),
         "subtitleTextOverflow" => overflow_text(&problem.message),
         "subtitleSpacing" => spacing_text(&problem.message),
         "subtitleCharacters" => characters_text(&problem.message),
@@ -533,6 +533,19 @@ fn problem_text(problem: &ProblemView) -> String {
         ),
         "missingAsset" => tl!("A file it uses is missing, or is not of the kind it needs.").to_owned(),
         "missingTarget" => tl!("A link goes to an item that no longer exists.").to_owned(),
+        // M6.892: every link but a button's own; First Play's and the Title Button's are in no item's row.
+        "missingButton" => {
+            let text = tl!(
+                "The link chooses a button the menu does not have: the menu opens on its default button."
+            );
+            if problem.message.starts_with("First Play") {
+                format!("{}: {text}", tl!("First Play"))
+            } else if problem.message.starts_with("the Title Button") {
+                format!("{}: {text}", tl!("Title Button"))
+            } else {
+                text.to_owned()
+            }
+        }
         "layerBreakTimeline" => tl!("The layer break's timeline no longer exists.").to_owned(),
         "layerBreakTime" => tl!("The layer break is before the timeline's start.").to_owned(),
         "layerBreakUnused" => {
@@ -567,6 +580,21 @@ fn number_after(message: &str, words: &str) -> u64 {
         .split_once(words)
         .and_then(|(_, rest)| numbers(rest).first().copied())
         .unwrap_or_default()
+}
+
+/// A bit rate chosen for a clip of a Blu-ray that is more than the sound leaves it (M6.909), with the most there is room
+/// for; or a DVD's streams over what its drive reads.
+fn bitrate_text(message: &str) -> String {
+    // (The last of them: the clip's name is in front, and may say anything.)
+    let room = message.rsplit_once(" room for ");
+    match room.map_or(0, |(_, room)| number_after(room, "")) {
+        0 => tl!("The timeline's bit rate is too high.").to_owned(),
+        // (Cut to a tenth, not rounded: a rate there is room for.)
+        room => tlf!(
+            "A clip's bit rate is too high for a Blu-ray beside the timeline's sound: {rate} Mbps at most.",
+            rate = format!("{}.{}", room / 1000, room % 1000 / 100)
+        ),
+    }
 }
 
 /// The whole numbers in an engine message, in order (the bytes and bit rates of the capacity problems).
@@ -699,6 +727,20 @@ mod tests {
         assert!(!overflow_text("something else").contains("something"));
     }
 
+    /// M6.909: a clip whose chosen bit rate leaves no room for the sound is shown with the most there is room for.
+    #[test]
+    fn a_clips_rate_over_the_room_names_the_room() {
+        let text = super::bitrate_text(
+            "timeline 3 cannot send room for 2 at its bit rate of 40000 kbit/s beside 13824 kbit/s of sound: a Blu-ray's \
+             stream has room for 31686 kbit/s",
+        );
+        assert!(text.contains("31.6 Mbps"), "{text}");
+        let dvd = super::bitrate_text(
+            "timeline 7 bit rate 10536000 exceeds 9800000 bits per second (video 9000000, audio 1536000)",
+        );
+        assert!(!dvd.is_empty() && !dvd.contains("Mbps"), "{dvd}");
+    }
+
     /// Every problem the engine reports shows in the window's words, not its English message (M15.30); the
     /// capacity problems keep their sizes.
     #[test]
@@ -713,6 +755,10 @@ mod tests {
             (
                 "missingTarget",
                 "menu 1 button 0 targets missing timeline 4",
+            ),
+            (
+                "missingButton",
+                "First Play chooses button 4 of menu 1, which has 3: the menu opens on its default button",
             ),
             (
                 "missingAsset",

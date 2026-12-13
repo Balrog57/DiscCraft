@@ -544,32 +544,23 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     };
 
     // Encore's pages are one menu with one background (M6.407: a motion video on a menu of PSD pages went under its
-    // first page only): the menu's pages that show the same background as this one change with it.
-    let Some(before) = session
-        .project
-        .menu(menu_id)
-        .map(|menu| menu.background.clone())
-    else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    let pages: Vec<MenuId> = session
-        .project
-        .menu_pages(menu_id)
-        .into_iter()
-        .filter(|page| {
-            *page == menu_id
-                || session
-                    .project
-                    .menu(*page)
-                    .is_some_and(|menu| menu.background == before)
-        })
-        .collect();
-    for page in pages {
-        if let Some(menu) = session.project.menu_mut(page) {
-            menu.background = background.clone();
-        }
+    // first page only).
+    set_on_pages(session, menu_id, &background, |menu| &mut menu.background)
+}
+
+/// Sets a menu's setting (`of` is where it is), and that of its pages that show the same: Encore's pages are one menu
+/// with one set of properties (M6.898).
+fn set_on_pages<T: Clone + PartialEq>(
+    session: &mut Session,
+    menu: MenuId,
+    value: &T,
+    of: impl Fn(&mut disccraft_project::Menu) -> &mut T,
+) -> CommandResult {
+    if session.project.set_on_pages(menu, value, of) {
+        Ok(empty_object())
+    } else {
+        Err(format!("menu {} does not exist", menu.0))
     }
-    Ok(empty_object())
 }
 
 fn select_background(color: Option<String>, asset: Option<u64>) -> Result<MenuBackground, String> {
@@ -1168,12 +1159,22 @@ fn run_set_popup_background(session: &mut Session, params: &Value) -> CommandRes
     let Some(menu) = session.project.menu(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };
-    let background = timeline.map(|timeline| disccraft_project::PopupBackground {
-        timeline,
-        time: time
-            .or_else(|| menu.popup_background.map(|background| background.time))
-            .unwrap_or_default(),
-    });
+    // M6.893: a frame of that timeline. (The frame kept from another timeline that is longer: from its start.)
+    let kept = menu.popup_background.map(|background| background.time);
+    let background = match timeline {
+        None => None,
+        Some(timeline) => Some(disccraft_project::PopupBackground {
+            timeline,
+            time: match time {
+                Some(time) => super::timeline::time_on_timeline(session, timeline, time)?,
+                None => kept
+                    .and_then(|kept| {
+                        super::timeline::time_on_timeline(session, timeline, kept).ok()
+                    })
+                    .unwrap_or_default(),
+            },
+        }),
+    };
     // M6.579: Encore's pages are one menu with one Pop-up tab: every page shows over the same frame.
     for page in session.project.menu_pages(menu_id) {
         if let Some(menu) = session.project.menu_mut(page) {
@@ -1210,11 +1211,7 @@ fn run_set_loops(session: &mut Session, params: &Value) -> CommandResult {
             })
         }
     };
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.loops = loops;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &loops, |menu| &mut menu.loops)
 }
 
 /// Encore's ループポイント of a motion menu: where the later plays start (null: from the start).
@@ -1246,8 +1243,7 @@ fn run_set_loop_point(session: &mut Session, params: &Value) -> CommandResult {
             ));
         }
     }
-    menu.loop_point = point;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &point, |menu| &mut menu.loop_point)
 }
 
 /// Encore's モーションボタン: the menu's video thumbnails play (all of them), and the menu becomes a motion menu
@@ -1258,11 +1254,7 @@ fn run_set_animate_buttons(session: &mut Session, params: &Value) -> CommandResu
         Some(Value::Bool(on)) => *on,
         _ => return Err("parameter \"on\" must be true or false".to_string()),
     };
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.animate_buttons = on;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &on, |menu| &mut menu.animate_buttons)
 }
 
 /// Which highlight group a button uses.
@@ -1808,11 +1800,7 @@ fn run_set_audio(session: &mut Session, params: &Value) -> CommandResult {
             return Err(format!("asset {} is not an audio asset", asset.0));
         }
     }
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.audio = audio;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &audio, |menu| &mut menu.audio)
 }
 
 /// Where a menu goes when its duration is over (still) or it has played once (motion).
@@ -1839,11 +1827,9 @@ fn run_set_duration(session: &mut Session, params: &Value) -> CommandResult {
             Some(seconds)
         }
     };
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.duration_seconds = seconds;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &seconds, |menu| {
+        &mut menu.duration_seconds
+    })
 }
 
 /// The menu's aspect ratio (a DVD shows every menu at the first menu's).
@@ -1854,11 +1840,7 @@ fn run_set_rich_highlights(session: &mut Session, params: &Value) -> CommandResu
         Some(Value::Bool(on)) => *on,
         _ => return Err("parameter \"on\" must be true or false".to_string()),
     };
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.rich_highlights = on;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &on, |menu| &mut menu.rich_highlights)
 }
 
 fn run_set_aspect(session: &mut Session, params: &Value) -> CommandResult {
@@ -1868,11 +1850,7 @@ fn run_set_aspect(session: &mut Session, params: &Value) -> CommandResult {
         "16:9" => true,
         _ => return Err("parameter \"aspect\" must be \"4:3\" or \"16:9\"".to_string()),
     };
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.widescreen = wide;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &wide, |menu| &mut menu.widescreen)
 }
 
 /// Encore's チャプターインデックスを作成 on a template menu: its chapter buttons link to the chapters that follow the
@@ -2590,11 +2568,7 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
 fn run_set_user_ops(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let ops = super::user_ops_param(params)?;
-    let Some(menu) = session.project.menu_mut(menu_id) else {
-        return Err(format!("menu {} does not exist", menu_id.0));
-    };
-    menu.prohibited_ops = ops;
-    Ok(empty_object())
+    set_on_pages(session, menu_id, &ops, |menu| &mut menu.prohibited_ops)
 }
 
 fn run_list(session: &mut Session, _params: &Value) -> CommandResult {
@@ -3424,6 +3398,55 @@ mod tests {
         assert_eq!(
             menu.buttons.first().map(|button| button.highlight_group),
             Some(1)
+        );
+        Ok(())
+    }
+
+    /// M6.898: the sound and the play of a menu set on one of its pages after the page was added go to all of them (the
+    /// other page was silent, and on a Blu-ray disc its video started over), and the end action stays the page's.
+    #[test]
+    fn the_settings_of_a_menu_go_to_its_pages() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("page-settings")?;
+        let sound = dir.path().join("music.wav");
+        std::fs::write(&sound, b"RIFF")?;
+        let mut session = Session::new();
+        let first = value_u64(&session.execute("menu.create", &obj(&[]))?, "menu")?;
+        let page = obj(&[("menu", Value::from(first))]);
+        let second = value_u64(&session.execute("menu.addPage", &page)?, "menu")?;
+        let asset = session.project.add_asset(&sound)?;
+        let clip = dir.path().join("clip.m2v");
+        std::fs::write(&clip, b"")?;
+        let video = session.project.add_asset(&clip)?;
+        let found = session.project.assets.get_mut(&video).ok_or("asset")?;
+        found.kind = disccraft_project::AssetKind::Video;
+        let settings = [
+            ("menu.setBackground", "video", Value::from(video.0)),
+            ("menu.setAudio", "asset", Value::from(asset.0)),
+            ("menu.setDuration", "seconds", Value::from(9)),
+            ("menu.setAnimateButtons", "on", Value::from(true)),
+            ("menu.setLoopPoint", "timecode", Value::from("00;00;02;00")),
+            ("menu.setLoops", "loops", Value::from(3)),
+            ("menu.setAspect", "aspect", Value::from("16:9")),
+            ("menu.setRichHighlights", "on", Value::from(true)),
+            ("menu.setEndAction", "target", Value::from("stop")),
+        ];
+        // Some on the first page, some on the second.
+        for (index, (command, name, value)) in settings.into_iter().enumerate() {
+            let menu = if index % 2 == 1 { first } else { second };
+            session.execute(command, &obj(&[("menu", Value::from(menu)), (name, value)]))?;
+        }
+        let found = |id: u64| session.project.menu(MenuId(id)).cloned().ok_or("menu");
+        let (first, second) = (found(first)?, found(second)?);
+        for menu in [&first, &second] {
+            assert_eq!(menu.audio, Some(asset));
+            assert_eq!(menu.duration_seconds, Some(9));
+            assert!(menu.animate_buttons && menu.widescreen && menu.rich_highlights);
+            assert_eq!(menu.loops, Some(disccraft_project::MenuLoops::Times(3)));
+            assert!(menu.effective_loop_point().is_some());
+        }
+        assert_eq!(
+            (first.end_action, second.end_action),
+            (Link::NotSet, Link::Stop)
         );
         Ok(())
     }

@@ -16,6 +16,7 @@ pub mod index;
 pub mod mobj;
 pub mod mpls;
 pub mod outline;
+pub mod whole;
 
 use std::fmt;
 

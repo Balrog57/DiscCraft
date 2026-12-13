@@ -602,6 +602,86 @@ mod tests {
         Ok(())
     }
 
+    /// M6.907: a disc's own subtitles (a `.sup`, a VobSub) that cannot be read: the build stopped at them after the
+    /// conversions, and Project Check, which looked whether the files are there, said nothing.
+    #[test]
+    fn a_discs_own_subtitles_that_cannot_be_read_are_found() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-discsubs")?;
+        let mut project = Project::default();
+        let film = dir.path().join("a.m2v");
+        std::fs::write(&film, video(15)?)?;
+        let film = project.add_asset(&film)?;
+        let timeline = project.add_timeline(film, None)?;
+        // One segment, the end of a set, 1 second in.
+        let mut sup = b"PG".to_vec();
+        sup.extend_from_slice(&90_000_u32.to_be_bytes());
+        sup.extend_from_slice(&[0, 0, 0, 0, 0x80, 0, 0]);
+        let unit = disccraft_spu::encode_spu(
+            &disccraft_spu::Bitmap {
+                width: 8,
+                height: 8,
+                pixels: vec![1; 64],
+            },
+            &disccraft_spu::SpuParams {
+                x: 100,
+                y: 100,
+                colors: [0, 1, 2, 3],
+                alpha: [0, 15, 15, 0],
+                forced: false,
+                stop_delay: None,
+            },
+        )?;
+        let header = format!("size: 720x480\npalette: ffffff{}\n", ", 000000".repeat(15));
+        let (idx, sub) = disccraft_transcode::vobsub_files(&header, Some("en"), &[(1.0, unit)]);
+        let files: [(&str, &[u8], Option<&[u8]>, &str); 7] = [
+            ("good.sup", &sup, None, ""),
+            ("cut.sup", &sup[..9], None, "not a whole PGS (.sup) file"),
+            ("empty.sup", b"", None, "not a whole PGS (.sup) file"),
+            ("good.idx", idx.as_bytes(), Some(&sub), ""),
+            ("alone.idx", idx.as_bytes(), None, "alone.sub"),
+            ("text.idx", b"hello", Some(&sub), "palette"),
+            (
+                "other.idx",
+                idx.as_bytes(),
+                Some(&[0x55; 4096]),
+                "no subpicture at 0x0",
+            ),
+        ];
+        for (name, bytes, beside, expected) in files {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes)?;
+            if let Some(beside) = beside {
+                std::fs::write(path.with_extension("sub"), beside)?;
+            }
+            let asset = project.add_asset(&path)?;
+            let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+            found.subtitles = vec![disccraft_project::SubtitleTrack {
+                asset,
+                stream: 0,
+                language: "en".to_owned(),
+                group: 0,
+                spans: Vec::new(),
+            }];
+            for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+                project.settings.kind = kind;
+                let stops = build_stops(&project);
+                if expected.is_empty() {
+                    assert_eq!(stops, [], "{name}");
+                    continue;
+                }
+                let [stop] = stops.as_slice() else {
+                    return Err(format!("{name}: {stops:?}").into());
+                };
+                assert_eq!(
+                    (stop.code, stop.item),
+                    ("unreadableFile", StopItem::Asset(asset))
+                );
+                assert!(stop.text.contains(expected), "{name}: {}", stop.text);
+            }
+        }
+        Ok(())
+    }
+
     /// An RGB picture of 64 x 64 as a PNG.
     fn picture() -> Result<Vec<u8>, Box<dyn Error>> {
         let mut bytes = Vec::new();

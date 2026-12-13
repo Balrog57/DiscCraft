@@ -82,6 +82,14 @@ impl ImageSource {
         self.len() == 0
     }
 
+    /// What is said when `what` of the disc goes on to the image's byte `end`, past its last (M6.904).
+    fn cut_short(&self, what: &str, end: u64) -> UdfError {
+        invalid(format!(
+            "it is cut short or damaged: it has {} bytes, and {what} goes on to byte {end}",
+            self.len()
+        ))
+    }
+
     /// Fills `buf` from the image's byte `offset` on.
     ///
     /// # Errors
@@ -93,7 +101,7 @@ impl ImageSource {
             .checked_add(wanted)
             .ok_or_else(|| invalid("read past the end"))?;
         if end > self.len() {
-            return Err(invalid("read past the image's end"));
+            return Err(self.cut_short("what is read", end));
         }
         let mut filled = 0_usize;
         let mut start = 0_u64;
@@ -147,6 +155,8 @@ pub struct DiscFile {
     pub path: String,
     /// Its bytes.
     pub size: u64,
+    /// When it was last changed, as its entry says (UNIX seconds, M6.902); `None` when the entry has no date.
+    pub modified: Option<i64>,
     pieces: Vec<Piece>,
     /// The image sector of its (extended) file entry.
     entry_sector: u64,
@@ -509,14 +519,16 @@ enum Extent {
 /// A (extended) file entry: the file's length and allocation.
 struct Entry {
     size: u64,
+    /// Its Modification Date and Time.
+    modified: Option<i64>,
     extents: Vec<Extent>,
 }
 
 /// Reads a file entry (ECMA-167 4/14.9) or an extended file entry (4/14.17).
 fn parse_entry(entry: &[u8]) -> Result<Entry, UdfError> {
-    let (ea_len_at, ads_from) = match u16_at(entry, 0)? {
-        TAG_FILE_ENTRY => (168, 176),
-        TAG_EXTENDED_FILE_ENTRY => (208, 216),
+    let (ea_len_at, ads_from, modified_at) = match u16_at(entry, 0)? {
+        TAG_FILE_ENTRY => (168, 176, 84),
+        TAG_EXTENDED_FILE_ENTRY => (208, 216, 92),
         other => {
             return Err(invalid(format!(
                 "tag {other} where a file entry was expected"
@@ -538,7 +550,13 @@ fn parse_entry(entry: &[u8]) -> Result<Entry, UdfError> {
         3 => vec![Extent::Embedded(ads.to_vec())],
         other => return Err(invalid(format!("allocation descriptors of type {other}"))),
     };
-    Ok(Entry { size, extents })
+    Ok(Entry {
+        size,
+        modified: entry
+            .get(modified_at..)
+            .and_then(crate::desc::read_timestamp),
+        extents,
+    })
 }
 
 /// The short_ad or long_ad of `ads`, each `step` bytes, its place read by `place`.
@@ -602,8 +620,8 @@ impl Walk<'_> {
         Ok((parse_entry(&sector)?, at))
     }
 
-    /// Where `entry`'s data is, in the image.
-    fn pieces(&self, entry: &Entry, reference: u16) -> Result<Vec<Piece>, UdfError> {
+    /// Where the data of `path`, of the entry `entry`, is in the image.
+    fn pieces(&self, path: &str, entry: &Entry, reference: u16) -> Result<Vec<Piece>, UdfError> {
         let mut pieces = Vec::with_capacity(entry.extents.len());
         let mut left = entry.size;
         for extent in &entry.extents {
@@ -618,8 +636,9 @@ impl Walk<'_> {
                 } => {
                     let len = u64::from(*bytes).min(left);
                     let sector = self.volume.sector(own.unwrap_or(reference), *block)?;
-                    if sector.saturating_mul(SECTOR).saturating_add(len) > self.image.len() {
-                        return Err(invalid("file data out of range"));
+                    let end = sector.saturating_mul(SECTOR).saturating_add(len);
+                    if end > self.image.len() {
+                        return Err(self.image.cut_short(path, end));
                     }
                     pieces.push(Piece::At {
                         byte: sector.saturating_mul(SECTOR),
@@ -657,10 +676,19 @@ impl Walk<'_> {
             .budget
             .checked_sub(entry.size.max(SECTOR))
             .ok_or_else(|| invalid("folders too large"))?;
-        let pieces = self.pieces(&entry, icb.0)?;
+        let pieces = self.pieces(
+            if prefix.is_empty() {
+                "the root folder"
+            } else {
+                prefix
+            },
+            &entry,
+            icb.0,
+        )?;
         let listing = DiscFile {
             path: prefix.to_string(),
             size: entry.size,
+            modified: entry.modified,
             pieces,
             entry_sector,
         };
@@ -682,10 +710,11 @@ impl Walk<'_> {
                 self.folder(fid.icb, &path, depth + 1)?;
             } else {
                 let (file, entry_sector) = self.entry(fid.icb)?;
-                let pieces = self.pieces(&file, fid.icb.0)?;
+                let pieces = self.pieces(&path, &file, fid.icb.0)?;
                 self.listing.files.push(DiscFile {
                     path,
                     size: file.size,
+                    modified: file.modified,
                     pieces,
                     entry_sector,
                 });
@@ -1053,6 +1082,14 @@ mod tests {
         let (first, second) = (dir.join("layer0.dat"), dir.join("layer1.dat"));
         std::fs::write(&first, &whole[..cut])?;
         std::fs::write(&second, &whole[cut..])?;
+        // The first part alone is an image cut short, which says so and names the file (M6.904).
+        let error = list_files(&ImageSource::open(std::slice::from_ref(&first))?)
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+        assert!(
+            error.contains("cut short") && error.contains("VIDEO_TS/VTS_01_1.VOB goes on to byte"),
+            "{error}"
+        );
         let parts = ImageSource::open(&[first, second])?;
         assert_eq!(parts.len(), u64::try_from(whole.len())?);
         check(&parts)?;

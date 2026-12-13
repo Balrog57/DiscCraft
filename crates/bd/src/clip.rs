@@ -110,7 +110,7 @@ pub(crate) fn prepare_clip(
         Some(hd) => hd_presentation_times(title, hd)?,
         None => presentation_times(title)?,
     };
-    let (inputs, streams) = build_inputs(
+    let (mut inputs, streams) = build_inputs(
         title,
         hd,
         number,
@@ -135,6 +135,12 @@ pub(crate) fn prepare_clip(
             None => video_coding(settings, title.wide),
         },
     };
+    let rate = match video_stream.coding {
+        StreamCoding::Mpeg2Video { frame_rate, .. }
+        | StreamCoding::H264Video { frame_rate, .. } => frame_rate,
+        _ => frame_rate(settings.standard),
+    };
+    time_subtitles(&mut inputs, rate, u64::from(presentation_start) * 2);
     let marks = chapter_marks(presentation_start, &title.chapter_starts)?;
     let mut prepared = PreparedClip {
         number,
@@ -149,6 +155,36 @@ pub(crate) fn prepare_clip(
     prepared.marks = on_entry_points(&prepared.marks, &prepared.entry_points());
     prepared.start_at_600()?;
     Ok(prepared)
+}
+
+/// M6.884: has a player decode the subtitles in `inputs` before they are shown ([`disccraft_pgs::time_display_sets`]),
+/// not before the video starts at `start` (90 kHz), and their compositions name its frame rate, of code `rate`.
+fn time_subtitles(inputs: &mut [EsInput], rate: u8, start: u64) {
+    for input in inputs {
+        if input.kind != StreamKind::Pgs {
+            continue;
+        }
+        let segments = std::mem::take(&mut input.units)
+            .into_iter()
+            .map(|unit| disccraft_pgs::TimedSegment {
+                pts: unit.pts,
+                dts: unit.dts,
+                data: unit.data,
+            })
+            .collect();
+        input.units = disccraft_pgs::time_display_sets(segments, start)
+            .into_iter()
+            .map(|mut segment| {
+                disccraft_pgs::name_frame_rate(&mut segment.data, rate);
+                EsUnit {
+                    pts: segment.pts,
+                    dts: segment.dts,
+                    data: segment.data,
+                    random_access: false,
+                }
+            })
+            .collect();
+    }
 }
 
 /// Where every clip of a Blu-ray starts to be presented, in 45 kHz (a playlist's and a CLPI's times): 600 s, as
@@ -858,7 +894,7 @@ fn write_m2ts_with(
 
     if layout.late_packets > 0 {
         return Err(BdError::Mux(format!(
-            "{} late packets",
+            "the video and the sound together are more than a Blu-ray's stream carries ({} late packets)",
             layout.late_packets
         )));
     }
@@ -1110,6 +1146,57 @@ mod tests {
         };
         assert_eq!(same(&pg_units(&passed, 720, 480, 900_000)?), same(&cut));
         assert_eq!(same(&pg_units(&passed, 720, 480, u64::MAX)?), same(&whole));
+        Ok(())
+    }
+
+    /// M6.884: a subtitle's decoding starts before it is shown (the plane of 720 x 480 takes 972 ticks to clear, what
+    /// is as small as this one to decode and to draw takes one each), not before the video does; what is shown and
+    /// when stays; and its composition names the video's frame rate.
+    #[test]
+    fn subtitles_are_decoded_before_they_are_shown() -> Result<(), BdError> {
+        let cue = |start: i64, end: i64| disccraft_dvd::SubtitleCue {
+            start,
+            end,
+            bitmap: disccraft_menu::subtitle::CueBitmap {
+                x: 10,
+                y: 20,
+                width: 4,
+                height: 2,
+                pixels: vec![1; 8],
+            },
+            colors: [[255; 4]; 3],
+        };
+        let second = 27_000_000;
+        let drawn = SubtitleTrack {
+            language: None,
+            cues: vec![cue(0, second), cue(2 * second, 3 * second)],
+            segments: Vec::new(),
+        };
+        let units = pg_units(&drawn, 720, 480, u64::MAX)?;
+        let mut inputs = [super::EsInput {
+            pid: super::PG_PID,
+            kind: super::StreamKind::Pgs,
+            units: units.clone(),
+        }];
+        super::time_subtitles(&mut inputs, 7, 0);
+        let [input] = inputs;
+        assert_eq!(input.units.len(), units.len());
+        let compositions: Vec<(u64, u64, u8)> = input
+            .units
+            .iter()
+            .filter(|unit| unit.data.first() == Some(&0x16))
+            .map(|unit| (unit.dts, unit.pts, unit.data.get(7).copied().unwrap_or(0)))
+            .collect();
+        assert_eq!(
+            compositions,
+            [
+                (0, 0, 0x70),
+                (90_000 - 1, 90_000, 0x70),
+                (180_000 - 973, 180_000, 0x70),
+                (270_000 - 1, 270_000, 0x70),
+            ]
+        );
+        assert!(input.units.iter().all(|unit| unit.dts <= unit.pts));
         Ok(())
     }
 

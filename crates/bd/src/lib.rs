@@ -17,6 +17,7 @@ mod hd;
 mod menus;
 mod nav;
 mod pages;
+mod pieces;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

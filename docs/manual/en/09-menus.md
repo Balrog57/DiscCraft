@@ -91,9 +91,9 @@ the arrows below the viewer.
 > - In the Links list, select a page via Menu Name ▸ **Page n**
 > - In Blu-ray, pages are combined into one menu, so switching pages only changes the buttons and page image; background
 >   video and menu audio continue without stopping. This requires pages to have the same background, audio, length, and
->   loop settings as the first page (as created by **Add New Page**) and a maximum of 254 pages (the number of images
->   does not matter). Otherwise, each page is built as a separate menu, and switching pages restarts playback from the
->   beginning
+>   loop settings as the first page (as created by **Add New Page**), no **End Action** of their own that differs from
+>   the first page's, and a maximum of 254 pages (the number of images does not matter). Otherwise, each page is built
+>   as a separate menu, and switching pages restarts playback from the beginning
 > - Pop-up Menu pages appear together above the title ([Blu-ray](16-bluray.md#16-making-a-blu-ray-disc)). In DVD, each
 >   page is always a separate menu
 
@@ -331,6 +331,9 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 >   menus/projects)
 > - Compare on canvas via **View ▸ Show Normal Subpicture / Show Selected Subpicture / Show Activated Subpicture**
 >   (Ctrl+3 / Ctrl+4 / Ctrl+5); **View ▸ Show Menu Image** (Ctrl+2) shows the menu without them again
+> - A DVD menu has 16 colors for all its highlights. Each color that shows somewhere counts (a group no button uses, a
+>   color no highlight contains, or an opacity of 0% does not). Only when there are more do the most similar ones share
+>   one
 > - Per-button group selection and transparent highlights are covered in
 >   [Setting Highlight Colors Per Button](17-advanced.md#175-setting-highlight-colors-per-button)
 
@@ -341,8 +344,10 @@ Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 - Background is color / image / video asset (not timeline). Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
 - Adding video to PSD-created menus replaces the bottom PSD layer (background); other layers (buttons, text,
   decorations) remain on top. Setting Video to **None** in Motion tab restores PSD background. Editing in PhotoCraft or
-  exporting uses PSD as-is; reloading keeps video. Multi-page menus apply video to all pages with same background
-  (Encore pages are single-background menus)
+  exporting uses PSD as-is; reloading keeps video
+- On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
+  highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
+  all pages are one menu). **End Action** and **Override** are set for each page
 - **Loop #** (how many times it loops) and loop points, Duration (max 254 seconds for menus)
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…) and **Override**
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background

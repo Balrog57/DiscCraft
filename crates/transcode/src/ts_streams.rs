@@ -41,6 +41,35 @@ fn stream_types(head: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
+/// The PIDs of the sound streams of the transport stream at `path` that the media reader reads, in the order it
+/// numbers them (M6.901): the programme map table's, whatever their PIDs. It reads MPEG audio (0x03, 0x04), AAC (0x0F),
+/// a Blu-ray's LPCM (0x80), Dolby Digital (0x81) and Dolby Digital Plus (0x84, 0x87, 0xA1), and passes over DTS and
+/// Dolby TrueHD. `None` as for [`ts_stream_types`].
+#[must_use]
+pub fn ts_sound_pids(path: &Path) -> Option<Vec<u16>> {
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(path)
+        .ok()?
+        .take(HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    sound_pids(&head)
+}
+
+/// [`ts_sound_pids`] of the bytes of a file's head.
+fn sound_pids(head: &[u8]) -> Option<Vec<u16>> {
+    Some(
+        programme(head)?
+            .1
+            .into_iter()
+            .filter(|(kind, _)| {
+                matches!(kind, 0x03 | 0x04 | 0x0F | 0x80 | 0x81 | 0x84 | 0x87 | 0xA1)
+            })
+            .map(|(_, pid)| pid)
+            .collect(),
+    )
+}
+
 /// Where a file's head of transport packets starts and how long each is: 188 bytes, or a Blu-ray's 192 (four
 /// bytes in front of each); `None` when it is not one.
 pub(crate) fn packet_layout(head: &[u8]) -> Option<(usize, usize)> {
@@ -233,6 +262,21 @@ mod tests {
             stream_types(&stream(&[(0x02, 0x1011)], 0)),
             Some(vec![0x02])
         );
+        // M6.901: the sound streams the reader numbers, in the table's order, not their PIDs'.
+        let mixed = [
+            (0x1B, 0x1011),
+            (0x82, 0x1103),
+            (0x81, 0x1102),
+            (0x83, 0x1101),
+            (0x84, 0x1104),
+            (0x80, 0x1100),
+            (0x90, 0x1200),
+        ];
+        assert_eq!(
+            super::sound_pids(&stream(&mixed, 4)),
+            Some(vec![0x1102, 0x1104, 0x1100])
+        );
+        assert_eq!(super::sound_pids(b"not a TS"), None);
         // Not a transport stream, or cut off before its tables: no answer.
         assert_eq!(stream_types(b"\x00\x00\x01\xBA not a TS"), None);
         let whole = stream(&types, 0);

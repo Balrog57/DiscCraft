@@ -283,6 +283,16 @@ impl Timeline {
 }
 
 impl Project {
+    /// M6.893: the video picture the editor shows the pop-up menu `menu` over (its Background Timeline and Frame): the
+    /// video that plays there and the time in its file. `frames` as for [`Timeline::in_clips`].
+    pub fn popup_picture(&self, menu: &Menu, frames: ClipFrames<'_>) -> Option<(AssetId, Tick)> {
+        let background = menu.popup_background.filter(|_| menu.popup)?;
+        let timeline = self.timelines.get(&background.timeline)?;
+        let rate = self.settings.frame_rate();
+        let (video, time, _) = timeline.in_clips(rate, background.time, frames);
+        Some((video, time))
+    }
+
     /// What a video thumbnail linked to `link` shows (Encore): a timeline's chapter (its poster frame, or the
     /// chapter) of a video that is online, a slideshow's first slide, or the first entry of a playlist or a chapter
     /// playlist. `None` for other links (and empty lists), which leave the thumbnail's own pixels. `frames` tells how
@@ -585,6 +595,20 @@ mod tests {
                 (c, 275, Some(45)),
             ]
         );
+        // M6.893: so is the one a pop-up menu is shown over in the editor (it took the first clip's, at the
+        // timeline's time).
+        let menu = project.add_menu(None)?;
+        for (frame, shown) in [(69, (a, 99)), (85, (b, 5)), (140, (c, 15))] {
+            let popup = project.menu_mut(menu).ok_or("no menu")?;
+            popup.popup_background = Some(crate::PopupBackground {
+                timeline,
+                time: rate.tick_of(frame),
+            });
+            popup.popup = true;
+            let popup = project.menu(menu).ok_or("no menu")?;
+            let (video, time) = project.popup_picture(popup, &frames).ok_or("no picture")?;
+            assert_eq!((video, rate.frame_at(time)), shown);
+        }
         // The second clip's length not known: what is past it is taken to be in it.
         assert_eq!(shown(&project, &|_| None).get(5), Some(&(b, 50, None)));
         Ok(())

@@ -8,8 +8,8 @@ use std::path::Path;
 use disccraft_project::{Project, Timeline, TimelineId, VideoStandard};
 
 use super::{
-    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, asset_path, capacity_bits, positive_seconds,
-    slideshow_seconds, title_sound,
+    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, SoundRate, asset_path, capacity_bits,
+    positive_seconds, slideshow_seconds, title_sound,
 };
 
 /// The usual target and peak bitrate of H.264 HD video, kilobits per second (Encore's default A/V maximum is
@@ -203,11 +203,7 @@ fn hd_budget_with(
         let encoded = encoded * weight;
         let kept_bits = kept_bytes as f64 * 8.0;
         let sound = title_sound(project, timeline, seconds)?;
-        let sounds = u32::try_from(timeline.audio.len().max(1)).unwrap_or(u32::MAX);
-        let playing = sound
-            .playing
-            .saturating_add(PER_SOUND_BITRATE.saturating_mul(sounds));
-        most_sound = most_sound.max(playing);
+        most_sound = most_sound.max(sound_in_stream(timeline, sound));
         let bits = f64::from(sound.average) * seconds + kept_bits;
         video_seconds += encoded;
         audio_bits += bits;
@@ -231,10 +227,7 @@ fn hd_budget_with(
     };
     // The video's peak and the sound go in the transport stream together (M6.347): much sound (many channels of
     // 24-bit 192 kHz LPCM) leaves the video less.
-    let room_kbps = BD_STREAMS_BITRATE
-        .saturating_sub(TABLES_BITRATE)
-        .saturating_sub(most_sound)
-        / 1000;
+    let room_kbps = video_room_kbps(most_sound);
     if room_kbps < floor {
         return Err(DvdError::Invalid(format!(
             "the sound ({most_sound} bit/s) leaves the HD video too little of the Blu-ray's stream ({room_kbps} \
@@ -280,6 +273,82 @@ fn hd_budget_with(
         timelines,
         room_kbps,
     }))
+}
+
+/// What the `sound` of `timeline` takes of a Blu-ray's stream with the room its packets leave empty, bits a second.
+fn sound_in_stream(timeline: &Timeline, sound: SoundRate) -> u32 {
+    let sounds = u32::try_from(timeline.audio.len().max(1)).unwrap_or(u32::MAX);
+    sound
+        .playing
+        .saturating_add(PER_SOUND_BITRATE.saturating_mul(sounds))
+}
+
+/// What sound that takes `sound` bits a second of a Blu-ray's stream leaves the video, kilobits a second.
+fn video_room_kbps(sound: u32) -> u32 {
+    BD_STREAMS_BITRATE
+        .saturating_sub(TABLES_BITRATE)
+        .saturating_sub(sound)
+        / 1000
+}
+
+/// A title of a Blu-ray with a clip whose own bit rate (its asset's transcode setting) is more than its sound leaves the
+/// video of the stream (M6.909). The rates DiscCraft works out stay under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipOverRoom {
+    /// The title.
+    pub timeline: TimelineId,
+    /// The clip's name.
+    pub clip: String,
+    /// The target bit rate chosen for it, kilobits a second.
+    pub video_kbps: u32,
+    /// The title's sound, kilobits a second.
+    pub sound_kbps: u32,
+    /// What that leaves the video, kilobits a second.
+    pub room_kbps: u32,
+}
+
+impl ClipOverRoom {
+    /// What is wrong with it, for the Project Check.
+    #[must_use]
+    pub fn problem(&self) -> String {
+        format!(
+            "cannot send {} at its bit rate of {} kbit/s beside {} kbit/s of sound: a Blu-ray's stream has room for {} \
+             kbit/s",
+            self.clip, self.video_kbps, self.sound_kbps, self.room_kbps
+        )
+    }
+}
+
+/// The titles of a Blu-ray that have a clip over the room its sound leaves, each with its clip of the highest rate. One
+/// whose sound cannot be read is left out.
+#[must_use]
+pub fn clips_over_room(project: &Project) -> Vec<ClipOverRoom> {
+    let own_rates = |project: &Project| {
+        let mut assets = project.assets.values();
+        assets.any(|asset| asset.bluray_transcode.is_some())
+    };
+    if !(project.settings.bd_encodes_titles() && own_rates(project)) {
+        return Vec::new();
+    }
+    // (With the clips' own sounds, which the build joins.)
+    let project = &super::with_clip_sounds(project);
+    let over = project.timelines.values().filter_map(|timeline| {
+        let videos = timeline.videos().into_iter();
+        let (video, rate) = videos
+            .filter_map(|id| Some((id, super::fixed_video_bitrate(project, id)?)))
+            .max_by_key(|(_, rate)| *rate)?;
+        // (At its own rate, however long it plays: that of a title without end.)
+        let sound = title_sound(project, timeline, f64::INFINITY).ok()?;
+        let found = ClipOverRoom {
+            timeline: timeline.id,
+            clip: project.assets.get(&video)?.name.clone(),
+            video_kbps: rate / 1000,
+            sound_kbps: sound.playing / 1000,
+            room_kbps: video_room_kbps(sound_in_stream(timeline, sound)),
+        };
+        (found.video_kbps > found.room_kbps).then_some(found)
+    });
+    over.collect()
 }
 
 /// How long `timeline` plays (its clips, each with its trim in frames of the disc's standard rate, and the empty
@@ -360,7 +429,7 @@ fn timeline_seconds(
 
 #[cfg(test)]
 mod tests {
-    use super::{HdBudget, hd_budget_with_probe};
+    use super::{HdBudget, clips_over_room, hd_budget_with_probe};
     use crate::DvdError;
     use disccraft_project::{BdVideo, Capacity, ClipTrim, DiscKind, Project};
     use std::path::Path;
@@ -622,6 +691,21 @@ mod tests {
             let budget = budget(&project, 600.0)?.ok_or("no budget")?;
             assert_eq!(budget.max_kbps, peak, "{channels} {rate}: {budget:?}");
             assert!(budget.target_kbps <= peak, "{budget:?}");
+            // M6.909: a bit rate chosen for the clip is not lowered, so one over that room is said.
+            assert_eq!(clips_over_room(&project), []);
+            for (kbps, over) in [(peak, false), (40_000, peak < 40_000)] {
+                let movie = project.assets.get_mut(&movie).ok_or("no movie")?;
+                movie.bluray_transcode = Some(disccraft_project::BlurayTranscode {
+                    kbps,
+                    max_kbps: 40_000,
+                    preset: String::new(),
+                    quality: disccraft_project::BEST_QUALITY,
+                    mode: disccraft_project::TranscodeMode::Vbr,
+                });
+                let found = clips_over_room(&project);
+                let rooms: Vec<u32> = found.iter().map(|found| found.room_kbps).collect();
+                assert_eq!(rooms, if over { vec![peak] } else { vec![] }, "{kbps}");
+            }
         }
         Ok(())
     }

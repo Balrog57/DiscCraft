@@ -2,8 +2,8 @@ use crate::IfoError;
 use crate::attr::{AudioAttr, VideoAttr};
 use crate::bytes::{Reader, SECTOR, Writer, u32_from_usize};
 use crate::menu::{
-    CellAddress, read_c_adt, read_pgci_ut, read_vobu_admap, write_c_adt, write_pgci_ut,
-    write_vobu_admap,
+    CellAddress, cells_end, read_c_adt, read_pgci_ut, read_vobu_admap, vobs_before_gap,
+    write_c_adt, write_pgci_ut, write_vobu_admap,
 };
 use crate::pgc::{Pgc, read_pgc, write_pgc};
 
@@ -276,7 +276,8 @@ struct VmgiPointers {
     has_menus: bool,
     /// Whether the VMGM has a VOBS (VIDEO_TS.VOB); menus of commands only have none (M6.717).
     has_vobs: bool,
-    vobs_sectors: u32,
+    /// Its sectors and those of the gap before the BUP.
+    vobs_with_gap: u32,
 }
 
 fn validate_vmgi(v: &Vmgi) -> Result<(), IfoError> {
@@ -653,24 +654,14 @@ fn read_vmgi_pointers(
     let expected_base = (ifo_sectors as u64)
         .checked_mul(2)
         .and_then(|x| x.checked_sub(1))
-        .and_then(|x| x.checked_add(u64::from(crate::BUP_GAP_SECTORS)))
         .ok_or_else(|| IfoError("VMG set size overflow".to_string()))?;
-    let last_set_u64 = u64::from(last_set);
-
-    if !has_vobs && last_set_u64 != expected_base {
-        return Err(IfoError("bad VMG set last sector".to_string()));
-    }
-    if has_vobs && last_set_u64 < expected_base {
-        return Err(IfoError("bad VMG set last sector".to_string()));
-    }
-
-    let vobs_sectors = if has_vobs {
-        u32::try_from(
-            last_set_u64
-                .checked_sub(expected_base)
-                .ok_or_else(|| IfoError("VMG set size overflow".to_string()))?,
-        )
-        .map_err(|_| IfoError("VMGM VOBS size too large".to_string()))?
+    // What is between the IFO and the BUP: the menu VOBS, when there is one, and the gap (M6.900: DiscCraft's of
+    // `BUP_GAP_SECTORS`, or whatever another tool left).
+    let between = u64::from(last_set)
+        .checked_sub(expected_base)
+        .ok_or_else(|| IfoError("bad VMG set last sector".to_string()))?;
+    let vobs_with_gap = if has_vobs {
+        u32::try_from(between).map_err(|_| IfoError("VMGM VOBS size too large".to_string()))?
     } else {
         0
     };
@@ -684,7 +675,7 @@ fn read_vmgi_pointers(
         vobu,
         has_menus,
         has_vobs,
-        vobs_sectors,
+        vobs_with_gap,
     })
 }
 
@@ -737,13 +728,17 @@ fn read_optional_menus(
     tables.add("VMGM_VOBU_ADMAP", pointers.vobu, vobu_len)?;
 
     // The audio attributes live in the VMGI_MAT; `read_vmgi` fills them in.
+    let vobs_sectors = vobs_before_gap(
+        pointers.vobs_with_gap,
+        cells_end(cells.iter().map(|cell| cell.last_sector)),
+    );
     Ok(Some(VmgMenus {
         audio: None,
         language: unit.language,
         pgcs,
         cells,
         vobu_starts,
-        vobs_sectors: pointers.vobs_sectors,
+        vobs_sectors,
     }))
 }
 
@@ -1226,6 +1221,40 @@ mod tests {
         let data = write_vmgi(&v)?;
         let back = read_vmgi(&data)?;
         assert_eq!(back, v);
+        Ok(())
+    }
+
+    /// M6.900: another tool leaves another gap before the BUP than DiscCraft's 16 sectors, or none.
+    #[test]
+    fn another_gap_before_the_bup_reads() -> Result<(), IfoError> {
+        let with_menus = sample_vmgi_with_menus();
+        let vobs = with_menus.menus.as_ref().map_or(0, |m| m.vobs_sectors);
+        for (v, vobs) in [(sample_vmgi(), 0), (with_menus, vobs)] {
+            let data = write_vmgi(&v)?;
+            let last = Reader::new(&data).u32(0x00C)?;
+            let ifo = u32::try_from(vmgi_sectors(&v)?)
+                .map_err(|_| IfoError("test overflow".to_string()))?;
+            for gap in [0, 3, 16] {
+                let other = with_u32(&data, 0x00C, last - crate::BUP_GAP_SECTORS + gap);
+                assert_eq!(read_vmgi(&other)?, v, "gap {gap}");
+                let places = crate::read_manager_places(&other)?;
+                assert_eq!(places.set.ifo_sectors, ifo);
+                assert_eq!(places.set.menu_vobs, (vobs > 0).then_some(ifo));
+                assert_eq!(places.set.menu_sectors, vobs);
+                assert_eq!(places.set.bup, ifo + vobs + gap);
+                assert_eq!(places.title_sets, 2);
+                assert_eq!(places.starts, [(1, 100), (2, 200)]);
+            }
+            // A BUP inside the IFO.
+            let short = with_u32(&data, 0x00C, ifo);
+            assert!(read_vmgi(&short).is_err());
+            assert!(crate::read_manager_places(&short).is_err());
+            // Cut short, empty, or a title set's.
+            let cut = data.get(..data.len() - 1).unwrap_or_default();
+            assert!(crate::read_manager_places(cut).is_err());
+            assert!(crate::read_manager_places(&[]).is_err());
+            assert!(crate::read_title_set_places(&data).is_err());
+        }
         Ok(())
     }
 

@@ -18,7 +18,7 @@ use disccraft_transcode::{BluRayFlac, Standard, TranscodeOptions, probe_seconds,
 use crate::DvdError;
 
 mod hd_budget;
-pub use hd_budget::{HdBudget, hd_budget, hd_default_kbps};
+pub use hd_budget::{ClipOverRoom, HdBudget, clips_over_room, hd_budget, hd_default_kbps};
 
 /// LPCM stereo bitrate (a WAV audio track, used as it is).
 pub(crate) const LPCM_STEREO_BITRATE: u32 = 1_536_000;
@@ -1435,7 +1435,9 @@ pub(crate) fn rate_mode(project: &Project, input: &Path) -> disccraft_transcode:
 }
 
 /// Whether the video of `input` is transcoded as film (Encore's NTSC DV 23.976 presets: 23.976 progressive pictures
-/// shown by 3:2 pulldown): its asset's own setting, on an NTSC DVD.
+/// shown by 3:2 pulldown), on an NTSC DVD: as its asset's own setting says, and (M6.883) when that is Automatic, a video
+/// that is film ([`disccraft_transcode::is_film`]). Every fourth of its pictures was on the disc twice before. Not one
+/// whose frames are to be blended: they are for a disc of another rate than its own.
 pub(crate) fn film_of(project: &Project, input: &Path) -> bool {
     project.settings.kind == DiscKind::Dvd
         && project.settings.standard == VideoStandard::Ntsc
@@ -1443,7 +1445,10 @@ pub(crate) fn film_of(project: &Project, input: &Path) -> bool {
             .assets
             .values()
             .find(|asset| asset.media_file().as_ref() == input)
-            .is_some_and(|asset| asset.transcode_film && asset.transcode_kbps.is_some())
+            .is_some_and(|asset| match asset.transcode_kbps {
+                Some(_) => asset.transcode_film,
+                None => !asset.frame_blend && disccraft_transcode::is_film(input),
+            })
 }
 
 /// How hard the transcode of `input` searches for motion (M6.326, Encore's quality): its asset's DVD preset's on a

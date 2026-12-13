@@ -57,4 +57,7 @@ timeline in the order they will play (allowing you to watch extras in any order)
   of type **Next** link to the next page, and buttons of type **Previous** link to the previous page. Remove unused
   items on each page: chapter buttons after the last chapter, **Next** on the last page, and **Previous** on the first
   page (keep any **Previous / Next** buttons that are already linked elsewhere, such as to the Main Menu).
+- After adding or deleting chapters, use **Create Multi-Page Chapter Index** again on the first page to bring the pages
+  up to date. The pages that exist are used again and keep your changes; the last page gets its missing buttons back,
+  pages are added when there are more chapters, and pages left without a chapter are removed.
 - The maximum number of chapter buttons per page is 18.

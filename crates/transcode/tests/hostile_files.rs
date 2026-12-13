@@ -91,6 +91,7 @@ fn read_everything(path: &Path, scratch: &Path) {
     let _ = t::picture_decodes(path);
     let _ = t::field_type(path);
     let _ = t::kept_fields(path, (30_000, 1_001));
+    let _ = t::is_film(path);
     let _ = t::mpeg2_gop_starts(path);
     let _ = t::ts_stream_types(path);
     let _ = t::file_chapters(path);

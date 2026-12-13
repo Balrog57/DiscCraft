@@ -16,7 +16,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 |---|---|
 | Cannot find a panel | The **Window** menu lists all panels (you can reopen them here even if closed with ×) |
 | Panel layout is messed up | Choose **Window ▸ Workspace ▸ Reset "Name"** |
-| Asset is "Offline" | You moved or renamed the asset file. Right-click in the Project panel and choose **Replace Asset…** to specify the new location |
+| Asset is "Offline" | You moved or renamed the asset file. Right-click in the Project panel and choose **Replace Asset…** to specify the new location. The other assets that moved with it are then found too |
 | The pop-up menu does not appear with the remote | Is it a Blu-ray project? Is **Set as Blu-ray Pop-up Menu** checked on the menu's **Pop-up** tab? Is the menu chosen as **Pop-up Menu** in the Properties of the timeline it should pop up over (**Check Project…** warns about a pop-up no timeline chooses)? A pop-up shows only while a title plays (not over a menu) |
 | No sound | Select the track to listen to using the speaker button in the Monitor header. DTS tracks do not play in the Monitor or Preview (but they are included on the disc). On Linux, you need the ALSA development package (such as `libasound2-dev`) |
 | Garbled characters | Switch the display language in **Edit ▸ Preferences…**, **Interface**, **Language**. Subtitles support UTF-8 / UTF-16 / Shift_JIS and recognize the older encodings of other languages; if a file still comes out garbled, save it as UTF-8 |
@@ -129,6 +129,8 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Deleted** | The selected item was deleted |
 | **Saved: ‹path›** | The project was saved there |
 | **Opened: ‹path›** | The project was opened |
+| **Opened: ‹path›. Files not found: ‹n› (‹name› first). Choose Replace Asset… for one, and the others that moved with it are found too.** | The project opened, but files of its assets are no longer where they were. Show it where the named one is ([Editing and Replacing](05-assets.md#editing-and-replacing)) |
+| **Other files found that had moved with it: ‹n›** | You showed one file with **Replace Asset…**, and other assets were found in the new place too |
 | **Exported: ‹path›** | The color set was written to that file |
 | **Blu-ray video set to ‹format›** | **Same as Source Frame Rate** gave the disc that format ([Matching the Disc's Frame Rate to a Video](05-assets.md#matching-the-discs-frame-rate-to-a-video)) |
 | **Language: ‹name› (could not save: ‹error›)** | The language changed, but the setting could not be saved: the next start uses the old one ([2.4](02-getting-started.md#24-where-settings-are-stored)) |
@@ -210,7 +212,7 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **‹message› It is linked to the project: save the project to keep it.**, **‹message› Some chapters did not fit even at the smallest size: shorten them there.** | Added to the message above |
 | **Cannot make the disc label: ‹reason›** | The reason says why |
 | **The disc's menu was not made: ‹reason›** | **Import from Blu-ray** took the playlist, but not the disc's first menu |
-| **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks** (and **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks (left out: ‹streams›)**, **Its menu: ‹n› buttons.**) | The playlist became a timeline (streams DiscCraft does not read were left out; the motion menu has that many buttons) |
+| **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks** (and **Imported playlist ‹n› of the Blu-ray: ‹n› clips, ‹n› chapters, ‹n› audio tracks (left out: ‹streams›)**, **Its menu: ‹n› buttons.**) | The playlist became a timeline (streams DiscCraft does not read were left out; the motion menu has that many buttons). **‹stream› (not in clip ‹n›)**: that clip of the playlist has not got the same stream. An audio track is silent there; DTS cannot start partway, so its whole track is left out |
 | **‹message› Taking the subtitles and sound out of the Blu-ray: ‹n› of ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n›**, **‹message› Tracks added from the Blu-ray: ‹n› (not taken out: ‹streams›)**, **‹message› Not taken out of the Blu-ray: ‹streams›** | Its subtitles and DTS sound (and the Dolby Digital of Dolby TrueHD sound) are taken out after the import, and become subtitle and audio tracks. A Dolby TrueHD stream without Dolby Digital in it is named among those not taken out as **‹stream› (no Dolby Digital in it)** |
 
 ### Writing a Disc

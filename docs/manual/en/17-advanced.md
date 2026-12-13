@@ -204,7 +204,9 @@ effort.
    and **Loop Point** if you do not want it to start from the beginning.
 4. Set **Duration** (maximum 254 seconds for menus) and the **End Action**, which is the destination when time runs out.
    Without an End Action, motion menus repeat, and still menus stop on the last frame.
-5. **Audio** is sound that continues playing while the menu is displayed. Still menus repeat based on the audio length.
+5. **Audio** is sound that continues playing while the menu is displayed. A still menu repeats after its **Duration**
+   (longer sound is cut there, and silence follows shorter sound). Without one (**Still** ticked) it repeats at the
+   length of the sound, or after 120 seconds when the sound is longer.
 
 **Adding Motion with EffectCraft**
 

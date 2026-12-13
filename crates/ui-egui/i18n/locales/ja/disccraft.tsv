@@ -1012,6 +1012,7 @@
 	Timeline Bitrate Too High	タイムラインのビットレートが高すぎます
 	Subtitle Text Overflow	字幕テキストのオーバーフロー
 	The timeline's bit rate is too high.	タイムラインのビットレートが高すぎます。
+	A clip's bit rate is too high for a Blu-ray beside the timeline's sound: {rate} Mbps at most.	クリップのビットレートが高く、タイムラインの音声と一緒には Blu-ray に入りません: 最大 {rate} Mbps。
 	Subtitle text does not fit.	字幕テキストが収まりません。
 	Subtitle overflow: subtitle track {n}, {a} to {b}	字幕のオーバーフロー: 字幕トラック {n}、{a}〜{b}
 	Subtitle overflow: slide {n}	字幕のオーバーフロー: スライド {n}
@@ -1738,6 +1739,7 @@ xmp:tiff	Copyright	著作権
 	{before} Tracks added from the Blu-ray: {count}	{before} Blu-ray からトラックを追加しました: {count} 本
 	{before} Tracks added from the Blu-ray: {count} (not taken out: {streams})	{before} Blu-ray からトラックを追加しました: {count} 本 (取り出さなかったもの: {streams})
 	{stream} (no Dolby Digital in it)	{stream} (Dolby Digital が入っていない)
+	{stream} (not in clip {clip})	{stream} (クリップ {clip} にない)
 	the rest	残り
 	The drive does not tell where the dual-layer disc's first layer ends, so the layer break (sector {wanted}) cannot be placed.	ドライブが 2 層ディスクの 1 層目の終わりを教えないので、レイヤーブレーク (セクター {wanted}) を置けません。
 	The disc's first layer is fixed at {disc} sectors, but the image's layer break is at sector {wanted}. Use a blank DVD+R DL.	ディスクの 1 層目は {disc} セクターで決まっていますが、イメージのレイヤーブレークはセクター {wanted} です。空の DVD+R DL を使ってください。
@@ -2041,3 +2043,6 @@ xmp:tiff	Copyright	著作権
 	Copy Report	レポートをコピー
 	Copies the check's report (in English, as disccraft-cli check-disc prints it), with each problem's object and numbers.	検査のレポートをコピーします（disccraft-cli check-disc が出すのと同じ英語の文で、問題ごとの対象と数値も入ります）。
 	Copied the structure check's report	構造の検査のレポートをコピーしました
+	The link chooses a button the menu does not have: the menu opens on its default button.	メニューにないボタンを選ぶリンクです。メニューは既定のボタンで開きます。
+	Opened: {path}. Files not found: {count} ({name} first). Choose Replace Asset… for one, and the others that moved with it are found too.	開きました: {path}。見つからないファイル: {count} 個（{name} など）。1 つを「アセットを置換…」で指定すると、一緒に移ったほかのファイルも見つけます。
+	Other files found that had moved with it: {count}	一緒に移ったほかのファイルも見つけました: {count} 個

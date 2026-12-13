@@ -49,6 +49,32 @@ struct Ifo<T> {
     own: bool,
 }
 
+impl<T> Ifo<T> {
+    /// The sectors of the whole set, from its IFO to its BUP (byte 0x00C: its last sector).
+    fn set_sectors(&self) -> u64 {
+        u64::from(be_u32(&self.data, 0x00C).unwrap_or(0)).saturating_add(1)
+    }
+
+    /// The sectors between `start` (counted from the IFO's first) and the BUP: a VOBS and the gap after it.
+    fn sectors_before_bup(&self, start: u64) -> u64 {
+        self.set_sectors()
+            .saturating_sub(self.sectors)
+            .saturating_sub(start)
+    }
+}
+
+/// The sectors of a VOBS that starts `with_gap` sectors before its set's BUP, whose cells end at `cells_end` and whose
+/// files have `have` (M6.900). An IFO gives a VOBS and the gap after it only together, and the gap is the tool's
+/// choice: the files' sectors are right when they leave DiscCraft's gap, or when the cells end where the files do.
+fn vobs_sectors(in_ifo: u32, with_gap: u64, cells_end: u64, have: u64) -> u32 {
+    let usual = with_gap.saturating_sub(u64::from(disccraft_ifo::BUP_GAP_SECTORS));
+    if have == usual || (have == cells_end && have <= with_gap) {
+        u32::try_from(have).unwrap_or(in_ifo)
+    } else {
+        in_ifo
+    }
+}
+
 /// The VOB files of a VOBS, in order: each one's name and whole sectors.
 #[derive(Default)]
 struct Vobs {
@@ -122,16 +148,6 @@ impl TitleSet {
             .map(|index| usize::from(self.ifo.model.category(index).title))
             .max()
             .unwrap_or(0)
-    }
-
-    /// Its sectors on a disc: IFO, menu VOBS, title VOBS, the gap and BUP.
-    fn sectors(&self) -> u64 {
-        self.ifo
-            .sectors
-            .saturating_mul(2)
-            .saturating_add(self.menu_vobs_sectors())
-            .saturating_add(u64::from(self.ifo.model.title_vobs_sectors))
-            .saturating_add(u64::from(disccraft_ifo::BUP_GAP_SECTORS))
     }
 }
 
@@ -449,7 +465,21 @@ fn check_title_set(
         &format!("title set {number} of the {count} VIDEO_TS.IFO lists"),
     );
     let vobs = vob_parts(files, out, number);
-    let ifo = ifo?;
+    let mut ifo = ifo?;
+    let title_start = u64::from(be_u32(&ifo.data, 0x0C4).unwrap_or(0));
+    let cells_end = ifo
+        .model
+        .address_cells()
+        .iter()
+        .map(|cell| u64::from(cell.last_sector).saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    ifo.model.title_vobs_sectors = vobs_sectors(
+        ifo.model.title_vobs_sectors,
+        ifo.sectors_before_bup(title_start),
+        cells_end,
+        vobs.sectors(),
+    );
     let set = TitleSet { ifo, vobs };
     let file = shown(&format!("{stem}.IFO"));
     check_title_vobs(out, &file, &set, number);
@@ -457,6 +487,15 @@ fn check_title_set(
     check_title_pgcs(files, out, &file, &set, disc);
     check_title_set_menus(files, out, &file, &set, number, disc);
     check_vob_layout(files, out, &set, number);
+    let menu_vobs = files
+        .size(&format!("{stem}.VOB"))
+        .filter(|_| set.menu_vobs_sectors() > 0)
+        .map_or(0, |size| size / SECTOR);
+    let whole = menu_vobs == set.menu_vobs_sectors()
+        && set.vobs.sectors() == u64::from(set.ifo.model.title_vobs_sectors);
+    if whole {
+        check_bup_place(files, out, &set.ifo, &stem);
+    }
     Some(set)
 }
 
@@ -949,6 +988,7 @@ fn check_vmgm(
 ) {
     let file = shown("VIDEO_TS.IFO");
     let Some(menus) = &vmg.model.menus else {
+        check_bup_place(files, out, vmg, "VIDEO_TS");
         if files.has("VIDEO_TS.VOB") {
             out.warning(
                 "reference",
@@ -959,7 +999,21 @@ fn check_vmgm(
         }
         return;
     };
-    let wanted = u64::from(menus.vobs_sectors);
+    let cells_end = menus
+        .cells
+        .iter()
+        .map(|cell| u64::from(cell.last_sector).saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let wanted = match files.size("VIDEO_TS.VOB") {
+        Some(size) if menus.vobs_sectors > 0 => u64::from(vobs_sectors(
+            menus.vobs_sectors,
+            vmg.sectors_before_bup(vmg.sectors),
+            cells_end,
+            size / SECTOR,
+        )),
+        _ => u64::from(menus.vobs_sectors),
+    };
     let vobs = match files.size("VIDEO_TS.VOB") {
         // M6.717: menus of commands only (another tool's title menu that jumps on to a title set's) have no VOBS.
         None if wanted == 0 => Vobs::default(),
@@ -997,6 +1051,9 @@ fn check_vmgm(
             }
         }
     };
+    if vobs.sectors() == wanted {
+        check_bup_place(files, out, vmg, "VIDEO_TS");
+    }
     if wanted > 0 {
         check_vobu_map(out, &file, "VMGM_VOBU_ADMAP", &menus.vobu_starts, wanted);
         check_menu_cell_range(
@@ -1034,6 +1091,29 @@ fn check_vmgm(
         };
         ctx.buttons = check_buttons(files, out, &file, &object, &vobs, &ctx);
         check_pgc_commands(out, &file, &object, pgc, &ctx);
+    }
+}
+
+/// In an image: the BUP of the set of the IFO `stem` where the IFO says (its last sector, byte 0x00C). Only for a set
+/// whose VOB files are whole: after one that is missing or cut short, what follows is somewhere else for that reason.
+fn check_bup_place<T>(files: &DiscFiles, out: &mut Out, ifo: &Ifo<T>, stem: &str) {
+    if !ifo.own {
+        return;
+    }
+    let bup = format!("{stem}.BUP");
+    if let (Some(start), Some(found)) = (
+        files.first_sector(&format!("{stem}.IFO")),
+        files.first_sector(&bup),
+    ) {
+        let expected = start.saturating_add(ifo.sectors_before_bup(0));
+        if found != expected {
+            out.error(
+                "layout",
+                &shown(&bup),
+                "",
+                format!("starts at image sector {found}; {stem}.IFO has it at sector {expected}"),
+            );
+        }
     }
 }
 
@@ -1201,8 +1281,10 @@ fn check_titles(files: &DiscFiles, out: &mut Out, vmg: &Ifo<Vmgi>, sets: &[Optio
                 );
             }
         }
-        if let Some(Some((expected, from))) = number.checked_sub(1).and_then(|at| starts.get(at))
-            && u64::from(title.vts_start_sector) != *expected
+        if let Some(Some((expected, from, exact))) =
+            number.checked_sub(1).and_then(|at| starts.get(at))
+            && (u64::from(title.vts_start_sector) < *expected
+                || (*exact && u64::from(title.vts_start_sector) != *expected))
         {
             out.error(
                 "layout",
@@ -1217,13 +1299,14 @@ fn check_titles(files: &DiscFiles, out: &mut Out, vmg: &Ifo<Vmgi>, sets: &[Optio
     }
 }
 
-/// Where each title set starts, counted from `VIDEO_TS.IFO`'s first sector, and what says so: in an image, where its
-/// IFO is; in a folder, after the sets before it (the disc lays them out one after another).
+/// Where each title set starts, counted from `VIDEO_TS.IFO`'s first sector, what says so, and whether exactly there: in
+/// an image, where its IFO is; in a folder, after the sets before it (the disc lays them out one after another; another
+/// tool may leave sectors between them, M6.900).
 fn title_set_starts(
     files: &DiscFiles,
     vmg: &Ifo<Vmgi>,
     sets: &[Option<TitleSet>],
-) -> Vec<Option<(u64, &'static str)>> {
+) -> Vec<Option<(u64, &'static str, bool)>> {
     let image_vmg = files.first_sector("VIDEO_TS.IFO").filter(|_| vmg.own);
     if let Some(vmg_start) = image_vmg {
         return sets
@@ -1235,26 +1318,19 @@ fn title_set_starts(
                 }
                 let name = format!("VTS_{:02}_0.IFO", index.saturating_add(1));
                 let start = files.first_sector(&name)?.checked_sub(vmg_start)?;
-                Some((start, "the image has"))
+                Some((start, "the image has", true))
             })
             .collect();
     }
-    let vobs = vmg
-        .model
-        .menus
-        .as_ref()
-        .map_or(0, |menus| u64::from(menus.vobs_sectors));
-    let mut next = Some(
-        vmg.sectors
-            .saturating_mul(2)
-            .saturating_add(vobs)
-            .saturating_add(u64::from(disccraft_ifo::BUP_GAP_SECTORS)),
-    );
+    let mut next = Some(vmg.set_sectors());
     sets.iter()
         .map(|set| {
             let start = next?;
-            next = set.as_ref().map(|set| start.saturating_add(set.sectors()));
-            set.as_ref().map(|_| (start, "the sets before it put"))
+            next = set
+                .as_ref()
+                .map(|set| start.saturating_add(set.ifo.set_sectors()));
+            set.as_ref()
+                .map(|_| (start, "the sets before it put", false))
         })
         .collect()
 }

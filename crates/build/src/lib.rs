@@ -13,7 +13,9 @@
     clippy::unreachable
 )]
 
-use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order, write_dvd_iso_with_gaps};
+use disccraft_udf::image::{
+    DVD_ROOT_NAMES, ImageFile, dvd_file_order, unused_before, write_dvd_iso_spaced,
+};
 use disccraft_udf::tree::{TreeContent, TreeFile, write_udf250_iso_with_dirs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -134,7 +136,9 @@ fn for_build(project: &Project) -> Result<Project, String> {
 }
 use disccraft_project::{BD_ROOT_NAMES, DiscKind, Project};
 
+mod bd_folder;
 mod layer;
+mod placing;
 mod source;
 pub use layer::{
     LayerBreak, LayerBreakPlace, frame_90k, image_layer_break, layer_break_for, millis, time_text,
@@ -793,6 +797,18 @@ fn unfinish_folder(root: &Path, kind: DiscKind) {
     }
 }
 
+/// Copies a file with its date, as the disc images have it (M6.902): Windows does, the other systems do not.
+fn copy_dated(from: &Path, to: &Path) -> std::io::Result<u64> {
+    let copied = std::fs::copy(from, to)?;
+    if let Ok(modified) = std::fs::metadata(from).and_then(|data| data.modified()) {
+        let _ = std::fs::File::options()
+            .write(true)
+            .open(to)
+            .and_then(|file| file.set_modified(modified));
+    }
+    Ok(copied)
+}
+
 /// Copies the ROM content into the disc folder `root` (beside `VIDEO_TS` / `BDMV`) and returns its bytes.
 fn copy_rom(project: &Project, rom: &TreeContent, root: &Path) -> Result<u64, String> {
     if rom.files.is_empty() && rom.folders.is_empty() {
@@ -829,7 +845,7 @@ fn copy_rom(project: &Project, rom: &TreeContent, root: &Path) -> Result<u64, St
             std::fs::metadata(&target).map(|metadata| metadata.len())
         } else {
             // M6.689: a copy that failed part way leaves no part of the file under its name.
-            std::fs::copy(&file.source, &target).inspect_err(|_| {
+            copy_dated(&file.source, &target).inspect_err(|_| {
                 let _ = std::fs::remove_file(&target);
             })
         }
@@ -1125,22 +1141,23 @@ fn write_dvd_image(
             name,
         })
         .collect();
-    write_dvd_files(&files, rom, label, image, gaps)
+    write_dvd_files(&files, rom, label, image, &unused_before(&files, gaps))
 }
 
-/// [`write_dvd_image`] of the video files `files` (named as on the disc, in the disc's order).
+/// [`write_dvd_image`] of the video files `files` (named as on the disc, in the disc's order), each with `before`
+/// unused sectors before it.
 fn write_dvd_files(
     files: &[ImageFile],
     rom: &TreeContent,
     label: &str,
     image: &Path,
-    gaps: &[(String, u32)],
+    before: &[u32],
 ) -> Result<u32, String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     catch_unwind(AssertUnwindSafe(|| {
-        write_dvd_iso_with_gaps(files, gaps, rom, label, image, now)
+        write_dvd_iso_spaced(files, before, rom, label, image, now)
     }))
     .map_err(|_| "internal error while writing the ISO image".to_string())
     .and_then(|written| written.map_err(|e| format!("ISO: {e}")))

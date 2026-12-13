@@ -64,7 +64,7 @@ prints, made from DiscCraft's commands.
 - `asset.import` — Import Asset (Assets)  
   `{"path": string}`
 - `asset.setPath` — Replace Asset File (Assets)  
-  `{"asset": id, "path": "file"}`
+  `{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}`
 - `asset.list` — List Assets (Assets); not undoable  
   `{}`
 - `asset.getMetadata` — Asset Metadata (Assets); not undoable  

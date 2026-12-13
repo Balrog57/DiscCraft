@@ -36,6 +36,12 @@ impl Target {
 }
 
 impl Project {
+    /// Drops where the removed item `id` was: its folder of the Project panel and its place in the Flowchart.
+    fn drop_places(&mut self, id: u64) {
+        let _ = self.placements.remove(&id);
+        let _ = self.flowchart.remove(&id);
+    }
+
     /// Remove a timeline, drop it from playlists, remove its chapter playlists and clear links to it.
     pub fn remove_timeline(&mut self, id: TimelineId) -> Result<(), ProjectError> {
         if self.timelines.remove(&id).is_none() {
@@ -52,7 +58,7 @@ impl Project {
             let _ = self.remove_chapter_playlist(chapter_playlist);
         }
         self.clear_links(Target::Timeline(id));
-        let _ = self.placements.remove(&id.0);
+        self.drop_places(id.0);
         // The manual layer break goes with its timeline: it is chosen automatically again (M6.864).
         if self
             .settings
@@ -86,7 +92,7 @@ impl Project {
                 .retain(|item| *item != PlaylistItem::ChapterPlaylist(id));
         }
         self.clear_links(Target::ChapterPlaylist(id));
-        let _ = self.placements.remove(&id);
+        self.drop_places(id);
         Ok(())
     }
 
@@ -104,7 +110,7 @@ impl Project {
         for page in pages {
             let _ = self.menus.remove(&page);
             self.clear_links(Target::Menu(page));
-            let _ = self.placements.remove(&page.0);
+            self.drop_places(page.0);
         }
         self.drop_unused_menu_files();
         Ok(())
@@ -122,7 +128,7 @@ impl Project {
             .collect();
         for id in unused {
             let _ = self.assets.remove(&id);
-            let _ = self.placements.remove(&id.0);
+            self.drop_places(id.0);
         }
     }
 
@@ -139,7 +145,7 @@ impl Project {
                 .retain(|item| *item != PlaylistItem::Slideshow(id));
         }
         self.clear_links(Target::Slideshow(id));
-        let _ = self.placements.remove(&id);
+        self.drop_places(id);
         Ok(())
     }
 
@@ -151,7 +157,7 @@ impl Project {
             )));
         }
         self.clear_links(Target::Playlist(id));
-        let _ = self.placements.remove(&id);
+        self.drop_places(id);
         Ok(())
     }
 
@@ -167,7 +173,7 @@ impl Project {
             )));
         }
         let _ = self.assets.remove(&id);
-        let _ = self.placements.remove(&id.0);
+        self.drop_places(id.0);
         Ok(())
     }
 

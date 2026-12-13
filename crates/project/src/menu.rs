@@ -19,7 +19,7 @@ pub const MAX_MENU_SECONDS: u32 = 254;
 /// duration of its own (Encore sets デュレーション to 15 seconds when モーションボタン is ticked).
 pub const MOTION_BUTTONS_SECONDS: u32 = 15;
 
-/// Longest loop of a still menu with audio, in seconds (the audio is cut there). A motion menu loops its video's
+/// Longest loop of a still menu with audio and no duration, in seconds (the audio is cut there). A motion menu loops its video's
 /// length (1 to 30 seconds) and the audio follows it.
 pub const MAX_MENU_AUDIO_SECONDS: u32 = 120;
 
@@ -270,11 +270,11 @@ pub struct Menu {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_link: Option<Link>,
     /// How long a still menu stays before its end action, in seconds (1 to [`MAX_MENU_SECONDS`]). `None` holds
-    /// it until a button is pressed.
+    /// it until a button is pressed. With audio, how long one play is (M6.899).
     #[serde(default)]
     pub duration_seconds: Option<u32>,
-    /// Audio played with the menu (looped with it). A still menu with audio loops for the audio's length, up to
-    /// [`MAX_MENU_AUDIO_SECONDS`].
+    /// Audio played with the menu (looped with it). A still menu with audio and no duration loops for the audio's
+    /// length, up to [`MAX_MENU_AUDIO_SECONDS`].
     #[serde(default)]
     pub audio: Option<AssetId>,
     /// Text objects drawn into the menu picture (Encore's text tool), under the buttons.
@@ -1444,15 +1444,15 @@ impl Menu {
         self.duration_seconds.unwrap_or(MOTION_BUTTONS_SECONDS)
     }
 
-    /// The length of one play of a motion menu, when the project knows it: its video background's, or for motion
-    /// buttons over a still background without audio, [`Self::motion_buttons_seconds`]. (Audio sets the length of a
-    /// menu with audio; the build measures it.)
+    /// The length of one play of a motion menu, when the project knows it: its video background's, over a still
+    /// background with audio the menu's duration, or for motion buttons over a still background without audio,
+    /// [`Self::motion_buttons_seconds`]. (Without a duration its audio sets the length of a menu; the build measures
+    /// it.)
     pub fn motion_seconds(&self) -> Option<u32> {
         match self.background {
             MenuBackground::Video { seconds, .. } => Some(seconds),
-            _ if self.plays_buttons() && self.audio.is_none() => {
-                Some(self.motion_buttons_seconds())
-            }
+            _ if self.audio.is_some() => self.duration_seconds,
+            _ if self.plays_buttons() => Some(self.motion_buttons_seconds()),
             _ => None,
         }
     }
@@ -2217,6 +2217,24 @@ mod tests {
         // Encore と同じく、名前はボタンテキスト（空なら番号）。
         assert_eq!(menu.buttons.first().ok_or("missing button")?.name, "Play");
 
+        Ok(())
+    }
+
+    /// M6.899: a still menu with audio plays for its duration, and without one for the audio's length (which the build
+    /// measures).
+    #[test]
+    fn a_duration_goes_before_the_audios_length() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let id = project.add_menu(None)?;
+        let menu = project.menu_mut(id).ok_or("menu")?;
+        menu.audio = Some(crate::AssetId(1));
+        menu.end_action = crate::Link::Stop;
+        assert_eq!((menu.motion_seconds(), menu.hold_seconds()), (None, None));
+        menu.duration_seconds = Some(8);
+        assert_eq!(menu.motion_seconds(), Some(8));
+        assert_eq!(menu.hold_seconds(), Some(8));
+        menu.loops = Some(crate::MenuLoops::Times(3));
+        assert_eq!(menu.hold_seconds(), Some(24));
         Ok(())
     }
 

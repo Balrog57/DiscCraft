@@ -346,19 +346,7 @@ impl DiscCraftApp {
     /// The folder for the files made for other apps: `<project>.menus` next to the project (a temporary folder
     /// before the project is saved).
     pub(crate) fn craft_folder(&self) -> Result<PathBuf, String> {
-        let folder = match self.session.path.as_deref() {
-            Some(project) => {
-                let stem = project
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or("project");
-                project
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(format!("{stem}.menus"))
-            }
-            None => std::env::temp_dir().join("DiscCraft").join("menus"),
-        };
+        let folder = disccraft_engine::menu_folder_of(self.session.path.as_deref());
         std::fs::create_dir_all(&folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?;
         Ok(folder)
@@ -475,6 +463,7 @@ impl DiscCraftApp {
             }
         }
         for (target, path) in ready {
+            let path = self.session.edited_outside(&path);
             // M6.694: the saved file is read first, on a thread of its own (the window goes on meanwhile).
             self.after_reading(vec![path.clone()], move |app| match target {
                 EditTarget::Menu(menu) => app.apply_menu_psd(menu, &path),

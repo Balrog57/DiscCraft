@@ -581,7 +581,8 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
     result
 }
 
-/// A still menu with audio becomes a looping clip with an LPCM stream, and the VMGI declares the menu audio.
+/// A still menu with audio becomes a looping clip with an LPCM stream, and the VMGI declares the menu audio. It is as
+/// long as the audio, or as the menu's duration when it has one (M6.899: the duration was left out).
 #[test]
 fn builds_a_still_menu_with_audio() -> Result<(), Box<dyn Error>> {
     let fixtures = fixtures();
@@ -652,7 +653,15 @@ fn builds_a_still_menu_with_audio() -> Result<(), Box<dyn Error>> {
             .into());
         }
         let vm = Vm::start(&model)?;
-        expect_location(vm.location(), &Location::Menu { pgcn: 1, button: 1 })
+        expect_location(vm.location(), &Location::Menu { pgcn: 1, button: 1 })?;
+        assert_eq!(pgc.playback_time.0[2], 1);
+        project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(3);
+        build_video_ts(&project, &out)?;
+        let vmgi = disccraft_ifo::read_vmgi(&fs::read(video_ts.join("VIDEO_TS.IFO"))?)?;
+        let menus = vmgi.menus.ok_or("no menus")?;
+        let pgc = &menus.pgcs.first().ok_or("no menu PGC")?.pgc;
+        assert_eq!((pgc.audio_streams, pgc.playback_time.0[2]), (1, 3));
+        Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);
     result

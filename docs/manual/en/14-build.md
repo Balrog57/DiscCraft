@@ -58,7 +58,8 @@ field (the **Custom size** field in the disc's Properties).
 >   warns
 > - **DVD-ROM Content** / **BD-ROM Content**: Choose a folder via **Browse…** (or **File ▸ Select DVD-ROM Folder…**) to include its files and folders in the
 >   disc root, alongside `VIDEO_TS` / `BDMV` (e.g., manuals or photos for PC viewing). This reduces the capacity
->   available for video. Use **Clear** to remove it. A single file must be under 4 GB, and folders up to 7 levels deep
+>   available for video. Use **Clear** to remove it. A single file must be under 4 GB, and folders up to 7 levels deep.
+>   The files keep their dates on the disc
 
 ## 14.4 Region and Parental Level
 
@@ -160,6 +161,12 @@ until the build finishes (including key operations and file drops).
   - From a **Disc folder** (a folder holding `VIDEO_TS` or `BDMV`, that folder itself, or a drive with a disc in it): an
     ISO image, a DDP image (DVD), or a disc (the image is made, then written). With a drive, the files beside
     `VIDEO_TS` / `BDMV` (DVD-ROM / BD-ROM content) go on it too. The folder's files are not changed
+  - The files of `VIDEO_TS` go where its IFOs say (also in a folder made by another tool). An IFO and its BUP have the
+    same content, so one that is missing or damaged is replaced by the other. When a VOB or a title set is missing, or
+    a VOB is cut short, it says what is missing and makes no image
+  - So with `BDMV`: `index.bdmv`, `MovieObject.bdmv`, the playlists and the clip information have copies in
+    `BDMV/BACKUP`, so one that is missing or damaged is replaced by the other. When an `.m2ts` of `STREAM` that the disc
+    plays is missing or cut short, it names the file and makes no image
   - From a **Disc image**: a disc folder (the image's files are taken out; the progress says **Taking out the disc
     image's files**), a DDP image (DVD), or a disc (written as it is: [14.7](#147-writing-to-a-disc))
   - A dual-layer DVD gets its Layer Break as a project build chooses it, at a cell's start on a 16-sector block (what
