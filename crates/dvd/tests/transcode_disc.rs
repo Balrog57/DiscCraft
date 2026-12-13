@@ -14,6 +14,7 @@ fn mp4_fixture(ffmpeg: &Path) -> PathBuf {
     let path = fixtures().join("h264_aac.mp4");
     if !path.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&path);
         let status = Command::new(ffmpeg)
             .args([
                 "-v",
@@ -37,10 +38,11 @@ fn mp4_fixture(ffmpeg: &Path) -> PathBuf {
                 "yuv420p",
             ])
             .args(["-c:a", "aac", "-shortest"])
-            .arg(&path)
+            .arg(&part)
             .status()
             .unwrap();
         assert!(status.success());
+        disccraft_test_support::into_place(&part, &path).unwrap();
     }
     path
 }
@@ -226,6 +228,7 @@ fn interlaced_h264_becomes_a_dvd() {
     let video = fixtures().join("h264_1080i_short.m2ts");
     if !video.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&video);
         let made = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("testsrc2=size=1920x1080:rate=30000/1001")
@@ -233,13 +236,14 @@ fn interlaced_h264_becomes_a_dvd() {
             .args(["-t", "2", "-c:v", "libx264", "-preset", "ultrafast"])
             .args(["-flags", "+ildct+ilme", "-x264-params", "tff=1:bframes=2"])
             .args(["-c:a", "ac3", "-b:a", "192k", "-f", "mpegts"])
-            .arg(&video)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&video);
+            let _ = std::fs::remove_file(&part);
             eprintln!("ffmpeg cannot make interlaced H.264 (no libx264?); skipping");
             return;
         }
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     let mut project = Project::default();
     let v = project.add_asset(&video).unwrap();
@@ -305,19 +309,21 @@ fn an_interlaced_source_keeps_its_fields_on_a_dvd() {
     let video = fixtures().join("h264_1080i_bar.m2ts");
     if !video.is_file() {
         std::fs::create_dir_all(fixtures()).unwrap();
+        let part = disccraft_test_support::temp_path(&video);
         let made = Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("color=black:size=1920x1080:rate=60000/1001[bg];color=white:size=16x1080:rate=60000/1001[bar];[bg][bar]overlay=x='mod(n*48,1600)+100':y=0:shortest=1,tinterlace=mode=interleave_top,format=yuv420p")
             .args(["-t", "1", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "10"])
             .args(["-flags", "+ildct+ilme", "-x264-params", "tff=1:bframes=0"])
             .args(["-aspect", "16:9", "-f", "mpegts"])
-            .arg(&video)
+            .arg(&part)
             .status();
         if !made.is_ok_and(|status| status.success()) {
-            let _ = std::fs::remove_file(&video);
+            let _ = std::fs::remove_file(&part);
             eprintln!("ffmpeg cannot make interlaced H.264 (no libx264?); skipping");
             return;
         }
+        disccraft_test_support::into_place(&part, &video).unwrap();
     }
     let mut project = Project::default();
     project.settings.widescreen = true;

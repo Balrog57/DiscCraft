@@ -1,10 +1,7 @@
-//! A raw Dolby Digital file (`.ac3`, the sound a DVD carries as it is) as something that can be heard and drawn:
-//! the media reader opens containers and WAV, not a bare AC-3 stream, so the stream is decoded once to a stereo
-//! WAV that is kept with the Craft documents' renders (`crate::session`) and opened in its place for the monitor's
-//! sound and the timeline's waveform. The disc still gets the file itself.
-//!
-//! Decoding is craft-audio's (ATSC A/52), through its public API; the downmix to two channels is A/52 7.8.2's
-//! Lo/Ro with the usual -3 dB centre and surround levels.
+//! What a raw Dolby Digital file (`.ac3`, the sound a DVD carries as it is) says of itself: its length and the layouts
+//! its frames have. For the monitor, the waveform and a conversion it is read as the other sound files are
+//! (`crate::sound_file`); M6.853: before, it was decoded once to a stereo WAV that was opened in its place, so a 5.1
+//! one became stereo on a disc where it is not used as it is. The disc gets the file itself where it can.
 //!
 //! A raw Dolby Digital Plus file (E-AC-3, `.eac3` / `.ec3`, M6.565) goes the same way: craft-audio's decoder reads
 //! its independent substream 0 (A/52 Annex E); the frames of dependent substreams (the channels beyond 5.1) and of
@@ -12,19 +9,18 @@
 //! Digital like the other sound files.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use craft_audio::ac3::{Decoder, parse_header};
+use craft_audio::Speaker;
+use craft_audio::ac3::{Header, parse_header};
 
-use crate::audio::sample_to_i16;
-use crate::{TranscodeError, io_error};
+use crate::speakers::Speakers;
 
-/// The most bytes of one syncframe: AC-3's is 1920 words at 32 kHz (Table 5.18), E-AC-3's `frmsiz` counts up to
-/// 2048 words (Annex E, §E2.3.1.3).
-const MAX_FRAME_BYTES: usize = 4096;
-/// A WAV file's limit for its sound.
-const MAX_WAV_BYTES: u64 = u32::MAX as u64 - 36;
+/// How many frames over the file are looked at to tell that they are all alike.
+const LOOKS: u64 = 256;
+/// The bytes of a frame its header is in.
+const HEAD: usize = 8;
 
 /// Whether `path` is named as a raw AC-3 or E-AC-3 file.
 pub(crate) fn is_raw_ac3(path: &Path) -> bool {
@@ -37,209 +33,231 @@ pub(crate) fn is_raw_ac3(path: &Path) -> bool {
         })
 }
 
-/// The length in seconds of a raw AC-3 or E-AC-3 file; `None` when it does not start with a syncframe. An AC-3
-/// stream has one frame size throughout, so its first frame and its size tell it. An E-AC-3 stream's frames may
-/// change size and interleave dependent substreams, so its frame headers are walked and the samples of the frames
-/// that are heard counted.
+/// What the frames of a raw AC-3 or E-AC-3 file say.
+pub(crate) struct Told {
+    /// Its length in samples, and how many there are a second.
+    pub(crate) samples: u64,
+    pub(crate) rate: u32,
+    /// The samples from which on its channels are for these speakers: from 0, and wherever that changes (a broadcast
+    /// has films in 5.1 with stereo between them).
+    pub(crate) layouts: Vec<(u64, Speakers)>,
+}
+
+/// The length in seconds of a raw AC-3 or E-AC-3 file; `None` when it does not start with a syncframe.
 pub(crate) fn seconds(path: &Path) -> Option<f64> {
+    let told = told(path)?;
+    Some(told.samples as f64 / f64::from(told.rate))
+}
+
+/// What the raw AC-3 or E-AC-3 file `path` says of itself; `None` when it does not start with a syncframe. Where frames
+/// over the whole of an AC-3 file are alike, its first one and its size tell it; else (an E-AC-3 stream's may change size
+/// and interleave dependent substreams, a recording's may change their channels and their rate, M6.853) the headers of
+/// all are walked.
+pub(crate) fn told(path: &Path) -> Option<Told> {
     let mut file = File::open(path).ok()?;
-    let mut head = [0u8; 16];
+    let bytes = file.metadata().ok()?.len();
+    let first = header_at(&mut file, 0)?;
+    if !first.is_eac3() {
+        let size = first.frame_bytes as u64;
+        let frames = bytes / size;
+        let last = frames.saturating_sub(1);
+        let alike = (1..=LOOKS).all(|look| {
+            let frame = (u128::from(last) * u128::from(look) / u128::from(LOOKS)) as u64;
+            header_at(&mut file, frame.saturating_mul(size)).is_some_and(|header| {
+                header.frame_bytes == first.frame_bytes
+                    && header.sample_rate == first.sample_rate
+                    && (header.acmod, header.lfeon) == (first.acmod, first.lfeon)
+            })
+        });
+        if alike {
+            return Some(Told {
+                samples: frames.saturating_mul(first.samples() as u64),
+                rate: first.sample_rate,
+                layouts: vec![(0, speakers(&first))],
+            });
+        }
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    walked(BufReader::with_capacity(1 << 16, file), first.sample_rate)
+}
+
+/// The header of the frame at `at`.
+fn header_at(file: &mut File, at: u64) -> Option<Header> {
+    let mut head = [0u8; HEAD];
+    file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(&mut head).ok()?;
-    let header = parse_header(&head).ok()?;
-    if header.frame_bytes == 0 || header.sample_rate == 0 {
-        return None;
-    }
-    if !header.is_eac3() {
-        let frames = file.metadata().ok()?.len() / header.frame_bytes as u64;
-        return Some(frames as f64 * header.samples() as f64 / f64::from(header.sample_rate));
-    }
-    let rate = header.sample_rate;
-    let mut reader = BufReader::with_capacity(1 << 16, file);
-    reader.seek(SeekFrom::Start(0)).ok()?;
-    let mut samples = 0u64;
-    let mut at = [0u8; 8];
-    // Each step passes at least 8 bytes, so the walk ends with the file.
-    while reader.read_exact(&mut at).is_ok() {
-        let Ok(header) = parse_header(&at) else {
-            break;
+    parse_header(&head).ok().filter(|header| {
+        header.frame_bytes >= HEAD && header.sample_rate > 0 && header.samples() > 0
+    })
+}
+
+/// [`told`] from the headers of all frames of the file `reader` reads.
+fn walked(mut reader: BufReader<File>, rate: u32) -> Option<Told> {
+    let mut told = Told {
+        samples: 0,
+        rate,
+        layouts: Vec::new(),
+    };
+    let mut head = [0u8; HEAD];
+    let mut held = 0usize;
+    // Each step passes a byte at least, so the walk ends with the file.
+    while head
+        .get_mut(held..)
+        .is_some_and(|rest| reader.read_exact(rest).is_ok())
+    {
+        held = 0;
+        let header = parse_header(&head)
+            .ok()
+            .filter(|header| header.frame_bytes >= HEAD);
+        let Some(header) = header else {
+            // Damage: on to the next frame.
+            head.rotate_left(1);
+            held = HEAD - 1;
+            continue;
         };
-        if header.frame_bytes < 8 {
-            break;
-        }
         if header.is_primary() && header.sample_rate == rate {
-            samples += header.samples() as u64;
+            let speakers = speakers(&header);
+            if told
+                .layouts
+                .last()
+                .is_none_or(|(_, before)| *before != speakers)
+            {
+                told.layouts.push((told.samples, speakers));
+            }
+            told.samples = told.samples.saturating_add(header.samples() as u64);
         }
-        let rest = i64::try_from(header.frame_bytes - 8).ok()?;
+        let rest = i64::try_from(header.frame_bytes - HEAD).ok()?;
         if reader.seek_relative(rest).is_err() {
             break;
         }
     }
-    Some(samples as f64 / f64::from(rate))
+    Some(told)
 }
 
-/// How much of each decoded channel goes to the left and to the right of the two-channel mix. The channels come
-/// in WAV order: the front ones, the LFE (left out of the mix), the surrounds.
-fn mix(acmod: u8, lfe: bool) -> Vec<(f32, f32)> {
-    const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    let (left, right, centre) = ((1.0, 0.0), (0.0, 1.0), (HALF, HALF));
-    let (mut front, surround): (Vec<(f32, f32)>, Vec<(f32, f32)>) = match acmod {
-        // Two programmes: one a side.
-        0 | 2 => (vec![left, right], Vec::new()),
-        1 => (vec![(1.0, 1.0)], Vec::new()),
-        3 => (vec![left, right, centre], Vec::new()),
-        4 => (vec![left, right], vec![(0.5, 0.5)]),
-        5 => (vec![left, right, centre], vec![(0.5, 0.5)]),
-        6 => (vec![left, right], vec![(HALF, 0.0), (0.0, HALF)]),
-        _ => (vec![left, right, centre], vec![(HALF, 0.0), (0.0, HALF)]),
+/// The speakers of a frame's channels as they are decoded, in WAV's order (A/52 Table 5.8: front channels / surrounds;
+/// 1+1 is two programmes, one a side).
+fn speakers(header: &Header) -> Speakers {
+    use Speaker::{BackCenter, FrontCenter, FrontLeft, FrontRight, Lfe, SideLeft, SideRight};
+    let (front, surround): (&[Speaker], &[Speaker]) = match header.acmod {
+        1 => (&[FrontCenter], &[]),
+        3 => (&[FrontLeft, FrontRight, FrontCenter], &[]),
+        4 => (&[FrontLeft, FrontRight], &[BackCenter]),
+        5 => (&[FrontLeft, FrontRight, FrontCenter], &[BackCenter]),
+        6 => (&[FrontLeft, FrontRight], &[SideLeft, SideRight]),
+        7 => (
+            &[FrontLeft, FrontRight, FrontCenter],
+            &[SideLeft, SideRight],
+        ),
+        _ => (&[FrontLeft, FrontRight], &[]),
     };
-    if lfe {
-        front.push((0.0, 0.0));
-    }
-    front.extend(surround);
-    // More than two channels are turned down together, so that their sum does not clip.
-    if acmod >= 3 {
-        for gains in &mut front {
-            gains.0 *= HALF;
-            gains.1 *= HALF;
-        }
-    }
     front
+        .iter()
+        .chain(header.lfeon.then_some(&Lfe))
+        .chain(surround)
+        .copied()
+        .map(Some)
+        .collect()
 }
 
-/// Decodes the raw AC-3 file `input` to the 16-bit stereo WAV `out`.
-///
-/// # Errors
-///
-/// [`TranscodeError::Decode`] when the file does not start with an AC-3 frame or would pass a WAV's size, and I/O
-/// errors. A frame that cannot be decoded is silent; what follows the last whole frame is left out.
-pub(crate) fn decode_to_wav(input: &Path, out: &Path) -> Result<(), TranscodeError> {
-    let not_ac3 = || TranscodeError::Decode(format!("{}: not an AC-3 stream", input.display()));
-    let mut reader =
-        BufReader::with_capacity(1 << 20, File::open(input).map_err(|e| io_error(input, e))?);
-    let mut writer =
-        BufWriter::with_capacity(1 << 20, File::create(out).map_err(|e| io_error(out, e))?);
-    // The header is written last, when the length is known.
-    writer.write_all(&[0u8; 44]).map_err(|e| io_error(out, e))?;
-
-    let mut decoder = Decoder::new();
-    let mut frame = vec![0u8; MAX_FRAME_BYTES];
-    let mut sample_rate = 0u32;
-    let mut written = 0u64;
-    let mut pcm = Vec::new();
-    // The start of a frame says how long it is.
-    while let Some(head) = frame.get_mut(..8) {
-        if reader.read_exact(head).is_err() {
-            break;
-        }
-        let Ok(header) = parse_header(head) else {
-            if sample_rate == 0 {
-                return Err(not_ac3());
-            }
-            break;
-        };
-        let Some(rest) = frame.get_mut(8..header.frame_bytes.clamp(8, MAX_FRAME_BYTES)) else {
-            break;
-        };
-        if header.frame_bytes < 8 || reader.read_exact(rest).is_err() {
-            break;
-        }
-        // An E-AC-3 dependent substream or further program: not heard (see the module's notes).
-        if !header.is_primary() {
-            continue;
-        }
-        if sample_rate == 0 {
-            sample_rate = header.sample_rate;
-        } else if header.sample_rate != sample_rate {
-            break;
-        }
-        let samples = header.samples();
-        pcm.clear();
-        pcm.resize(samples * 4, 0u8);
-        let decoded = frame
-            .get(..header.frame_bytes)
-            .map(|bytes| decoder.decode(bytes));
-        if let Some(Ok(decoded)) = decoded {
-            let gains = mix(header.acmod, header.lfeon);
-            for (index, out) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (mut left, mut right) = (0.0_f32, 0.0_f32);
-                for (channel, (to_left, to_right)) in decoded.channels.iter().zip(&gains) {
-                    let sample = channel.get(index).copied().unwrap_or(0.0);
-                    left += sample * to_left;
-                    right += sample * to_right;
-                }
-                let left = sample_to_i16(left).to_le_bytes();
-                let right = sample_to_i16(right).to_le_bytes();
-                *out = [left[0], left[1], right[0], right[1]];
-            }
-        }
-        written += pcm.len() as u64;
-        if written > MAX_WAV_BYTES {
-            return Err(TranscodeError::Decode(format!(
-                "{}: longer than a WAV file holds",
-                input.display()
-            )));
-        }
-        writer.write_all(&pcm).map_err(|e| io_error(out, e))?;
+/// Whether what was made of the sound of `path` before M6.853 had a Dolby Digital sound of three channels or more folded
+/// to stereo because it was decoded from a raw file: a raw one, and one that was taken out of a stream into a file
+/// (`crate::ts_audio`). It is made again. The answer is remembered.
+#[must_use]
+pub fn surrounds_were_folded(path: &Path) -> bool {
+    const FACT: &str = "folded surrounds";
+    let is_raw = is_raw_ac3(path);
+    if !is_raw && !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
+        return false;
     }
-    if sample_rate == 0 {
-        return Err(not_ac3());
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
     }
-    let mut file = writer
-        .into_inner()
-        .map_err(|e| io_error(out, e.into_error()))?;
-    let mut header = Vec::with_capacity(44);
-    header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&(36 + written as u32).to_le_bytes());
-    header.extend_from_slice(b"WAVEfmt ");
-    header.extend_from_slice(&16u32.to_le_bytes());
-    header.extend_from_slice(&1u16.to_le_bytes());
-    header.extend_from_slice(&2u16.to_le_bytes());
-    header.extend_from_slice(&sample_rate.to_le_bytes());
-    header.extend_from_slice(&sample_rate.saturating_mul(4).to_le_bytes());
-    header.extend_from_slice(&4u16.to_le_bytes());
-    header.extend_from_slice(&16u16.to_le_bytes());
-    header.extend_from_slice(b"data");
-    header.extend_from_slice(&(written as u32).to_le_bytes());
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| io_error(out, e))?;
-    file.write_all(&header).map_err(|e| io_error(out, e))?;
-    file.flush().map_err(|e| io_error(out, e))
+    // Opened, its sound is taken out where it is read that way.
+    let Ok(source) = crate::source::Source::open_audio_or_extracted(path) else {
+        return false;
+    };
+    let surrounds = |file: &Path| {
+        told(file).is_some_and(|told| told.layouts.iter().any(|(_, speakers)| speakers.len() > 2))
+    };
+    let answer = if is_raw {
+        surrounds(path)
+    } else {
+        crate::ts_audio::dolby_digital_of(path, source.audio_streams())
+            .iter()
+            .any(|file| surrounds(file))
+    };
+    crate::media_cache::remember(FACT, path, if answer { "1" } else { "0" });
+    answer
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    #[test]
-    fn channels_fold_down_to_two() {
-        // Stereo passes; mono goes to both sides.
-        assert_eq!(mix(2, false), vec![(1.0, 0.0), (0.0, 1.0)]);
-        assert_eq!(mix(1, false), vec![(1.0, 1.0)]);
-        // 5.1: L R C LFE Ls Rs. The LFE is left out, and each side stays within full scale.
-        let gains = mix(7, true);
-        assert_eq!(gains.len(), 6);
-        assert_eq!(gains.get(3), Some(&(0.0, 0.0)));
-        let left: f32 = gains.iter().map(|gain| gain.0).sum();
-        let right: f32 = gains.iter().map(|gain| gain.1).sum();
-        assert!(
-            (left - right).abs() < 1e-6 && left > 1.0 && left < 1.75,
-            "{left}"
-        );
-        // A mono surround goes to both sides.
-        assert_eq!(mix(4, false).len(), 3);
-        assert_eq!(mix(4, true).len(), 4);
-    }
+    use super::{is_raw_ac3, seconds, told};
+    use craft_audio::ChannelLayout;
+    use std::path::Path;
 
     #[test]
     fn a_file_that_is_no_ac3_is_refused() {
-        let dir = std::env::temp_dir().join(format!("disccraft-rawac3-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = disccraft_test_support::TempDir::new("rawac3").unwrap();
         let junk = dir.join("junk.ac3");
         std::fs::write(&junk, b"this is not dolby digital at all").unwrap();
         assert!(is_raw_ac3(&junk) && !is_raw_ac3(Path::new("a.wav")));
         assert!(is_raw_ac3(Path::new("a.EAC3")) && is_raw_ac3(Path::new("a.ec3")));
         assert!(seconds(&junk).is_none());
-        assert!(decode_to_wav(&junk, &dir.join("out.wav")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(crate::AudioReader::open(&junk).is_err());
+    }
+
+    /// A silent sound of `seconds` as Dolby Digital: stereo at 192 kbps, 5.1 at 448.
+    fn coded(dir: &Path, channels: u16, seconds: u32) -> Vec<u8> {
+        let wav = dir.join("made.wav");
+        let data = 48_000 * seconds * u32::from(channels) * 2;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + data).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&48_000_u32.to_le_bytes());
+        bytes.extend_from_slice(&(96_000 * u32::from(channels)).to_le_bytes());
+        bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+        bytes.extend_from_slice(&16_u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data.to_le_bytes());
+        bytes.resize(bytes.len() + data as usize, 0);
+        std::fs::write(&wav, bytes).unwrap();
+        let out = dir.join("made.ac3");
+        disccraft_ac3enc::encode_wav(&wav, &out).unwrap();
+        std::fs::read(out).unwrap()
+    }
+
+    /// The length and the layouts of files of one kind of frame, and of one that changes from stereo to 5.1 and to
+    /// another rate in the middle: its frames are counted, not its size divided by the first one's.
+    #[test]
+    fn a_files_frames_say_how_long_it_is_and_what_its_channels_are() {
+        let dir = disccraft_test_support::TempDir::new("rawac3-told").unwrap();
+        let stereo = coded(dir.path(), 2, 4);
+        let five_one = coded(dir.path(), 6, 4);
+        let path = dir.join("told.ac3");
+        let speakers =
+            |layout: ChannelLayout| -> Vec<_> { layout.speakers().into_iter().map(Some).collect() };
+        let (two, six) = (
+            speakers(ChannelLayout::STEREO),
+            speakers(ChannelLayout::SURROUND_5_1_SIDE),
+        );
+        std::fs::write(&path, &five_one).unwrap();
+        let alone = told(&path).unwrap();
+        assert_eq!(alone.layouts, [(0, six.clone())]);
+        assert_eq!(alone.samples, (five_one.len() / 1792 * 1536) as u64);
+        std::fs::write(&path, [&stereo[..], &five_one, &stereo].concat()).unwrap();
+        let changing = told(&path).unwrap();
+        let part = (stereo.len() / 768 * 1536) as u64;
+        assert_eq!(
+            changing.layouts,
+            [(0, two.clone()), (part, six), (part * 2, two)]
+        );
+        assert_eq!(changing.samples, part * 3);
+        assert!((seconds(&path).unwrap() - part as f64 * 3.0 / 48_000.0).abs() < 1e-9);
     }
 }

@@ -501,7 +501,8 @@ impl<'a> Vm<'a> {
         if model.prohibited_ops & UOP_ROOT_MENU != 0 {
             return Ok(&self.location);
         }
-        let root = if self.model.title_sets.is_empty() {
+        let sets = &self.model.title_sets;
+        let root = if sets.iter().all(|set| set.menus.is_empty()) {
             None
         } else {
             let Some((vts, root)) = self
@@ -834,7 +835,7 @@ impl<'a> Vm<'a> {
             .ok_or_else(|| invalid("no such title set menus"))
     }
 
-    /// The title set title `title` is in, on a disc whose title sets have menus of their own.
+    /// The title set title `title` is in.
     fn vts_of_title(&self, title: u8) -> Option<u8> {
         let index = self
             .model

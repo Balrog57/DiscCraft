@@ -3,13 +3,14 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig};
-use disccraft_mpeg2venc::{Standard, rgb_to_frame420};
-use filmcraft_frame::VideoFrame;
+use disccraft_mpeg2venc::{Frame420, Standard, rgb_to_frame420};
 use filmcraft_time::Tick;
 
 use crate::audio;
+use crate::moving_slide::MovingSlide;
+use crate::picture::{PIPELINE_DEPTH, TakePicture, encode_pictures, picture_pool};
 use crate::source::Source;
 use crate::{TranscodeError, TranscodeOptions, TranscodeOutput, io_error};
 
@@ -41,6 +42,9 @@ pub struct SlideInput {
     /// The picture's alpha channel is ignored (Encore's Interpret Footage ▸ Ignore Alpha Channel): every pixel is
     /// opaque, not composited over black.
     pub opaque: bool,
+    /// The disc waits at the slide's end until the viewer moves on (Encore's Manual Advance): the slide ends on its
+    /// own picture, and the transition out of it comes whole after the cut (M6.802).
+    pub held: bool,
 }
 
 /// A slide's pan and zoom: the picture is scaled by up to [`MOTION_SCALE`] and travels across the room that
@@ -60,7 +64,8 @@ const MOTION_SCALE: f32 = 1.12;
 
 impl Motion {
     /// The scale of the picture and where its centre sits (in frame widths and heights from the frame's centre)
-    /// at `t` from 0 (the slide's first frame) to 1 (its last). The frame shows the part of the slide (as fitted
+    /// at `t` from 0 (the first frame that shows the slide, in the transition into it when there is one) to 1 (the
+    /// last, at the end of the transition out of it: [`Show::moment`]). The frame shows the part of the slide (as fitted
     /// into the frame) of `1 / scale` its size around that point.
     #[must_use]
     pub fn at(self, t: f32) -> (f32, f32, f32) {
@@ -81,48 +86,6 @@ impl Motion {
             f32::from(self.pan.0.signum()) * -along,
             f32::from(self.pan.1.signum()) * -along,
         )
-    }
-
-    /// `rgb` (a frame of `width` x `height`) as the slide shows it at `t`.
-    fn frame(self, rgb: &[u8], (width, height): (u32, u32), t: f32) -> Vec<u8> {
-        let (scale, centre_x, centre_y) = self.at(t);
-        let (w, h) = (width as usize, height as usize);
-        if scale <= 1.0 && centre_x == 0.0 && centre_y == 0.0
-            || rgb.len() < w * h * 3
-            || w == 0
-            || h == 0
-        {
-            return rgb.to_vec();
-        }
-        let (wf, hf) = (width as f32, height as f32);
-        // The source position of the frame's centre.
-        let (cx, cy) = (wf / 2.0 + centre_x * wf, hf / 2.0 + centre_y * hf);
-        let mut out = vec![0u8; w * h * 3];
-        let sample = |x: usize, y: usize, channel: usize| -> f32 {
-            rgb.get((y * w + x) * 3 + channel)
-                .copied()
-                .map_or(0.0, f32::from)
-        };
-        for (y, row) in out.chunks_exact_mut(w * 3).enumerate() {
-            let sy = (cy + (y as f32 + 0.5 - hf / 2.0) / scale - 0.5).clamp(0.0, hf - 1.0);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(h - 1);
-            let fy = sy - y0 as f32;
-            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let sx = (cx + (x as f32 + 0.5 - wf / 2.0) / scale - 0.5).clamp(0.0, wf - 1.0);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(w - 1);
-                let fx = sx - x0 as f32;
-                for (channel, value) in pixel.iter_mut().enumerate() {
-                    let top = sample(x0, y0, channel) * (1.0 - fx) + sample(x1, y0, channel) * fx;
-                    let bottom =
-                        sample(x0, y1, channel) * (1.0 - fx) + sample(x1, y1, channel) * fx;
-                    // `as` saturates; the mix of bytes stays in their range.
-                    *value = (top * (1.0 - fy) + bottom * fy).round() as u8;
-                }
-            }
-        }
-        out
     }
 }
 
@@ -151,7 +114,8 @@ pub enum SlideTransition {
 }
 
 /// The transition at every cut of a slideshow and its length. The transition is centred on the cut: half of it
-/// takes the end of the previous slide, half the start of the next, so the slides keep their in points.
+/// takes the end of the previous slide, half the start of the next, so the slides keep their in points. After a slide
+/// that is held ([`SlideInput::held`]) it takes the start of the next slide only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transition {
     /// Which transition.
@@ -197,9 +161,9 @@ struct Geometry {
 /// Render a slideshow into one MPEG-2 video elementary stream and one WAV file.
 ///
 /// Each slide is opened as a one-frame video source, letterboxed or pillarboxed to
-/// the DVD frame, converted once to 4:2:0, and encoded for `round(seconds * fps)`
-/// frames. A single encoder is used for the whole show so GOPs continue across
-/// slides.
+/// the DVD frame, converted once to 4:2:0, and encoded for its time to the nearest
+/// frame. A single encoder is used for the whole show; a closed GOP starts on each
+/// slide's first frame, where its cell begins (M6.802).
 ///
 /// The audio clips play one after another, transcoded to a 48 kHz stereo 16-bit WAV cut to the show length;
 /// with `loop_audio` they start over until the show ends, otherwise silence pads the rest. Without clips a
@@ -291,6 +255,7 @@ pub fn render_slideshow_hd(
         fps: rate,
     };
     let mut encoder = crate::hd::H264Frames::new(options)?;
+    encoder.set_gop_starts(&slide_starts(&frame_counts))?;
     let mut written = 0u64;
     for_each_frame(slides, &frame_counts, transition, canvas, &mut |rgb, _| {
         encoder.push_rgb(rgb)?;
@@ -305,6 +270,10 @@ pub fn render_slideshow_hd(
     Ok(written)
 }
 
+/// Each slide's frames, their sum, and the show's length in seconds. M6.802: a slide starts on the frame nearest to its
+/// time, the lengths before it added up, where the disc's cells and chapters start. Each slide's length rounded by
+/// itself had drifted from them: 6 seconds are 179.82 frames, and the fortieth slide came a quarter of a second after
+/// its time.
 fn validate_slides(
     slides: &[SlideInput],
     fps: (u64, u64),
@@ -318,22 +287,25 @@ fn validate_slides(
     let mut total_seconds = 0f64;
 
     for slide in slides {
-        let frames = frames_for_seconds(slide.seconds, fps)
+        let own = frames_for_seconds(slide.seconds, fps)
             .ok_or_else(|| unsupported("slide duration out of range"))?;
-
-        if frames == 0 {
+        if own == 0 {
             return Err(unsupported("slide duration too short"));
         }
-
-        frame_counts.push(frames);
-        total_frames = total_frames
-            .checked_add(frames)
-            .ok_or_else(|| unsupported("slideshow frame count overflow"))?;
 
         total_seconds += slide.seconds;
         if !total_seconds.is_finite() || total_seconds < 0.0 {
             return Err(unsupported("slideshow duration out of range"));
         }
+        // At least one frame, however short the slides are.
+        let first_after = total_frames
+            .checked_add(1)
+            .ok_or_else(|| unsupported("slideshow frame count overflow"))?;
+        let end = frames_for_seconds(total_seconds, fps)
+            .ok_or_else(|| unsupported("slideshow duration out of range"))?
+            .max(first_after);
+        frame_counts.push(end.saturating_sub(total_frames));
+        total_frames = end;
     }
 
     if total_frames == 0 {
@@ -341,6 +313,18 @@ fn validate_slides(
     }
 
     Ok((frame_counts, total_frames, total_seconds))
+}
+
+/// The first frame of each slide.
+fn slide_starts(frame_counts: &[u64]) -> Vec<u64> {
+    frame_counts
+        .iter()
+        .scan(0_u64, |next, frames| {
+            let start = *next;
+            *next = next.saturating_add(*frames);
+            Some(start)
+        })
+        .collect()
 }
 
 /// The frames a slideshow is drawn on: their size, the shape they are shown at, and their rate.
@@ -363,11 +347,6 @@ fn encode_slideshow_video(
     total_frames: u64,
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
-    let file = File::create(video_out).map_err(|error| io_error(video_out, error))?;
-    let mut writer = BufWriter::new(file);
-    let mut encoder = Encoder::new(encoder_config(options, max_bitrate))
-        .map_err(|error| TranscodeError::Encode(error.to_string()))?;
-
     let standard = options.standard;
     let canvas = Canvas {
         width: OUTPUT_WIDTH,
@@ -379,60 +358,75 @@ fn encode_slideshow_video(
         },
         fps: fps(standard),
     };
-    let out_width =
-        u16::try_from(canvas.width).map_err(|_| unsupported("output width too large"))?;
-    let out_height =
-        u16::try_from(canvas.height).map_err(|_| unsupported("output height too large"))?;
-
-    // A slide's own picture is converted once, not for every frame it is held.
-    let mut held: Option<(usize, disccraft_mpeg2venc::Frame420)> = None;
-    let mut written_frames = 0u64;
-    for_each_frame(
-        slides,
-        frame_counts,
-        transition,
-        canvas,
-        &mut |rgb, still| {
-            let fresh;
-            let frame420 = match (still, &held) {
-                (Some(index), Some((at, frame))) if *at == index => frame,
-                _ => {
-                    let converted = rgb_to_frame420(out_width, out_height, rgb)
-                        .map_err(|error| TranscodeError::Encode(error.to_string()))?;
-                    match still {
-                        Some(index) => {
-                            held = Some((index, converted));
-                            &held.as_ref().ok_or_else(|| unsupported("no picture"))?.1
-                        }
-                        None => {
-                            fresh = converted;
-                            &fresh
-                        }
-                    }
-                }
-            };
-            let access_unit = encoder
-                .encode_frame(frame420)
-                .map_err(|error| TranscodeError::Encode(error.to_string()))?;
-            writer
-                .write_all(&access_unit)
-                .map_err(|error| io_error(video_out, error))?;
-            written_frames = written_frames
-                .checked_add(1)
-                .ok_or_else(|| unsupported("frame count overflow"))?;
-            report_progress(progress, written_frames, total_frames);
-            crate::check_stop()
-        },
+    // M6.802: a closed GOP on each slide's first frame, where its cell starts.
+    let options = TranscodeOptions {
+        gop_starts: slide_starts(frame_counts),
+        ..options.clone()
+    };
+    // M6.803: coded as a title's video is (its GOPs, B pictures and rate control).
+    encode_pictures(
+        &mut |take| each_frame420(slides, frame_counts, transition, canvas, take),
+        None,
+        video_out,
+        &options,
+        max_bitrate,
+        total_frames,
+        progress,
     )?;
+    Ok(total_frames)
+}
 
-    let tail = encoder.finish();
-    writer
-        .write_all(&tail)
-        .map_err(|error| io_error(video_out, error))?;
-    writer.flush().map_err(|error| io_error(video_out, error))?;
-
-    progress(1.0);
-    Ok(written_frames)
+/// Gives every frame of a slideshow on `canvas` to `take` as an encoder wants it, with its number. They are made on a
+/// thread of their own, a few ahead of `take`.
+fn each_frame420(
+    slides: &[SlideInput],
+    frame_counts: &[u64],
+    transition: Transition,
+    canvas: Canvas,
+    take: &mut TakePicture<'_>,
+) -> Result<(), TranscodeError> {
+    let width = u16::try_from(canvas.width).map_err(|_| unsupported("output width too large"))?;
+    let height =
+        u16::try_from(canvas.height).map_err(|_| unsupported("output height too large"))?;
+    let (sender, made) = std::sync::mpsc::sync_channel(PIPELINE_DEPTH);
+    std::thread::scope(|scope| {
+        let maker = scope.spawn(move || {
+            let make = || {
+                // A slide's own picture is converted once, not for every frame it is held.
+                let mut held: Option<(usize, Arc<Frame420>)> = None;
+                for_each_frame(
+                    slides,
+                    frame_counts,
+                    transition,
+                    canvas,
+                    &mut |rgb, still| {
+                        let frame = match (still, &held) {
+                            (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
+                            _ => Arc::new(
+                                rgb_to_frame420(width, height, rgb)
+                                    .map_err(|error| TranscodeError::Encode(error.to_string()))?,
+                            ),
+                        };
+                        held = still.map(|index| (index, Arc::clone(&frame)));
+                        // A closed channel: `take` failed or was stopped, and its error is the one told.
+                        sender
+                            .send(frame)
+                            .map_err(|_| TranscodeError::Encode("the encoder stopped".to_string()))
+                    },
+                )
+            };
+            // Away from the encoder's slices, as a video's pictures.
+            picture_pool().map_or_else(make, |pool| pool.install(make))
+        });
+        // Dropped before the maker is waited for, so that it sees the channel closed when `take` fails.
+        let taken = (0_u64..)
+            .zip(made)
+            .try_for_each(|(number, frame)| take(number, &frame));
+        let made = maker
+            .join()
+            .unwrap_or_else(|_| Err(TranscodeError::Encode("a slide crashed".to_string())));
+        taken.and(made)
+    })
 }
 
 /// Calls `frame` with every picture of a slideshow on `canvas`, in order: each slide held for its frames, the
@@ -445,8 +439,7 @@ fn for_each_frame(
     canvas: Canvas,
     frame: &mut dyn FnMut(&[u8], Option<usize>) -> Result<(), TranscodeError>,
 ) -> Result<(), TranscodeError> {
-    // The transition into each slide (the show's unless the slide has its own), and half of it on each side of
-    // the cut, never more than half a slide.
+    // The transition into each slide: the show's unless the slide has its own.
     let cuts: Vec<Transition> = slides
         .iter()
         .map(|slide| slide.transition.unwrap_or(transition))
@@ -455,98 +448,208 @@ fn for_each_frame(
         .iter()
         .map(|cut| transition_half_frames(*cut, canvas.fps))
         .collect();
-    let halves = cut_halves(frame_counts, &wanted);
-    let size = (canvas.width, canvas.height);
-
-    // The previous slide's picture, kept while the cut into the current slide is still blending.
-    let mut previous_rgb: Option<Vec<u8>> = None;
-    let mut next_rgb: Option<Vec<u8>> = None;
-
-    // How far through its frames a slide is (0 at the first, 1 at the last).
-    let progress = |position: u64, frames: u64| -> f32 {
-        if frames <= 1 {
-            0.0
-        } else {
-            // Frame counts of a slide are small; the float holds them exactly.
-            position as f32 / (frames - 1) as f32
-        }
+    let held: Vec<bool> = slides.iter().map(|slide| slide.held).collect();
+    let show = Show {
+        cuts: cut_frames(frame_counts, &wanted, &held),
+        frames: frame_counts,
     };
-    // A slide's picture at `t`: moved by its pan and zoom, or as it is.
-    let shown = |slide: &SlideInput, rgb: &[u8], t: f32| -> Option<Vec<u8>> {
-        slide.motion.map(|motion| motion.frame(rgb, size, t))
-    };
+    let open = |slide: &SlideInput| OpenSlide::new(slide, canvas);
+
+    // The slide before, kept while the cut into the current slide is still blending, and the next one from the cut
+    // out of it on.
+    let mut previous: Option<OpenSlide> = None;
+    let mut next: Option<OpenSlide> = None;
 
     for (index, (slide, frames)) in slides.iter().zip(frame_counts).enumerate() {
-        let rgb = match next_rgb.take() {
-            Some(rgb) => rgb,
-            None => slide_rgb(&slide.image, size, canvas.target, (slide.fit, slide.opaque))?,
+        let current = match next.take() {
+            Some(open) => open,
+            None => open(slide)?,
         };
-        let half_in = halves.get(index).copied().unwrap_or(0);
-        let half_out = halves.get(index.saturating_add(1)).copied().unwrap_or(0);
-        // The next slide as its first frame shows it, for the cut out of this one.
-        let mut next_first: Option<Vec<u8>> = None;
-        if half_out > 0
-            && let Some(next) = slides.get(index.saturating_add(1))
+        let after = index.saturating_add(1);
+        let (into, out) = (show.cut(index), show.cut(after));
+        if out.before > 0
+            && let Some(slide) = slides.get(after)
         {
-            let base = slide_rgb(&next.image, size, canvas.target, (next.fit, next.opaque))?;
-            next_first = shown(next, &base, 0.0);
-            next_rgb = Some(base);
+            next = Some(open(slide)?);
         }
 
         for position in 0..*frames {
-            let moved = shown(slide, &rgb, progress(position, *frames));
-            let current: &[u8] = moved.as_deref().unwrap_or(&rgb);
-            // Position within the transition at the cut before this slide (second half) or after it (first half).
-            let blend = if position < half_in {
-                previous_rgb.as_deref().map(|prev| {
-                    (
-                        prev,
-                        current,
-                        half_in.saturating_add(position),
-                        half_in,
-                        cuts.get(index).map_or(transition.kind, |cut| cut.kind),
-                    )
+            let now = current.at(show.moment(index, position))?;
+            // Position within the transition at the cut before this slide or after it.
+            let blend = if position < into.after {
+                let before = index.saturating_sub(1);
+                let at = into.before.saturating_add(position);
+                previous.as_ref().map(|slide| {
+                    let moment = show.moment(before, show.length(before).saturating_add(position));
+                    Ok::<_, TranscodeError>((slide.at(moment)?, true, at, into, index))
                 })
-            } else if frames.saturating_sub(position) <= half_out {
-                next_first.as_deref().or(next_rgb.as_deref()).map(|next| {
-                    (
-                        current,
-                        next,
-                        position.saturating_sub(frames.saturating_sub(half_out)),
-                        half_out,
-                        cuts.get(index.saturating_add(1))
-                            .map_or(transition.kind, |cut| cut.kind),
-                    )
+            } else if frames.saturating_sub(position) <= out.before {
+                let at = position.saturating_sub(frames.saturating_sub(out.before));
+                next.as_ref().map(|slide| {
+                    let moment = show.moment_of_lead(after, at);
+                    Ok((slide.at(moment)?, false, at, out, after))
                 })
             } else {
                 None
             };
-            match blend {
-                Some((from, to, at, half, kind)) => {
-                    let alpha = transition_alpha(at, half);
+            match blend.transpose()? {
+                Some((other, is_from, at, taken, cut)) => {
+                    let (from, to) = if is_from {
+                        (&other, &now)
+                    } else {
+                        (&now, &other)
+                    };
+                    let kind = cuts.get(cut).map_or(transition.kind, |cut| cut.kind);
+                    let alpha = transition_alpha(at, taken.frames());
                     let width = usize::try_from(canvas.width).unwrap_or(0);
                     let mixed = transition_frame(kind, from, to, alpha, width);
                     frame(&mixed, None)?;
                 }
                 // A moving slide is a new picture every frame; a still one is the same as the frame before.
-                None if moved.is_some() => frame(current, None)?,
-                None => frame(&rgb, Some(index))?,
+                None => frame(&now, (!current.moves()).then_some(index))?,
             }
         }
-        // The slide as its last frame showed it, for the cut into the next one.
-        previous_rgb = Some(shown(slide, &rgb, 1.0).unwrap_or(rgb));
+        previous = (out.after > 0).then_some(current);
     }
     Ok(())
 }
 
-/// One slide as a letterboxed RGB frame. A vector drawing (SVG) is rendered at the output size so it stays sharp;
-/// a PSD is composited by PhotoCraft; other images are decoded as one-frame video.
-fn slide_rgb(
+/// The frames a transition takes on the two sides of its cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CutFrames {
+    before: u64,
+    after: u64,
+}
+
+impl CutFrames {
+    fn frames(self) -> u64 {
+        self.before.saturating_add(self.after)
+    }
+}
+
+/// The frames of a show's slides and what the transitions at its cuts take of them.
+struct Show<'a> {
+    /// The transition into each slide ([`cut_frames`]).
+    cuts: Vec<CutFrames>,
+    /// Each slide's frames, from cut to cut.
+    frames: &'a [u64],
+}
+
+impl Show<'_> {
+    fn cut(&self, slide: usize) -> CutFrames {
+        self.cuts.get(slide).copied().unwrap_or_default()
+    }
+
+    fn length(&self, slide: usize) -> u64 {
+        self.frames.get(slide).copied().unwrap_or(0)
+    }
+
+    /// How far through the frames that show it slide `slide` is at `position` frames from the cut before it: 0 at the
+    /// first, 1 at the last. M6.801: the transitions' parts that show it on the other sides of its cuts count, so a
+    /// slide that pans or zooms does it all the time it is seen (it had stood still at the cut until its own frames
+    /// began, and again from their end). M6.802: a held slide has done it all when the disc stops on it, and stays so in
+    /// the transition the viewer starts.
+    fn moment(&self, slide: usize, position: u64) -> f32 {
+        self.moment_of_lead(slide, self.cut(slide).before.saturating_add(position))
+    }
+
+    /// [`Show::moment`] `position` frames from the first one that shows the slide.
+    fn moment_of_lead(&self, slide: usize, position: u64) -> f32 {
+        // Only the transition after a held slide lies whole after its cut.
+        let out = self.cut(slide.saturating_add(1));
+        let seen_after = if out.before == 0 { 0 } else { out.after };
+        let shown = self
+            .cut(slide)
+            .before
+            .saturating_add(self.length(slide))
+            .saturating_add(seen_after);
+        if shown <= 1 {
+            return 0.0;
+        }
+        // Frame counts of a slide are small; the float holds them exactly.
+        (position as f32 / (shown - 1) as f32).min(1.0)
+    }
+}
+
+/// A slide ready to be shown.
+enum OpenSlide {
+    /// The same picture all the time.
+    Still(Vec<u8>),
+    /// One that pans or zooms.
+    Moving(MovingSlide, Motion),
+}
+
+impl OpenSlide {
+    fn new(slide: &SlideInput, canvas: Canvas) -> Result<Self, TranscodeError> {
+        let size = (canvas.width, canvas.height);
+        let picture = slide_picture(&slide.image, size, canvas.target, (slide.fit, slide.opaque))?;
+        let moving = slide
+            .motion
+            .filter(|motion| motion.pan != (0, 0) || motion.zoom != 0);
+        if let Some(motion) = moving {
+            let at = picture.placement;
+            let moving = MovingSlide::new(
+                &picture.rgba,
+                (picture.width, picture.height),
+                (at.x, at.y, at.width, at.height),
+                size,
+            )
+            .ok_or_else(|| unsupported("failed to render slide"))?;
+            return Ok(Self::Moving(moving, motion));
+        }
+        picture.frame(size).map(Self::Still)
+    }
+
+    fn moves(&self) -> bool {
+        matches!(self, Self::Moving(..))
+    }
+
+    /// The frame that shows it at `t` ([`Show::moment`]).
+    fn at(&self, t: f32) -> Result<std::borrow::Cow<'_, [u8]>, TranscodeError> {
+        match self {
+            Self::Still(rgb) => Ok(rgb.into()),
+            Self::Moving(slide, motion) => slide
+                .frame(motion.at(t))
+                .map(Into::into)
+                .ok_or_else(|| unsupported("failed to render slide")),
+        }
+    }
+}
+
+/// A slide's picture and where it goes on the frame.
+struct SlidePicture {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    placement: Placement,
+}
+
+impl SlidePicture {
+    /// The frame (RGB) of `output` pixels with it.
+    fn frame(&self, output: (u32, u32)) -> Result<Vec<u8>, TranscodeError> {
+        render_rgb(&self.rgba, self.width, self.height, self.placement, output)
+            .ok_or_else(|| unsupported("failed to render slide"))
+    }
+}
+
+/// Whether the picture file `path` can be a slide (M6.867: found out before a build).
+///
+/// # Errors
+///
+/// When it cannot be read or decoded.
+pub fn slide_decodes(path: &Path) -> Result<(), TranscodeError> {
+    let fit = (SlideFit::default(), false);
+    slide_picture(path, (720, 480), FOUR_THREE, fit).map(drop)
+}
+
+/// One slide's picture, to be letterboxed or cropped on a frame of `output` pixels. A vector drawing (SVG) is rendered
+/// at the output size so it stays sharp; a PSD is composited by PhotoCraft; other images are decoded as one-frame video.
+fn slide_picture(
     path: &Path,
     output: (u32, u32),
     target: Target,
     (fit, opaque): (SlideFit, bool),
-) -> Result<Vec<u8>, TranscodeError> {
+) -> Result<SlidePicture, TranscodeError> {
     let (output_width, output_height) = output;
     let still = if disccraft_photo::is_svg(path) {
         // Render generously (twice the frame) and let the letterbox scale it down.
@@ -561,39 +664,42 @@ fn slide_rgb(
         None
     };
     let chosen = crate::pixel_aspect::chosen_pixel_aspect(path);
-    let Some(still) = still else {
-        let source = Source::open(path)?;
-        let frame = source.video_frame(Tick(0))?;
-        // A pixel shape the project chose is the frame's already; else the file's, else Encore's for its size (a
-        // DVD-sized still has SD pixels).
-        let aspect = chosen.unwrap_or_else(|| {
-            crate::pixel_aspect::still_own_aspect((frame.width, frame.height), frame.par)
-        });
-        let frame = if aspect == frame.par {
-            frame
-        } else {
-            let mut shaped = (*frame).clone();
-            shaped.par = aspect;
-            std::sync::Arc::new(shaped)
-        };
-        return render_source_frame(&frame, output, target, (fit, opaque));
-    };
-    let mut image = still.map_err(|error| TranscodeError::Decode(error.to_string()))?;
-    if opaque {
-        make_opaque(&mut image.rgba);
-    }
-    // A document's pixels as chosen, else Encore's for its size; a drawing (rendered at the frame's size) square.
-    let aspect = chosen.unwrap_or_else(|| {
-        if disccraft_photo::is_svg(path) {
-            (1, 1)
-        } else {
-            crate::pixel_aspect::still_default_aspect(image.width, image.height)
+    let (width, height, mut rgba, aspect) = match still {
+        Some(still) => {
+            let image = still.map_err(|error| TranscodeError::Decode(error.to_string()))?;
+            // A document's pixels as chosen, else Encore's for its size; a drawing (rendered at the frame's size)
+            // square.
+            let aspect = chosen.unwrap_or_else(|| {
+                if disccraft_photo::is_svg(path) {
+                    (1, 1)
+                } else {
+                    crate::pixel_aspect::still_default_aspect(image.width, image.height)
+                }
+            });
+            (image.width, image.height, image.rgba, aspect)
         }
-    });
-    let placement = placement(image.width, image.height, aspect, output, target, fit)
+        None => {
+            let source = Source::open(path)?;
+            let frame = source.video_frame(Tick(0))?;
+            // A pixel shape the project chose is the frame's already; else the file's, else Encore's for its size (a
+            // DVD-sized still has SD pixels).
+            let aspect = chosen.unwrap_or_else(|| {
+                crate::pixel_aspect::still_own_aspect((frame.width, frame.height), frame.par)
+            });
+            (frame.width, frame.height, frame.to_rgba8(), aspect)
+        }
+    };
+    if opaque {
+        make_opaque(&mut rgba);
+    }
+    let placement = placement(width, height, aspect, output, target, fit)
         .ok_or_else(|| unsupported("invalid image geometry"))?;
-    render_rgb(&image.rgba, image.width, image.height, placement, output)
-        .ok_or_else(|| unsupported("failed to render slide"))
+    Ok(SlidePicture {
+        rgba,
+        width,
+        height,
+        placement,
+    })
 }
 
 /// Every pixel of RGBA `rgba` opaque (Interpret Footage ▸ Ignore Alpha Channel).
@@ -616,28 +722,36 @@ fn transition_half_frames(transition: Transition, fps: (u64, u64)) -> u64 {
     frames_for_seconds(seconds / 2.0, fps).unwrap_or(0)
 }
 
-/// For each slide, the frames at its start that belong to the cut before it (0 for the first slide): the wanted
-/// half for that cut, cut to half of the shorter neighbour so a transition never swallows a slide.
-fn cut_halves(frame_counts: &[u64], wanted: &[u64]) -> Vec<u64> {
-    let mut halves = vec![0; frame_counts.len()];
-    for index in 1..frame_counts.len() {
-        let before = frame_counts
-            .get(index.saturating_sub(1))
-            .copied()
-            .unwrap_or(0)
-            / 2;
+/// For each slide, the frames the transition at the cut before it takes (none for the first slide): the wanted half for
+/// that cut on each side of it, cut to half of the shorter neighbour so a transition never swallows a slide. M6.802:
+/// after a slide that is `held` both halves come after the cut, at most half of the slide coming in: the disc stops on
+/// the held slide's last picture, which had been a mix of the two slides.
+fn cut_frames(frame_counts: &[u64], wanted: &[u64], held: &[bool]) -> Vec<CutFrames> {
+    let mut cuts = vec![CutFrames::default(); frame_counts.len()];
+    for (index, cut) in cuts.iter_mut().enumerate().skip(1) {
+        let previous = index.saturating_sub(1);
+        let before = frame_counts.get(previous).copied().unwrap_or(0) / 2;
         let after = frame_counts.get(index).copied().unwrap_or(0) / 2;
         let half = wanted.get(index).copied().unwrap_or(0);
-        if let Some(slot) = halves.get_mut(index) {
-            *slot = half.min(before).min(after);
-        }
+        *cut = if held.get(previous).copied().unwrap_or(false) {
+            CutFrames {
+                before: 0,
+                after: half.saturating_mul(2).min(after),
+            }
+        } else {
+            let half = half.min(before).min(after);
+            CutFrames {
+                before: half,
+                after: half,
+            }
+        };
     }
-    halves
+    cuts
 }
 
-/// How far a transition has come at `position` of its `2 * half` frames (0 to 1, never exactly either).
-fn transition_alpha(position: u64, half: u64) -> f32 {
-    let total = half.saturating_mul(2).saturating_add(1).max(1);
+/// How far a transition has come at `position` of its `frames` (0 to 1, never exactly either).
+fn transition_alpha(position: u64, frames: u64) -> f32 {
+    let total = frames.saturating_add(1);
     // Small integers: exact in f32.
     (position.saturating_add(1) as f32 / total as f32).clamp(0.0, 1.0)
 }
@@ -742,22 +856,6 @@ fn output_height(standard: Standard) -> u32 {
     if standard == Standard::Ntsc { 480 } else { 576 }
 }
 
-fn encoder_config(options: &TranscodeOptions, max_bitrate: u32) -> EncoderConfig {
-    EncoderConfig {
-        standard: options.standard,
-        gop_size: if options.standard == Standard::Ntsc {
-            15
-        } else {
-            12
-        },
-        bitrate: options.video_bitrate,
-        max_bitrate,
-        wide: options.wide,
-        format: disccraft_mpeg2venc::encoder::Format::Sd,
-        pulldown: false,
-    }
-}
-
 fn report_progress(progress: &mut dyn FnMut(f32), done: u64, total: u64) {
     let fraction = if total == 0 {
         1.0
@@ -770,23 +868,6 @@ fn report_progress(progress: &mut dyn FnMut(f32), done: u64, total: u64) {
 
 fn unsupported(message: &str) -> TranscodeError {
     TranscodeError::Unsupported(message.to_string())
-}
-
-fn render_source_frame(
-    frame: &VideoFrame,
-    output: (u32, u32),
-    target: Target,
-    (fit, opaque): (SlideFit, bool),
-) -> Result<Vec<u8>, TranscodeError> {
-    let placement = placement(frame.width, frame.height, frame.par, output, target, fit)
-        .ok_or_else(|| unsupported("invalid frame geometry"))?;
-    let mut rgba = frame.to_rgba8();
-    if opaque {
-        make_opaque(&mut rgba);
-    }
-
-    render_rgb(&rgba, frame.width, frame.height, placement, output)
-        .ok_or_else(|| unsupported("failed to render frame"))
 }
 
 /// Where a `source_width` x `source_height` picture (pixel aspect `par`) goes for `fit` on an `output` frame
@@ -1289,7 +1370,7 @@ fn write_u16_le<W: Write>(path: &Path, writer: &mut W, value: u16) -> Result<(),
 
 #[cfg(test)]
 mod tests {
-    use super::{FOUR_THREE, Placement, SIXTEEN_NINE, SlideFit, placement, slide_rgb};
+    use super::{FOUR_THREE, Placement, SIXTEEN_NINE, SlideFit, placement, slide_picture};
 
     /// M6.365: the two-by-two scaler gives, byte for byte, what the pixel-at-a-time one gave: inside the frame,
     /// reaching past each edge (pan and zoom), enlarged and reduced, with see-through pixels, and wholly outside.
@@ -1412,7 +1493,7 @@ mod tests {
         assert_eq!(rgba, vec![200, 100, 50, 255, 10, 20, 30, 255]);
     }
     use super::{
-        SlideTransition, Transition, cut_halves, transition_alpha, transition_frame,
+        SlideTransition, Transition, cut_frames, transition_alpha, transition_frame,
         transition_half_frames,
     };
     use std::error::Error;
@@ -1422,17 +1503,25 @@ mod tests {
     /// enlarged size and travels from one side to the other; no motion leaves the picture alone.
     #[test]
     fn pan_and_zoom_move_the_picture() {
-        use super::Motion;
+        use super::{Motion, MovingSlide};
         // A 16 x 8 frame, black with one white column at x = 12.
-        let (width, height) = (16u32, 8u32);
-        let mut rgb = vec![0u8; 16 * 8 * 3];
-        for y in 0..8 {
-            for channel in 0..3 {
-                if let Some(value) = rgb.get_mut((y * 16 + 12) * 3 + channel) {
-                    *value = 255;
-                }
-            }
-        }
+        let rgba: Vec<u8> = (0..16 * 8)
+            .flat_map(|at| {
+                let level = if at % 16 == 12 { 255 } else { 0 };
+                [level, level, level, 255]
+            })
+            .collect();
+        let rgb: Vec<u8> = (0..16 * 8 * 4)
+            .filter(|at| at % 4 != 3)
+            .filter_map(|at| rgba.get(at).copied())
+            .collect();
+        let slide = MovingSlide::new(&rgba, (16, 8), (0, 0, 16, 8), (16, 8));
+        let frame = |motion: Motion, t: f32| {
+            slide
+                .as_ref()
+                .and_then(|slide| slide.frame(motion.at(t)))
+                .unwrap_or_default()
+        };
         // The x of the brightest pixel in the middle row.
         let bright = |frame: &[u8]| -> usize {
             (0..16)
@@ -1443,16 +1532,16 @@ mod tests {
             pan: (0, 0),
             zoom: 1,
         };
-        assert_eq!(zoom_in.frame(&rgb, (width, height), 0.0), rgb);
+        assert_eq!(frame(zoom_in, 0.0), rgb);
         // Enlarged about the centre (x = 8): the column moves outwards.
-        assert!(bright(&zoom_in.frame(&rgb, (width, height), 1.0)) >= 12);
+        assert!(bright(&frame(zoom_in, 1.0)) >= 12);
         assert_eq!(zoom_in.at(0.0).0, 1.0);
         assert!((zoom_in.at(1.0).0 - super::MOTION_SCALE).abs() < 1e-6);
         let zoom_out = Motion {
             pan: (0, 0),
             zoom: -1,
         };
-        assert_eq!(zoom_out.frame(&rgb, (width, height), 1.0), rgb);
+        assert_eq!(frame(zoom_out, 1.0), rgb);
 
         // The picture moving left: the view's centre goes from left of the middle to right of it.
         let left = Motion {
@@ -1478,7 +1567,128 @@ mod tests {
             pan: (0, 0),
             zoom: 0,
         };
-        assert_eq!(still.frame(&rgb, (width, height), 0.7), rgb);
+        assert_eq!(frame(still, 0.7), rgb);
+    }
+
+    /// M6.801: a slide moves by the same step in every frame that shows it, through the transitions at its cuts too.
+    #[test]
+    fn a_slide_moves_through_its_transitions() {
+        use super::{CutFrames, Show};
+        let both = |half| CutFrames {
+            before: half,
+            after: half,
+        };
+        let show = Show {
+            cuts: vec![both(0), both(15), both(10)],
+            frames: &[60, 90, 40],
+        };
+        for (slide, shown) in [(0, 75), (1, 115), (2, 50)] {
+            let step = 1.0 / (shown - 1) as f32;
+            let moments: Vec<f32> = (0..shown)
+                .map(|position| show.moment_of_lead(slide, position))
+                .collect();
+            assert_eq!(moments.first(), Some(&0.0));
+            assert_eq!(moments.last(), Some(&1.0));
+            for pair in moments.windows(2) {
+                let &[from, to] = pair else { continue };
+                assert!((to - from - step).abs() < 1e-5, "{slide}: {from} {to}");
+            }
+        }
+        // Its own first frame comes after the transition's first half.
+        assert!((show.moment(1, 0) - 15.0 / 114.0).abs() < 1e-6);
+        assert_eq!(show.moment(0, 0), 0.0);
+        // After its last frame the transition's second half shows it to the end.
+        assert_eq!(show.moment(1, 99), 1.0);
+        let one = Show {
+            cuts: vec![both(0)],
+            frames: &[1],
+        };
+        assert_eq!(one.moment(0, 0), 0.0);
+        // M6.802: a held slide has come to its end on its own last frame, and stays there in the transition after it.
+        let held = Show {
+            cuts: vec![
+                both(0),
+                CutFrames {
+                    before: 0,
+                    after: 30,
+                },
+            ],
+            frames: &[60, 90],
+        };
+        assert!(held.moment(0, 58) < 1.0);
+        assert_eq!((held.moment(0, 59), held.moment(0, 89)), (1.0, 1.0));
+        assert_eq!((held.moment(1, 0), held.moment(1, 89)), (0.0, 1.0));
+    }
+
+    /// M6.801: in a cross dissolve both slides go on moving: a line on each is further along in every frame that shows
+    /// it (they had stood still there).
+    #[test]
+    fn slides_go_on_moving_while_they_dissolve() -> Result<(), Box<dyn Error>> {
+        use super::{Canvas, Motion, SlideInput, SlideTransition, Transition, for_each_frame};
+        let dir = disccraft_test_support::TempDir::new("transcode-moving-slides")?;
+        // A red line on one photo, a blue one on the other, 24 pixels wide in the middle of 960 x 540.
+        let mut slides = Vec::new();
+        for (name, colour) in [("red.png", [255, 0, 0]), ("blue.png", [0, 0, 255])] {
+            let path = dir.path().join(name);
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut encoder = png::Encoder::new(file, 960, 540);
+            encoder.set_color(png::ColorType::Rgb);
+            let row = (0..960).flat_map(|x| {
+                if (468..492).contains(&x) {
+                    colour
+                } else {
+                    [0; 3]
+                }
+            });
+            let picture = row.collect::<Vec<u8>>().repeat(540);
+            encoder.write_header()?.write_image_data(&picture)?;
+            slides.push(SlideInput {
+                image: path,
+                seconds: 2.0,
+                fit: SlideFit::ScaleAndMatte,
+                transition: None,
+                motion: Some(Motion {
+                    pan: (1, 0),
+                    zoom: 0,
+                }),
+                opaque: false,
+                held: false,
+            });
+        }
+        let canvas = Canvas {
+            width: 320,
+            height: 180,
+            target: SIXTEEN_NINE,
+            fps: (10, 1),
+        };
+        let transition = Transition {
+            kind: SlideTransition::CrossDissolve,
+            seconds: 1.0,
+        };
+        // Where each line's middle is in each frame, as the mean column weighed by its colour.
+        let mut lines: [Vec<Option<f64>>; 2] = Default::default();
+        for_each_frame(&slides, &[20, 20], transition, canvas, &mut |rgb, still| {
+            assert_eq!(still, None);
+            let row = rgb.get(90 * 320 * 3..91 * 320 * 3).unwrap_or_default();
+            for (channel, line) in [0, 2].into_iter().zip(&mut lines) {
+                let levels = row.iter().skip(channel).step_by(3).map(|v| f64::from(*v));
+                let total: f64 = levels.clone().sum();
+                let places: f64 = levels.enumerate().map(|(x, v)| x as f64 * v).sum();
+                line.push((total > 60.0).then(|| places / total));
+            }
+            Ok(())
+        })?;
+        // 25 frames each, five of them past the cut: the same step of the 34 pixels' way in each.
+        for (line, shown) in lines.iter().zip([0..25, 15..40]) {
+            assert_eq!(line.len(), 40);
+            let places: Vec<f64> = line.iter().flatten().copied().collect();
+            assert!(places.len().abs_diff(shown.len()) <= 2, "{line:?}");
+            for pair in places.windows(2) {
+                let &[from, to] = pair else { continue };
+                assert!((0.7..2.6).contains(&(to - from)), "{from} {to}: {line:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1615,10 +1825,31 @@ mod tests {
     #[test]
     fn a_transition_never_swallows_a_slide() {
         // 30 frames each; a 20-frame half is cut to 15 (half of the shorter neighbour), the first slide has none.
-        assert_eq!(cut_halves(&[30, 30, 10], &[20, 20, 20]), vec![0, 15, 5]);
+        let cuts = |frames: &[u64], wanted: &[u64], held: &[bool]| -> Vec<(u64, u64)> {
+            cut_frames(frames, wanted, held)
+                .iter()
+                .map(|cut| (cut.before, cut.after))
+                .collect()
+        };
+        assert_eq!(
+            cuts(&[30, 30, 10], &[20, 20, 20], &[]),
+            [(0, 0), (15, 15), (5, 5)]
+        );
         // Each cut has its own wanted half (a slide with its own transition).
-        assert_eq!(cut_halves(&[30, 30, 30], &[20, 4, 0]), vec![0, 4, 0]);
-        assert_eq!(cut_halves(&[30], &[20]), vec![0]);
+        assert_eq!(
+            cuts(&[30, 30, 30], &[20, 4, 0], &[false; 3]),
+            [(0, 0), (4, 4), (0, 0)]
+        );
+        assert_eq!(cuts(&[30], &[20], &[true]), [(0, 0)]);
+        // M6.802: after a held slide it comes whole after the cut, in at most half of the slide coming in.
+        assert_eq!(
+            cuts(
+                &[30, 30, 60, 60],
+                &[0, 4, 20, 20],
+                &[true, true, false, true]
+            ),
+            [(0, 0), (0, 8), (0, 30), (20, 20)]
+        );
         assert_eq!(transition_half_frames(Transition::NONE, (30_000, 1001)), 0);
         assert_eq!(
             transition_half_frames(
@@ -1641,8 +1872,8 @@ mod tests {
             ),
             24
         );
-        assert!(transition_alpha(0, 15) > 0.0);
-        assert!(transition_alpha(29, 15) < 1.0);
+        assert!(transition_alpha(0, 30) > 0.0);
+        assert!(transition_alpha(29, 30) < 1.0);
     }
 
     #[test]
@@ -1654,12 +1885,13 @@ mod tests {
             &svg,
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#0f0"/></svg>"##,
         )?;
-        let rgb = slide_rgb(
+        let rgb = slide_picture(
             &svg,
             (720, 480),
             FOUR_THREE,
             (SlideFit::ScaleAndMatte, false),
-        )?;
+        )?
+        .frame((720, 480))?;
         assert_eq!(rgb.len(), 720 * 480 * 3);
         let at = |x: usize, y: usize| {
             rgb.get((y * 720 + x) * 3..(y * 720 + x) * 3 + 3)

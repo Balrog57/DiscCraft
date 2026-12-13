@@ -54,7 +54,7 @@ fn made(ffmpeg: &Path, path: PathBuf, args: &[&str], inputs: &[(Option<&str>, &P
     }
     let status = command.args(args).arg(&part).status().unwrap();
     assert!(status.success(), "ffmpeg could not make {}", path.display());
-    std::fs::rename(&part, &path).unwrap();
+    disccraft_test_support::into_place(&part, &path).unwrap();
     path
 }
 
@@ -83,7 +83,7 @@ fn pieces(ffmpeg: &Path) -> Pieces {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg could not make {name}");
-        std::fs::rename(&part, &path).unwrap();
+        disccraft_test_support::into_place(&part, &path).unwrap();
         path
     };
     let picture = lavfi(
@@ -212,7 +212,7 @@ fn check_cut(name: &str, encode: &[&str], format: &str, flash: u64) {
             .status()
             .unwrap();
         assert!(status.success(), "ffmpeg could not cut {name}");
-        std::fs::rename(&part, &cut).unwrap();
+        disccraft_test_support::into_place(&part, &cut).unwrap();
     }
     compare(&cut, name, Some(flash));
 }

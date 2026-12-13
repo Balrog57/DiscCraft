@@ -143,11 +143,11 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.addAudioTrack` — オーディオトラックを追加（タイムライン）  
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — 字幕トラックを追加（タイムライン）  
-  `{"timeline": id, "asset": id (.srt), "language"?: string}`
+  `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}`
 - `timeline.importSourceChapters` — ソースのチャプターをチャプターポイントに（タイムライン）  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — ビデオ内の字幕を字幕トラックに（タイムライン）  
-  `{"timeline": id} → {"added", "skipped"} (an mkv's subtitles, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks; a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
+  `{"timeline": id} → {"added", "extended", "there", "skipped"} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
 - `timeline.importFilmCraftMarkers` — FilmCraft のマーカーをチャプターに（タイムライン）  
   `{"timeline": id, "path": string (.fcproj), "sequence"?: string, "all"?: bool}`
 - `timeline.setSubtitleColors` — タイムラインのカラーセットを設定（タイムライン）  
@@ -184,11 +184,11 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.6 字幕 (`subtitle`)
 
 - `subtitle.cues` — 字幕の一覧（タイムライン）。取り消せない  
-  `{"asset": id}`
+  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
 - `subtitle.addCue` — 字幕を追加（タイムライン）  
-  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string}`
+  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
 - `subtitle.setCue` — 字幕を変更（タイムライン）  
-  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null}`
+  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
 - `subtitle.removeCue` — 字幕を削除（タイムライン）  
   `{"asset": id, "cue": index}`
 - `subtitle.readImageScript` — 画像スクリプトを読む（タイムライン）。取り消せない  
@@ -196,7 +196,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `subtitle.importImageScript` — 字幕を読み込み (画像スクリプト)（タイムライン）  
   `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode)}`
 - `subtitle.exportSrt` — 字幕を書き出し（タイムライン）。取り消せない  
-  `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT)}`
+  `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT), "timeline"?: id, "track"?: index (the subtitles as that timeline shows them; left out: as the file has them)}`
 
 ## 25.7 字幕のカラーセット (`colorset`)
 
@@ -255,6 +255,12 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"slideshow": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `slideshow.setEndAction` — 終了時の動作を設定（スライドショー）  
   `{"slideshow": id, "target": Link}`
+- `slideshow.setOverride` — 上書きを設定（スライドショー）  
+  `{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)`
+- `slideshow.setMenuRemote` — リモコンメニューを設定（スライドショー）  
+  `{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)`
+- `slideshow.setUserOps` — ユーザー操作を設定（スライドショー）  
+  `{"slideshow": id, "prohibited": [op]}`
 - `slideshow.list` — スライドショーの一覧（スライドショー）。取り消せない  
   `{}`
 

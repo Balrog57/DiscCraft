@@ -147,11 +147,11 @@ prints, made from DiscCraft's commands.
 - `timeline.addAudioTrack` — Add Audio Track (Timeline)  
   `{"timeline": id, "asset": id, "language"?: string, "stream"?: number (the file's sound stream, 0 = its first)}`
 - `timeline.addSubtitleTrack` — Add Subtitle Track (Timeline)  
-  `{"timeline": id, "asset": id (.srt), "language"?: string}`
+  `{"timeline": id, "asset": id (.srt), "language"?: string, "stream"?: number (a VobSub's language, 0 = the file's first; without it every language of the file becomes a track)} → {"track", "tracks"}`
 - `timeline.importSourceChapters` — Source Chapters to Chapter Points (Timeline)  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — Subtitles in the Video to Subtitle Tracks (Timeline)  
-  `{"timeline": id} → {"added", "skipped"} (an mkv's subtitles, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks; a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
+  `{"timeline": id} → {"added", "extended", "there", "skipped"} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
 - `timeline.importFilmCraftMarkers` — FilmCraft Markers to Chapters (Timeline)  
   `{"timeline": id, "path": string (.fcproj), "sequence"?: string, "all"?: bool}`
 - `timeline.setSubtitleColors` — Set Timeline Color Set (Timeline)  
@@ -188,11 +188,11 @@ prints, made from DiscCraft's commands.
 ## 25.6 Subtitles (`subtitle`)
 
 - `subtitle.cues` — List Subtitles (Timeline); not undoable  
-  `{"asset": id}`
+  `{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}`
 - `subtitle.addCue` — Add Subtitle (Timeline)  
-  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string}`
+  `{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
 - `subtitle.setCue` — Change Subtitle (Timeline)  
-  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null}`
+  `{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}`
 - `subtitle.removeCue` — Delete Subtitle (Timeline)  
   `{"asset": id, "cue": index}`
 - `subtitle.readImageScript` — Read Image Script (Timeline); not undoable  
@@ -200,7 +200,7 @@ prints, made from DiscCraft's commands.
 - `subtitle.importImageScript` — Import Subtitles (Image Script) (Timeline)  
   `{"path": string, "fab"?: bool, "folder"?: string, "background"?: "#rrggbb", "fill"?: "#rrggbb", "outline"?: "#rrggbb" (default: guessed from the first picture), "offset"?: ticks (Relative: added to every timecode)}`
 - `subtitle.exportSrt` — Export Subtitles (Timeline); not undoable  
-  `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT)}`
+  `{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT), "timeline"?: id, "track"?: index (the subtitles as that timeline shows them; left out: as the file has them)}`
 
 ## 25.7 Subtitle color sets (`colorset`)
 
@@ -259,6 +259,12 @@ prints, made from DiscCraft's commands.
   `{"slideshow": id, "level": null (the disc's level) | 0 (none) | 1-8}`
 - `slideshow.setEndAction` — Set End Action (Slideshow)  
   `{"slideshow": id, "target": Link}`
+- `slideshow.setOverride` — Set Override (Slideshow)  
+  `{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)`
+- `slideshow.setMenuRemote` — Set Remote Menu (Slideshow)  
+  `{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)`
+- `slideshow.setUserOps` — Set User Operations (Slideshow)  
+  `{"slideshow": id, "prohibited": [op]}`
 - `slideshow.list` — List Slideshows (Slideshow); not undoable  
   `{}`
 

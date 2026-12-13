@@ -9,6 +9,9 @@
 )]
 
 pub mod cache;
+mod cue_layout;
+mod cue_shown;
+pub use cue_shown::{CueColors, cues_drawn_at, subtitle_picture};
 mod menus;
 pub use menus::{HdMotionMenu, MotionMenu, encode_hd_motion_menu, encode_motion_menu};
 mod thumbnails;
@@ -16,12 +19,18 @@ pub use thumbnails::{ThumbnailFrame, still_thumbnails};
 mod demux;
 mod demux_mkv;
 mod demux_mp4;
+mod film_pace;
 mod h264_cut;
 mod h264_open;
+mod join_pictures;
+pub use join_pictures::{PicturePart, join_pictures};
 mod open_start;
 mod output;
 mod parental;
 mod pgs_spu;
+mod picture_track;
+pub use picture_track::{PictureTrack, SubtitlePicture, is_picture_track};
+pub use vobsub::vobsub_streams;
 mod prepare;
 mod preview;
 mod sup;
@@ -33,7 +42,8 @@ pub use demux::{
     video_fits_bd,
 };
 pub use demux_mkv::H264Samples;
-pub use h264_cut::{CutPoints, TrimmedPassthrough, bd_cut_points};
+pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points};
+pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
     Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate, TimelineRate, TranscodeStatus,
     asset_goes_as_is, container_gop_starts, encode_hd_slideshow, estimate, hd_budget,
@@ -44,10 +54,12 @@ pub use sup::PgSegment;
 
 pub use preview::preview_model;
 mod source;
+mod stops;
+pub use stops::{BuildStop, StopItem, barely_sent, build_stops, refusal};
 pub mod streams;
 pub use streams::{
-    SubtitleCue, SubtitleTrack, TitleAudio, TitleSource, TitleStreams, load_title_streams,
-    load_title_streams_for_hd, slide_subtitles_sized, subtitle_tracks_sized,
+    SubtitleCue, SubtitleTrack, TitleAudio, TitleSource, TitleStreams, load_timeline_for_hd,
+    load_title_streams, load_title_streams_for_hd, slide_subtitles_sized, subtitle_tracks_sized,
 };
 mod parallel;
 pub use parallel::set_parallel_transcodes;
@@ -100,6 +112,9 @@ pub enum DvdError {
     /// Program stream muxing failed.
     #[error("mux error: {0}")]
     Mux(String),
+    /// The video and the sound of a title are more than a DVD is read in time for.
+    #[error("mux error: {0}")]
+    Late(String),
     /// IFO/BUP writing or validation failed.
     #[error("ifo error: {0}")]
     Ifo(String),
@@ -107,7 +122,10 @@ pub enum DvdError {
 
 impl From<MuxError> for DvdError {
     fn from(err: MuxError) -> Self {
-        Self::Mux(err.to_string())
+        match err {
+            MuxError::Late(message) => Self::Late(message),
+            err => Self::Mux(err.to_string()),
+        }
     }
 }
 
@@ -318,6 +336,10 @@ pub fn build_video_ts_with(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<DvdBuildReport, DvdError> {
+    // M6.867: what would stop it once its conversions have run.
+    if let Some(problem) = refusal(project) {
+        return Err(DvdError::Invalid(problem));
+    }
     let (title_count, vts_count) = validate_project(project)?;
     let mut prep = PrepareCtx {
         cache_dir,
@@ -516,39 +538,15 @@ fn build_timeline_titles(
 ) -> Result<(), DvdError> {
     for timeline in project.timelines.values() {
         let vts = next_vts(acc)?;
-        // M13.17: a timeline with parental chapters is built extended by its alternatives, as a parental block.
-        let extended = parental::extended_timeline(
-            project,
-            timeline,
-            (prep.cache_dir, &prep.budget),
-            prep.progress,
-        )?;
-        let (source_timeline, plan) = match &extended {
-            Some((extended, plan)) => (extended, Some(plan)),
-            None => (timeline, None),
-        };
-        let prepared = prepare::prepare_title(
-            project,
-            source_timeline,
-            prep.cache_dir,
-            &prep.budget,
-            prep.progress,
-        )?;
-        let loaded = source::load_title(
-            project,
-            source_timeline,
-            project.settings.standard,
-            &prepared,
-        )?;
         let title_nav = nav_title(nav, timeline)?;
         let extras: Vec<&ChapterPlaylistNav> = nav
             .chapter_playlists
             .iter()
             .filter(|extra| extra.timeline == timeline.id)
             .collect();
-        stop_between_titles()?;
-        let built =
-            vts::build_title_set(&loaded, video_ts, vts, standard, title_nav, (&extras, plan))?;
+        let place = (video_ts, vts, standard);
+        let (built, layer_break_cell) =
+            build_timeline_title(project, timeline, place, (title_nav, &extras), prep)?;
 
         let start = record_built(
             acc,
@@ -569,9 +567,8 @@ fn build_timeline_titles(
         }
         // The title's report (just recorded) says where the manual layer break's cell is.
         if let Some(report) = acc.reports.last_mut() {
-            report.layer_break_cell = loaded
-                .layer_break_cell
-                .and_then(|cell| u8::try_from(cell.saturating_add(1)).ok());
+            report.layer_break_cell =
+                layer_break_cell.and_then(|cell| u8::try_from(cell.saturating_add(1)).ok());
         }
         for (extra, nav_extra) in built.extras.iter().zip(&extras) {
             acc.reports.push(TitleReport {
@@ -597,6 +594,81 @@ fn build_timeline_titles(
     }
 
     Ok(())
+}
+
+/// How much of the usual maximum bit rate a title's video is converted again at when it cannot be sent beside its sound.
+const LOWER_PEAKS: [u32; 2] = [85, 70];
+
+/// Builds the title set of `timeline`; also gives its manual layer break's cell.
+///
+/// A conversion keeps to what the disc carries beside the sound from its own first picture on. Where clips are joined,
+/// or cut out of the middle of it, large pictures may follow large ones all the same, and the multiplexer cannot send
+/// them in time: the build ended there, after all the conversions. The clips are converted again then, with lower peaks
+/// (M6.868).
+fn build_timeline_title(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+    place: (&Path, u8, Standard),
+    nav: (&TitleNav, &[&ChapterPlaylistNav]),
+    prep: &mut PrepareCtx<'_>,
+) -> Result<(vts::BuiltVts, Option<usize>), DvdError> {
+    let usual = prep.budget;
+    let mut built = build_timeline_title_at(project, timeline, place, nav, prep);
+    if prepare::converts_video(project, timeline) {
+        for percent in LOWER_PEAKS {
+            if !matches!(built, Err(DvdError::Late(_))) {
+                break;
+            }
+            prep.budget = usual.with_peaks(percent);
+            built = build_timeline_title_at(project, timeline, place, nav, prep);
+        }
+        prep.budget = usual;
+    }
+    built.map_err(|error| match error {
+        DvdError::Late(detail) => DvdError::Unsupported(format!(
+            "timeline \"{}\": its video and sound are more than a DVD plays in time ({detail}): lower the video's \
+             bit rate in Transcode Settings, or use fewer or smaller audio tracks",
+            timeline.name
+        )),
+        other => other,
+    })
+}
+
+/// [`build_timeline_title`] with the conversions as the budget of `prep` has them.
+fn build_timeline_title_at(
+    project: &Project,
+    timeline: &disccraft_project::Timeline,
+    (video_ts, vts, standard): (&Path, u8, Standard),
+    (title_nav, extras): (&TitleNav, &[&ChapterPlaylistNav]),
+    prep: &mut PrepareCtx<'_>,
+) -> Result<(vts::BuiltVts, Option<usize>), DvdError> {
+    // M13.17: a timeline with parental chapters is built extended by its alternatives, as a parental block.
+    let extended = parental::extended_timeline(
+        project,
+        timeline,
+        (prep.cache_dir, &prep.budget),
+        prep.progress,
+    )?;
+    let (source_timeline, plan) = match &extended {
+        Some((extended, plan)) => (extended, Some(plan)),
+        None => (timeline, None),
+    };
+    let prepared = prepare::prepare_title(
+        project,
+        source_timeline,
+        prep.cache_dir,
+        &prep.budget,
+        prep.progress,
+    )?;
+    let loaded = source::load_title(
+        project,
+        source_timeline,
+        project.settings.standard,
+        &prepared,
+    )?;
+    stop_between_titles()?;
+    let built = vts::build_title_set(&loaded, video_ts, vts, standard, title_nav, (extras, plan))?;
+    Ok((built, loaded.layer_break_cell))
 }
 
 fn build_slideshow_titles(
@@ -727,9 +799,8 @@ fn slideshow_title_nav(nav: &CompiledNav, slideshow: u64) -> Result<TitleNav, Dv
         title: entry.title,
         pre: entry.pre.clone(),
         post: entry.post.clone(),
-        // Slideshows have no menu remote.
-        menu_remote: Vec::new(),
-        prohibited_ops: 0,
+        menu_remote: entry.menu_remote.clone(),
+        prohibited_ops: entry.prohibited_ops,
     })
 }
 
@@ -779,7 +850,7 @@ pub(crate) fn load_slideshow_title(
             let start = Tick(at);
             at = at.saturating_add(duration.0);
             let name = project.slide_subtitle_text(slide);
-            if !name.is_empty() {
+            if disccraft_menu::subtitle::text_shows(&name) {
                 let cue = disccraft_menu::subtitle::Cue {
                     start,
                     end: Tick(at),
@@ -988,154 +1059,5 @@ mod tests {
         );
 
         Ok(())
-    }
-}
-
-/// What is wrong with the chapters of the DVD's timelines whose video is passed through (an MPEG-2 elementary stream
-/// that needs no transcode): a chapter starts a cell at the GOP whose first picture is shown nearest its time, so
-/// that GOP must be closed, and two chapters cannot share one. One message for each such chapter (empty for a
-/// Blu-ray, and for video that is transcoded, which gets a GOP of its own at every chapter).
-pub fn passthrough_chapter_problems(project: &Project) -> Vec<String> {
-    if project.settings.kind != disccraft_project::DiscKind::Dvd {
-        return Vec::new();
-    }
-    let mut problems = Vec::new();
-    for timeline in project.timelines.values() {
-        let Some(asset) = project.assets.get(&timeline.video) else {
-            continue;
-        };
-        let path = Path::new(asset.path.as_str());
-        // Transcoded all the same (a DVD preset of its own): its chapters get GOPs of their own.
-        if !prepare::passes_through(project, path) {
-            continue;
-        }
-        // A raw elementary stream is scanned; a program or transport stream's index already has its GOPs.
-        let gops = if prepare::is_passthrough(path, project.settings.standard) {
-            match disccraft_transcode::mpeg2_gop_starts(path) {
-                Ok(Some(mut gops)) => {
-                    // M6.771: the first GOP of a stream cut at an open one is closed on the disc.
-                    if let Some(first) = gops.first_mut()
-                        && open_start::is_closed_for_disc(path)
-                    {
-                        first.1 = true;
-                    }
-                    gops
-                }
-                _ => continue,
-            }
-        } else {
-            match prepare::container_video(path, project.settings.standard) {
-                Some(plan) => plan.gops,
-                None => continue,
-            }
-        };
-        problems.extend(chapter_gop_problems(
-            &timeline.name,
-            &timeline.chapters,
-            &gops,
-        ));
-    }
-    problems
-}
-
-/// [`passthrough_chapter_problems`] of one timeline, its video's GOPs given as (display start in seconds, closed).
-fn chapter_gop_problems(
-    timeline: &str,
-    chapters: &[disccraft_project::Chapter],
-    gops: &[(f64, bool)],
-) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut previous: Option<usize> = None;
-    for (index, chapter) in chapters.iter().enumerate() {
-        let seconds = chapter.time.0 as f64 / 254_016_000_000.0;
-        // The nearest GOP, the first of equally near ones (as the multiplexer picks it).
-        let Some(nearest) = gops
-            .iter()
-            .enumerate()
-            .min_by(|(a_index, a), (b_index, b)| {
-                (a.0 - seconds)
-                    .abs()
-                    .total_cmp(&(b.0 - seconds).abs())
-                    .then(a_index.cmp(b_index))
-            })
-            .map(|(gop, _)| gop)
-        else {
-            break;
-        };
-        let number = index + 1;
-        if previous.is_some_and(|previous| nearest <= previous) {
-            problems.push(format!(
-                "timeline \"{timeline}\": chapters {} and {number} fall in the same GOP of the passed-through video",
-                number - 1
-            ));
-        } else if index > 0 && !gops.get(nearest).is_some_and(|gop| gop.1) {
-            let closed: Vec<f64> = gops.iter().filter(|gop| gop.1).map(|gop| gop.0).collect();
-            let before = closed.iter().rev().find(|&&time| time <= seconds);
-            let after = closed.iter().find(|&&time| time > seconds);
-            let near = match (before, after) {
-                (Some(before), Some(after)) => format!("{} or {}", clock(*before), clock(*after)),
-                (Some(time), None) | (None, Some(time)) => clock(*time),
-                (None, None) => "none in the video".to_string(),
-            };
-            problems.push(format!(
-                "timeline \"{timeline}\": chapter {number} ({}) is not at a closed GOP of the passed-through video, \
-                 so it cannot start a cell there; the nearest closed GOPs start at {near}",
-                clock(seconds)
-            ));
-        }
-        previous = Some(nearest);
-    }
-    problems
-}
-
-/// `seconds` as H:MM:SS.mmm.
-fn clock(seconds: f64) -> String {
-    let millis = (seconds.max(0.0) * 1000.0).round() as u64;
-    format!(
-        "{}:{:02}:{:02}.{:03}",
-        millis / 3_600_000,
-        millis / 60_000 % 60,
-        millis / 1000 % 60,
-        millis % 1000
-    )
-}
-
-#[cfg(test)]
-mod passthrough_chapter_tests {
-    use super::chapter_gop_problems;
-    use disccraft_project::{Chapter, Tick};
-
-    fn chapter(seconds: f64) -> Chapter {
-        Chapter {
-            time: Tick((seconds * 254_016_000_000.0) as i64),
-            name: String::new(),
-            poster: None,
-        }
-    }
-
-    #[test]
-    fn chapters_must_fall_on_distinct_closed_gops() {
-        // GOPs every half second; only those on whole seconds are closed.
-        let gops: Vec<(f64, bool)> = (0..10)
-            .map(|index| (f64::from(index) * 0.5, index % 2 == 0))
-            .collect();
-        // Chapters on closed GOPs (1 s, and 2.1 s, nearest to the closed one at 2 s) are fine.
-        assert!(
-            chapter_gop_problems("t", &[chapter(0.0), chapter(1.0), chapter(2.1)], &gops)
-                .is_empty()
-        );
-        // 1.5 s is an open GOP: the closed ones around it are named.
-        let open = chapter_gop_problems("t", &[chapter(0.0), chapter(1.5)], &gops);
-        assert_eq!(open.len(), 1);
-        assert!(open[0].contains("chapter 2 (0:00:01.500)"), "{}", open[0]);
-        assert!(
-            open[0].contains("0:00:01.000 or 0:00:02.000"),
-            "{}",
-            open[0]
-        );
-        // Two chapters nearest to the same GOP.
-        let same = chapter_gop_problems("t", &[chapter(0.0), chapter(1.0), chapter(1.1)], &gops);
-        assert_eq!(same.len(), 1);
-        assert!(same[0].contains("chapters 2 and 3"), "{}", same[0]);
     }
 }

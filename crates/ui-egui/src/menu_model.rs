@@ -40,8 +40,8 @@ pub(crate) enum MenuCommand {
     Render(disccraft_build::Render),
     /// Timeline ▸ New Timeline ▸ a video.
     CreateTimeline(AssetId),
-    /// Timeline ▸ Export Subtitles ▸ a subtitle track's asset.
-    ExportSubtitles(AssetId),
+    /// Timeline ▸ Export Subtitles ▸ a timeline's subtitle track.
+    ExportSubtitles(disccraft_project::TimelineId, usize),
 }
 
 /// Where the menus' rows go: craft-menu's model ([`ModelSink`]) or an egui menu ([`EguiSink`]).

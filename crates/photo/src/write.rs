@@ -14,7 +14,7 @@ use photocraft_doc::{
 };
 use photocraft_geom::Affine;
 
-use crate::{MAX_DIMENSION, PhotoError};
+use crate::{Image8, MAX_DIMENSION, PhotoError};
 
 /// One layer of a PSD written by [`write_layered_psd`].
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +215,27 @@ pub fn write_layered_psd(
         .map(|layer| build_layer(layer, format, canvas, expected))
         .collect::<Result<_, _>>()?;
     save(&doc, path)
+}
+
+/// A document of one layer, `image` (M6.797: a picture read by [`crate::own_still`], kept as the others are).
+pub(crate) fn one_layer(name: &str, image: Image8) -> Result<Document, PhotoError> {
+    let (width, height) = (image.width, image.height);
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(PhotoError::Invalid(format!(
+            "canvas size {width}x{height} out of range"
+        )));
+    }
+    let mut doc = Document::new(name, Size { width, height }, ColorMode::Rgb, SampleType::U8);
+    let layer = PsdLayer::Raster {
+        name: name.to_owned(),
+        visible: true,
+        rgba: image.rgba,
+    };
+    // At most 8192 x 8192 pixels.
+    let expected = (width as usize) * (height as usize) * 4;
+    let layer = build_layer(&layer, doc.pixel_format(), doc.bounds(), expected)?;
+    doc.layers = std::iter::once(layer).collect();
+    Ok(doc)
 }
 
 /// The masked group of a PSD written by [`write_masked_psd`].

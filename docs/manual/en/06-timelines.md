@@ -36,7 +36,11 @@ junction (up to 99 clips per title).
 >   is cut at the junction), or in a new Audio 1 track if the timeline has no audio tracks.
 > - For multi-clip titles without audio tracks, the audio from each clip plays during preview and on the disc.
 > - Clips and their adjacent audio are linked. Trimming, moving, or deleting a clip affects its audio similarly, and the
->   audio of subsequent clips moves with them.
+>   audio of subsequent clips moves with them. Chapters and subtitles follow the clips too
+>   ([11.1](11-subtitles.md#111-import)).
+> - The audio clips of a track never overlap. A clip you move stops where its audio meets another audio clip on the
+>   track; audio that runs into the next audio clip is cut there. If a trim or a deletion would cover an audio clip
+>   entirely, it is refused: move or delete that audio clip first.
 > - Drag the edges of a clip to trim it.
 > - For MPEG-2 files that go directly onto the disc, cut points snap to the start of a Group of Pictures (GOP).
 
@@ -76,7 +80,8 @@ Dropping audio and subtitle assets into the Timeline Viewer places them in the f
 - Name chapters in Properties (if empty, they display as "Chapter N"). Use **View ▸ Show Chapter Names** (Ctrl+8) to
   display names on the timeline.
 - Set a poster frame using **Timeline ▸ Set Poster Frame** (Shift + `*` on the numeric keypad), which captures the image
-  at the playhead position.
+  at the playhead position. It stays on that image when you trim, move, or delete clips (if the image is cut off, the
+  chapter shows its first frame again).
 
 ![Timeline Viewer: Flags below the ruler are chapters, subtitle tracks are below](../images/en/timelines/timeline.png)
 
@@ -117,7 +122,8 @@ Dolby Digital.
 >   place; dropping outside the track row creates a new track).
 > - Each clip displays the waveform of its respective file.
 > - Clips cannot overlap: Overlapping additions are rejected, dragged clips stop at adjacent clips, and edges do not
->   cross adjacent clips.
+>   cross adjacent clips. When less than one frame of an added file does not fit in front of the next clip, the clip
+>   ends where that one starts.
 > - **Clear Audio Clip** (right-click a clip on a multi-clip track) removes one clip.
 > - On the disc, the track becomes a single stream: Each clip's file range is placed at its position, with silence in
 >   between.

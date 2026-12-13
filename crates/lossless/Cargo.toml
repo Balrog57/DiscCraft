@@ -1,0 +1,17 @@
+[package]
+name = "disccraft-lossless"
+description = "古い劣化のない映像の形式（QuickTime Animation、HuffYUV、UT Video）のデコーダー"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+# Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
+disccraft-test-support.workspace = true
+
+[lints]
+workspace = true

@@ -132,7 +132,7 @@ fn an_mkvs_subtitle_tracks_become_the_timelines() {
             (2500, 3500, "Line one|Line two".to_owned()),
         ]
     );
-    // The probe lists them; the command adds them again beside the tracks there are.
+    // The probe lists them; the command finds them on the timeline already.
     let probe = session
         .execute("asset.probe", &json!({"asset": asset}))
         .unwrap();
@@ -150,14 +150,38 @@ fn an_mkvs_subtitle_tracks_become_the_timelines() {
             &json!({"timeline": timeline}),
         )
         .unwrap();
-    assert_eq!(imported, json!({"added": 2, "skipped": 0}));
+    let there = json!({"added": 0, "extended": 0, "there": 2, "skipped": 0});
+    assert_eq!(imported, there);
     let count = session
         .project
         .timeline(disccraft_project::TimelineId(timeline))
         .unwrap()
         .subtitles
         .len();
-    assert_eq!(count, 4);
+    assert_eq!(count, 2);
+    // One that was edited keeps its changes, and the file's own come beside it.
+    let first = session
+        .project
+        .timeline(disccraft_project::TimelineId(timeline))
+        .unwrap()
+        .subtitles[0]
+        .asset
+        .0;
+    session
+        .execute(
+            "subtitle.setCue",
+            &json!({"asset": first, "cue": 0, "text": "こんばんは"}),
+        )
+        .unwrap();
+    let imported = session
+        .execute(
+            "timeline.importSourceSubtitles",
+            &json!({"timeline": timeline}),
+        )
+        .unwrap();
+    let beside = json!({"added": 1, "extended": 0, "there": 1, "skipped": 0});
+    assert_eq!(imported, beside);
+    assert_eq!(cues(&mut session, first)[0].2, "こんばんは");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -495,4 +519,419 @@ fn an_mp4s_vobsub_becomes_the_timelines() {
     assert!(near(palette[15], [0, 255, 0]), "{palette:?}");
     assert!(text.contains("size: 720x480"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.820: the subtitles follow the timeline's clips, as the linked sound and the chapters do: when a clip's head is
+/// trimmed (and trimmed back), when a clip is taken off or moved; each clip's own, in the same undo step. Those added
+/// after a trim are where the clip plays them, and a project says nothing of them until a clip is edited.
+#[test]
+fn subtitles_follow_the_timelines_clips() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("subtitles-follow").unwrap();
+    let dir = dir.path();
+    let srt = dir.join("en.srt");
+    std::fs::write(
+        &srt,
+        "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:04,000 --> 00:00:07,000\nTwo\n\n\
+         3\n00:00:08,000 --> 00:00:09,000\nThree\n",
+    )
+    .unwrap();
+    let video = dir.join("ten.mkv");
+    // Ten seconds of 25 pictures a second.
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=25:duration=10",
+        "-i",
+    ];
+    let args: Vec<&std::ffi::OsStr> = args
+        .iter()
+        .map(std::ffi::OsStr::new)
+        .chain([srt.as_os_str()])
+        .chain(
+            [
+                "-map", "0:v", "-map", "1:s", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:s",
+                "copy",
+            ]
+            .iter()
+            .map(std::ffi::OsStr::new),
+        )
+        .chain([video.as_os_str()])
+        .collect();
+    assert!(run(&ffmpeg, &args));
+
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    session.project.settings.standard = disccraft_project::VideoStandard::Pal;
+    let asset = session
+        .execute("asset.import", &json!({"path": video.to_string_lossy()}))
+        .unwrap()["asset"]
+        .as_u64()
+        .unwrap();
+    let timeline = session
+        .execute("timeline.create", &json!({"asset": asset}))
+        .unwrap()["timeline"]
+        .as_u64()
+        .unwrap();
+    let id = disccraft_project::TimelineId(timeline);
+    // Seconds as ticks, and what a track shows, in milliseconds.
+    let at = |seconds: f64| (seconds * 254_016_000_000.0) as i64;
+    let shown = |session: &mut Session, track: usize| -> Vec<(i64, i64)> {
+        let asset = session.project.timeline(id).unwrap().subtitles[track]
+            .asset
+            .0;
+        session
+            .execute(
+                "subtitle.cues",
+                &json!({"asset": asset, "timeline": timeline, "track": track}),
+            )
+            .unwrap()["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|cue| {
+                let ms = |key: &str| (cue[key].as_f64().unwrap() * 1000.0).round() as i64;
+                (ms("start"), ms("end"))
+            })
+            .collect()
+    };
+    let own = [(1000, 2000), (4000, 7000), (8000, 9000)];
+    assert_eq!(shown(&mut session, 0), own);
+    let untouched = serde_json::to_string(&session.project).unwrap();
+    assert!(!untouched.contains("\"spans\""));
+
+    // Five seconds off the head: the first subtitle goes, the second has two seconds left.
+    let trim = |session: &mut Session, clip: usize, edge: &str, seconds: f64| {
+        session
+            .execute(
+                "timeline.trimVideo",
+                &json!({"timeline": timeline, "clip": clip, "edge": edge, "time": at(seconds)}),
+            )
+            .unwrap();
+    };
+    trim(&mut session, 0, "in", 5.0);
+    let trimmed = [(0, 2000), (3000, 4000)];
+    assert_eq!(shown(&mut session, 0), trimmed);
+    // Taken from the video again, they are the same track (M6.871); those added now are where the clip plays them.
+    let take = |session: &mut Session| {
+        let params = json!({"timeline": timeline});
+        let taken = session.execute("timeline.importSourceSubtitles", &params);
+        let taken = taken.unwrap();
+        ["added", "extended", "there"].map(|key| taken[key].as_u64().unwrap())
+    };
+    let before = session.project.clone();
+    assert_eq!(take(&mut session), [0, 0, 1]);
+    assert_eq!(session.project, before);
+    session
+        .execute(
+            "timeline.removeSubtitleTrack",
+            &json!({"timeline": timeline, "track": 0}),
+        )
+        .unwrap();
+    assert_eq!(take(&mut session), [1, 0, 0]);
+    assert_eq!(shown(&mut session, 0), trimmed);
+    // A saved project keeps them.
+    let saved = serde_json::to_string(&session.project).unwrap();
+    let opened: disccraft_project::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened, session.project);
+
+    // Two seconds of the head back: from three seconds of the file on.
+    trim(&mut session, 0, "in", -2.0);
+    assert_eq!(shown(&mut session, 0), [(1000, 4000), (5000, 6000)]);
+    // All of it.
+    trim(&mut session, 0, "in", -3.0);
+    assert_eq!(shown(&mut session, 0), own);
+    // One step back is the trim and its subtitles.
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shown(&mut session, 0), [(1000, 4000), (5000, 6000)]);
+    session.execute("edit.redo", &json!({})).unwrap();
+
+    // A second clip, with subtitles of its own from a file for the whole timeline.
+    session
+        .execute(
+            "timeline.appendVideo",
+            &json!({"timeline": timeline, "asset": asset}),
+        )
+        .unwrap();
+    let whole = dir.join("whole.srt");
+    std::fs::write(
+        &whole,
+        "1\n00:00:08,000 --> 00:00:09,000\nFirst\n\n2\n00:00:12,000 --> 00:00:13,000\nSecond\n\n\
+         3\n00:00:15,000 --> 00:00:16,000\nLast\n",
+    )
+    .unwrap();
+    let file = session
+        .execute("asset.import", &json!({"path": whole.to_string_lossy()}))
+        .unwrap()["asset"]
+        .as_u64()
+        .unwrap();
+    session
+        .execute(
+            "timeline.addSubtitleTrack",
+            &json!({"timeline": timeline, "asset": file}),
+        )
+        .unwrap();
+    // The second clip's head: the first clip's subtitles stay.
+    trim(&mut session, 1, "in", 14.0);
+    assert_eq!(shown(&mut session, 1), [(8000, 9000), (11000, 12000)]);
+    assert_eq!(shown(&mut session, 0), own);
+    // Two seconds further along, behind black.
+    session
+        .execute(
+            "timeline.moveVideo",
+            &json!({"timeline": timeline, "clip": 1, "time": at(12.0)}),
+        )
+        .unwrap();
+    assert_eq!(shown(&mut session, 1), [(8000, 9000), (13000, 14000)]);
+    // The first clip taken off (with the empty stretch after it staying): the second's come forward.
+    session
+        .execute(
+            "timeline.removeVideo",
+            &json!({"timeline": timeline, "clip": 0}),
+        )
+        .unwrap();
+    assert_eq!(shown(&mut session, 1), [(3000, 4000)]);
+    assert_eq!(shown(&mut session, 0), []);
+}
+
+/// What subtitle track `track` of the session's `timeline` shows: each text and when it appears, in tenths of a
+/// second.
+fn shown_on(session: &mut Session, timeline: u64, track: usize) -> Vec<(String, i64)> {
+    let asset = session
+        .project
+        .timeline(disccraft_project::TimelineId(timeline))
+        .unwrap()
+        .subtitles[track]
+        .asset
+        .0;
+    let params = json!({"asset": asset, "timeline": timeline, "track": track});
+    let cues = session.execute("subtitle.cues", &params).unwrap();
+    cues["cues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cue| {
+            let start = cue["start"].as_f64().unwrap() * 10.0;
+            (
+                cue["text"].as_str().unwrap().to_owned(),
+                start.round() as i64,
+            )
+        })
+        .collect()
+}
+
+/// M6.832: "Subtitles in the Video" takes those of every clip on the timeline (before, of the first one only), each
+/// language on one track. The track made with the timeline takes the other clips' too, and all of them follow their
+/// clips when these are trimmed, trimmed back or taken off, and undo; they are written out where they are shown.
+#[test]
+fn the_subtitles_of_every_clip_are_taken() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("subtitles-every-clip").unwrap();
+    let dir = dir.path();
+    let text = |name: &str, lines: &[(u32, &str)]| {
+        let lines: String = lines
+            .iter()
+            .map(|(at, text)| format!("1\n00:00:0{at},000 --> 00:00:0{at},800\n{text}\n\n"))
+            .collect();
+        std::fs::write(dir.join(name), lines).unwrap();
+        dir.join(name)
+    };
+    let first = text("first.srt", &[(1, "One"), (5, "Two")]);
+    let second = text("second.srt", &[(0, "Three"), (3, "Four"), (5, "Five")]);
+    let japanese = text("japanese.srt", &[(3, "四")]);
+    // Six seconds of 25 pictures a second with the subtitles of `files`.
+    let video = |name: &str, files: &[(&std::path::Path, &str)]| {
+        let video = dir.join(name);
+        let mut command = Command::new(&ffmpeg);
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+        command.arg("testsrc2=size=320x240:rate=25:duration=6");
+        for (file, _) in files {
+            command.arg("-i").arg(file);
+        }
+        command.args(["-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+        for (number, (_, language)) in files.iter().enumerate() {
+            command.args(["-map", &format!("{}:s", number + 1)]);
+            command.arg(format!("-metadata:s:s:{number}"));
+            command.arg(format!("language={language}"));
+        }
+        command.args(["-c:s", "srt"]).arg(&video);
+        assert!(command.status().unwrap().success());
+        video
+    };
+    let videos = [
+        video("first.mkv", &[(&first, "eng")]),
+        video("none.mkv", &[]),
+        video("second.mkv", &[(&japanese, "jpn"), (&second, "eng")]),
+    ];
+
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    session.project.settings.standard = disccraft_project::VideoStandard::Pal;
+    let assets = videos.map(|path| {
+        let params = json!({"path": path.to_string_lossy()});
+        session.execute("asset.import", &params).unwrap()["asset"].clone()
+    });
+    let run = |session: &mut Session, id: &str, mut params: Value, timeline: u64| {
+        params["timeline"] = json!(timeline);
+        session.execute(id, &params).unwrap()
+    };
+    let params = json!({"asset": assets[0]});
+    let timeline = session.execute("timeline.create", &params).unwrap()["timeline"]
+        .as_u64()
+        .unwrap();
+    for asset in &assets[1..] {
+        let params = json!({"asset": asset});
+        run(&mut session, "timeline.appendVideo", params, timeline);
+    }
+    let seconds = |seconds: i64| seconds * 254_016_000_000;
+    // Two seconds off the head of the third clip, before its subtitles are there.
+    let trim = |session: &mut Session, by: i64| {
+        let params = json!({"clip": 2, "edge": "in", "time": seconds(12 + by)});
+        run(session, "timeline.trimVideo", params, timeline);
+    };
+    trim(&mut session, 2);
+    let expect = |session: &mut Session, track: usize, want: &[(&str, i64)]| {
+        let want: Vec<(String, i64)> = want.iter().map(|(a, b)| ((*a).to_owned(), *b)).collect();
+        assert_eq!(shown_on(session, timeline, track), want, "track {track}");
+    };
+    expect(&mut session, 0, &[("One", 10), ("Two", 50)]);
+
+    let take = |session: &mut Session| {
+        let taken = run(
+            session,
+            "timeline.importSourceSubtitles",
+            json!({}),
+            timeline,
+        );
+        (
+            taken["added"].clone(),
+            taken["extended"].clone(),
+            taken["skipped"].clone(),
+        )
+    };
+    assert_eq!(take(&mut session), (json!(1), json!(1), json!(0)));
+    let all = [("One", 10), ("Two", 50), ("Four", 130), ("Five", 150)];
+    expect(&mut session, 0, &all);
+    expect(&mut session, 1, &[("四", 130)]);
+    let id = disccraft_project::TimelineId(timeline);
+    let languages: Vec<String> = session
+        .project
+        .timeline(id)
+        .unwrap()
+        .subtitles
+        .iter()
+        .map(|track| track.language.clone())
+        .collect();
+    assert_eq!(languages, ["en", "ja"]);
+    // One step back is as it was, and a saved project opens with them.
+    run(&mut session, "edit.undo", json!({}), timeline);
+    expect(&mut session, 0, &[("One", 10), ("Two", 50)]);
+    assert_eq!(session.project.timeline(id).unwrap().subtitles.len(), 1);
+    run(&mut session, "edit.redo", json!({}), timeline);
+    expect(&mut session, 0, &all);
+    let saved = serde_json::to_string(&session.project).unwrap();
+    let opened: disccraft_project::Project = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened, session.project);
+    assert!(!disccraft_project::has_errors(&session.project.check()));
+
+    // The head of the third clip back: the subtitle the trim had cut off with it.
+    trim(&mut session, -2);
+    let whole = [
+        ("One", 10),
+        ("Two", 50),
+        ("Three", 120),
+        ("Four", 150),
+        ("Five", 170),
+    ];
+    expect(&mut session, 0, &whole);
+    expect(&mut session, 1, &[("四", 150)]);
+    // What is written out is what the timeline shows.
+    let out = dir.join("out.srt");
+    let asset = session.project.timeline(id).unwrap().subtitles[0].asset.0;
+    let params = json!({"asset": asset, "track": 0, "path": out.to_string_lossy()});
+    run(&mut session, "subtitle.exportSrt", params, timeline);
+    let written = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        written.contains("00:00:15,000 --> 00:00:15,800\r\nFour"),
+        "{written}"
+    );
+    // The clip without subtitles taken off: the third's six seconds earlier.
+    run(
+        &mut session,
+        "timeline.removeVideo",
+        json!({"clip": 1, "ripple": true}),
+        timeline,
+    );
+    expect(&mut session, 1, &[("四", 90)]);
+
+    // Taken again with nothing new: the tracks stay as they are, from the same files.
+    let files = std::fs::read_dir(dir.join("project.subtitles"))
+        .unwrap()
+        .count();
+    let before = session.project.clone();
+    assert_eq!(take(&mut session), (json!(0), json!(0), json!(0)));
+    assert_eq!(session.project, before);
+    let now = std::fs::read_dir(dir.join("project.subtitles"))
+        .unwrap()
+        .count();
+    assert_eq!(now, files);
+}
+
+/// M6.834: an `.idx` with several languages becomes a track of each that has subtitles, in the language the file
+/// gives it; only the first was taken. `stream` asks for one of them. One undo takes them all off.
+#[test]
+fn all_languages_of_a_vobsub_become_tracks() {
+    let dir = disccraft_test_support::TempDir::new("vobsub-languages").unwrap();
+    let idx = dir.path().join("film.idx");
+    let colours = ["000000"; 16].join(", ");
+    let shows = "timestamp: 00:00:01:000, filepos: 000000000\n";
+    let text = format!(
+        "# VobSub index file, v7\nsize: 720x480\npalette: {colours}\nid: en, index: 0\n{shows}\
+         id: de, index: 1\nid: fr, index: 2\n{shows}id: --, index: 3\n{shows}"
+    );
+    std::fs::write(&idx, text).unwrap();
+    std::fs::write(idx.with_extension("sub"), [0_u8; 2048]).unwrap();
+    let mut session = Session::new();
+    let asset = session
+        .execute("asset.import", &json!({"path": idx.to_string_lossy()}))
+        .unwrap()["asset"]
+        .as_u64()
+        .unwrap();
+    let timeline = session.project.add_empty_timeline(None).unwrap();
+    let tracks = |session: &Session| -> Vec<(u8, String)> {
+        let timeline = &session.project.timelines[&timeline];
+        let tracks = timeline.subtitles.iter();
+        tracks
+            .map(|track| (track.stream, track.language.clone()))
+            .collect()
+    };
+    let add = json!({"timeline": timeline.0, "asset": asset, "language": "ja"});
+    let added = session.execute("timeline.addSubtitleTrack", &add).unwrap();
+    assert_eq!(added, json!({"track": 0, "tracks": 3}));
+    let all = [(0, "en"), (2, "fr"), (3, "ja")].map(|(stream, name)| (stream, name.to_owned()));
+    assert_eq!(tracks(&session), all);
+    session.execute("edit.undo", &json!({})).unwrap();
+    assert!(tracks(&session).is_empty());
+
+    let one = json!({"timeline": timeline.0, "asset": asset, "stream": 2});
+    let added = session.execute("timeline.addSubtitleTrack", &one).unwrap();
+    assert_eq!(added, json!({"track": 0, "tracks": 1}));
+    assert_eq!(tracks(&session), [(2, "fr".to_owned())]);
+    let missing = json!({"timeline": timeline.0, "asset": asset, "stream": 1});
+    assert!(
+        session
+            .execute("timeline.addSubtitleTrack", &missing)
+            .is_err()
+    );
+    // The track's stream is kept in the project file, and the first is written as before.
+    let saved = serde_json::to_value(&session.project).unwrap();
+    let track = &saved["timelines"][timeline.0.to_string()]["subtitles"][0];
+    assert_eq!(track["stream"], 2);
 }

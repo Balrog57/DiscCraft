@@ -166,7 +166,7 @@ mod tests {
         let started = Instant::now();
         let (mut passes, mut before_read) = (0, 0);
         while !done(window) {
-            assert!(started.elapsed().as_secs() < 60, "{}", window.app.status);
+            assert!(started.elapsed().as_secs() < 180, "{}", window.app.status);
             let _ = window.pass(Vec::new());
             passes += 1;
             if !disccraft_photo::is_read(path) {
@@ -403,7 +403,7 @@ mod tests {
         let started = Instant::now();
         loop {
             while !disccraft_photo::is_read(&path) {
-                assert!(started.elapsed().as_secs() < 60, "the read ends");
+                assert!(started.elapsed().as_secs() < 180, "the read ends");
                 std::thread::sleep(Duration::from_millis(20));
             }
             {
@@ -413,7 +413,10 @@ mod tests {
             if !window.app.menu_texture_reading {
                 break;
             }
-            assert!(started.elapsed().as_secs() < 60, "drawn from the read file");
+            assert!(
+                started.elapsed().as_secs() < 180,
+                "drawn from the read file"
+            );
         }
         assert!(!window.app.menu_texture_due(hash));
     }

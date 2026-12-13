@@ -701,6 +701,7 @@ impl DiscCraftApp {
         let (step, fraction, seconds) = self.disc.progress()?;
         let what = match step {
             BurnStep::Erasing => tl!("Erasing the disc").to_owned(),
+            BurnStep::Formatting => tl!("Formatting the disc").to_owned(),
             BurnStep::Writing => tlf!(
                 "Writing the disc (copy {copy} of {copies})",
                 copy = self.disc.copy,

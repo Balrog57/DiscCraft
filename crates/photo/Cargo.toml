@@ -16,6 +16,11 @@ photocraft-raster.workspace = true
 photocraft-algo.workspace = true
 photocraft-text.workspace = true
 resvg.workspace = true
+# M6.797: pictures with a colour profile of their own, HEIC and AVIF pictures (`heif`, `avif-decode`).
+craft-cms.workspace = true
+craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "avif-decode", "cms"] }
+# Inflates a PNG's colour profile.
+miniz_oxide.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

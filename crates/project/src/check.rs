@@ -1,5 +1,5 @@
 use crate::link::Link;
-use crate::model::{AssetKind, DiscKind, Project};
+use crate::model::{AssetKind, DiscKind, MAX_AUDIO_TRACKS, Project};
 use serde::{Deserialize, Serialize};
 
 /// Problem severity.
@@ -52,7 +52,7 @@ impl Project {
         self.check_ids(&mut problems);
         self.check_timelines(&mut problems);
         self.check_links(&mut problems);
-        self.check_dvd_limits(&mut problems);
+        self.check_disc_limits(&mut problems);
         self.check_warnings(&mut problems);
         self.check_layer_break(&mut problems);
         crate::check_menu::check_menus(self, &mut problems);
@@ -181,6 +181,15 @@ impl Project {
                         ),
                     ));
                 }
+                if let Some(reason) = track.spans_problem() {
+                    problems.push(error(
+                        "subtitleCues",
+                        format!(
+                            "timeline {} subtitle asset {}: {reason}",
+                            timeline.id.0, track.asset.0
+                        ),
+                    ));
+                }
             }
 
             match timeline.chapters.first() {
@@ -232,7 +241,14 @@ impl Project {
             self.check_link(&timeline.end_action, problems);
             self.check_link(&timeline.menu_remote, problems);
             self.check_link(&timeline.popup_menu, problems);
+            self.check_link(&timeline.parental_alternative, problems);
             if let Some(link) = &timeline.override_link {
+                self.check_link(link, problems);
+            }
+        }
+        for slideshow in self.slideshows.values() {
+            self.check_link(&slideshow.menu_remote, problems);
+            if let Some(link) = &slideshow.override_link {
                 self.check_link(link, problems);
             }
         }
@@ -305,7 +321,16 @@ impl Project {
         }
     }
 
-    fn check_dvd_limits(&self, problems: &mut Vec<Problem>) {
+    fn check_disc_limits(&self, problems: &mut Vec<Problem>) {
+        // Neither kind of disc is written with more (M6.867: a Blu-ray was stopped by it at the end of its build).
+        for timeline in self.timelines.values() {
+            if timeline.audio.len() > MAX_AUDIO_TRACKS {
+                problems.push(error(
+                    "tooManyAudio",
+                    format!("timeline {} has more than 8 audio tracks", timeline.id.0),
+                ));
+            }
+        }
         if self.settings.kind != DiscKind::Dvd {
             return;
         }
@@ -322,12 +347,6 @@ impl Project {
                 problems.push(error(
                     "tooManyChapters",
                     format!("timeline {} has more than 99 chapters", timeline.id.0),
-                ));
-            }
-            if timeline.audio.len() > 8 {
-                problems.push(error(
-                    "tooManyAudio",
-                    format!("timeline {} has more than 8 audio tracks", timeline.id.0),
                 ));
             }
             if timeline.subtitles.len() > 32 {
@@ -496,7 +515,7 @@ fn subtitle_cues_problem(cues: &[crate::model::SubtitleCue]) -> Option<String> {
 mod tests {
 
     use super::{Problem, Severity, has_errors};
-    use crate::model::{Chapter, Project};
+    use crate::model::{AudioTrack, Chapter, Project};
     use crate::{AssetId, DiscKind, Link, Tick, TimelineId};
     use std::error::Error;
     use std::path::Path;
@@ -535,6 +554,31 @@ mod tests {
         p.assets.insert(AssetId(5), asset);
         let problems = p.check();
         assert!(has_code(&problems, "idMismatch"));
+        Ok(())
+    }
+
+    /// Neither kind of disc is written with a ninth audio track (M6.867).
+    #[test]
+    fn a_ninth_audio_track_is_an_error_on_both_kinds() -> Result<(), Box<dyn Error>> {
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut p = valid_project()?;
+            p.settings.kind = kind;
+            let timeline = p.timelines.values_mut().next().ok_or("no timeline")?;
+            let track = AudioTrack {
+                asset: AssetId(1),
+                language: String::new(),
+                stream: 0,
+                start: 0,
+                trim_start: 0,
+                trim_end: None,
+                more: Vec::new(),
+            };
+            timeline.audio = vec![track; 8];
+            assert!(!has_code(&p.check(), "tooManyAudio"), "{kind:?}");
+            let timeline = p.timelines.values_mut().next().ok_or("no timeline")?;
+            timeline.audio.push(timeline.audio[0].clone());
+            assert!(has_code(&p.check(), "tooManyAudio"), "{kind:?}");
+        }
         Ok(())
     }
 

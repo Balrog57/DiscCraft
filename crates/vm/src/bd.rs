@@ -423,8 +423,9 @@ pub struct BdVm<'a> {
 enum Ran {
     /// A playlist plays (the commands wait for it).
     Playing,
-    /// The commands ran out (a movie object ends; a button's commands go back to its menu).
-    Ended,
+    /// The commands ran out: a movie object's (`true`; playback stops, also when a button went to the object,
+    /// M6.848) or a button's own (its menu stays).
+    Ended(bool),
 }
 
 impl<'a> BdVm<'a> {
@@ -593,7 +594,10 @@ impl<'a> BdVm<'a> {
             .unwrap_or_default();
         let popup = menu.popup;
         let before = self.state.location;
-        if let Ran::Ended = self.run(&commands, None)? {
+        if let Ran::Ended(in_object) = self.run(&commands, None)? {
+            if in_object {
+                self.stop();
+            }
             return Ok(());
         }
         // A pop-up closes when its button takes the disc elsewhere.
@@ -691,7 +695,7 @@ impl<'a> BdVm<'a> {
             .clone();
         match self.run_from(&commands, Some(object), line)? {
             Ran::Playing => Ok(()),
-            Ran::Ended => {
+            Ran::Ended(_) => {
                 self.stop();
                 Ok(())
             }
@@ -718,7 +722,7 @@ impl<'a> BdVm<'a> {
         let mut pc = line;
         for _ in 0..MAX_STEPS {
             let Some(command) = commands.get(pc) else {
-                return Ok(Ran::Ended);
+                return Ok(Ran::Ended(object.is_some()));
             };
             pc = pc.saturating_add(1);
             match decode(command)? {

@@ -104,10 +104,10 @@ pub struct DiscModel {
     pub titles: Vec<TitleModel>,
     /// M13.16: the parental blocks and the masks that choose in them; `None` on a disc without one.
     pub parental: Option<ParentalModel>,
-    /// M6.715: each title set's titles and menus (VTSM), indexed by `VTS - 1`, on a disc whose title sets have menus
-    /// of their own (another tool's: Encore puts its menus there, with their cells in `VTS_xx_0.VOB`). Empty on a
-    /// disc whose title sets have only a command-only root menu (DiscCraft's, which keeps every menu in the VMGM):
-    /// there the MENU key runs [`TitleModel::menu_remote`].
+    /// Each title set's titles, indexed by `VTS - 1` (M6.842), and (M6.715) its menus (VTSM) on a disc whose title sets
+    /// have menus of their own (another tool's: Encore puts its menus there, with their cells in `VTS_xx_0.VOB`). No
+    /// set has menus here on a disc whose title sets have only a command-only root menu (DiscCraft's, which keeps every
+    /// menu in the VMGM): there the MENU key runs [`TitleModel::menu_remote`].
     pub title_sets: Vec<TitleSetModel>,
 }
 
@@ -227,7 +227,7 @@ pub fn load_video_ts_from(files: &DiscFiles) -> Result<DiscModel, VmError> {
     })
 }
 
-/// Each title set's titles and menus ([`DiscModel::title_sets`]) when one of them has menus of its own; else none.
+/// Each title set's titles, and its menus when one of the sets has menus of its own ([`DiscModel::title_sets`]).
 fn load_title_sets(dir: &DiscFiles, vmgi: &Vmgi) -> Result<Vec<TitleSetModel>, VmError> {
     let mut sets = Vec::with_capacity(usize::from(vmgi.vts_count));
     let mut own = false;
@@ -236,9 +236,6 @@ fn load_title_sets(dir: &DiscFiles, vmgi: &Vmgi) -> Result<Vec<TitleSetModel>, V
         let vtsi = read_vtsi(&data).map_err(|e| VmError::Ifo(e.0))?;
         own |= vtsi.menus.as_ref().is_some_and(has_own_menus);
         sets.push((vts, vtsi.menus));
-    }
-    if !own {
-        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(sets.len());
     for (vts, menus) in sets {
@@ -256,6 +253,10 @@ fn load_title_sets(dir: &DiscFiles, vmgi: &Vmgi) -> Result<Vec<TitleSetModel>, V
             titles: titles.into_iter().map(|(_, title)| title).collect(),
             ..TitleSetModel::default()
         };
+        if !own {
+            out.push(set);
+            continue;
+        }
         let vob = format!("VTS_{vts:02}_0.VOB");
         for (index, menu) in menus.iter().flat_map(|menus| &menus.pgcs).enumerate() {
             set.menus.push(load_menu_pgc(dir, &menu.pgc, &vob)?);

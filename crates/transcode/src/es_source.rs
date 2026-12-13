@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use craft_media::{CodecId, CodecParams};
 use craft_video::TrackDecoder;
@@ -27,6 +27,7 @@ use filmcraft_media::{
 };
 use filmcraft_time::{FrameRate, Tick};
 
+use crate::decoders::Decoders;
 use crate::hd::{AccessUnit, read_h264_index};
 use crate::{TICKS_PER_SECOND, TranscodeError};
 
@@ -272,8 +273,7 @@ pub(crate) struct EsSource {
     /// The frame rate, when the pictures are shown one frame apart from the first to the last (M6.773): the picture at
     /// a time is then counted, as the times are rounded to 90 kHz units.
     even: Option<FrameRate>,
-    /// Where the decoder is.
-    state: Mutex<Option<Decoding>>,
+    decoders: Decoders<Decoding>,
 }
 
 /// A decoder part of the way through the stream.
@@ -445,7 +445,7 @@ impl EsSource {
             first: first_unit,
             skips_damage,
             even,
-            state: Mutex::new(None),
+            decoders: Decoders::new(),
         })
     }
 
@@ -637,24 +637,46 @@ impl MediaSource for EsSource {
         let (target, unit) = self.showing(req.time);
         let first = self.shown.first().map_or(0, |(pts, _)| *pts);
         let media_time = Tick(target.saturating_sub(first).saturating_mul(TICKS_PER_90K));
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((pts, frame)) = state.as_ref().and_then(|decoding| decoding.last.as_ref())
+        // On from where a decoder is when the picture is ahead of it in the group it decodes; from the picture's key
+        // unit when it is behind, or in a later group (decoding the groups between would take longer).
+        let key = self.key_for(target, unit);
+        let taken = self.decoders.take(|decoding| match &decoding.last {
+            Some((pts, _)) if *pts == target => Some(usize::MAX),
+            Some((pts, _)) if *pts > target => None,
+            _ => (decoding.next >= key).then_some(decoding.next),
+        });
+        let mut decoding = match taken {
+            Some(decoding) => decoding,
+            None => self.start(key).inspect_err(|_| self.decoders.none_made())?,
+        };
+        let frame = self.decoded(&mut decoding, target, media_time);
+        self.decoders.put(decoding);
+        frame
+    }
+
+    fn audio(
+        &self,
+        _start: i64,
+        _frames: usize,
+        _sample_rate: u32,
+    ) -> Result<AudioBuffer, MediaError> {
+        Err(MediaError::NoStream("audio"))
+    }
+}
+
+impl EsSource {
+    /// The picture shown at `target` (90 kHz), `decoding` being at or before it.
+    fn decoded(
+        &self,
+        decoding: &mut Decoding,
+        target: i64,
+        media_time: Tick,
+    ) -> Result<Arc<VideoFrame>, MediaError> {
+        if let Some((pts, frame)) = &decoding.last
             && *pts == target
         {
             return Ok(frame.clone());
         }
-        // On from where the decoder is when the picture is ahead of it in the group it decodes; from the picture's key
-        // unit when it is behind, or in a later group (decoding the groups between would take longer).
-        let key = self.key_for(target, unit);
-        let restart = state.as_ref().is_none_or(|decoding| {
-            decoding.last.as_ref().is_some_and(|(pts, _)| *pts > target) || decoding.next < key
-        });
-        if restart {
-            *state = Some(self.start(key)?);
-        }
-        let Some(decoding) = state.as_mut() else {
-            return Err(MediaError::NoStream("video"));
-        };
         let mut damaged = 0usize;
         loop {
             // Pictures before the one asked for are passed by.
@@ -703,15 +725,6 @@ impl MediaSource for EsSource {
             .map_err(|error| MediaError::Decode(error.to_string()))?;
             decoding.ready.extend(decoded);
         }
-    }
-
-    fn audio(
-        &self,
-        _start: i64,
-        _frames: usize,
-        _sample_rate: u32,
-    ) -> Result<AudioBuffer, MediaError> {
-        Err(MediaError::NoStream("audio"))
     }
 }
 

@@ -10,10 +10,11 @@ use crate::params::{opt_str, opt_value, req_str, req_u64, req_usize};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_menu::subtitle::guess_image_colors;
 use disccraft_menu::subtitle_file::{
-    ImageScriptCue, asset_cues, read_image_script, read_subtitles, write_srt, write_text_script,
+    ImageScriptCue, read_image_script, read_subtitles, track_cues, write_srt, write_text_script,
 };
 use disccraft_project::{
-    Asset, AssetId, AssetKind, CueImage, ImageCueColors, MAX_SUBTITLE_CUES, SubtitleCue, Tick,
+    Asset, AssetId, AssetKind, CueImage, ImageCueColors, MAX_SUBTITLE_CUES, SubtitleCue,
+    SubtitleTrack, Tick, TimelineId,
 };
 use serde_json::{Value, json};
 
@@ -29,7 +30,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "List Subtitles",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id}"#,
+        params: r#"{"asset": id, "timeline"?: id, "track"?: index (the times on that timeline, whose clips may have been trimmed or moved; left out: the file's own)}"#,
         enabled: always_enabled,
         run: run_cues,
         journal: false,
@@ -39,7 +40,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Add Subtitle",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "start": ticks, "end"?: ticks, "text"?: string}"#,
+        params: r#"{"asset": id, "start": ticks, "end"?: ticks, "text"?: string, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}"#,
         enabled: always_enabled,
         run: run_add_cue,
         journal: true,
@@ -49,7 +50,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Change Subtitle",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null}"#,
+        params: r#"{"asset": id, "cue": index, "start"?: ticks, "end"?: ticks, "text"?: string, "group"?: 1-3 | null, "stroke"?: "none" | "thin" | "medium" | "thick" | "extraThick" | null, "align"?: 0-100 | null, "justify"?: "left" | "center" | "right" | null, "timeline"?: id, "track"?: index (the times are those on that timeline; left out: the file's own)}"#,
         enabled: always_enabled,
         run: run_set_cue,
         journal: true,
@@ -89,7 +90,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Export Subtitles",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT)}"#,
+        params: r#"{"asset": id, "path": string (.txt: Encore's text script, otherwise SRT), "timeline"?: id, "track"?: index (the subtitles as that timeline shows them; left out: as the file has them)}"#,
         enabled: always_enabled,
         run: run_export,
         journal: false,
@@ -114,6 +115,74 @@ fn subtitle_asset<'a>(session: &'a Session, params: &Value) -> Result<&'a Asset,
         return Err("not a subtitle asset".to_string());
     }
     Ok(asset)
+}
+
+/// M6.820: the track whose timeline the command's times are on (`"timeline"` and `"track"`); without them one that
+/// shows the whole file at its own times.
+fn track_param(session: &Session, params: &Value) -> Result<SubtitleTrack, String> {
+    let asset = subtitle_asset(session, params)?.id;
+    if opt_value(params, "timeline").is_none() {
+        return Ok(SubtitleTrack {
+            stream: 0,
+            asset,
+            language: String::new(),
+            group: 0,
+            spans: Vec::new(),
+        });
+    }
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let track = req_usize(params, "track")?;
+    session
+        .project
+        .timeline(timeline)
+        .ok_or_else(|| format!("timeline {} does not exist", timeline.0))?
+        .subtitles
+        .get(track)
+        .filter(|found| found.asset == asset)
+        .cloned()
+        .ok_or_else(|| format!("asset {} is not on subtitle track {track}", asset.0))
+}
+
+/// Takes the times a track's timeline shows its subtitles at as the subtitles' own (their track then shows the whole
+/// of them), for a subtitle that is put where the timeline shows no part of the file: in an empty stretch of the video
+/// track. What was cut out of the timeline goes for good. Gives where each subtitle is now (`None`: gone).
+fn settle_times(session: &mut Session, params: &Value) -> Result<Vec<Option<usize>>, String> {
+    let shown = track_param(session, params)?;
+    let timeline = TimelineId(req_u64(params, "timeline")?);
+    let track = req_usize(params, "track")?;
+    let uses = session
+        .project
+        .timelines
+        .values()
+        .flat_map(|timeline| &timeline.subtitles)
+        .filter(|other| other.asset == shown.asset)
+        .count();
+    if uses > 1 {
+        return Err(
+            "the subtitles are on another track too, so one cannot go where this timeline shows no video"
+                .to_string(),
+        );
+    }
+    let cues = editable_cues(session, params)?;
+    let mut places = Vec::with_capacity(cues.len());
+    let mut kept = 0usize;
+    cues.retain_mut(|cue| {
+        let times = shown.on_timeline(cue.start, cue.end);
+        places.push(times.map(|_| kept));
+        if let Some((start, end)) = times {
+            (cue.start, cue.end) = (start, end);
+            kept += 1;
+        }
+        times.is_some()
+    });
+    if let Some(found) = session
+        .project
+        .timeline_mut(timeline)
+        .and_then(|timeline| timeline.subtitles.get_mut(track))
+    {
+        found.spans.clear();
+    }
+    Ok(places)
 }
 
 /// An optional time parameter (ticks).
@@ -174,7 +243,7 @@ fn editable_cues<'a>(
 
 /// Adds a subtitle at `start` (Encore's Add Subtitle at the current time): it lasts until `end`, else two seconds
 /// or up to the next subtitle. Refused where a subtitle is already shown or when it would run into the next one.
-/// `{"cue": index, "start": ticks, "end": ticks}`.
+/// `{"cue": index, "start": ticks, "end": ticks}` (the times as given: on the timeline when one is).
 fn run_add_cue(session: &mut Session, params: &Value) -> CommandResult {
     let start = opt_ticks(params, "start")?.ok_or("parameter \"start\" is required")?;
     let end = opt_ticks(params, "end")?;
@@ -182,23 +251,28 @@ fn run_add_cue(session: &mut Session, params: &Value) -> CommandResult {
     if start.0 < 0 {
         return Err("a subtitle cannot start before zero".to_string());
     }
+    let track = track_param(session, params)?;
     let cues = editable_cues(session, params)?;
     if cues.len() >= MAX_SUBTITLE_CUES {
         return Err(format!(
             "a track holds at most {MAX_SUBTITLE_CUES} subtitles"
         ));
     }
-    if cues
+    // The others as the timeline shows them: one in a part that was cut out of it is in nobody's way.
+    let shown: Vec<(Tick, Tick)> = cues
         .iter()
-        .any(|cue| cue.start.0 <= start.0 && start.0 < cue.end.0)
+        .filter_map(|cue| track.on_timeline(cue.start, cue.end))
+        .collect();
+    if shown
+        .iter()
+        .any(|(from, to)| from.0 <= start.0 && start.0 < to.0)
     {
         return Err("a subtitle is already shown here".to_string());
     }
-    let index = cues
+    let next = shown
         .iter()
-        .position(|cue| cue.start.0 > start.0)
-        .unwrap_or(cues.len());
-    let next = cues.get(index).map(|cue| cue.start.0);
+        .map(|(from, _)| from.0)
+        .find(|from| *from > start.0);
     let end = match end {
         Some(end) => {
             if end.0 <= start.0 {
@@ -214,11 +288,23 @@ fn run_add_cue(session: &mut Session, params: &Value) -> CommandResult {
             Tick(next.map_or(end, |next| end.min(next)))
         }
     };
+    let (from, to) = match track.in_file(start, end) {
+        Some(times) => times,
+        None => {
+            let _ = settle_times(session, params)?;
+            (start, end)
+        }
+    };
+    let cues = editable_cues(session, params)?;
+    let index = cues
+        .iter()
+        .position(|cue| cue.start.0 > from.0)
+        .unwrap_or(cues.len());
     cues.insert(
         index,
         SubtitleCue {
-            start,
-            end,
+            start: from,
+            end: to,
             text,
             look: disccraft_project::CueLook::default(),
             image: None,
@@ -282,7 +368,7 @@ fn look_params(
 /// Changes a subtitle's in point, out point or text (Encore's Trim Subtitle In / Out Point to Here and typing in
 /// the Monitor). It must still start before it ends, and a moved point must not run into its neighbour.
 fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
-    let index = req_usize(params, "cue")?;
+    let mut index = req_usize(params, "cue")?;
     let start = opt_ticks(params, "start")?;
     let end = opt_ticks(params, "end")?;
     let text = opt_text(params)?;
@@ -299,41 +385,71 @@ fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
                 })?,
         )),
     };
+    let track = track_param(session, params)?;
     let cues = editable_cues(session, params)?;
     let count = cues.len();
-    let previous_end = index
-        .checked_sub(1)
-        .and_then(|before| cues.get(before))
-        .map(|cue| cue.end.0);
-    let next_start = index
-        .checked_add(1)
-        .and_then(|after| cues.get(after))
-        .map(|cue| cue.start.0);
     let cue = cues
-        .get_mut(index)
+        .get(index)
         .ok_or_else(|| format!("no subtitle {index} (the track has {count})"))?;
     // As in Encore, a picture subtitle is shown as it is drawn: it has no text to change.
     if text.is_some() && cue.image.is_some() {
         return Err("a picture subtitle has no text to change".to_string());
     }
-    let new_start = start.unwrap_or(cue.start);
-    let new_end = end.unwrap_or(cue.end);
+    let file = (cue.start, cue.end);
+    // Where the timeline shows it; one that was cut out of it can change in anything but its times.
+    let now = track.on_timeline(file.0, file.1);
+    if now.is_none() && (start.is_some() || end.is_some()) {
+        return Err(format!("subtitle {index} is not shown on the timeline"));
+    }
+    let now = now.unwrap_or(file);
+    // (Times that went through seconds and back are a tick off.)
+    let moved = |asked: Option<Tick>, now: Tick| asked.filter(|asked| asked.0.abs_diff(now.0) > 1);
+    let (start, end) = (moved(start, now.0), moved(end, now.1));
+    let (new_start, new_end) = (start.unwrap_or(now.0), end.unwrap_or(now.1));
     if new_start.0 < 0 {
         return Err("a subtitle cannot start before zero".to_string());
     }
     if new_end.0 <= new_start.0 {
         return Err("a subtitle must end after it starts".to_string());
     }
-    if start.is_some_and(|start| start != cue.start)
-        && previous_end.is_some_and(|previous| new_start.0 < previous)
-    {
+    // The ones before and after it on the timeline.
+    let shown = |cue: &SubtitleCue| track.on_timeline(cue.start, cue.end);
+    let previous_end = cues
+        .get(..index)
+        .and_then(|before| before.iter().rev().find_map(shown))
+        .map(|(_, end)| end.0);
+    let next_start = cues
+        .get(index.saturating_add(1)..)
+        .and_then(|after| after.iter().find_map(shown))
+        .map(|(start, _)| start.0);
+    if start.is_some() && previous_end.is_some_and(|previous| new_start.0 < previous) {
         return Err("the subtitle would run into the one before it".to_string());
     }
-    if end.is_some_and(|end| end != cue.end) && next_start.is_some_and(|next| new_end.0 > next) {
+    if end.is_some() && next_start.is_some_and(|next| new_end.0 > next) {
         return Err("the subtitle would run into the next one".to_string());
     }
-    cue.start = new_start;
-    cue.end = new_end;
+    let times = if start.is_none() && end.is_none() {
+        file
+    } else if let Some((from, to)) = track.in_file(new_start, new_end) {
+        // An end that stays keeps what the timeline does not show of it.
+        (
+            if start.is_some() { from } else { file.0 },
+            if end.is_some() { to } else { file.1 },
+        )
+    } else {
+        let places = settle_times(session, params)?;
+        index = places
+            .get(index)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("subtitle {index} is not shown on the timeline"))?;
+        (new_start, new_end)
+    };
+    let cues = editable_cues(session, params)?;
+    let cue = cues
+        .get_mut(index)
+        .ok_or_else(|| format!("no subtitle {index} (the track has {count})"))?;
+    (cue.start, cue.end) = times;
     if let Some(text) = text {
         cue.text = text;
     }
@@ -348,6 +464,23 @@ fn run_set_cue(session: &mut Session, params: &Value) -> CommandResult {
     }
     if let Some(justify) = justify {
         cue.look.justify = justify;
+    }
+    // In order again when it went past one that the timeline does not show.
+    let later = cues.get(index.saturating_add(1)..).map_or(0, |after| {
+        after.iter().take_while(|cue| cue.start < times.0).count()
+    });
+    let earlier = cues.get(..index).map_or(0, |before| {
+        before
+            .iter()
+            .rev()
+            .take_while(|cue| cue.start > times.0)
+            .count()
+    });
+    let place = index.saturating_add(later).saturating_sub(earlier);
+    if place != index {
+        let cue = cues.remove(index);
+        cues.insert(place, cue);
+        index = place;
     }
     Ok(json!({ "cue": index, "start": new_start.0, "end": new_end.0 }))
 }
@@ -366,16 +499,20 @@ fn run_remove_cue(session: &mut Session, params: &Value) -> CommandResult {
     Ok(json!({ "cue": index }))
 }
 
-/// `{"cues": [{"start": seconds, "end": seconds, "text": string}], "edited": bool}`, sorted by start; `edited`
-/// when the cues are the project's (edited in the Monitor) rather than the file's.
+/// `{"cues": [{"cue": index, "start": seconds, "end": seconds, "text": string}], "edited": bool}`, sorted by start;
+/// `edited` when the cues are the project's (edited in the Monitor) rather than the file's. On a timeline's track the
+/// subtitles it shows, at their times there; `cue` is the number the other commands take.
 fn run_cues(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
     let edited = asset.cues.is_some();
-    let cues = asset_cues(asset, &session.project.settings).map_err(|error| error.to_string())?;
+    let track = track_param(session, params)?;
+    let cues =
+        track_cues(&track, asset, &session.project.settings).map_err(|error| error.to_string())?;
     let cues: Vec<Value> = cues
         .iter()
-        .map(|cue| {
+        .map(|(number, cue)| {
             json!({
+                "cue": number,
                 "start": cue.start.0 as f64 / TICKS_PER_SECOND,
                 "end": cue.end.0 as f64 / TICKS_PER_SECOND,
                 "text": cue.text,
@@ -526,11 +663,18 @@ fn run_import_image_script(session: &mut Session, params: &Value) -> CommandResu
     Ok(json!({ "asset": id.0, "cues": count, "colors": colors_json(colors) }))
 }
 
-/// Writes the asset's cues (as edited, or its file's in any supported format) to `path` as SRT in UTF-8.
+/// Writes the asset's cues (as edited, or its file's in any supported format; on a timeline's track as it shows them)
+/// to `path` as SRT in UTF-8.
 fn run_export(session: &mut Session, params: &Value) -> CommandResult {
     let asset = subtitle_asset(session, params)?;
     let target = req_str(params, "path")?;
-    let cues = asset_cues(asset, &session.project.settings).map_err(|error| error.to_string())?;
+    let track = track_param(session, params)?;
+    let cues: Vec<disccraft_menu::subtitle::Cue> =
+        track_cues(&track, asset, &session.project.settings)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(_, cue)| cue)
+            .collect();
     // A `.txt` path asks for Encore's text script (what Encore exports and imports); anything else is SRT.
     let script = std::path::Path::new(&target)
         .extension()
@@ -916,6 +1060,135 @@ Hello
             Some(5.0)
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    /// M6.820: on a timeline whose clips were trimmed or moved the times are the timeline's: the subtitles are listed,
+    /// added, trimmed and exported where it shows them, and the file's own times follow from that.
+    #[test]
+    fn a_tracks_subtitles_are_edited_on_its_timeline() -> Result<(), Box<dyn Error>> {
+        const SECOND: i64 = 254_016_000_000;
+        let dir = disccraft_test_support::TempDir::new("engine-track-times")?;
+        let srt = dir.path().join("en.srt");
+        std::fs::write(
+            &srt,
+            "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:04,000 --> 00:00:06,000\nTwo\n\n3\n00:00:08,000 --> 00:00:09,000\nThree\n",
+        )?;
+        let mut session = Session::new();
+        let asset = session.project.add_asset(&srt)?;
+        let timeline = session.project.add_empty_timeline(None)?;
+        let other = session.project.add_empty_timeline(None)?;
+        let track = |start: i64, offset: i64| disccraft_project::SubtitleTrack {
+            stream: 0,
+            asset,
+            language: String::new(),
+            group: 0,
+            spans: vec![disccraft_project::SubtitleSpan {
+                start: disccraft_project::Tick(start * SECOND),
+                end: None,
+                offset: disccraft_project::Tick(offset * SECOND),
+            }],
+        };
+        // The first five seconds were trimmed off.
+        session
+            .project
+            .timeline_mut(timeline)
+            .ok_or("timeline")?
+            .subtitles
+            .push(track(5, -5));
+        let on = |extra: Value| -> Value {
+            let mut params = json!({ "asset": asset.0, "timeline": timeline.0, "track": 0 });
+            if let (Some(map), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(extra.clone());
+            }
+            params
+        };
+        let shown = |session: &mut Session,
+                     params: &Value|
+         -> Result<Vec<(u64, f64, f64)>, Box<dyn Error>> {
+            let value = session.execute("subtitle.cues", params)?;
+            let cues = value.get("cues").and_then(Value::as_array).ok_or("cues")?;
+            Ok(cues
+                .iter()
+                .filter_map(|cue| {
+                    Some((
+                        cue.get("cue")?.as_u64()?,
+                        cue.get("start")?.as_f64()?,
+                        cue.get("end")?.as_f64()?,
+                    ))
+                })
+                .collect())
+        };
+        let file = json!({ "asset": asset.0 });
+        assert_eq!(
+            shown(&mut session, &on(json!({})))?,
+            [(1, 0.0, 1.0), (2, 3.0, 4.0)]
+        );
+        // One added where nothing is shown, up to the next; the end of one that began before the cut moves alone.
+        let added = session.execute("subtitle.addCue", &on(json!({ "start": 3 * SECOND / 2 })))?;
+        assert_eq!(added.get("cue").and_then(Value::as_u64), Some(2));
+        assert_eq!(added.get("end").and_then(Value::as_i64), Some(3 * SECOND));
+        session.execute(
+            "subtitle.setCue",
+            &on(json!({ "cue": 1, "start": 0, "end": SECOND / 2 })),
+        )?;
+        assert_eq!(
+            shown(&mut session, &file)?,
+            [(0, 1.0, 2.0), (1, 4.0, 5.5), (2, 6.5, 8.0), (3, 8.0, 9.0)]
+        );
+        // One that was cut out has no time to change here, but a text; a start before zero is refused.
+        for bad in [
+            json!({ "cue": 0, "start": SECOND }),
+            json!({ "cue": 1, "start": -SECOND }),
+            json!({ "cue": 2, "start": 0 }),
+            json!({ "cue": 2, "track": 1, "text": "x" }),
+        ] {
+            assert!(
+                session
+                    .execute("subtitle.setCue", &on(bad.clone()))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        session.execute("subtitle.setCue", &on(json!({ "cue": 0, "text": "First" })))?;
+        let out = dir.path().join("out.srt");
+        session.execute("subtitle.exportSrt", &on(json!({ "path": out })))?;
+        let written = std::fs::read_to_string(&out)?.replace("\r\n", "\n");
+        assert!(
+            written.contains("00:00:03,000 --> 00:00:04,000\nThree") && !written.contains("First"),
+            "{written}"
+        );
+
+        // The only clip moved two seconds on: in the black before it the timeline shows no part of the file. A
+        // subtitle put there makes the timeline's times the subtitles' own.
+        for found in [timeline, other] {
+            session
+                .project
+                .timeline_mut(found)
+                .ok_or("timeline")?
+                .subtitles = vec![track(0, 2)];
+        }
+        let title = on(json!({ "start": 0, "end": SECOND, "text": "Title" }));
+        assert!(session.execute("subtitle.addCue", &title).is_err());
+        session
+            .project
+            .timeline_mut(other)
+            .ok_or("timeline")?
+            .subtitles
+            .clear();
+        session.execute("subtitle.addCue", &title)?;
+        let expected = [
+            (0, 0.0, 1.0),
+            (1, 3.0, 4.0),
+            (2, 6.0, 7.5),
+            (3, 8.5, 10.0),
+            (4, 10.0, 11.0),
+        ];
+        assert_eq!(shown(&mut session, &on(json!({})))?, expected);
+        assert_eq!(shown(&mut session, &file)?, expected);
+        // One step back.
+        session.execute("edit.undo", &json!({}))?;
+        assert_eq!(shown(&mut session, &on(json!({})))?.len(), 4);
+        assert_eq!(shown(&mut session, &file)?.first(), Some(&(0, 1.0, 2.0)));
         Ok(())
     }
 }

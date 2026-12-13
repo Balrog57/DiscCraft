@@ -19,7 +19,7 @@ The issues are grouped by type. If you cannot find your problem, also try search
 | Asset is "Offline" | You moved or renamed the asset file. Right-click in the Project panel and choose **Replace Asset…** to specify the new location |
 | The pop-up menu does not appear with the remote | Is it a Blu-ray project? Is **Set as Blu-ray Pop-up Menu** checked on the menu's **Pop-up** tab? Is the menu chosen as **Pop-up Menu** in the Properties of the timeline it should pop up over (**Check Project…** warns about a pop-up no timeline chooses)? A pop-up shows only while a title plays (not over a menu) |
 | No sound | Select the track to listen to using the speaker button in the Monitor header. DTS tracks do not play in the Monitor or Preview (but they are included on the disc). On Linux, you need the ALSA development package (such as `libasound2-dev`) |
-| Garbled characters | Switch the display language in **Edit ▸ Preferences…**, **Interface**, **Language**. Subtitles support UTF-8 / UTF-16 / Shift_JIS |
+| Garbled characters | Switch the display language in **Edit ▸ Preferences…**, **Interface**, **Language**. Subtitles support UTF-8 / UTF-16 / Shift_JIS and recognize the older encodings of other languages; if a file still comes out garbled, save it as UTF-8 |
 | EffectCraft project does not look as expected | Select the composition to use in the **Composition** field of the asset properties |
 
 ## 23.2 Menus and Disc Behavior
@@ -141,7 +141,9 @@ What the status bar (and a few dialogs) say: what each means, and what to do whe
 | **Import a video first** | Shown in place of a menu's items that need a video |
 | **Select a timeline in the Project panel first** | Why a menu item is disabled: select a timeline first |
 | **The video has no subtitles to take** | The video carries no subtitles that DiscCraft can take out |
+| **The subtitles in the video are on the timeline already** | Nothing was added: the timeline's subtitle tracks have them all |
 | **Added ‹n› subtitle tracks from the video** | Its subtitles became subtitle tracks |
+| **Subtitles of the other clips: ‹extended› tracks extended, ‹added› added** | The subtitles inside the clips added since were put on the tracks there were (and on new ones) |
 | **The source has no chapters to add** | The video carries no chapter marks |
 | **Added ‹n› chapter points from the source**, **Replaced the chapter points with ‹n› from the source** | Its chapter marks became chapter points |
 | **Subpictures created: ‹n›** | The buttons' subpictures were made from their layers |

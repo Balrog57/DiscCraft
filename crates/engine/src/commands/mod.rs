@@ -27,8 +27,10 @@ mod nav;
 mod preview;
 pub(crate) use preview::Preview;
 mod project;
+mod source_subtitles;
 mod subtitle;
 mod timeline;
+pub(crate) use timeline::close_up;
 pub use timeline::subtitle_folder_of;
 
 static ALL: LazyLock<Box<[CommandSpec]>> = LazyLock::new(build_all);

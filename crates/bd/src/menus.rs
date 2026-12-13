@@ -22,8 +22,6 @@ use disccraft_psmux::es::{PictureType, VideoStream, parse_video};
 use crate::clip;
 use crate::{BdError, frame_rate, invalid, io_error};
 
-const QUANTISER_SCALE_CODE: u8 = 4;
-const MAX_STILL_BYTES: usize = 1024 * 1024;
 /// Where a menu clip's video starts (27 MHz): 600 s, as Encore's clips do (M6.627; 0.3 s before).
 const START_DTS_27MHZ: i64 = 16_200_000_000;
 const SEQUENCE_END: [u8; 4] = [0x00, 0x00, 0x01, 0xB7];
@@ -163,7 +161,10 @@ fn write_motion_menu_clip(
         .ok_or_else(|| invalid("motion menu has no pictures"))?;
     let end = clip::video_end(&parsed)?;
     let start_90k = clip::to_90k(start)?;
-    let loop_pts = loop_picture(menu, &parsed, start);
+    let loop_pts = motion.loop_start.and_then(|loop_start| {
+        let target = start.checked_add(loop_start)?;
+        loop_picture(&parsed, start, target)
+    });
 
     let mut ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
     if let Some(pts) = loop_pts {
@@ -216,7 +217,7 @@ fn write_motion_menu_clip(
             STILL_MODE_NONE
         },
         still_time: 0,
-        loop_mark: loop_pts.map(clip::to_45k).transpose()?,
+        loop_mark: loop_mark(menu, loop_pts.map(clip::to_45k).transpose()?, in_time),
         uo_mask: menu_uo_mask(project, menu),
     };
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
@@ -272,22 +273,21 @@ fn write_hd_motion_menu_clip(
         .max()
         .ok_or_else(|| invalid("motion menu has no pictures"))?;
     let end_90k = at(last.saturating_add(frame))?;
-    // The IDR picture at or before the loop point: where a player can start decoding the later plays.
-    let loop_90k = match menu.effective_loop_point() {
-        Some(point) => {
-            // Loop points are seconds into a short menu; the product fits i64.
-            let target = (point.seconds() * 90_000.0).round() as i64;
+    // The IDR picture at or before the loop point: where a player can start decoding the later plays. `None` when that
+    // is the first one.
+    let loop_90k = motion
+        .loop_start
+        .and_then(|target| {
             motion
                 .units
                 .iter()
                 .filter(|unit| unit.keyframe && unit.pts <= target)
                 .map(|unit| unit.pts)
                 .max()
-                .map(at)
-                .transpose()?
-        }
-        None => None,
-    };
+                .filter(|pts| *pts > 0)
+        })
+        .map(at)
+        .transpose()?;
 
     let mut ig_units = build_ig_units(project, &motion.first, menu_clip, start_90k)?;
     if let Some(pts) = loop_90k {
@@ -340,7 +340,7 @@ fn write_hd_motion_menu_clip(
             STILL_MODE_NONE
         },
         still_time: 0,
-        loop_mark: loop_90k.map(to_45k).transpose()?,
+        loop_mark: loop_mark(menu, loop_90k.map(to_45k).transpose()?, in_time),
         uo_mask: menu_uo_mask(project, menu),
     };
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
@@ -348,12 +348,17 @@ fn write_hd_motion_menu_clip(
     add_bytes(add_bytes(m2ts_bytes, clpi_bytes)?, playlist_bytes)
 }
 
-/// Where a motion menu's later plays start (27 MHz): the GOP start at or before its loop point, where a player can
-/// start decoding (DVD starts the loop cell at that VOBU too). `None` without a loop point.
-fn loop_picture(menu: &Menu, video: &VideoStream, start: i64) -> Option<i64> {
-    let point = menu.effective_loop_point()?;
-    // Loop points are seconds into a short menu; the product fits i64.
-    let target = start.checked_add((point.seconds() * 27_000_000.0).round() as i64)?;
+/// The playlist mark a motion menu's later plays start from (45 kHz): the picture found for its loop point, or with none
+/// after the first one the menu's start (M6.804: the menu's movie object goes to the second mark of every menu with a
+/// loop point, and a loop point in the first half second of a standard-definition menu left it without one).
+fn loop_mark(menu: &Menu, found: Option<u32>, start: u32) -> Option<u32> {
+    menu.effective_loop_point().map(|_| found.unwrap_or(start))
+}
+
+/// Where a motion menu's later plays start (27 MHz), the picture at its loop point being at `target`: the GOP start
+/// there (M6.804: the encoder starts one on it), or the last one before, where a player can start decoding. `None`:
+/// from the first picture.
+fn loop_picture(video: &VideoStream, start: i64, target: i64) -> Option<i64> {
     video
         .pictures
         .iter()
@@ -406,9 +411,8 @@ fn prepare_video(project: &Project, rendered: &RenderedMenu) -> Result<VideoPrep
         rgb_to_frame420(rendered.width, rendered.height, &rendered.rgb).map_err(video_error)?;
     let options = StillOptions {
         standard: standard(project.settings.standard),
-        quantiser_scale_code: QUANTISER_SCALE_CODE,
-        max_bytes: MAX_STILL_BYTES,
         wide: project.menus_wide(),
+        ..StillOptions::default()
     };
     let mut data = encode_still(&frame, &options).map_err(video_error)?;
     append_sequence_end(&mut data);
@@ -703,8 +707,8 @@ fn page_parts(
 ) -> Result<(IgPage, Vec<PaletteEntry>, Vec<IgObject>), BdError> {
     let count = menu_clip.commands.len();
     let colours = IgColours::new(menu_clip.menu, &rendered.highlight);
-    let mut palette = colours.palette(menu_clip.menu);
-    let layers = ColourLayers::new(menu_clip.menu, count, colours.next_id());
+    let mut palette = colours.palette(menu_clip.menu, rendered.height);
+    let layers = ColourLayers::new(menu_clip.menu, (count, rendered.height), colours.next_id());
     palette.extend(layers.entries.iter().copied());
     let own = button_highlights(project, menu_clip.menu, count)?;
     let mut objects = build_objects(rendered, (menu_clip.menu, &own), count, &colours)?;
@@ -1250,32 +1254,39 @@ fn page_picture(
     }
     let mut found: Vec<([u8; 4], u64)> = counts.into_iter().collect();
     found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let lines = rendered.height;
     let (palette, mapping) = disccraft_project::reduce_colors(&found, room);
     let id_of = |index: usize| u8::try_from(usize::from(first).checked_add(index)?).ok();
-    let ids: std::collections::HashMap<[u8; 4], u8> = found
-        .iter()
-        .zip(&mapping)
-        .filter_map(|((colour, _), index)| Some((*colour, id_of(*index)?)))
-        .collect();
     let entries = palette
         .iter()
         .enumerate()
         .filter_map(|(index, [red, green, blue, alpha])| {
-            Some(rgba_to_entry(id_of(index)?, *red, *green, *blue, *alpha))
+            Some(rgba_to_entry(
+                id_of(index)?,
+                [*red, *green, *blue, *alpha],
+                lines,
+            ))
         })
         .collect();
-    let pixels = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|colour| {
-            if colour[3] == 0 {
-                0
-            } else {
-                ids.get(colour).copied().unwrap_or(0)
-            }
-        })
-        .collect();
+    let pixels = if found.len() > palette.len() {
+        // M6.818: more colours than ids (photographs, video thumbnails): what each pixel's is off goes to its
+        // neighbours, so that they keep their shades.
+        disccraft_project::diffuse_colors(&rgba, width, &palette)
+            .into_iter()
+            .map(|index| index.and_then(id_of).unwrap_or(0))
+            .collect()
+    } else {
+        let ids: std::collections::HashMap<[u8; 4], u8> = found
+            .iter()
+            .zip(&mapping)
+            .filter_map(|((colour, _), index)| Some((*colour, id_of(*index)?)))
+            .collect();
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|colour| ids.get(colour).copied().unwrap_or(0))
+            .collect()
+    };
     Ok(Some(PagePicture {
         width,
         ids: pixels,
@@ -1459,8 +1470,9 @@ impl IgColours {
             .checked_add(level)
     }
 
-    /// The IG palette: clear, then every slot's colour with its opacity (in alpha steps for a rich highlight).
-    fn palette(&self, menu: &Menu) -> Vec<PaletteEntry> {
+    /// The IG palette of a menu of `lines` lines: clear, then every slot's colour with its opacity (in alpha steps for a
+    /// rich highlight).
+    fn palette(&self, menu: &Menu, lines: u16) -> Vec<PaletteEntry> {
         let set = menu.color_set_or_default();
         // (slot, colour, alpha) of each colour.
         let mut colours: Vec<(u8, [u8; 3], u8)> = Vec::new();
@@ -1495,10 +1507,10 @@ impl IgColours {
             colours.push((slot, colour, opacity_to_alpha(opacity)));
         }
 
-        let mut entries = vec![rgba_to_entry(0, 0, 0, 0, 0)];
+        let mut entries = vec![rgba_to_entry(0, [0, 0, 0, 0], lines)];
         for (slot, [red, green, blue], alpha) in colours {
             if !self.rich {
-                entries.push(rgba_to_entry(slot, red, green, blue, alpha));
+                entries.push(rgba_to_entry(slot, [red, green, blue, alpha], lines));
                 continue;
             }
             for level in 1..=self.steps {
@@ -1508,7 +1520,7 @@ impl IgColours {
                 // At most 255 × 15: well inside u16, and the quotient fits u8.
                 let step = u16::from(alpha) * u16::from(level) / u16::from(self.steps.max(1));
                 let step = u8::try_from(step).unwrap_or(alpha);
-                entries.push(rgba_to_entry(id, red, green, blue, step));
+                entries.push(rgba_to_entry(id, [red, green, blue, step], lines));
             }
         }
         entries
@@ -1536,14 +1548,15 @@ fn has_colour_layers(menu: &Menu) -> bool {
 struct ColourLayers {
     /// Each button's pictures ([`disccraft_menu::button_color_states`]); `None` for a button without colour layers.
     states: Vec<Option<[Option<Vec<u8>>; 3]>>,
-    /// The palette id of each colour.
-    ids: std::collections::HashMap<[u8; 4], u8>,
+    /// The palette's colours, and the id of the first.
+    palette: Vec<[u8; 4]>,
+    first: u16,
     /// The palette entries.
     entries: Vec<PaletteEntry>,
 }
 
 impl ColourLayers {
-    fn new(menu: &Menu, count: usize, first: u16) -> Self {
+    fn new(menu: &Menu, (count, lines): (usize, u16), first: u16) -> Self {
         let states: Vec<_> = if has_colour_layers(menu) {
             menu.buttons
                 .iter()
@@ -1568,27 +1581,27 @@ impl ColourLayers {
         let room = 255_usize.saturating_sub(usize::from(first));
         let mut found: Vec<([u8; 4], u64)> = counts.into_iter().collect();
         found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let (palette, mapping) = if found.is_empty() || room == 0 {
-            (Vec::new(), Vec::new())
+        let palette = if found.is_empty() || room == 0 {
+            Vec::new()
         } else {
-            disccraft_project::reduce_colors(&found, room)
+            disccraft_project::reduce_colors(&found, room).0
         };
         let id_of = |index: usize| u8::try_from(usize::from(first).checked_add(index)?).ok();
-        let ids = found
-            .iter()
-            .zip(&mapping)
-            .filter_map(|((colour, _), index)| Some((*colour, id_of(*index)?)))
-            .collect();
         let entries = palette
             .iter()
             .enumerate()
             .filter_map(|(index, [red, green, blue, alpha])| {
-                Some(rgba_to_entry(id_of(index)?, *red, *green, *blue, *alpha))
+                Some(rgba_to_entry(
+                    id_of(index)?,
+                    [*red, *green, *blue, *alpha],
+                    lines,
+                ))
             })
             .collect();
         Self {
             states,
-            ids,
+            palette,
+            first,
             entries,
         }
     }
@@ -1619,24 +1632,29 @@ impl ColourLayers {
                 .buttons
                 .get(index)
                 .ok_or_else(|| invalid("missing button geometry"))?;
-            let size = pixel_count(
-                rect_width(geometry.x1, geometry.x2)?,
-                rect_height(geometry.y1, geometry.y2)?,
-            )?;
+            let width = rect_width(geometry.x1, geometry.x2)?;
+            let size = pixel_count(width, rect_height(geometry.y1, geometry.y2)?)?;
             let id = object_id(index)?;
             let Some(object) = objects.iter_mut().find(|object| object.id == id) else {
                 continue;
             };
             let picture = states.get(state).and_then(Option::as_deref);
-            object.pixels = (0..size)
-                .map(|pixel| {
-                    picture
-                        .and_then(|rgba| rgba.as_chunks::<4>().0.get(pixel))
-                        .filter(|colour| colour[3] > 0)
-                        .and_then(|colour| self.ids.get(colour).copied())
+            // As they are when the palette has every colour, else diffused (M6.818).
+            let mut pixels: Vec<u8> = picture
+                .map(|rgba| {
+                    disccraft_project::diffuse_colors(rgba, usize::from(width), &self.palette)
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|index| {
+                    index
+                        .and_then(|index| usize::from(self.first).checked_add(index))
+                        .and_then(|id| u8::try_from(id).ok())
                         .unwrap_or(0)
                 })
                 .collect();
+            pixels.resize(size, 0);
+            object.pixels = pixels;
         }
         Ok(())
     }
@@ -2128,13 +2146,13 @@ mod tests {
         assert!(steps.contains(&15));
         // 15 steps for each of the 8 colours, after the clear entry; the full step has the colour's own alpha.
         let rendered = disccraft_menu::render_menu(&project, &rich)?;
-        let palette = IgColours::new(&rich, &rendered.highlight).palette(&rich);
+        let palette = IgColours::new(&rich, &rendered.highlight).palette(&rich, 480);
         assert_eq!(palette.len(), 1 + 8 * 15);
         let full = palette
             .iter()
             .find(|entry| entry.id == 15)
             .ok_or("entry 15")?;
-        let plain_palette = IgColours::new(&plain, &rendered.highlight).palette(&plain);
+        let plain_palette = IgColours::new(&plain, &rendered.highlight).palette(&plain, 480);
         let one = plain_palette
             .iter()
             .find(|entry| entry.id == 1)
@@ -2164,7 +2182,7 @@ mod tests {
         let menu = menu.clone();
         let rendered = disccraft_menu::render_menu(&project, &menu)?;
         let colours = IgColours::new(&menu, &rendered.highlight);
-        let palette = colours.palette(&menu);
+        let palette = colours.palette(&menu, 480);
         let selected = palette
             .iter()
             .find(|entry| entry.id == 1)
@@ -2220,7 +2238,7 @@ mod tests {
         assert_eq!(colours.slots(State::Activated, 0), [0, 2, 10, 13]);
         assert_eq!(colours.slots(State::Normal, 0), [0, 7, 11, 14]);
         assert_eq!(colours.slots(State::Selected, 1), [0, 3, 0, 0]);
-        let palette = colours.palette(&menu);
+        let palette = colours.palette(&menu, 480);
         assert_eq!(palette.len(), 1 + 14);
         let green = palette
             .iter()
@@ -2232,7 +2250,7 @@ mod tests {
         menu.rich_highlights = true;
         let rich = IgColours::new(&menu, &layer);
         assert_eq!(rich.steps, 15);
-        assert_eq!(rich.palette(&menu).len(), 1 + 14 * 15);
+        assert_eq!(rich.palette(&menu, 480).len(), 1 + 14 * 15);
         // Three groups used: 22 slots, 11 steps each.
         menu.buttons.push(menu.buttons[0].clone());
         menu.buttons.push(menu.buttons[0].clone());
@@ -2240,7 +2258,7 @@ mod tests {
         menu.buttons[2].highlight_group = 3;
         let crowded = IgColours::new(&menu, &layer);
         assert_eq!(crowded.steps, 11);
-        let ids = crowded.palette(&menu);
+        let ids = crowded.palette(&menu, 480);
         assert!(ids.iter().all(|entry| entry.id <= 22 * 11));
         Ok(())
     }
@@ -2311,7 +2329,7 @@ mod tests {
         }
         // Each pixel's colour as the palette gives it.
         let entry = |colour: [u8; 4]| {
-            let e = super::rgba_to_entry(0, colour[0], colour[1], colour[2], colour[3]);
+            let e = super::rgba_to_entry(0, colour, 480);
             [e.y, e.cr, e.cb, e.alpha]
         };
         let shown = |id: u16| -> Vec<Option<[u8; 4]>> {

@@ -509,6 +509,13 @@ impl Asset {
     }
 }
 
+/// The names of the picture files DiscCraft imports. Vector drawings are rendered at the size they are shown at,
+/// PhotoCraft documents composited; M6.797: HEIC (`.hif`: cameras'), AVIF, WebP, GIF (its first picture) and TGA.
+pub const IMAGE_EXTENSIONS: [&str; 18] = [
+    "png", "jpg", "jpeg", "jpe", "bmp", "tif", "tiff", "psd", "psb", "pcraft", "svg", "heic",
+    "heif", "hif", "avif", "webp", "gif", "tga",
+];
+
 impl AssetKind {
     /// The kind of the file at `path` (M6.568): what its first bytes say it is, where they name a format DiscCraft
     /// reads ([`AssetKind::from_contents`]), else what its name says ([`AssetKind::guess_from_path`]). A file that
@@ -531,11 +538,12 @@ impl AssetKind {
     }
 
     /// The kind of a file whose first bytes are `head`, named `path`, whose name says `by_name`. The bytes decide
-    /// when craft-sniff names a format DiscCraft reads: the pictures (PNG, JPEG, BMP, TIFF, PSD), the sound files
+    /// when craft-sniff names a format DiscCraft reads: the pictures (PNG, JPEG, BMP, TIFF, PSD, M6.797: GIF, WebP,
+    /// HEIC, AVIF), the sound files
     /// (WAV, MP3, AAC, FLAC, AIFF, Ogg Vorbis, Opus, MPEG-4 audio) and the movie containers (MP4, QuickTime, 3GP,
     /// Matroska, WebM, AVI, MPEG program and transport streams) — a container that may hold sound alone stays a sound
     /// file when its name says so (`.mka`, `.m4a`). The name decides otherwise: a signature DiscCraft does not read
-    /// (a GIF, a ZIP), none at all (raw AC-3 and DTS, DV, MPEG elementary streams), and always for subtitle files and
+    /// (a JPEG XL, a ZIP), none at all (raw AC-3 and DTS, DV, MPEG elementary streams), and always for subtitle files and
     /// the Craft documents DiscCraft opens (`.ecproj`, `.scraft`, `.pcraft`, `.svg`): text has no signature, and a
     /// script could look like one by chance.
     pub fn from_contents(head: &[u8], path: &Path, by_name: Self) -> Self {
@@ -552,7 +560,17 @@ impl AssetKind {
             return by_name;
         }
         match craft_sniff::identify(head) {
-            Some(Kind::Png | Kind::Jpeg | Kind::Bmp | Kind::Tiff | Kind::Psd) => AssetKind::Image,
+            Some(
+                Kind::Png
+                | Kind::Jpeg
+                | Kind::Bmp
+                | Kind::Tiff
+                | Kind::Psd
+                | Kind::Gif
+                | Kind::WebP
+                | Kind::Heif
+                | Kind::Avif,
+            ) => AssetKind::Image,
             Some(
                 Kind::Wav
                 | Kind::Mp3
@@ -609,10 +627,10 @@ impl AssetKind {
             | Some("flac") | Some("scraft")
             // More sound files a tester may have: all go through the same decoders.
             | Some("aac") | Some("mka") | Some("mp2") | Some("ogg") | Some("oga") | Some("opus")
+            // Apple's Core Audio Format (M6.825).
+            | Some("caf")
             => AssetKind::Audio,
-            Some("png") | Some("jpg") | Some("jpeg") | Some("bmp") | Some("tif") | Some("tiff")
-            // Vector drawings are rendered at the size they are shown at; PhotoCraft documents are composited.
-            | Some("psd") | Some("psb") | Some("pcraft") | Some("svg") => AssetKind::Image,
+            Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => AssetKind::Image,
             // Subtitle files; a .txt is read as a timecoded subtitle script. VobSub (.idx, with its .sub) and PGS
             // (.sup) are a DVD's and a Blu-ray's own subtitles, passed through.
             Some("srt") | Some("vtt") | Some("txt") | Some("idx") | Some("sup")
@@ -1071,6 +1089,9 @@ pub struct AudioClip {
 /// The most clips on one audio track.
 pub const MAX_AUDIO_CLIPS: usize = 99;
 
+/// The most audio tracks of a timeline, on a DVD and on a Blu-ray (a DVD's title carries no more streams).
+pub const MAX_AUDIO_TRACKS: usize = 8;
+
 impl AudioTrack {
     /// A track of `asset`: the whole file from the start of the timeline, with no language.
     #[must_use]
@@ -1189,12 +1210,21 @@ fn is_zero_u32(value: &u32) -> bool {
 pub struct SubtitleTrack {
     /// Referenced asset.
     pub asset: AssetId,
+    /// M6.834: which of the subtitle streams in the asset's file (a VobSub can hold several languages), from 0 in the
+    /// file's order.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub stream: u8,
     /// Language code.
     #[serde(default)]
     pub language: String,
     /// The colour group (from 0) of the timeline colour set that the track's subtitles use.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub group: u8,
+    /// M6.820: the stretches of the file the timeline shows and how far each has moved, after the timeline's clips
+    /// were trimmed, taken off or moved; empty: the whole file at its own times. Read through
+    /// [`SubtitleTrack::on_timeline`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<crate::SubtitleSpan>,
 }
 
 /// One colour of a subtitle: its RGB value and its opacity in percent.
@@ -1738,6 +1768,15 @@ pub struct Project {
     pub menu_color_sets: BTreeMap<String, crate::ColorSet>,
     #[serde(default = "default_next_id")]
     pub next_id: u64,
+    /// Whether the clips without an out point are as long as their files with the last pictures of an MP4 that holds
+    /// them back counted (M6.827). A project file from before does not say so, and what is behind such a clip keeps
+    /// its place when it is opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counts_last_pictures: bool,
+    /// Whether the clips of AVI and Ogg files end with their picture (M6.859). In a project file from before, which does
+    /// not say so, they go on for as long as the file's sound, and what is behind them moves up when it is opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_with_pictures: bool,
     /// The language of the words DiscCraft makes up for the project (default names, a chapter index's Previous /
     /// Next, a menu's PSD layers): the display language, which the session sets (M6.433). Not saved.
     #[serde(skip)]
@@ -1833,6 +1872,8 @@ impl Default for Project {
             menu_color_sets: BTreeMap::new(),
             flowchart: BTreeMap::new(),
             next_id: 1,
+            counts_last_pictures: true,
+            ends_with_pictures: true,
             words: crate::Words::default(),
         }
     }
@@ -2214,9 +2255,13 @@ impl Project {
         for at in inside.into_iter().rev() {
             self.remove_chapter(tl, at)?;
         }
+        self.map_moments(tl, &|time| (time < start || time >= end).then_some(time));
         let Some(timeline) = self.timelines.get_mut(&tl) else {
             return Ok(());
         };
+        for track in &mut timeline.subtitles {
+            track.clear(start, end);
+        }
         // The clip that followed is now clip `clip`.
         if timeline.video_gaps.len() <= clip {
             timeline.video_gaps.resize(clip.saturating_add(1), 0);
@@ -2229,8 +2274,8 @@ impl Project {
 
     /// Moves clip `clip` along the track (Encore: a clip dragged to another place): `gap` frames of empty track are
     /// in front of it now, and `next_gap` in front of the clip after it (so that one stays where it is). The
-    /// chapters inside the clip, which plays at `span` (start, length), move with it by `by`; the first chapter, at
-    /// the very start of the timeline, stays.
+    /// chapters and the subtitles inside the clip, which plays at `span` (start, length), move with it by `by`; the
+    /// first chapter, at the very start of the timeline, stays.
     pub fn move_timeline_video(
         &mut self,
         tl: TimelineId,
@@ -2264,11 +2309,24 @@ impl Project {
             let _ = timeline.video_gaps.pop();
         }
         let end = span.0.0.saturating_add(span.1.0);
+        // M6.820: the subtitles shown while it plays go with it.
+        let last = clip >= timeline.more_video.len();
+        let subtitles_end = Tick(if last { i64::MAX } else { end });
+        for track in &mut timeline.subtitles {
+            track.move_with_clip((span.0, subtitles_end), by);
+        }
         for chapter in &mut timeline.chapters {
             if chapter.time.0 > 0 && chapter.time.0 >= span.0.0 && chapter.time.0 < end {
                 chapter.time = Tick(chapter.time.0.saturating_add(by.0).max(0));
             }
         }
+        self.map_moments(tl, &|time| {
+            Some(if time >= span.0 && time.0 < end {
+                Tick(time.0.saturating_add(by.0).max(0))
+            } else {
+                time
+            })
+        });
         // Back in time order, with what names the chapters following them (M6.428).
         self.sort_chapters(tl);
         Ok(())
@@ -2315,37 +2373,64 @@ impl Project {
         }
     }
 
-    /// Makes room in timeline `tl`: the chapters at or after `from` (after it only, when `after_only`: the chapter
-    /// at a clip's head stays) move later by `by`. The first chapter never moves.
-    pub fn shift_timeline_chapters(
+    /// Makes room in timeline `tl` where clip `clip` grows by `by`, at its head (`head`) or its end, which is at
+    /// `from`: the chapters at or after it (after it only at the head: the chapter there stays) and the subtitles move
+    /// later. The first chapter never moves.
+    pub fn grow_timeline_video(
         &mut self,
         tl: TimelineId,
-        from: Tick,
-        by: Tick,
-        after_only: bool,
+        clip: usize,
+        (from, by): (Tick, Tick),
+        head: bool,
     ) -> Result<(), ProjectError> {
         let timeline = self
             .timelines
             .get_mut(&tl)
             .ok_or_else(|| ProjectError::Invalid("timeline does not exist".to_string()))?;
+        let last = clip >= timeline.more_video.len();
+        for track in &mut timeline.subtitles {
+            track.grow(from, by, head, last);
+        }
         for chapter in timeline.chapters.iter_mut().skip(1) {
-            let moves = if after_only {
+            let moves = if head {
                 chapter.time > from
             } else {
                 chapter.time >= from
             };
             if moves {
                 chapter.time = Tick(chapter.time.0.saturating_add(by.0));
-                chapter.poster = chapter
-                    .poster
-                    .map(|poster| Tick(poster.0.saturating_add(by.0)));
             }
         }
+        self.map_moments(tl, &|time| {
+            Some(if time >= from {
+                Tick(time.0.saturating_add(by.0))
+            } else {
+                time
+            })
+        });
         Ok(())
     }
 
+    /// Puts what is at a moment of timeline `tl`'s video where `place` says its picture is after an edit (`None`: gone):
+    /// the chapters' poster frames (a chapter without one shows its own frame; M6.862) and the manual layer break
+    /// (without one it is chosen automatically; M6.864).
+    fn map_moments(&mut self, tl: TimelineId, place: &dyn Fn(Tick) -> Option<Tick>) {
+        if let Some(timeline) = self.timelines.get_mut(&tl) {
+            for chapter in &mut timeline.chapters {
+                chapter.poster = chapter.poster.and_then(place);
+            }
+        }
+        if let Some(point) = self.settings.layer_break
+            && point.timeline == tl
+        {
+            self.settings.layer_break =
+                place(point.time).map(|time| crate::LayerBreakPoint { time, ..point });
+        }
+    }
+
     /// Takes `duration` out of timeline `tl` at `start`: the chapters in it go (the first chapter never does; one
-    /// exactly at `start` stays when `keep_first`), and the chapters after it move up by `duration`.
+    /// exactly at `start` stays when `keep_first`), and the chapters after it move up by `duration`. So do the
+    /// subtitles (M6.820).
     fn cut_timeline_range(
         &mut self,
         tl: TimelineId,
@@ -2373,14 +2458,30 @@ impl Project {
         let Some(timeline) = self.timelines.get_mut(&tl) else {
             return Ok(());
         };
+        for track in &mut timeline.subtitles {
+            track.cut(start, duration);
+        }
         for chapter in &mut timeline.chapters {
             if chapter.time >= end {
                 chapter.time = Tick(chapter.time.0.saturating_sub(duration.0));
-                chapter.poster = chapter
-                    .poster
-                    .map(|poster| Tick(poster.0.saturating_sub(duration.0)));
             }
         }
+        // (A layer break at the head of the clip stays there, as the chapter does.)
+        let at_head = self
+            .settings
+            .layer_break
+            .filter(|point| keep_first && point.timeline == tl && point.time == start);
+        self.map_moments(tl, &|time| {
+            if time < start {
+                Some(time)
+            } else {
+                (time >= end).then(|| Tick(time.0.saturating_sub(duration.0)))
+            }
+        });
+        self.settings.layer_break = at_head.or(self.settings.layer_break);
+        let Some(timeline) = self.timelines.get(&tl) else {
+            return Ok(());
+        };
         // A chapter that moved up on to one that stayed: one of the two is enough.
         let doubled: Vec<usize> = timeline
             .chapters
@@ -2785,7 +2886,7 @@ mod tests {
         use std::path::Path;
         for name in [
             "a.wav", "a.ac3", "a.dts", "a.mp3", "a.AAC", "a.m4a", "a.mka", "a.mp2", "a.ogg",
-            "a.oga", "a.opus", "a.flac", "a.aiff", "a.eac3", "a.EC3",
+            "a.oga", "a.opus", "a.flac", "a.aiff", "a.caf", "a.eac3", "a.EC3",
         ] {
             assert_eq!(
                 AssetKind::guess_from_path(Path::new(name)),

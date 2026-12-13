@@ -10,6 +10,8 @@
     clippy::unreachable
 )]
 
+mod at_pictures;
+mod chapter_gops;
 mod clip;
 mod hd;
 mod menus;
@@ -298,6 +300,10 @@ pub fn build_bdmv_with(
         .with_parental_clips()
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
+    // M6.867: what would stop it once its conversions have run.
+    if let Some(problem) = disccraft_dvd::refusal(project) {
+        return Err(invalid(&problem));
+    }
 
     // M6.763 (GitHub PR #122): with Keep Source Video, a source larger than HD is refused before any audio is made
     // ready (a 2160p clip with TrueHD failed in the audio decoder first, without saying why).
@@ -335,13 +341,44 @@ pub fn build_bdmv_with(
     let hd_budget =
         disccraft_dvd::hd_budget(project).map_err(|error| BdError::Prepare(error.to_string()))?;
     let hd_titles = hd::hd_titles(project, &titles, cache_dir, hd_budget.as_ref(), progress)?;
+    // M6.829: the sound and the chapters of a title whose clips go on the disc as they are, where its pictures are.
+    let titles = titles
+        .into_iter()
+        .zip(&hd_titles)
+        .map(|(title, hd)| match (hd, title.source) {
+            (
+                Some(hd::HdTitle {
+                    places: Some(places),
+                    ..
+                }),
+                TitleSource::Timeline(id),
+            ) => {
+                let timeline = project
+                    .timelines
+                    .get(&TimelineId(id))
+                    .ok_or_else(|| invalid("timeline does not exist"))?;
+                let moved = places.with_sound(project, timeline);
+                let title = disccraft_dvd::load_timeline_for_hd(project, &moved, cache_dir)
+                    .map_err(|error| BdError::Prepare(error.to_string()))?;
+                Ok(TitleStreams {
+                    chapter_starts: title
+                        .chapter_starts
+                        .iter()
+                        .map(|time| places.time(*time))
+                        .collect(),
+                    ..title
+                })
+            }
+            _ => Ok(title),
+        })
+        .collect::<Result<Vec<_>, BdError>>()?;
 
     // M6.743: the disc folder an earlier build made goes only now, once every clip is transcoded (into the cache), as
     // a DVD's VIDEO_TS does: a build stopped or failed while transcoding (a source that cannot be read, Keep Source
     // Video refusing a clip) keeps it. It went before the transcodes began.
     let dirs = prepare_directories(out_dir)?;
     let mut output = BuildOutput::default();
-    let pending = write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?;
+    let mut pending = write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?;
     let next_title = write_project_playlists(project, &mut output)?;
     let first_playlist = u16_from_usize(
         output
@@ -351,10 +388,21 @@ pub fn build_bdmv_with(
             .ok_or_else(|| invalid("too many titles"))?,
         "playlist number",
     )?;
-    let next_playlist =
-        write_chapter_playlists(project, &dirs, &mut output, (next_title, first_playlist))?;
-    let next_playlist =
-        write_parental_versions(project, &parental_clips, &dirs, &mut output, next_playlist)?;
+    let next_playlist = write_chapter_playlists(
+        project,
+        &dirs,
+        &mut output,
+        &mut pending,
+        (next_title, first_playlist),
+    )?;
+    let next_playlist = write_parental_versions(
+        project,
+        &parental_clips,
+        &dirs,
+        &mut output,
+        &mut pending,
+        next_playlist,
+    )?;
     let menu_navs = build_menu_navs(project, next_playlist)?;
 
     let map = TitleMap {
@@ -500,6 +548,9 @@ struct PendingPopup {
     /// The pop-up's pages: their menus' indices among the project's menus, the first page first (just the menu
     /// unless its pages pop up together, [`pages::popup_page_groups`]).
     pages: Vec<usize>,
+    /// The other playlists of the title, by their numbers, which have its pop-up too: its chapter playlists' and its
+    /// parental versions' (M6.849: they had none).
+    others: Vec<(u16, mpls::PlayList)>,
 }
 
 /// Writes every title clip and its playlist. A timeline with a pop-up menu gets its playlist from
@@ -538,7 +589,10 @@ fn write_title_clips(
                 .timelines
                 .get(&TimelineId(id))
                 .map_or(&[], |timeline| timeline.prohibited_ops.as_slice()),
-            TitleSource::Slideshow(_) => &[],
+            TitleSource::Slideshow(id) => project
+                .slideshows
+                .get(&id)
+                .map_or(&[], |slideshow| slideshow.prohibited_ops.as_slice()),
         };
         let _ = output.title_uo.insert(
             number,
@@ -557,6 +611,7 @@ fn write_title_clips(
                 number,
                 built: built.clone(),
                 pages,
+                others: Vec::new(),
             }),
             None => record_title_files(dirs, output, number, &built, None)?,
         }
@@ -691,8 +746,6 @@ fn record_title_files(
         .backup_files
         .push((clpi_path, Path::new("CLIPINF").join(clpi_name), clpi_size));
 
-    let playlist_name = format!("{number:05}.mpls");
-    let playlist_path = dirs.playlist.join(&playlist_name);
     let mut playlist = if let Some(held) = output.manual_titles.get(&number) {
         manual_slides_playlist(built, held)?
     } else {
@@ -700,15 +753,36 @@ fn record_title_files(
     };
     playlist.uo_mask = output.title_uo.get(&number).copied().unwrap_or(0);
     if let Some((sub_path, stream)) = popup {
-        // The IG comes from the sub-path's clip, as Encore lists a pop-up (stream entry type 2).
-        for item in &mut playlist.items {
-            item.streams.ig = vec![stream];
-            item.streams.ig_sub_path = Some(0);
-        }
-        playlist.sub_paths = vec![sub_path];
+        give_popup(&mut playlist, sub_path, stream);
     }
+    write_playlist(dirs, output, number, &playlist)
+}
+
+/// The pop-up whose clip `sub_path` names, as IG stream `stream`, on every item of `playlist`: the IG comes from the
+/// sub-path's clip, as Encore lists a pop-up (stream entry type 2).
+fn give_popup(
+    playlist: &mut mpls::PlayList,
+    sub_path: mpls::SubPath,
+    stream: disccraft_bdmv::Stream,
+) {
+    for item in &mut playlist.items {
+        item.streams.ig = vec![stream];
+        item.streams.ig_sub_path = Some(0);
+    }
+    playlist.sub_paths = vec![sub_path];
+}
+
+/// Writes `playlist` as playlist `number`, with its backup.
+fn write_playlist(
+    dirs: &Directories,
+    output: &mut BuildOutput,
+    number: u16,
+    playlist: &mpls::PlayList,
+) -> Result<(), BdError> {
+    let playlist_name = format!("{number:05}.mpls");
+    let playlist_path = dirs.playlist.join(&playlist_name);
     let playlist_bytes =
-        mpls::write_mpls(&playlist).map_err(|error| BdError::Bdmv(error.to_string()))?;
+        mpls::write_mpls(playlist).map_err(|error| BdError::Bdmv(error.to_string()))?;
     let playlist_size = write_bytes(&playlist_path, &playlist_bytes)?;
     add_total(output, playlist_size)?;
     output.backup_files.push((
@@ -717,6 +791,23 @@ fn record_title_files(
         playlist_size,
     ));
     Ok(())
+}
+
+/// Writes `playlist`, which plays title `master`'s clip, or keeps it until that title's pop-up is written.
+fn write_other_playlist(
+    dirs: &Directories,
+    output: &mut BuildOutput,
+    pending: &mut [PendingPopup],
+    (master, number): (u16, u16),
+    playlist: mpls::PlayList,
+) -> Result<(), BdError> {
+    match pending.iter_mut().find(|popup| popup.number == master) {
+        Some(popup) => {
+            popup.others.push((number, playlist));
+            Ok(())
+        }
+        None => write_playlist(dirs, output, number, &playlist),
+    }
 }
 
 /// The start of a pop-up menu's clip of its own (45 kHz), as the other clips start (600 s, as Encore's: M6.627).
@@ -759,6 +850,10 @@ fn write_popup_titles(
             .ok_or_else(|| invalid("too many clips"))?;
         let (sub_path, bytes) = write_popup_clip(dirs, output, clip_number, units, stream)?;
         add_total(output, bytes)?;
+        for (number, mut playlist) in item.others {
+            give_popup(&mut playlist, sub_path.clone(), stream);
+            write_playlist(dirs, output, number, &playlist)?;
+        }
         record_title_files(
             dirs,
             output,
@@ -932,7 +1027,10 @@ fn push_title_nav(
             output.navs.push(TitleNav {
                 playlist: u32::from(number),
                 end_action: slideshow.end_action.clone(),
-                end_override: None,
+                end_override: effective_override(
+                    &slideshow.end_action,
+                    slideshow.override_link.as_ref(),
+                ),
                 parental: title_parental(project, slideshow.parental_level, &Link::NotSet),
                 versions: Vec::new(),
                 items: Vec::new(),
@@ -998,6 +1096,7 @@ fn write_chapter_playlists(
     project: &Project,
     dirs: &Directories,
     output: &mut BuildOutput,
+    pending: &mut [PendingPopup],
     (mut next_title, start): (u16, u16),
 ) -> Result<u16, BdError> {
     let mut next = start;
@@ -1021,24 +1120,15 @@ fn write_chapter_playlists(
         }
 
         let number = next;
-        let playlist_name = format!("{number:05}.mpls");
-        let playlist_path = dirs.playlist.join(&playlist_name);
         let chapters = marks.len();
-        let playlist_bytes = mpls::write_mpls(&mpls::PlayList {
+        let list = mpls::PlayList {
             sub_paths: Vec::new(),
             items,
             marks,
             uo_mask: uo::uo_mask(&[&playlist.prohibited_ops, &project.settings.prohibited_ops]),
             playback: chapter_playback(playlist.order, chapters),
-        })
-        .map_err(|error| BdError::Bdmv(error.to_string()))?;
-        let playlist_size = write_bytes(&playlist_path, &playlist_bytes)?;
-        add_total(output, playlist_size)?;
-        output.backup_files.push((
-            playlist_path,
-            Path::new("PLAYLIST").join(playlist_name),
-            playlist_size,
-        ));
+        };
+        write_other_playlist(dirs, output, pending, (master, number), list)?;
 
         output.reports.push(BdTitleReport {
             title: next_title,
@@ -1078,6 +1168,7 @@ fn write_parental_versions(
     clips: &[disccraft_project::ParentalClip],
     dirs: &Directories,
     output: &mut BuildOutput,
+    pending: &mut [PendingPopup],
     start: u16,
 ) -> Result<u16, BdError> {
     let mut next = start;
@@ -1142,23 +1233,14 @@ fn write_parental_versions(
         )];
         for (version_age, items, marks) in lists {
             let number = next;
-            let playlist_name = format!("{number:05}.mpls");
-            let playlist_path = dirs.playlist.join(&playlist_name);
-            let playlist_bytes = mpls::write_mpls(&mpls::PlayList {
+            let list = mpls::PlayList {
                 sub_paths: Vec::new(),
                 items,
                 marks,
                 uo_mask: uo::uo_mask(&[&timeline.prohibited_ops, &project.settings.prohibited_ops]),
                 playback: mpls::Playback::Sequential,
-            })
-            .map_err(|error| BdError::Bdmv(error.to_string()))?;
-            let playlist_size = write_bytes(&playlist_path, &playlist_bytes)?;
-            add_total(output, playlist_size)?;
-            output.backup_files.push((
-                playlist_path,
-                Path::new("PLAYLIST").join(playlist_name),
-                playlist_size,
-            ));
+            };
+            write_other_playlist(dirs, output, pending, (title, number), list)?;
             versions.push((version_age, u32::from(number)));
             next = next
                 .checked_add(1)
@@ -1404,15 +1486,8 @@ fn title_parental(project: &Project, own: Option<u8>, refused: &Link) -> Option<
 
 /// The override of a link (Encore's 上書き), when it applies: the link plays a title, and the override is set.
 fn effective_override(link: &Link, override_link: Option<&Link>) -> Option<Link> {
-    let leads_to_title = matches!(
-        link,
-        Link::Timeline { .. }
-            | Link::Slideshow { .. }
-            | Link::Playlist { .. }
-            | Link::ChapterPlaylist { .. }
-    );
     override_link
-        .filter(|target| leads_to_title && !matches!(target, Link::NotSet))
+        .filter(|target| link.plays_title() && !target.is_not_set())
         .cloned()
 }
 

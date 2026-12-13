@@ -1,7 +1,8 @@
 //! M6.666: a Matroska file is as long as its picture. The segment's Duration covers every track, and the media
 //! reader took it as the file's length, so a file whose sound runs on after its picture (or whose header says more)
 //! made its clip that much longer: a tester's two clips joined came out about five seconds longer, the last picture
-//! held to the end. An MP4 or a transport stream already gave its picture's length.
+//! held to the end. An MP4 or a transport stream already gave its picture's length. M6.859: the same for AVI and Ogg
+//! files, which the media reader takes to be as long as the longest of their streams.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -247,4 +248,65 @@ fn a_matroska_file_converts_to_its_pictures_frames() {
     )
     .unwrap();
     assert_eq!(out.frames, 180, "the picture's 180 frames at 29.97");
+}
+
+/// M6.859: AVI and Ogg files are as long as their picture too: their sound, and the conversion of both.
+#[test]
+fn an_avi_and_an_ogg_file_are_as_long_as_their_picture() {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return;
+    };
+    let dir = TempDir::new("picture-length-avi").unwrap();
+    let mjpeg = ["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "4"];
+    let h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "30"];
+    let ffv1 = ["-c:v", "ffv1"];
+    let dv = [
+        "-c:v", "dvvideo", "-s", "720x480", "-pix_fmt", "yuv411p", "-ar", "48000", "-ac", "2",
+    ];
+    let theora = ["-c:v", "libtheora", "-q:v", "6"];
+    let pcm = ["-c:a", "pcm_s16le"];
+    let ac3 = ["-c:a", "ac3"];
+    let vorbis = ["-c:a", "libvorbis"];
+    // The media reader's own (MJPEG, H.264), those DiscCraft decodes (FFV1, Theora) and DV, which was right; sound
+    // longer and shorter than the picture.
+    for (name, video, audio, sound, right) in [
+        ("long.avi", &mjpeg[..], &pcm[..], 11, false),
+        ("h264.avi", &h264[..], &ac3[..], 11, false),
+        ("ffv1.avi", &ffv1[..], &pcm[..], 11, false),
+        ("long.ogv", &theora[..], &vorbis[..], 11, false),
+        ("dv.avi", &dv[..], &pcm[..], 11, true),
+        ("short.avi", &mjpeg[..], &pcm[..], 3, true),
+        ("short.ogv", &theora[..], &vorbis[..], 3, true),
+    ] {
+        let path = dir.join(name);
+        make(&ffmpeg, &path, video, sound, audio);
+        let sound = disccraft_transcode::probe_audio_seconds(&path).unwrap();
+        for length in [seconds(&path), sound] {
+            assert!(
+                (length - PICTURE).abs() < 0.001,
+                "{name}: {length} s, the picture is {PICTURE} s"
+            );
+        }
+        // What was made of the others is made again.
+        let before = disccraft_transcode::seconds_with_the_sound_after(&path);
+        assert_eq!(before.is_none(), right, "{name}: {before:?}");
+        assert!(before.is_none_or(|before| (before - 11.0).abs() < 0.1));
+    }
+    let options = disccraft_transcode::TranscodeOptions {
+        standard: disccraft_transcode::Standard::Ntsc,
+        ..Default::default()
+    };
+    let wav = dir.join("audio.wav");
+    let out = disccraft_transcode::transcode(
+        &dir.join("long.avi"),
+        &dir.join("video.m2v"),
+        &wav,
+        &options,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(out.frames, 180, "the picture's 180 frames at 29.97");
+    let length = disccraft_transcode::probe_audio_seconds(&wav).unwrap();
+    assert!((length - PICTURE).abs() < 0.02, "{length} s of sound");
 }

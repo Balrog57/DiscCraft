@@ -8,6 +8,8 @@ use filmcraft_media::reader::{FileReader, open_reader};
 use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedReader};
 use filmcraft_time::Tick;
 
+use crate::file_start::CutStart;
+use crate::frame_grid::Shown;
 use crate::pulldown::{self, Timeline};
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 
@@ -23,6 +25,14 @@ pub(crate) struct Source {
     path: Arc<std::path::PathBuf>,
     /// The sound stream [`Source::audio`] reads (M6.418): 0 the file's first.
     stream: usize,
+    /// M6.813: when the pictures are really shown, for a file whose times choose the wrong ones on the disc it is
+    /// converted for ([`Source::on_a_disc_of`]).
+    shown: Option<Shown>,
+    /// M6.838: where the pictures start, for a file cut just before one of them.
+    cut: Option<CutStart>,
+    /// M6.859: the length of the file with the sound after its picture's end, for one whose length was cut to that
+    /// ([`to_its_picture_end`]).
+    with_the_sound: Option<Tick>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -38,6 +48,8 @@ struct Timing {
     /// the disc as it is, the graphics card's reader) from the earliest time: so both are given that much later here,
     /// the first frame shown from the start and the sound silent up to it.
     lead: Tick,
+    /// M6.814: the stream does not say the times of all of its film's pictures ([`pulldown::film_between_times`]).
+    film_between: bool,
 }
 
 /// A time this near (in 256ths of a frame) to a frame shows that frame alone when frames are blended.
@@ -106,6 +118,9 @@ impl Source {
                     timing: None,
                     path: Arc::new(path.to_path_buf()),
                     stream: 0,
+                    shown: None,
+                    cut: None,
+                    with_the_sound: None,
                 }),
                 None => Err(error),
             },
@@ -151,10 +166,57 @@ impl Source {
             .map_or(0, |stream| usize::try_from(stream.channels).unwrap_or(0))
     }
 
+    /// The speakers its channels are for (M6.850).
+    pub(crate) fn speakers(&self) -> crate::speakers::Speakers {
+        crate::speakers::of(&self.path, self.stream, self.audio_channels())
+    }
+
     /// This source reading sound stream `stream` (0: the first) instead.
     pub(crate) fn with_stream(mut self, stream: usize) -> Self {
         self.stream = stream;
         self
+    }
+
+    /// M6.813: this source for a disc of `rate` (numerator, denominator) frames a second: the picture shown at each of
+    /// its times is the right one also when the file's times are rounded ([`crate::frame_grid`]), and (M6.814) each of a
+    /// film's is shown once on a disc of film's rate when they have 3:2 pulldown ([`pulldown::film_times`]).
+    pub(crate) fn on_a_disc_of(mut self, rate: (u32, u32)) -> Self {
+        match &self.timing {
+            Some(timing) => {
+                let film = timing
+                    .timeline
+                    .as_ref()
+                    .filter(|_| pulldown::is_film_rate(rate))
+                    .and_then(Timeline::as_film);
+                if film.is_some() {
+                    self.timing = Some(Arc::new(Timing {
+                        timeline: film,
+                        info: timing.info.clone(),
+                        lead: timing.lead,
+                        film_between: timing.film_between,
+                    }));
+                }
+            }
+            None => self.shown = Shown::of(&self.path, rate),
+        }
+        self
+    }
+
+    /// M6.814: whether an MPEG stream is film with 3:2 pulldown ([`pulldown::film_times`]), and whether it does not say
+    /// when each of its pictures is shown ([`pulldown::film_between_times`]).
+    pub(crate) fn pulldown(&self) -> (bool, bool) {
+        self.timing.as_ref().map_or((false, false), |timing| {
+            let film = timing.timeline.as_ref().and_then(Timeline::as_film);
+            (film.is_some(), timing.film_between)
+        })
+    }
+
+    /// The time (100 ns units) the picture the file shows at `time` really has ([`Source::on_a_disc_of`]).
+    pub(crate) fn own_time(&self, time: i64) -> i64 {
+        let time = self.cut.map_or(time, |cut| cut.shown_at(time));
+        self.shown
+            .as_ref()
+            .map_or(time, |shown| shown.own_time(time))
     }
 
     /// How many sound streams the file has.
@@ -164,6 +226,8 @@ impl Source {
 
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
+        let time = self.shown.as_ref().map_or(time, |shown| shown.asked(time));
+        let time = self.cut.map_or(time, |cut| cut.asked(time));
         // With a timeline: the frame showing at `time`, asked for where FilmCraft's even spacing puts it. M6.769: with
         // leading pictures left out, the frames are that much later than FilmCraft spaces them (the first one shown
         // from the start).
@@ -186,18 +250,28 @@ impl Source {
         // ProRes, DNxHD, Motion JPEG, PNG, FFV1, uncompressed) is decoded with square pixels, though a MOV's `pasp` or
         // a Matroska track's display size gives another (as ffmpeg takes it). The thumbnails, the monitor and the
         // conversion drew a 4:3 SD picture of such a file as if it were 3:2, with black bars above and below.
-        let aspect = crate::pixel_aspect::chosen_pixel_aspect(&self.path).or_else(|| {
-            let file = self.media.info().video.as_ref()?.par;
-            (is_square(frame.par) && !is_square(file)).then_some(file)
-        });
-        Ok(match aspect {
-            Some(aspect) if aspect != frame.par => {
-                let mut frame = (*frame).clone();
-                frame.par = aspect;
-                Arc::new(frame)
-            }
-            _ => frame,
-        })
+        let aspect = crate::pixel_aspect::chosen_pixel_aspect(&self.path)
+            .unwrap_or_else(|| self.own_aspect(&frame));
+        if aspect == frame.par {
+            return Ok(frame);
+        }
+        let mut frame = (*frame).clone();
+        frame.par = aspect;
+        Ok(Arc::new(frame))
+    }
+
+    /// The pixel aspect ratio of the video's picture `frame`, whatever the project chose: its own, else the file's.
+    fn own_aspect(&self, frame: &VideoFrame) -> (u32, u32) {
+        let file = self.media.info().video.as_ref().map(|video| video.par);
+        file.filter(|file| is_square(frame.par) && !is_square(*file))
+            .unwrap_or(frame.par)
+    }
+
+    /// M6.836: the size and the pixel aspect ratio of the video's pictures, by its first one, whatever the project
+    /// chose for the file.
+    pub(crate) fn own_shape(&self) -> Option<((u32, u32), (u32, u32))> {
+        let frame = self.media.video_frame(FrameRequest::full(Tick(0))).ok()?;
+        Some(((frame.width, frame.height), self.own_aspect(&frame)))
     }
 
     /// Where `time` falls between two of the video's frames (Encore's frame blending, M6.327): the time of the
@@ -239,6 +313,24 @@ impl Source {
             self.audio_channels(),
             |start, frames| self.counted_audio(start, frames, sample_rate),
         )
+    }
+
+    /// M6.851: [`Source::audio`] of a source that is played to its end: fewer frames at the end, none after it. The
+    /// readers give silence there, as much as they are asked for.
+    pub(crate) fn audio_to_the_end(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, TranscodeError> {
+        let ticks = i128::from(TICKS_PER_SECOND);
+        let length = i128::from(self.info().duration.0.max(0)) * i128::from(sample_rate);
+        let length = (length + ticks - 1) / ticks;
+        let left = usize::try_from((length - i128::from(start)).max(0)).unwrap_or(usize::MAX);
+        if left == 0 {
+            return Ok(AudioBuffer::silence(sample_rate, self.audio_channels(), 0));
+        }
+        self.audio(start, frames.min(left), sample_rate)
     }
 
     /// The media it reads.
@@ -358,6 +450,13 @@ impl Source {
     }
 
     fn open_file(path: &Path) -> Result<Self, TranscodeError> {
+        let mut source = Self::open_as_read(path)?;
+        source.media = to_the_last_picture(path, source.media);
+        Ok(source)
+    }
+
+    /// [`Source::open_file`] as long as the media reader gives it (M6.827).
+    fn open_as_read(path: &Path) -> Result<Self, TranscodeError> {
         // DV in a MOV or a Matroska file is decoded by the media reader with this decoder (M6.413), and so are the
         // formats DiscCraft decodes itself in a MOV / MP4 / 3GP file (M6.561).
         crate::dv_decoder::register();
@@ -374,21 +473,28 @@ impl Source {
 
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
+        let mut with_the_sound = None;
         let (media, timing): (Arc<dyn MediaSource>, _) =
             if let Some(dv) = crate::dv_source::open(name, path, &reader, &head)? {
                 (Arc::new(dv), None)
             } else if let Some(mpeg) = crate::avi_mpeg::open(name, &reader, &head)? {
                 // MPEG video in an AVI (M6.417).
-                (mpeg, None)
+                (crate::own_sound::with_own_sound(&reader, &head, mpeg), None)
             } else if let Some(es) = crate::es_source::open(name, path, &reader, &head)? {
                 // An HD Blu-ray clip's encode in the build's cache, with its index beside it (M6.573); an MPEG-2
                 // video elementary stream, read a picture at a time (M6.580) and timed by its pulldown as before.
                 let timing = es_timing(&*es, path);
                 (es, timing)
-            } else if let Some(sound) = crate::sound_file::open(name, path, &head) {
+            } else if let Some(sound) = crate::own_sound::alone(&reader, &head, name) {
+                // G.711 or ADPCM in a WAV file, and CAF files (M6.825).
+                (sound, None)
+            } else if let Some(sound) = crate::sound_file::open(name, path, &reader, &head) {
                 // AIFF, AAC, MPEG audio, AC-3, FLAC and Ogg sound, read a block at a time instead of decoded whole
                 // (M6.583).
                 (sound, None)
+            } else if let Some(picture) = crate::still::open(name, path, &head)? {
+                // A HEIC or AVIF picture (M6.797).
+                (picture, None)
             } else if filmcraft_codecs::mpeg::sniff(&head) {
                 opened_mpeg(name, path, reader)?
             } else {
@@ -396,7 +502,13 @@ impl Source {
                 let extra = openers();
                 let media = match open_reader(name, reader.clone(), &reader_openers, &extra) {
                     // An AVI, a Matroska or an Ogg file whose video DiscCraft decodes itself (M6.561, M6.567).
-                    Ok(media) => crate::own_source::with_own_video(&reader, &head, media)?,
+                    // M6.797: a photo whose colours are not sRGB's, converted to it.
+                    Ok(media) => {
+                        let media = crate::own_source::with_own_video(&reader, &head, media)?;
+                        // M6.825: sound the media reader has no decoder for, or reads at a wrong rate.
+                        let media = crate::own_sound::with_own_sound(&reader, &head, media);
+                        crate::still::in_srgb(path, media)
+                    }
                     // An Ogg file of Theora video and no sound, which the media reader does not open (M6.567).
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
@@ -408,7 +520,11 @@ impl Source {
                     // M6.778: H.264 with a field in each sample is counted in frames.
                     crate::sample_fields::read_as_frames(name, path, media)
                 };
-                (picture_length(path, dv_pixel_aspect(path, media)), None)
+                let media = picture_length(path, dv_pixel_aspect(path, media));
+                let whole = media.info().duration;
+                let media = to_its_picture_end(path, media);
+                with_the_sound = (media.info().duration < whole).then_some(whole);
+                (media, None)
             };
 
         let source = Self {
@@ -416,6 +532,9 @@ impl Source {
             timing: timing.map(Arc::new),
             path: Arc::new(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())),
             stream: 0,
+            shown: None,
+            cut: CutStart::of(path),
+            with_the_sound,
         };
         validate_duration(source.info().duration)?;
         Ok(source)
@@ -466,6 +585,8 @@ fn opened_mpeg(
     let (media, presented) = crate::open_gops::with_open_gops(name, &mpeg, path)
         .or_else(|| crate::field_pairs::read_as_frames(&media, file, &presented, path))
         .unwrap_or((media, presented));
+    let sounds = crate::ts_audio::misplayed(path, file, presented.first().copied().flatten());
+    let media = crate::placed_sound::steadied(media, sounds);
     let timing = container_timing(media.info(), file, &presented);
     Ok((media, timing))
 }
@@ -533,6 +654,93 @@ fn picture_length(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSour
     Arc::new(PictureLength { media, info })
 }
 
+/// `media`, opened from the MP4 / QuickTime file `path`, as long as its picture when that ends later than the media reader
+/// gives it ([`crate::file_start::pictures_end`], M6.827): the last one to three pictures were left out.
+fn to_the_last_picture(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    if media.info().video.is_none() {
+        return media;
+    }
+    let Some(end) = last_picture_end(path).filter(|end| *end > media.info().duration) else {
+        return media;
+    };
+    let mut info = media.info().clone();
+    info.duration = end;
+    Arc::new(PictureLength { media, info })
+}
+
+/// `media`, opened from the AVI or Ogg file `path`, as long as its picture when its sound runs on after that
+/// ([`crate::picture_end`], M6.859).
+fn to_its_picture_end(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSource> {
+    let Some(rate) = media.info().video.as_ref().map(|video| video.frame_rate) else {
+        return media;
+    };
+    let Some(end) = crate::picture_end::of(path, rate).filter(|end| *end < media.info().duration)
+    else {
+        return media;
+    };
+    let mut info = media.info().clone();
+    info.duration = end;
+    Arc::new(PictureLength { media, info })
+}
+
+/// How long the AVI or Ogg video file `path` was taken to be before M6.859, in seconds, when its sound runs on after its
+/// picture: as long as the sound. `None` for a file that is as long as it was.
+#[must_use]
+pub fn seconds_with_the_sound_after(path: &Path) -> Option<f64> {
+    const FACT: &str = "length with its sound";
+    if !crate::picture_end::is_avi_or_ogg(path) {
+        return None;
+    }
+    if let Some(Ok(known)) = crate::media_cache::fact(FACT, path).map(|known| known.parse::<f64>())
+    {
+        return (known > 0.0 && known.is_finite()).then_some(known);
+    }
+    let before = Source::open(path)
+        .ok()
+        .and_then(|source| source.with_the_sound)
+        .map(|before| before.0 as f64 / TICKS_PER_SECOND as f64);
+    crate::media_cache::remember(FACT, path, &before.unwrap_or(0.0).to_string());
+    before
+}
+
+/// [`crate::file_start::pictures_end`], remembered.
+fn last_picture_end(path: &Path) -> Option<Tick> {
+    const FACT: &str = "pictures end";
+    let end = match crate::media_cache::fact(FACT, path).map(|known| known.parse::<i64>()) {
+        Some(Ok(end)) => end,
+        _ => {
+            // A file cut short is as long as what it holds.
+            let end = crate::file_start::pictures_end(path)
+                .filter(|_| !crate::cut_short::is_cut_short(path))
+                .unwrap_or(0);
+            crate::media_cache::remember(FACT, path, &end.to_string());
+            end
+        }
+    };
+    let ticks = i128::from(end) * i128::from(TICKS_PER_SECOND) / 1_000_000_000;
+    i64::try_from(ticks).ok().filter(|end| *end > 0).map(Tick)
+}
+
+/// How long the video file `path` was taken to be before M6.827, in seconds, when that left out its last pictures
+/// ([`to_the_last_picture`]); `None` for a file that is as long as it was.
+#[must_use]
+pub fn seconds_without_the_last_pictures(path: &Path) -> Option<f64> {
+    const FACT: &str = "length before";
+    let end = last_picture_end(path)?;
+    if let Some(Ok(known)) = crate::media_cache::fact(FACT, path).map(|known| known.parse::<f64>())
+    {
+        return (known > 0.0 && known.is_finite()).then_some(known);
+    }
+    let before = Source::open_as_read(path)
+        .ok()
+        .filter(|source| source.info().video.is_some())
+        .map(|source| source.info().duration)
+        .filter(|before| *before < end)
+        .map(|before| before.0 as f64 / TICKS_PER_SECOND as f64);
+    crate::media_cache::remember(FACT, path, &before.unwrap_or(0.0).to_string());
+    before
+}
+
 /// DV in a QuickTime movie that gives no shape for its pixels but square (M6.712): the media reader takes them for
 /// square, which made DVCPRO HD's 16:9 picture (1 280 or 960 pixels a line) a narrow one; the DV frames' own pixel
 /// aspect ratio instead ([`crate::dv_source::quicktime_pixel_aspect`]). Only a video track whose codec the media
@@ -555,8 +763,8 @@ fn dv_pixel_aspect(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn MediaSou
     Arc::new(PictureLength { media, info })
 }
 
-/// A media source with its media info changed: its length cut to its picture's ([`picture_length`]), or DV's pixel
-/// aspect ratio ([`dv_pixel_aspect`]); everything else is the source's own.
+/// A media source with its media info changed: its length cut to its picture's ([`picture_length`],
+/// [`to_its_picture_end`]), or DV's pixel aspect ratio ([`dv_pixel_aspect`]); everything else is the source's own.
 struct PictureLength {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,
@@ -622,6 +830,7 @@ fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<Timing> {
         timeline: Some(timeline),
         info,
         lead: Tick(0),
+        film_between: false,
     })
 }
 
@@ -634,6 +843,18 @@ fn container_timing(
     presented: &[Option<i64>],
 ) -> Option<Timing> {
     let video = info.video.as_ref()?;
+    // M6.814: and film whose pictures' times the stream does not all say.
+    let film = video.codec.contains("MPEG").then(|| {
+        let stream = file
+            .streams
+            .get(file.find(craft_media::mpegts::Kind::Video, |_| true)?)?;
+        let mut stamped: Vec<i64> = stream.units.iter().filter_map(|unit| unit.pts).collect();
+        stamped.sort_unstable();
+        pulldown::film_between_times(presented, &stamped, video.frame_rate)
+    });
+    let film = film.flatten();
+    let film_between = film.is_some();
+    let presented = film.as_deref().unwrap_or(presented);
     // M6.777: the media reader counts the pictures over the time missing ones leave too. Those after a gap that is no
     // whole number of frames long are put at the nearest frame, as H.264's are.
     let mut rate = video.frame_rate;
@@ -678,6 +899,7 @@ fn container_timing(
         timeline,
         info,
         lead,
+        film_between,
     })
 }
 

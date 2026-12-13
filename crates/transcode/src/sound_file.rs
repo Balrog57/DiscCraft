@@ -23,12 +23,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use craft_audio::{Container, DecodeOptions, Decoder, ReadSeekSource, SampleFormat};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
+use filmcraft_media::reader::SharedReader;
 use filmcraft_media::{
     AudioStreamInfo, FrameRequest, MediaError, MediaInfo, MediaKind, MediaSource,
 };
 use filmcraft_time::Tick;
 
 use crate::TICKS_PER_SECOND;
+use crate::speakers::{Mix, Speakers, widest};
 
 /// Readers kept open on one file.
 const READERS: usize = 3;
@@ -42,15 +44,28 @@ const THEORA_HEADER: &[u8] = b"\x80theora";
 
 /// Opens `path` as a sound file read a block at a time, when it is one of the formats this reads (by its first bytes,
 /// `head`, and its extension) and craft-audio can decode it. `None` leaves it to the media reader.
-pub(crate) fn open(name: &str, path: &Path, head: &[u8]) -> Option<Arc<dyn MediaSource>> {
+pub(crate) fn open(
+    name: &str,
+    path: &Path,
+    reader: &SharedReader,
+    head: &[u8],
+) -> Option<Arc<dyn MediaSource>> {
     let ext = path.extension().and_then(|ext| ext.to_str());
+    // M6.825: MP3 (or MP2) in a WAV file, read as the file of it that the WAV holds.
+    if let Some(mpeg) = crate::own_sound::mpeg_in_wave(reader, head) {
+        return SoundFile::open(name, Held::Part(Arc::new(mpeg), "mp3"))
+            .ok()
+            .map(|sound| Arc::new(sound) as Arc<dyn MediaSource>);
+    }
     let container = craft_audio::detect_container(head, ext)?;
     let wanted = match container {
         Container::Aiff
         | Container::Adts
         | Container::MpegAudio
         | Container::Ac3
-        | Container::Flac => true,
+        | Container::Flac
+        // M6.825: the CAF files `crate::own_sound` does not read (AAC, Apple Lossless).
+        | Container::Caf => true,
         // Every stream's first page comes before the rest of an Ogg file, so the head names a Theora stream.
         Container::Ogg => !contains(head, THEORA_HEADER),
         _ => false,
@@ -58,8 +73,15 @@ pub(crate) fn open(name: &str, path: &Path, head: &[u8]) -> Option<Arc<dyn Media
     if !wanted {
         return None;
     }
+    // M6.856: an AAC file whose channels change.
+    if container == Container::Adts
+        && let Some(parted) = crate::parted_aac::open(name, path, reader)
+    {
+        return Some(parted);
+    }
     // A file craft-audio cannot decode is left to the media reader.
-    SoundFile::open(name, path, ext)
+    let held = Held::File(path.to_path_buf(), ext.map(str::to_string));
+    SoundFile::open(name, held)
         .ok()
         .map(|sound| Arc::new(sound) as Arc<dyn MediaSource>)
 }
@@ -68,16 +90,50 @@ fn contains(bytes: &[u8], wanted: &[u8]) -> bool {
     bytes.windows(wanted.len()).any(|window| window == wanted)
 }
 
+/// Where a sound's file is.
+#[derive(Clone)]
+enum Held {
+    /// A file of its own, and its extension.
+    File(std::path::PathBuf, Option<String>),
+    /// Sound within another file, and the extension of such files: MPEG audio in a WAV (M6.825), AAC of one layout in an
+    /// AAC file with several (M6.856).
+    Part(SharedReader, &'static str),
+}
+
+impl Held {
+    fn decoder(&self) -> Result<Decoder<'static>, MediaError> {
+        match self {
+            Self::File(path, ext) => open_decoder(path, ext.as_deref()),
+            Self::Part(part, ext) => {
+                let source = crate::own_source::Shared(part.clone());
+                Decoder::open(source, Some(ext), &DecodeOptions::default()).map_err(decode_error)
+            }
+        }
+    }
+
+    fn len(&self) -> Option<u64> {
+        match self {
+            Self::File(path, _) => std::fs::metadata(path).ok().map(|metadata| metadata.len()),
+            Self::Part(part, _) => Some(part.len()),
+        }
+    }
+}
+
 /// A sound file and the readers decoding it.
 struct SoundFile {
-    path: std::path::PathBuf,
-    ext: Option<String>,
+    held: Held,
+    /// Whether its decoder seeks to the sample (craft-audio says a CAF file's may not); one that does not is started
+    /// again and decoded up to where it is asked for.
+    seeks: bool,
     info: MediaInfo,
     /// The decoded sample rate and channel count.
     rate: u32,
     channels: usize,
     /// The length in sample frames.
     frames: u64,
+    /// M6.853: of a sound whose channels change, where they do (in sample frames, from 0 on), and how they go into the
+    /// file's. Empty for any other.
+    changes: Vec<(u64, Mix)>,
     readers: Mutex<Readers>,
 }
 
@@ -100,20 +156,47 @@ struct Reader {
     used: u64,
 }
 
+/// M6.856: the sound `part` within a file, as a file of its own with the extension `ext`, and the speakers its channels
+/// are for, when the decoder knows.
+pub(crate) fn open_part(
+    name: &str,
+    part: SharedReader,
+    ext: &'static str,
+) -> Result<(Arc<dyn MediaSource>, Option<Speakers>), MediaError> {
+    let held = Held::Part(part, ext);
+    let layout = held.decoder()?.info().layout;
+    let sound = SoundFile::open(name, held)?;
+    Ok((Arc::new(sound), crate::speakers::in_order(&layout)))
+}
+
 impl SoundFile {
-    fn open(name: &str, path: &Path, ext: Option<&str>) -> Result<Self, MediaError> {
-        let decoder = open_decoder(path, ext)?;
+    fn open(name: &str, held: Held) -> Result<Self, MediaError> {
+        let decoder = held.decoder()?;
         let mut sound = decoder.info().clone();
         if !decoder.length_known() {
             // No length in the headers (an MP3 without a Xing frame): counted by decoding the file once.
-            sound = open_decoder(path, ext)?.probe().map_err(decode_error)?;
-        } else if sound.container == Container::Flac && !reaches_its_end(path, ext, &sound) {
+            sound = held.decoder()?.probe().map_err(decode_error)?;
+        } else if sound.container == Container::Flac && !reaches_its_end(&held, &sound) {
             // M6.734: a FLAC file cut short, whose header gives the whole recording's length.
-            if let Some(frames) = decoded_length(path, ext, sound.frames) {
+            if let Some(frames) = decoded_length(&held, sound.frames) {
                 sound.frames = frames;
             }
         }
-        let channels = usize::from(sound.channels);
+        let mut channels = usize::from(sound.channels);
+        let mut changes = Vec::new();
+        // M6.853: a Dolby Digital file with stereo and 5.1 one after the other has the most channels any of it does.
+        if sound.container == Container::Ac3
+            && let Held::File(path, _) = &held
+            && let Some(told) = crate::raw_ac3::told(path).filter(|told| told.layouts.len() > 1)
+        {
+            let all = widest(&told.layouts);
+            channels = all.len();
+            changes = told
+                .layouts
+                .iter()
+                .map(|(from, speakers)| (*from, Mix::between(speakers, &all)))
+                .collect();
+        }
         if sound.sample_rate == 0 || channels == 0 || channels > MAX_CHANNELS {
             return Err(MediaError::Unsupported(format!(
                 "{} Hz, {channels} channels",
@@ -129,22 +212,24 @@ impl SoundFile {
             video: None,
             audio_streams: vec![AudioStreamInfo {
                 sample_rate: sound.sample_rate,
-                channels: u32::from(sound.channels),
+                channels: u32::try_from(channels).unwrap_or(u32::MAX),
                 codec: sound.codec.name().to_string(),
                 bits_per_sample: bits(sound.sample_format),
             }],
             container: sound.container.name().to_string(),
             start_timecode: None,
-            file_size: std::fs::metadata(path).ok().map(|metadata| metadata.len()),
+            file_size: held.len(),
         };
+        let seeks = sound.container != Container::Caf;
         let first = Reader::new(decoder);
         Ok(Self {
-            path: path.to_path_buf(),
-            ext: ext.map(str::to_string),
+            held,
+            seeks,
             info,
             rate: sound.sample_rate,
             channels,
             frames: sound.frames,
+            changes,
             readers: Mutex::new(Readers {
                 open: vec![first],
                 clock: 0,
@@ -171,9 +256,7 @@ impl SoundFile {
         {
             Some(index) => index,
             None if readers.open.len() < READERS => {
-                readers
-                    .open
-                    .push(Reader::new(open_decoder(&self.path, self.ext.as_deref())?));
+                readers.open.push(Reader::new(self.held.decoder()?));
                 readers.open.len() - 1
             }
             None => readers
@@ -188,7 +271,7 @@ impl SoundFile {
         };
         reader.used = clock;
         let channels = if rate == self.rate {
-            reader.read(start, frames, (self.channels, self.frames))?
+            self.read_from(reader, start, frames)?
         } else {
             self.converted(reader, start, frames, rate)?
         };
@@ -200,6 +283,29 @@ impl SoundFile {
 }
 
 impl SoundFile {
+    /// The channels of the decoded `block`, which starts at the frame `at`, as the file's (M6.853).
+    fn fitted(&self, at: u64, block: craft_audio::AudioBuffer) -> Vec<Vec<f32>> {
+        let part = self
+            .changes
+            .partition_point(|(from, _)| *from <= at)
+            .checked_sub(1)
+            .and_then(|part| self.changes.get(part));
+        match part {
+            Some((_, mix)) => mix.planar(&block.channels, block.frames()),
+            None => block.channels,
+        }
+    }
+
+    fn read_from(
+        &self,
+        reader: &mut Reader,
+        start: i64,
+        frames: usize,
+    ) -> Result<Vec<Vec<f32>>, MediaError> {
+        let again = (!self.seeks).then_some(&self.held);
+        reader.read(start, frames, self, again)
+    }
+
     /// [`SoundFile::read`] at a rate other than the file's: output frame `k` sits at the file's frame `k` × file rate
     /// / `rate` and is made by band-limited interpolation around it (`crate::rate`, M6.722; it was linear between the
     /// two frames around it). Each sample is placed by its own frame number, so the sound is the same however it is
@@ -216,7 +322,7 @@ impl SoundFile {
         let (first, count) = conversion
             .input_span(start, frames)
             .ok_or_else(|| MediaError::Decode("sound position out of range".to_string()))?;
-        let source = reader.read(first, count, (self.channels, self.frames))?;
+        let source = self.read_from(reader, first, count)?;
         Ok(conversion.convert(start, frames, first, &source, Some(self.frames)))
     }
 }
@@ -233,13 +339,16 @@ impl Reader {
         }
     }
 
-    /// `count` frames from the file's frame `start`, silent before the start and past the end.
+    /// `count` frames from the file's frame `start`, silent before the start and past the end. With `again`, the decoder
+    /// is not sought but opened again and decoded up to there.
     fn read(
         &mut self,
         start: i64,
         count: usize,
-        (channels, length): (usize, u64),
+        file: &SoundFile,
+        again: Option<&Held>,
     ) -> Result<Vec<Vec<f32>>, MediaError> {
+        let (channels, length) = (file.channels, file.frames);
         let mut out = vec![vec![0.0f32; count]; channels];
         let end = start.saturating_add(i64::try_from(count).unwrap_or(i64::MAX));
         let from = u64::try_from(start.max(0)).unwrap_or(0);
@@ -249,7 +358,15 @@ impl Reader {
         }
         let ahead = u64::try_from(count).unwrap_or(u64::MAX).max(1 << 16);
         if from < self.first || from > self.next.saturating_add(ahead) {
-            let at = self.decoder.seek(from).map_err(decode_error)?;
+            let at = match again {
+                // On from where it is, unless that is past it already.
+                Some(_) if from > self.next => self.next,
+                Some(file) => {
+                    self.decoder = file.decoder()?;
+                    0
+                }
+                None => self.decoder.seek(from).map_err(decode_error)?,
+            };
             self.held.clear();
             (self.first, self.next, self.ended) = (at, at, false);
         }
@@ -265,9 +382,10 @@ impl Reader {
                 break;
             };
             let frames = block.frames();
+            let block = file.fitted(self.next, block);
             self.held.resize_with(channels, Vec::new);
             for (index, held) in self.held.iter_mut().enumerate() {
-                match block.channels.get(index) {
+                match block.get(index) {
                     Some(samples) => {
                         held.extend_from_slice(samples.get(..frames).unwrap_or(samples))
                     }
@@ -275,9 +393,14 @@ impl Reader {
                 }
             }
             self.next = self.next.saturating_add(frames as u64);
+            // Decoded only to get where the read starts.
+            if self.next <= from {
+                self.held.iter_mut().for_each(Vec::clear);
+                self.first = self.next;
+            }
         }
         // `first` ≤ `from` here: copy what was decoded of [from, to), `from` - `start` into the read.
-        let skip = usize::try_from(from - self.first).unwrap_or(usize::MAX);
+        let skip = usize::try_from(from.saturating_sub(self.first)).unwrap_or(usize::MAX);
         let offset = usize::try_from(i128::from(from) - i128::from(start)).unwrap_or(usize::MAX);
         let wanted = usize::try_from(to - from).unwrap_or(usize::MAX);
         for (out, held) in out.iter_mut().zip(&self.held) {
@@ -313,11 +436,11 @@ impl MediaSource for SoundFile {
     }
 }
 
-/// Whether the sound of the file `path` decodes to within a tenth of a second of the length its header gives (M6.734),
+/// Whether the sound of the file `held` decodes to within a tenth of a second of the length its header gives (M6.734),
 /// from a second before it: a FLAC file cut short (a copy or a download that stopped) keeps its STREAMINFO's count of
 /// the whole recording, and was silent from where it was cut to there. A file that cannot be read there counts as cut.
-fn reaches_its_end(path: &Path, ext: Option<&str>, sound: &craft_audio::AudioInfo) -> bool {
-    let Ok(mut decoder) = open_decoder(path, ext) else {
+fn reaches_its_end(held: &Held, sound: &craft_audio::AudioInfo) -> bool {
+    let Ok(mut decoder) = held.decoder() else {
         return false;
     };
     let rate = u64::from(sound.sample_rate);
@@ -334,11 +457,11 @@ fn reaches_its_end(path: &Path, ext: Option<&str>, sound: &craft_audio::AudioInf
     true
 }
 
-/// How many of the first `frames` frames of the file `path` decode (M6.734, a file cut short): the last start that
+/// How many of the first `frames` frames of the file `held` decode (M6.734, a file cut short): the last start that
 /// decodes is found by halves to a block (a seek past the cut gives nothing), then decoded from to the end of what
 /// does. `None` when the file cannot be read.
-fn decoded_length(path: &Path, ext: Option<&str>, frames: u64) -> Option<u64> {
-    let mut decoder = open_decoder(path, ext).ok()?;
+fn decoded_length(held: &Held, frames: u64) -> Option<u64> {
+    let mut decoder = held.decoder().ok()?;
     let mut decodes_from = |at: u64| {
         decoder.seek(at).is_ok()
             && matches!(decoder.next_block(), Ok(Some(block)) if block.frames() > 0)
@@ -395,12 +518,17 @@ mod tests {
         clippy::indexing_slicing
     )]
 
-    use super::open;
     use filmcraft_media::MediaSource;
     use filmcraft_media::reader::{FileReader, SharedReader, open_reader};
     use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
+
+    /// [`super::open`] of the file `path`.
+    fn open(name: &str, path: &Path, head: &[u8]) -> Option<Arc<dyn MediaSource>> {
+        let reader: SharedReader = Arc::new(FileReader::open(path).unwrap());
+        super::open(name, path, &reader, head)
+    }
 
     /// Signal-to-noise ratio of `got` against `want` in dB (a large number when they are equal).
     fn snr(want: &[f32], got: &[f32]) -> f64 {

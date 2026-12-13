@@ -6,6 +6,7 @@ use disccraft_menu::subtitle::CueBitmap;
 use disccraft_project::{Project, Tick, Timeline, VideoStandard};
 use disccraft_psmux::es::{Ac3Stream, LpcmStream, VideoStream};
 
+use crate::cue_shown::{cue_colors, draw};
 use crate::source::{self, LoadedAudio, LoadedTitle};
 use crate::{DvdError, load_slideshow_title, prepare, slideshow_ids, ticks_to_27m};
 
@@ -61,20 +62,6 @@ pub struct SubtitleCue {
     pub bitmap: CueBitmap,
     /// The letters', the stroke's and the anti-alias colour, as red, green, blue and alpha.
     pub colors: [[u8; 4]; 3],
-}
-
-/// A colour group as the red, green, blue and alpha of the letters and of the stroke.
-fn cue_colors(group: disccraft_project::SubtitleGroup) -> [[u8; 4]; 3] {
-    let rgba = |color: disccraft_project::SubtitleColor| {
-        let alpha = (u16::from(color.opacity.min(100)) * 255 + 50) / 100;
-        let [r, g, b] = color.rgb;
-        [r, g, b, u8::try_from(alpha).unwrap_or(255)]
-    };
-    [
-        rgba(group.fill),
-        rgba(group.stroke),
-        rgba(group.antialias_color()),
-    ]
 }
 
 /// One subtitle track of a title.
@@ -157,11 +144,7 @@ fn load_titles(
             title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
             title
         } else {
-            let prepared = prepare::prepare_title_sound(project, timeline, cache_dir)?;
-            convert(
-                source,
-                source::load_title_without_video(project, timeline, standard, &prepared)?,
-            )?
+            load_timeline_for_hd(project, timeline, cache_dir)?
         };
         titles.push(title);
     }
@@ -182,6 +165,24 @@ fn load_titles(
         titles.push(title);
     }
     Ok(titles)
+}
+
+/// The title of `timeline` as [`load_title_streams_for_hd`] gives it: its sound, chapters and timing. M6.829: the
+/// timeline need not be the project's own (the one whose sound is where the title's pictures are).
+///
+/// # Errors
+///
+/// As [`load_title_streams`].
+pub fn load_timeline_for_hd(
+    project: &Project,
+    timeline: &Timeline,
+    cache_dir: &Path,
+) -> Result<TitleStreams, DvdError> {
+    let prepared = prepare::prepare_title_sound(project, timeline, cache_dir)?;
+    convert(
+        TitleSource::Timeline(timeline.id.0),
+        source::load_title_without_video(project, timeline, project.settings.standard, &prepared)?,
+    )
 }
 
 /// A loaded title as the Blu-ray build takes it: its SD video (none for an HD title's) read into memory.
@@ -248,11 +249,12 @@ pub fn overflowing_subtitles(project: &Project) -> Vec<SubtitleOverflow> {
             let Some(asset) = project.assets.get(&track.asset) else {
                 continue;
             };
-            let Ok(cues) = disccraft_menu::subtitle_file::asset_cues(asset, &project.settings)
+            let Ok(cues) =
+                disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
             else {
                 continue;
             };
-            for (cue_index, cue) in cues.iter().enumerate() {
+            for (cue_index, cue) in &cues {
                 if overflows(&cue.text) {
                     found.push(SubtitleOverflow {
                         kind: "timeline",
@@ -276,6 +278,97 @@ pub fn overflowing_subtitles(project: &Project) -> Vec<SubtitleOverflow> {
                     span: None,
                 });
             }
+        }
+    }
+    found
+}
+
+/// The characters of a subtitle track, or of a slideshow's subtitles, that no font of this computer has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCharacters {
+    /// `timeline` or `slideshow`, the kind of item.
+    pub kind: &'static str,
+    /// The item's id.
+    pub id: u64,
+    /// A timeline's subtitle track (from 1); 0 for a slideshow.
+    pub track: usize,
+    /// The first slide with one of them (from 1); 0 for a timeline.
+    pub slide: usize,
+    /// Where the first of a timeline's subtitles with one of them starts.
+    pub start: Tick,
+    /// The characters, each once, in the order of the text.
+    pub characters: Vec<char>,
+}
+
+/// The characters of the subtitles of timelines and slideshows that would be boxes on the disc, one entry a track or
+/// a slideshow (see [`disccraft_menu::subtitle::characters_without_a_font`]). Subtitle files that cannot be read are
+/// left out (the build reports those).
+#[must_use]
+pub fn characters_without_a_font(project: &Project) -> Vec<MissingCharacters> {
+    use disccraft_menu::subtitle::characters_without_a_font as missing;
+    let gather = |characters: &mut Vec<char>, more: Vec<char>| {
+        for c in more {
+            if !characters.contains(&c) {
+                characters.push(c);
+            }
+        }
+    };
+    let mut found = Vec::new();
+    for timeline in project.timelines.values() {
+        for (track_index, track) in timeline.subtitles.iter().enumerate() {
+            let Some(asset) = project.assets.get(&track.asset) else {
+                continue;
+            };
+            let Ok(cues) =
+                disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
+            else {
+                continue;
+            };
+            let mut characters = Vec::new();
+            let mut start = None;
+            for (_, cue) in cues.iter().filter(|(_, cue)| cue.image.is_none()) {
+                let more = missing(&cue.text);
+                if !more.is_empty() {
+                    start = start.or(Some(cue.start));
+                    gather(&mut characters, more);
+                }
+            }
+            if let Some(start) = start {
+                found.push(MissingCharacters {
+                    kind: "timeline",
+                    id: timeline.id.0,
+                    track: track_index.saturating_add(1),
+                    slide: 0,
+                    start,
+                    characters,
+                });
+            }
+        }
+    }
+    for (id, slideshow) in &project.slideshows {
+        let mut characters = Vec::new();
+        let mut first = 0;
+        for (index, slide) in slideshow.slides.iter().enumerate() {
+            if !slide.subtitle {
+                continue;
+            }
+            let more = missing(&project.slide_subtitle_text(slide));
+            if !more.is_empty() {
+                if first == 0 {
+                    first = index.saturating_add(1);
+                }
+                gather(&mut characters, more);
+            }
+        }
+        if first > 0 {
+            found.push(MissingCharacters {
+                kind: "slideshow",
+                id: *id,
+                track: 0,
+                slide: first,
+                start: Tick(0),
+                characters,
+            });
         }
     }
     found
@@ -318,13 +411,14 @@ pub fn close_subtitles(project: &Project) -> Vec<SubtitleGap> {
             let Some(asset) = project.assets.get(&track.asset) else {
                 continue;
             };
-            let Ok(mut cues) = disccraft_menu::subtitle_file::asset_cues(asset, &project.settings)
+            let Ok(mut cues) =
+                disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
             else {
                 continue;
             };
-            cues.sort_by_key(|cue| cue.start.0);
+            cues.sort_by_key(|(_, cue)| cue.start.0);
             for pair in cues.windows(2) {
-                let (Some(earlier), Some(later)) = (pair.first(), pair.get(1)) else {
+                let (Some((_, earlier)), Some((_, later))) = (pair.first(), pair.get(1)) else {
                     continue;
                 };
                 let seconds = later.start.seconds() - earlier.end.seconds();
@@ -366,9 +460,12 @@ pub fn subtitle_tracks_sized(
         match source::subtitle_file(path) {
             source::SubtitleFile::Text => {}
             source::SubtitleFile::Pgs => {
-                // A Blu-ray's own subtitles: their segments as they are, moved onto the title's clock.
+                // A Blu-ray's own subtitles: their segments as they are (drawn anew when they are for another frame
+                // size or cut by the timeline's edits), moved onto the title's clock.
                 let start = first_pts / 300;
-                let segments = crate::sup::read_sup(path)?
+                let segments = crate::sup::read_sup(path)?;
+                let segments = crate::pgs_spu::pgs_for_title(segments, (width, height), track)
+                    .map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))?
                     .into_iter()
                     .map(|segment| crate::PgSegment {
                         pts: start + segment.pts,
@@ -386,7 +483,7 @@ pub fn subtitle_tracks_sized(
             // M6.546: a DVD's subtitles on a Blu-ray, each subpicture as a PGS subtitle, moved onto the title's clock.
             source::SubtitleFile::VobSub => {
                 let start = first_pts / 300;
-                let segments = crate::vobsub::vobsub_as_pgs(path, (width, height))?
+                let segments = crate::vobsub::vobsub_as_pgs(path, (width, height), track)?
                     .into_iter()
                     .map(|segment| crate::PgSegment {
                         pts: start + segment.pts,
@@ -402,33 +499,30 @@ pub fn subtitle_tracks_sized(
                 continue;
             }
         }
-        let cues = disccraft_menu::subtitle_file::asset_cues(asset, &project.settings)
+        let cues = disccraft_menu::subtitle_file::track_cues(track, asset, &project.settings)
             .map_err(|e| DvdError::Invalid(e.to_string()))?;
-        let mut rendered = Vec::with_capacity(cues.len());
+        let mut drawn = Vec::with_capacity(cues.len());
         let set = timeline.subtitle_colors.unwrap_or_default();
         // A subtitle added in the Monitor and not typed yet has nothing to show; a picture subtitle (an image
         // script's) is its picture, at its place in the frame.
-        for cue in cues.into_iter().filter(disccraft_menu::subtitle::cue_shows) {
-            // The subtitle's own group, stroke and place where it has them, else the track's.
-            let colors = cue_colors(set.group(cue.look.group.unwrap_or(track.group)));
-            let bitmap = disccraft_menu::subtitle::render_any_cue(
-                &cue,
-                width,
-                height,
-                disccraft_menu::subtitle::CueStyle {
-                    outline: cue.look.outline(),
-                    vertical: cue.look.vertical(),
-                    horizontal: cue.look.justify.unwrap_or_default(),
-                },
-            )
-            .map_err(|e| DvdError::Invalid(format!("subtitle: {e}")))?;
-            rendered.push(SubtitleCue {
-                start: offset(first_pts, cue.start)?,
-                end: offset(first_pts, cue.end)?,
-                bitmap,
-                colors,
-            });
+        for (_, cue) in cues {
+            if !disccraft_menu::subtitle::cue_shows(&cue) {
+                continue;
+            }
+            drawn.push(draw(&cue, (&set, track.group), (width, height))?);
         }
+        // M6.805: display sets follow one another, so subtitles that are on the screen at the same time go in one.
+        let rendered = crate::cue_layout::one_at_a_time(drawn, height)
+            .into_iter()
+            .map(|cue| {
+                Ok(SubtitleCue {
+                    start: offset(first_pts, cue.start)?,
+                    end: offset(first_pts, cue.end)?,
+                    bitmap: cue.bitmap,
+                    colors: cue.look,
+                })
+            })
+            .collect::<Result<Vec<_>, DvdError>>()?;
         tracks.push(SubtitleTrack {
             language: source::parse_language(&track.language),
             cues: rendered,
@@ -464,17 +558,18 @@ pub fn slide_subtitles_sized(
         },
     ));
     let colors = slideshow.subtitle_colors.unwrap_or_default();
+    // M6.874: as built, stretched or shrunk to the audio (the last slide's subtitle was as long as the slide itself).
+    let durations = prepare::effective_slide_durations(project, slideshow)?;
     // Where each slide starts: its cell, or — when the cells are not one a slide — the durations added up.
     let starts: Vec<i64> = if title.chapter_starts.len() == slideshow.slides.len() {
         title.chapter_starts.clone()
     } else {
         let mut at = 0_i64;
-        slideshow
-            .slides
+        durations
             .iter()
-            .map(|slide| {
+            .map(|duration| {
                 let start = at;
-                at = at.saturating_add(ticks_to_27m(slide.duration));
+                at = at.saturating_add(ticks_to_27m(*duration));
                 start
             })
             .collect()
@@ -485,7 +580,7 @@ pub fn slide_subtitles_sized(
             continue;
         }
         let name = project.slide_subtitle_text(slide);
-        if name.is_empty() {
+        if !disccraft_menu::subtitle::text_shows(&name) {
             continue;
         }
         let Some(start) = starts.get(index).copied() else {
@@ -494,7 +589,10 @@ pub fn slide_subtitles_sized(
         let end = starts
             .get(index.saturating_add(1))
             .copied()
-            .unwrap_or_else(|| start.saturating_add(ticks_to_27m(slide.duration)));
+            .unwrap_or_else(|| {
+                let duration = durations.get(index).copied().unwrap_or(slide.duration);
+                start.saturating_add(ticks_to_27m(duration))
+            });
         let bitmap = disccraft_menu::subtitle::render_cue_styled(
             &name,
             width,

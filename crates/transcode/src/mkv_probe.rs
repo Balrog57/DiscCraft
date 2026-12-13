@@ -50,7 +50,11 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
         return None;
     }
     let video = track.video.as_ref()?;
-    let (width, height) = (video.pixel_width, video.pixel_height);
+    let (width, height, aspect) = match (video.pixel_aspect(), crate::turned::quarters_of(video)) {
+        // M6.847: on its side (a phone held upright).
+        ((across, down), 1 | 3) => (video.pixel_height, video.pixel_width, (down, across)),
+        (aspect, _) => (video.pixel_width, video.pixel_height, aspect),
+    };
     // The segment's Duration covers every track, from the segment's time 0: the picture's own end when its sound
     // runs on, less the time of the file's first block when its times do not start at 0 (M6.666).
     let whole = mkv.duration_ns()?;
@@ -74,7 +78,7 @@ pub(crate) fn quick(path: &Path) -> Option<VideoProbe> {
         width,
         height,
         fps,
-        wide: crate::is_wide(width, height, video.pixel_aspect()),
+        wide: crate::is_wide(width, height, aspect),
         has_audio: mkv.track_of_kind(TrackKind::Audio).is_some(),
     })
 }
@@ -653,6 +657,7 @@ mod tests {
             frames: (0u8..5)
                 .map(|_| test_mkv::png(&[0, 0, 0, 0, 0, 0]))
                 .collect(),
+            shown: test_mkv::every_40_ms,
             sound_ms: 480,
             cluster_ms: 0,
             duration_ms: 480.0,

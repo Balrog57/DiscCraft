@@ -33,11 +33,16 @@ const GPRM_SCRATCH_ZERO: u8 = 5;
 const GPRM_SCRATCH_TITLE: u8 = 6;
 
 /// GPRM7: pending override, one-based (0 = none). A timeline whose end action leads to another title sets it;
-/// the next title to end follows the override instead of its own end action. Menus clear it.
+/// what plays next follows the override instead of its own end action: a title, or a playlist after its last item.
 const GPRM_OVERRIDE: u8 = 7;
 
 /// GPRM8: how many times the motion menu now on screen has played (Encore's ループ回数).
 const GPRM_MENU_LOOPS: u8 = 8;
+
+/// GPRM9 (M6.841): 1 when the title about to start belongs to the active playlist or pending override (GPRM3, GPRM7).
+/// Any other title forgets them as it starts. They stay while a menu is on screen, so that a title a viewer goes back
+/// to from a menu (Resume, or the remote's MENU key) goes on with its playlist.
+const GPRM_KEEP: u8 = 9;
 
 /// GPRM10: the button a link asks the next menu to highlight, as SPRM8 holds it (button number × 1024); 0 when the
 /// menu should highlight its own. The menu's pre commands use it and clear it.
@@ -131,7 +136,7 @@ pub struct MenuNav {
     /// Post commands: the end action, run when a still menu's duration is over or a motion menu has played
     /// once. Empty when the menu has no end action.
     pub post: Vec<Cmd>,
-    /// Whether this is the title menu.
+    /// Whether this is the title menu (no menu is when the TITLE key goes to a button: [`HiddenKind::TitleButton`]).
     pub title_menu: bool,
     /// Prohibited user operations while the menu is shown (the DVD PGC field).
     pub prohibited_ops: u32,
@@ -178,6 +183,9 @@ pub enum HiddenKind {
         /// Title number.
         title: u8,
     },
+    /// Hidden PGC the remote's TITLE key calls when the disc's Title Button names a button of its menu: GPRM10, then
+    /// the menu (M6.870). It is the disc's title menu then, in place of the menu ([`MenuNav::title_menu`]).
+    TitleButton,
     /// Hidden PGC that routes a pending override (GPRM7) to its target.
     OverrideDispatch,
     /// Hidden PGC that clears the pending override and follows it.
@@ -249,6 +257,11 @@ pub struct SlideshowNav {
     pub pre: Vec<Cmd>,
     /// Slideshow post commands.
     pub post: Vec<Cmd>,
+    /// What the remote's MENU key runs (the slideshow's remote menu; the last menu unless it is set, as a new
+    /// timeline's); empty when it goes nowhere.
+    pub menu_remote: Vec<Cmd>,
+    /// The PGC's prohibited user operations: the slideshow's and the disc's.
+    pub prohibited_ops: u32,
 }
 
 /// Compiled navigation for one chapter playlist: a title of its own in the master timeline's title set.
@@ -282,6 +295,8 @@ struct Context {
     slideshow_title: SlideshowTitleMap,
     chapter_playlist_title: ChapterPlaylistTitleMap,
     chapter_counts: ChapterCountMap,
+    /// Where each title is: its title set, named by the set's first title, and its number in it.
+    title_places: BTreeMap<u8, (u8, u8)>,
     menu_count: usize,
     hidden: Vec<HiddenPgc>,
     chapter_entries: ChapterEntryMap,
@@ -294,7 +309,7 @@ struct Context {
     playlist_router: PlaylistRouterMap,
     playlist_step: PlaylistStepMap,
     playlist_dispatch: Option<u16>,
-    /// Whether any timeline has an override (menus then clear the pending override).
+    /// Whether anything has an override.
     has_overrides: bool,
     /// How many buttons each menu has (a link can highlight one of them).
     menu_buttons: BTreeMap<MenuId, usize>,
@@ -335,12 +350,20 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
         &chapter_playlist_title,
     )?;
 
+    let title_places = build_title_places(
+        project,
+        &timeline_title,
+        &slideshow_title,
+        &chapter_playlist_title,
+    )?;
+
     let mut ctx = Context {
         menu_pgcn,
         timeline_title,
         slideshow_title,
         chapter_playlist_title,
         chapter_counts,
+        title_places,
         menu_count: project.menus.len(),
         hidden: Vec::new(),
         chapter_entries: BTreeMap::new(),
@@ -361,7 +384,13 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
             .collect(),
     };
 
-    let menus = compile_menus(project, &mut ctx, title_menu)?;
+    let title_button = title_button_select(project, &ctx);
+    let menus = compile_menus(project, &mut ctx, title_menu, title_button.is_some())?;
+    if let (Some(select), Some(menu)) = (title_button, title_menu) {
+        let pgcn = resolve_menu(&ctx, menu)?;
+        let (_, index) = push_hidden(&mut ctx, HiddenKind::TitleButton)?;
+        set_hidden_pre(&mut ctx, index, vec![select, cmd::link_pgcn(pgcn)])?;
+    }
     let titles = compile_titles(project, &mut ctx)?;
     let slideshows = compile_slideshows(project, &mut ctx)?;
     let chapter_playlists = compile_chapter_playlists(project, &mut ctx)?;
@@ -379,7 +408,7 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
     .and_then(|link| override_number_of(&overrides, link));
     if let Some(number) = number {
         let _ = ensure_override_dispatch(&mut ctx, &overrides)?;
-        first_play.push(cmd::set_gprm(GPRM_OVERRIDE, number));
+        first_play.extend(set_override(&ctx, Some(number)));
     }
     first_play.extend(compile_first_play(&mut ctx, &project.settings.first_play)?);
     // The parental levels (M13.15): the disc's is asked at the first play. Each title asks its own, or the disc's
@@ -397,7 +426,17 @@ pub fn compile(project: &Project) -> Result<CompiledNav, NavError> {
         if let Some(level) = asked(timeline.parental_level) {
             let refused = match &timeline.parental_alternative {
                 Link::NotSet => Vec::new(),
-                link => link_command(&mut ctx, link, true)?,
+                link => {
+                    // A title in its place belongs to its playlist; a menu ends that.
+                    let mut refused = Vec::new();
+                    if matches!(link, Link::Menu { .. } | Link::LastMenu)
+                        && (!ctx.playlist_number.is_empty() || ctx.has_overrides)
+                    {
+                        refused.push(cmd::set_gprm(GPRM_KEEP, 0));
+                    }
+                    refused.extend(link_command(&mut ctx, link, Some(title.title))?);
+                    refused
+                }
             };
             title.pre = parental_guard(level, std::mem::take(&mut title.pre), refused)?;
         }
@@ -531,6 +570,39 @@ fn build_title_maps(
     Ok((timeline_title, slideshow_title, chapter_playlist_title))
 }
 
+/// Builds the title sets: each timeline and each slideshow has its own, and a chapter playlist is in its timeline's,
+/// after the timeline and the chapter playlists before it.
+fn build_title_places(
+    project: &Project,
+    timeline_title: &TimelineTitleMap,
+    slideshow_title: &SlideshowTitleMap,
+    chapter_playlist_title: &ChapterPlaylistTitleMap,
+) -> Result<BTreeMap<u8, (u8, u8)>, NavError> {
+    let mut places: BTreeMap<u8, (u8, u8)> = timeline_title
+        .values()
+        .chain(slideshow_title.values())
+        .map(|title| (*title, (*title, 1)))
+        .collect();
+    let mut last: BTreeMap<u8, u8> = BTreeMap::new();
+    for (id, title) in chapter_playlist_title {
+        let timeline = project
+            .chapter_playlists
+            .get(id)
+            .map(|playlist| playlist.timeline);
+        let set = timeline
+            .and_then(|timeline| timeline_title.get(&timeline).copied())
+            .ok_or_else(|| {
+                NavError::Invalid(format!("chapter playlist {id} targets a missing timeline"))
+            })?;
+        let number = last.entry(set).or_insert(1);
+        *number = number
+            .checked_add(1)
+            .ok_or_else(|| NavError::Invalid("too many chapter playlists".to_string()))?;
+        places.insert(*title, (set, *number));
+    }
+    Ok(places)
+}
+
 /// Converts a one-based title index to a title number.
 fn title_number(next: usize) -> Result<u8, NavError> {
     if next > MAX_TITLES {
@@ -608,11 +680,25 @@ fn resolve_title_menu(
     Ok(project.menus.keys().next().copied())
 }
 
-/// Compiles all menu navigation.
+/// What asks for the button that the disc's Title Button names (GPRM10), when its menu would not come up with that one
+/// by itself. The TITLE key calls a menu PGC, so a hidden one that runs this first is the disc's title menu.
+fn title_button_select(project: &Project, ctx: &Context) -> Option<Cmd> {
+    let Link::Menu { id, button } = &project.settings.title_remote else {
+        return None;
+    };
+    let own = project.menus.get(id).and_then(default_highlight)?;
+    let named = button.and_then(|button| button.checked_add(1))?;
+    (named != u32::from(own))
+        .then(|| select_button(ctx, *id, *button))
+        .flatten()
+}
+
+/// Compiles all menu navigation. With `title_entry`, a hidden PGC is the disc's title menu, in place of `title_menu`.
 fn compile_menus(
     project: &Project,
     ctx: &mut Context,
     title_menu: Option<MenuId>,
+    title_entry: bool,
 ) -> Result<Vec<MenuNav>, NavError> {
     let mut menus = Vec::with_capacity(project.menus.len());
     let overrides = override_targets(project);
@@ -637,14 +723,7 @@ fn compile_menus(
                 cmd::set_gprm(GPRM_SELECT, 0),
             ]);
         }
-        pre.extend([
-            cmd::set_gprm(GPRM_ACTIVE_PLAYLIST, 0),
-            cmd::set_gprm(GPRM_LAST_MENU, pgcn),
-        ]);
-        // Reaching a menu ends any pending override.
-        if ctx.has_overrides {
-            pre.push(cmd::set_gprm(GPRM_OVERRIDE, 0));
-        }
+        pre.push(cmd::set_gprm(GPRM_LAST_MENU, pgcn));
 
         let mut buttons = Vec::with_capacity(menu.buttons.len());
         for (index, button) in menu.buttons.iter().enumerate() {
@@ -669,16 +748,29 @@ fn compile_menus(
                 };
                 let (hidden, slot) = push_hidden(ctx, kind)?;
                 let mut pre = Vec::new();
-                if let Some(number) = number {
-                    pre.push(cmd::set_gprm(GPRM_OVERRIDE, number));
-                }
+                pre.extend(set_override(ctx, number));
                 pre.extend(streams);
-                pre.extend(link_command(ctx, &button.link, false)?);
+                if button.link == Link::NotSet {
+                    // Back on its menu, on this button.
+                    pre.push(cmd::set_gprm(
+                        GPRM_SELECT,
+                        cmd::highlight_value(button_number),
+                    ));
+                }
+                pre.extend(link_command(ctx, &button.link, None)?);
                 set_hidden_pre(ctx, slot, pre)?;
                 buttons.push(cmd::link_pgcn(hidden));
                 continue;
             }
-            let commands = link_command(ctx, &button.link, false)?;
+            if button.link == Link::NotSet {
+                // A button that leads nowhere: the menu goes on with it highlighted (M6.841: LinkPGCN runs the menu's
+                // pre commands, which highlight the menu's default button).
+                let number = u8::try_from(index.saturating_add(1))
+                    .map_err(|_| NavError::Invalid("too many buttons".to_string()))?;
+                buttons.push(cmd::link_pgn(1, number));
+                continue;
+            }
+            let commands = link_command(ctx, &button.link, None)?;
             if commands.len() > 1 {
                 // A link to a menu's button: GPRM10, then the link (a button command is a single VM command).
                 let button_number = u8::try_from(index.saturating_add(1))
@@ -704,10 +796,8 @@ fn compile_menus(
                 let mut post = Vec::new();
                 let number = override_of(link, menu.override_link.as_ref())
                     .and_then(|target| override_number_of(&overrides, target));
-                if let Some(number) = number {
-                    post.push(cmd::set_gprm(GPRM_OVERRIDE, number));
-                }
-                post.extend(link_command(ctx, link, false)?);
+                post.extend(set_override(ctx, number));
+                post.extend(link_command(ctx, link, None)?);
                 post
             }
         };
@@ -718,7 +808,7 @@ fn compile_menus(
             pre,
             buttons,
             post,
-            title_menu: title_menu == Some(*id),
+            title_menu: !title_entry && title_menu == Some(*id),
             prohibited_ops: disccraft_project::dvd_uop_mask(&menu.prohibited_ops)
                 | disccraft_project::dvd_uop_mask(&project.settings.prohibited_ops),
         });
@@ -735,21 +825,12 @@ fn compile_titles(project: &Project, ctx: &mut Context) -> Result<Vec<TitleNav>,
 
     for (id, timeline) in &project.timelines {
         let title = resolve_timeline(ctx, *id)?;
-        let pre = compile_title_pre(timeline.chapters.len())?;
+        let pre = compile_title_pre(ctx, timeline.chapters.len())?;
 
-        let mut post = Vec::new();
-        // A pending override (set by the title that led here) wins over this title's own end action.
-        if let Some(dispatch) = override_dispatch {
-            push_override_check(&mut post, dispatch);
-        }
-        if !ctx.playlist_number.is_empty() {
-            let dispatch = ensure_playlist_dispatch(ctx)?;
-            push_playlist_check(&mut post, title, dispatch);
-        }
-        if let Some(number) = override_number(&overrides, timeline) {
-            post.push(cmd::set_gprm(GPRM_OVERRIDE, number));
-        }
-        post.extend(link_command(ctx, &timeline.end_action, true)?);
+        let mut post = title_end_checks(ctx, title, override_dispatch)?;
+        let number = override_number(&overrides, timeline);
+        post.extend(set_override(ctx, number));
+        post.extend(link_command(ctx, &timeline.end_action, Some(title))?);
         let menu_remote = compile_menu_remote(ctx, &timeline.menu_remote, title)?;
 
         titles.push(TitleNav {
@@ -773,10 +854,10 @@ fn compile_menu_remote(ctx: &mut Context, link: &Link, title: u8) -> Result<Vec<
         Link::NotSet => return Ok(Vec::new()),
         // "Return to Last Menu" (a new timeline's default) on a disc without menus: the key does nothing.
         Link::LastMenu if ctx.menu_count == 0 => return Ok(Vec::new()),
-        Link::Menu { id, .. } => resolve_menu(ctx, *id)?,
+        Link::Menu { id, button } => return menu_from_elsewhere(ctx, *id, *button),
         Link::LastMenu => ensure_last_menu(ctx)?,
         other => {
-            let pre = link_command(ctx, other, false)?;
+            let pre = link_command(ctx, other, None)?;
             let (pgcn, index) = push_hidden(ctx, HiddenKind::MenuRemote { title })?;
             set_hidden_pre(ctx, index, pre)?;
             pgcn
@@ -788,20 +869,27 @@ fn compile_menu_remote(ctx: &mut Context, link: &Link, title: u8) -> Result<Vec<
 /// Compiles all slideshow navigation.
 fn compile_slideshows(project: &Project, ctx: &mut Context) -> Result<Vec<SlideshowNav>, NavError> {
     let mut slideshows = Vec::with_capacity(project.slideshows.len());
+    let overrides = override_targets(project);
 
     for (id, slideshow) in &project.slideshows {
         let title = resolve_slideshow(ctx, *id)?;
-        let mut post = Vec::new();
-        if let Some(dispatch) = ctx.override_dispatch() {
-            push_override_check(&mut post, dispatch);
-        }
-        post.extend(link_command(ctx, &slideshow.end_action, true)?);
+        // M6.841: with the check of an active playlist, as a timeline (a playlist stopped at its slideshows, which
+        // went on with their own end actions).
+        let dispatch = ctx.override_dispatch();
+        let mut post = title_end_checks(ctx, title, dispatch)?;
+        let number = override_of(&slideshow.end_action, slideshow.override_link.as_ref())
+            .and_then(|target| override_number_of(&overrides, target));
+        post.extend(set_override(ctx, number));
+        post.extend(link_command(ctx, &slideshow.end_action, Some(title))?);
 
         slideshows.push(SlideshowNav {
             slideshow: *id,
             title,
-            pre: Vec::new(),
+            pre: forget_unless_kept(ctx)?,
             post,
+            menu_remote: compile_menu_remote(ctx, &slideshow.menu_remote, title)?,
+            prohibited_ops: disccraft_project::dvd_uop_mask(&slideshow.prohibited_ops)
+                | disccraft_project::dvd_uop_mask(&project.settings.prohibited_ops),
         });
     }
 
@@ -818,7 +906,6 @@ fn compile_chapter_playlists(
     let mut out = Vec::with_capacity(project.chapter_playlists.len());
     let overrides = override_targets(project);
     let override_dispatch = ensure_override_dispatch(ctx, &overrides)?;
-    let mut ttn_of_timeline: BTreeMap<TimelineId, u8> = BTreeMap::new();
 
     for (id, playlist) in &project.chapter_playlists {
         let title = resolve_chapter_playlist(ctx, *id)?;
@@ -838,27 +925,14 @@ fn compile_chapter_playlists(
                 "chapter playlist {id} has no entries"
             )));
         }
-        let next_ttn = ttn_of_timeline.entry(playlist.timeline).or_insert(1);
-        *next_ttn = next_ttn
-            .checked_add(1)
-            .ok_or_else(|| NavError::Invalid("too many chapter playlists".to_string()))?;
-        let vts_ttn = *next_ttn;
+        let (_, vts_ttn) = place_of(ctx, title)?;
 
-        let pre = compile_title_pre(programs.len())?;
-        let mut post = Vec::new();
-        if let Some(dispatch) = override_dispatch {
-            push_override_check(&mut post, dispatch);
-        }
-        if !ctx.playlist_number.is_empty() {
-            let dispatch = ensure_playlist_dispatch(ctx)?;
-            push_playlist_check(&mut post, title, dispatch);
-        }
+        let pre = compile_title_pre(ctx, programs.len())?;
+        let mut post = title_end_checks(ctx, title, override_dispatch)?;
         let number = override_of(&playlist.end_action, playlist.override_link.as_ref())
             .and_then(|target| override_number_of(&overrides, target));
-        if let Some(number) = number {
-            post.push(cmd::set_gprm(GPRM_OVERRIDE, number));
-        }
-        post.extend(link_command(ctx, &playlist.end_action, true)?);
+        post.extend(set_override(ctx, number));
+        post.extend(link_command(ctx, &playlist.end_action, Some(title))?);
 
         out.push(ChapterPlaylistNav {
             chapter_playlist: *id,
@@ -877,12 +951,80 @@ fn compile_chapter_playlists(
     Ok(out)
 }
 
+/// Sets the pending override `number`, if any, for the title or playlist a link is about to start, which belongs to no
+/// playlist that played before.
+fn set_override(ctx: &Context, number: Option<u16>) -> Vec<Cmd> {
+    let Some(number) = number else {
+        return Vec::new();
+    };
+    let mut commands = vec![
+        cmd::set_gprm(GPRM_OVERRIDE, number),
+        cmd::set_gprm(GPRM_KEEP, 1),
+    ];
+    if !ctx.playlist_number.is_empty() {
+        commands.push(cmd::set_gprm(GPRM_ACTIVE_PLAYLIST, 0));
+    }
+    commands
+}
+
+/// What a title checks at its end before its own end action: the playlist it plays in goes on, then (M6.841: after the
+/// playlist's last item, not its first) a pending override, set by what led to it, replaces the end action.
+fn title_end_checks(
+    ctx: &mut Context,
+    title: u8,
+    override_dispatch: Option<u16>,
+) -> Result<Vec<Cmd>, NavError> {
+    let mut post = Vec::new();
+    if !ctx.playlist_number.is_empty() {
+        let dispatch = ensure_playlist_dispatch(ctx)?;
+        push_playlist_check(&mut post, title, dispatch);
+    }
+    if let Some(dispatch) = override_dispatch {
+        push_override_check(&mut post, dispatch);
+    }
+    Ok(post)
+}
+
+/// M6.841: a title's first commands, which forget the playlist and the override of what played before, unless they are
+/// this title's ([`GPRM_KEEP`]). None on a disc without either.
+fn forget_unless_kept(ctx: &Context) -> Result<Vec<Cmd>, NavError> {
+    let mut forget = Vec::new();
+    if !ctx.playlist_number.is_empty() {
+        forget.push(cmd::set_gprm(GPRM_ACTIVE_PLAYLIST, 0));
+    }
+    if ctx.has_overrides {
+        forget.push(cmd::set_gprm(GPRM_OVERRIDE, 0));
+    }
+    if forget.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut commands = unless_kept(forget)?;
+    commands.push(cmd::set_gprm(GPRM_KEEP, 0));
+    Ok(commands)
+}
+
+/// `commands` (the first of their list), passed over when [`GPRM_KEEP`] is 1.
+fn unless_kept(commands: Vec<Cmd>) -> Result<Vec<Cmd>, NavError> {
+    let next = u8::try_from(commands.len().saturating_add(2))
+        .map_err(|_| NavError::Invalid("too many commands".to_string()))?;
+    let mut all = vec![cmd::if_eq_goto(GPRM_KEEP, 1, next)];
+    all.extend(commands);
+    Ok(all)
+}
+
 /// Compiles title pre commands.
-fn compile_title_pre(chapters: usize) -> Result<Vec<Cmd>, NavError> {
-    let mut pre = vec![
+fn compile_title_pre(ctx: &Context, chapters: usize) -> Result<Vec<Cmd>, NavError> {
+    let mut pre = forget_unless_kept(ctx)?;
+    pre.extend(chapter_dispatch(chapters)?);
+    Ok(pre)
+}
+
+/// The commands that go to the chapter a link asked for (GPRM0).
+fn chapter_dispatch(chapters: usize) -> Result<Vec<Cmd>, NavError> {
+    let mut pre = Vec::from([
         cmd::mov_gprm(GPRM_SCRATCH, GPRM_REQUESTED),
         cmd::set_gprm(GPRM_REQUESTED, 0),
-    ];
+    ]);
 
     // LinkPGN takes an 8-bit program number (a DVD title has at most 99 chapters).
     let max =
@@ -907,14 +1049,12 @@ fn compile_first_play(ctx: &mut Context, link: &Link) -> Result<Vec<Cmd>, NavErr
                 Ok(vec![cmd::jump_tt(1)])
             }
         }
-        Link::Menu { id, .. } => {
-            let pgcn = resolve_menu(ctx, *id)?;
-            Ok(vec![cmd::jump_ss_vmgm_pgcn(pgcn)])
-        }
+        Link::Menu { id, button } => menu_from_elsewhere(ctx, *id, *button),
         Link::Timeline { id, chapter } => timeline_first_play_commands(ctx, *id, *chapter),
         Link::Playlist { id } => {
+            // (A link to a PGC stays in its own domain: the first play's has the first play alone.)
             let pgcn = ensure_playlist_start(ctx, *id)?;
-            Ok(vec![cmd::link_pgcn(pgcn)])
+            Ok(vec![cmd::jump_ss_vmgm_pgcn(pgcn)])
         }
         Link::Slideshow { id } => {
             let title = resolve_slideshow(ctx, *id)?;
@@ -967,44 +1107,67 @@ fn timeline_first_play_commands(
 }
 
 /// Resolves one link into one or more VM commands.
-fn link_command(ctx: &mut Context, link: &Link, from_title: bool) -> Result<Vec<Cmd>, NavError> {
+fn link_command(ctx: &mut Context, link: &Link, from: Option<u8>) -> Result<Vec<Cmd>, NavError> {
     match link {
         Link::Stop => Ok(vec![cmd::exit()]),
         Link::NotSet => {
-            if from_title {
+            if from.is_some() {
                 Ok(vec![cmd::exit()])
             } else {
                 Ok(vec![cmd::link_pgcn(ctx.current_menu)])
             }
         }
-        Link::LastMenu => link_last_menu(ctx, from_title),
+        Link::LastMenu => link_last_menu(ctx, from),
         // M6.528: a menu goes back to the title it was called from (RSM); a title cannot resume itself (RSM is for
         // menu PGCs), so there playback stops as with Stop.
-        Link::Resume if from_title => Ok(vec![cmd::exit()]),
+        Link::Resume if from.is_some() => Ok(vec![cmd::exit()]),
         Link::Resume => Ok(vec![cmd::rsm()]),
-        Link::Menu { id, button } => link_menu(ctx, *id, *button, from_title),
-        Link::Timeline { id, chapter } => link_timeline(ctx, *id, *chapter, from_title),
-        Link::Playlist { id } => link_playlist(ctx, *id, from_title),
+        Link::Menu { id, button } => link_menu(ctx, *id, *button, from),
+        Link::Timeline { id, chapter } => link_timeline(ctx, *id, *chapter, from),
+        Link::Playlist { id } => link_playlist(ctx, *id, from),
         Link::Slideshow { id } => {
             let title = resolve_slideshow(ctx, *id)?;
-            Ok(vec![cmd::jump_tt(title)])
+            play_title(ctx, title, 1, from)
         }
         Link::ChapterPlaylist { id } => {
             let title = resolve_chapter_playlist(ctx, *id)?;
-            Ok(vec![cmd::jump_tt(title)])
+            play_title(ctx, title, 1, from)
         }
     }
 }
 
 /// Resolves a last-menu link.
-fn link_last_menu(ctx: &mut Context, from_title: bool) -> Result<Vec<Cmd>, NavError> {
+fn link_last_menu(ctx: &mut Context, from: Option<u8>) -> Result<Vec<Cmd>, NavError> {
     let pgcn = ensure_last_menu(ctx)?;
 
-    if from_title {
+    if from.is_some() {
         Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)])
     } else {
         Ok(vec![cmd::link_pgcn(pgcn)])
     }
+}
+
+/// Asks menu `id` to highlight the button a link names (an index, GPRM10); nothing for a link to the menu alone.
+fn select_button(ctx: &Context, id: MenuId, button: Option<u32>) -> Option<Cmd> {
+    let count = ctx.menu_buttons.get(&id).copied().unwrap_or(0);
+    let number = button
+        .and_then(|button| usize::try_from(button).ok())
+        .filter(|button| *button < count)
+        .and_then(|button| u8::try_from(button.saturating_add(1)).ok())?;
+    Some(cmd::set_gprm(GPRM_SELECT, cmd::highlight_value(number)))
+}
+
+/// A jump to menu `id` from outside the VMGM's menus and the titles: the first play, and a title set's root menu (the
+/// remote's MENU key). M6.841: with the button the link names.
+fn menu_from_elsewhere(
+    ctx: &Context,
+    id: MenuId,
+    button: Option<u32>,
+) -> Result<Vec<Cmd>, NavError> {
+    let pgcn = resolve_menu(ctx, id)?;
+    let mut commands: Vec<Cmd> = select_button(ctx, id, button).into_iter().collect();
+    commands.push(cmd::jump_ss_vmgm_pgcn(pgcn));
+    Ok(commands)
 }
 
 /// Resolves a menu link. A link to one of the menu's buttons (an index) asks the menu to highlight it (GPRM10).
@@ -1012,19 +1175,11 @@ fn link_menu(
     ctx: &Context,
     id: MenuId,
     button: Option<u32>,
-    from_title: bool,
+    from: Option<u8>,
 ) -> Result<Vec<Cmd>, NavError> {
     let pgcn = resolve_menu(ctx, id)?;
-    let count = ctx.menu_buttons.get(&id).copied().unwrap_or(0);
-    let mut commands = Vec::new();
-    if let Some(number) = button
-        .and_then(|button| usize::try_from(button).ok())
-        .filter(|button| *button < count)
-        .and_then(|button| u8::try_from(button.saturating_add(1)).ok())
-    {
-        commands.push(cmd::set_gprm(GPRM_SELECT, cmd::highlight_value(number)));
-    }
-    commands.push(if from_title {
+    let mut commands: Vec<Cmd> = select_button(ctx, id, button).into_iter().collect();
+    commands.push(if from.is_some() {
         cmd::call_ss_vmgm_pgcn(pgcn, 0)
     } else {
         cmd::link_pgcn(pgcn)
@@ -1050,35 +1205,56 @@ fn link_timeline(
     ctx: &mut Context,
     id: TimelineId,
     chapter: u32,
-    from_title: bool,
+    from: Option<u8>,
 ) -> Result<Vec<Cmd>, NavError> {
     let title = resolve_timeline(ctx, id)?;
     let chapter_number = validate_chapter(ctx, id, chapter)?;
 
-    if from_title {
-        if chapter_number > 1 {
-            return Ok(vec![
-                cmd::set_gprm(GPRM_REQUESTED, chapter_number),
-                cmd::jump_tt(title),
-            ]);
+    play_title(ctx, title, chapter_number, from)
+}
+
+/// Plays `title` from `chapter`. The player has no way from one title set into another but through the VMGM (M6.842:
+/// JumpTT is for the first play and the VMGM's menus alone; MPUCoder's table of jumps): a title calls a hidden PGC
+/// there, which jumps. In its own title set it jumps by the title's number in the set.
+fn play_title(
+    ctx: &mut Context,
+    title: u8,
+    chapter: u16,
+    from: Option<u8>,
+) -> Result<Vec<Cmd>, NavError> {
+    let Some(from) = from else {
+        if chapter == 1 {
+            return Ok(vec![cmd::jump_tt(title)]);
         }
-
-        return Ok(vec![cmd::jump_tt(title)]);
+        let pgcn = ensure_chapter_entry(ctx, title, chapter)?;
+        return Ok(vec![cmd::link_pgcn(pgcn)]);
+    };
+    let ((own, _), (set, number)) = (place_of(ctx, from)?, place_of(ctx, title)?);
+    if own != set {
+        let pgcn = ensure_chapter_entry(ctx, title, chapter)?;
+        return Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)]);
     }
-
-    if chapter_number == 1 {
-        return Ok(vec![cmd::jump_tt(title)]);
+    let mut commands = Vec::new();
+    if chapter > 1 {
+        commands.push(cmd::set_gprm(GPRM_REQUESTED, chapter));
     }
+    commands.push(cmd::jump_vts_tt(number));
+    Ok(commands)
+}
 
-    let pgcn = ensure_chapter_entry(ctx, title, chapter_number)?;
-    Ok(vec![cmd::link_pgcn(pgcn)])
+/// The title set `title` is in (named by the set's first title), and its number there.
+fn place_of(ctx: &Context, title: u8) -> Result<(u8, u8), NavError> {
+    ctx.title_places
+        .get(&title)
+        .copied()
+        .ok_or_else(|| NavError::Invalid(format!("title {title} does not exist")))
 }
 
 /// Resolves a playlist link.
-fn link_playlist(ctx: &mut Context, id: u64, from_title: bool) -> Result<Vec<Cmd>, NavError> {
+fn link_playlist(ctx: &mut Context, id: u64, from: Option<u8>) -> Result<Vec<Cmd>, NavError> {
     let pgcn = ensure_playlist_start(ctx, id)?;
 
-    if from_title {
+    if from.is_some() {
         Ok(vec![cmd::call_ss_vmgm_pgcn(pgcn, 0)])
     } else {
         Ok(vec![cmd::link_pgcn(pgcn)])
@@ -1251,8 +1427,16 @@ fn playlist_start_pre(ctx: &mut Context, id: u64) -> Result<Vec<Cmd>, NavError> 
         .map(|items| items.is_empty())
         .ok_or_else(|| NavError::Invalid(format!("playlist {id} does not exist")))?;
 
+    // An override of the title left for a menu is not this playlist's.
+    let mut pre = if ctx.has_overrides {
+        unless_kept(vec![cmd::set_gprm(GPRM_OVERRIDE, 0)])?
+    } else {
+        Vec::new()
+    };
     if empty {
-        return playlist_end_commands(ctx, id);
+        pre.push(cmd::set_gprm(GPRM_KEEP, 0));
+        pre.extend(playlist_end_commands(ctx, id, pre.len())?);
+        return Ok(pre);
     }
 
     let first = ctx
@@ -1261,12 +1445,14 @@ fn playlist_start_pre(ctx: &mut Context, id: u64) -> Result<Vec<Cmd>, NavError> 
         .and_then(|items| items.first().copied())
         .ok_or_else(|| NavError::Invalid(format!("playlist {id} has no first item")))?;
 
-    Ok(vec![
+    pre.extend([
         cmd::set_gprm(GPRM_ACTIVE_PLAYLIST, u16::from(p)),
         cmd::set_gprm(GPRM_POSITION, 1),
         cmd::set_gprm(GPRM_REQUESTED, 0),
+        cmd::set_gprm(GPRM_KEEP, 1),
         cmd::jump_tt(first),
-    ])
+    ]);
+    Ok(pre)
 }
 
 /// Builds playlist-step pre commands.
@@ -1279,6 +1465,7 @@ fn playlist_step_pre(ctx: &Context, id: u64, position: u16) -> Result<Vec<Cmd>, 
     Ok(vec![
         cmd::set_gprm(GPRM_POSITION, next_position),
         cmd::set_gprm(GPRM_REQUESTED, 0),
+        cmd::set_gprm(GPRM_KEEP, 1),
         cmd::jump_tt(next_title),
     ])
 }
@@ -1289,41 +1476,36 @@ fn playlist_end_pre(ctx: &mut Context, id: u64) -> Result<Vec<Cmd>, NavError> {
         cmd::set_gprm(GPRM_ACTIVE_PLAYLIST, 0),
         cmd::set_gprm(GPRM_POSITION, 0),
     ];
-    pre.extend(playlist_end_commands(ctx, id)?);
+    pre.extend(playlist_end_commands(ctx, id, pre.len())?);
     Ok(pre)
 }
 
-/// Builds playlist end-action commands for the VMGM domain.
-fn playlist_end_commands(ctx: &mut Context, id: u64) -> Result<Vec<Cmd>, NavError> {
+/// Builds playlist end-action commands for the VMGM domain, behind `before` other commands of their list: a pending
+/// override (M6.841) replaces the playlist's end action.
+fn playlist_end_commands(ctx: &mut Context, id: u64, before: usize) -> Result<Vec<Cmd>, NavError> {
     let end = ctx
         .playlist_end
         .get(&id)
         .cloned()
         .ok_or_else(|| NavError::Invalid(format!("playlist {id} does not exist")))?;
 
-    match end {
-        // A playlist plays titles: nothing for it to resume (Project Check warns), playback stops.
+    let mut commands = Vec::new();
+    if let Some(dispatch) = ctx.override_dispatch() {
+        let next = u8::try_from(before.saturating_add(3))
+            .map_err(|_| NavError::Invalid("too many commands".to_string()))?;
+        commands.push(cmd::if_eq_goto(GPRM_OVERRIDE, 0, next));
+        commands.push(cmd::link_pgcn(dispatch));
+    }
+    commands.extend(after_a_title(ctx, &end)?);
+    Ok(commands)
+}
+
+/// A link followed in the VMGM for a title that has ended (a playlist's end action, an override): there is nothing to
+/// resume (Project Check warns), and nothing set stops, as at a title's end.
+fn after_a_title(ctx: &mut Context, link: &Link) -> Result<Vec<Cmd>, NavError> {
+    match link {
         Link::Stop | Link::NotSet | Link::Resume => Ok(vec![cmd::exit()]),
-        Link::LastMenu => {
-            let pgcn = ensure_last_menu(ctx)?;
-            Ok(vec![cmd::link_pgcn(pgcn)])
-        }
-        Link::Menu { id: menu_id, .. } => {
-            let pgcn = resolve_menu(ctx, menu_id)?;
-            Ok(vec![cmd::link_pgcn(pgcn)])
-        }
-        Link::Timeline { id, chapter } => timeline_first_play_commands(ctx, id, chapter),
-        Link::Playlist { id: playlist_id } => {
-            let pgcn = ensure_playlist_start(ctx, playlist_id)?;
-            Ok(vec![cmd::link_pgcn(pgcn)])
-        }
-        Link::Slideshow { id: slideshow_id } => {
-            let title = resolve_slideshow(ctx, slideshow_id)?;
-            Ok(vec![cmd::jump_tt(title)])
-        }
-        Link::ChapterPlaylist { id } => {
-            Err(NavError::Unsupported(format!("chapter playlist link {id}")))
-        }
+        link => link_command(ctx, link, None),
     }
 }
 
@@ -1359,6 +1541,12 @@ fn override_targets(project: &Project) -> Vec<Link> {
     for timeline in project.timelines.values() {
         add(effective_override(timeline));
     }
+    for slideshow in project.slideshows.values() {
+        add(override_of(
+            &slideshow.end_action,
+            slideshow.override_link.as_ref(),
+        ));
+    }
     for playlist in project.chapter_playlists.values() {
         add(override_of(
             &playlist.end_action,
@@ -1376,14 +1564,7 @@ fn override_targets(project: &Project) -> Vec<Link> {
 
 /// An override, when it applies: `link` (an end action or a button's link) plays a title and `override_link` is set.
 fn override_of<'a>(link: &Link, override_link: Option<&'a Link>) -> Option<&'a Link> {
-    let leads_to_title = matches!(
-        link,
-        Link::Timeline { .. }
-            | Link::Slideshow { .. }
-            | Link::Playlist { .. }
-            | Link::ChapterPlaylist { .. }
-    );
-    override_link.filter(|link| leads_to_title && !matches!(link, Link::NotSet))
+    override_link.filter(|target| link.plays_title() && !target.is_not_set())
 }
 
 /// A timeline's override, when it applies (see [`override_targets`]).
@@ -1417,7 +1598,7 @@ fn ensure_override_dispatch(ctx: &mut Context, targets: &[Link]) -> Result<Optio
             .map_err(|_| NavError::Invalid("too many overrides".to_string()))?;
         let (pgcn, slot) = push_hidden(ctx, HiddenKind::Override { number })?;
         let mut pre = vec![cmd::set_gprm(GPRM_OVERRIDE, 0)];
-        pre.extend(link_command(ctx, link, false)?);
+        pre.extend(after_a_title(ctx, link)?);
         set_hidden_pre(ctx, slot, pre)?;
         routes.push((number, pgcn));
     }
@@ -1667,7 +1848,7 @@ mod tests {
         Ok(())
     }
 
-    use super::{HiddenKind, NavError, compile, compile_title_pre};
+    use super::{HiddenKind, NavError, chapter_dispatch, compile};
     use crate::cmd;
     use disccraft_project::{Link, Project, Tick};
 
@@ -1753,11 +1934,7 @@ mod tests {
         assert!(menu_nav.title_menu);
         assert_eq!(
             menu_nav.pre,
-            [
-                highlight_lines(1),
-                vec![cmd::set_gprm(3, 0), cmd::set_gprm(2, 1)]
-            ]
-            .concat()
+            [highlight_lines(1), vec![cmd::set_gprm(2, 1)]].concat()
         );
         assert_eq!(menu_nav.buttons.len(), 3);
         assert_eq!(
@@ -1796,6 +1973,28 @@ mod tests {
         );
         assert_eq!(title_nav.post, vec![cmd::call_ss_vmgm_pgcn(last_menu, 0)]);
         assert_eq!(nav.hidden.len(), 3);
+
+        // M6.870: the Title Button on the menu's own button calls the menu; on another, a PGC that asks for it.
+        for (button, entry) in [(0, false), (2, true)] {
+            project.settings.title_remote = Link::Menu {
+                id: menu,
+                button: Some(button),
+            };
+            let nav = compile(&project)?;
+            let menu_nav = nav.menus.first().ok_or("missing menu nav")?;
+            assert_eq!(menu_nav.title_menu, !entry);
+            let hidden = nav
+                .hidden
+                .iter()
+                .find(|hidden| hidden.kind == HiddenKind::TitleButton);
+            assert_eq!(
+                hidden.map(|hidden| hidden.pre.clone()),
+                entry.then(|| vec![
+                    cmd::set_gprm(10, cmd::highlight_value(3)),
+                    cmd::link_pgcn(1)
+                ])
+            );
+        }
 
         Ok(())
     }
@@ -1867,11 +2066,7 @@ mod tests {
         let menu_nav = nav.menus.first().ok_or("missing menu nav")?;
         assert_eq!(
             menu_nav.pre,
-            [
-                highlight_lines(1),
-                vec![cmd::set_gprm(3, 0), cmd::set_gprm(2, 1)]
-            ]
-            .concat()
+            [highlight_lines(1), vec![cmd::set_gprm(2, 1)]].concat()
         );
         assert_eq!(
             menu_nav.buttons.first().copied().ok_or("missing button")?,
@@ -1888,6 +2083,7 @@ mod tests {
                 cmd::set_gprm(3, 1),
                 cmd::set_gprm(4, 1),
                 cmd::set_gprm(0, 0),
+                cmd::set_gprm(super::GPRM_KEEP, 1),
                 cmd::jump_tt(1),
             ]
         );
@@ -1902,7 +2098,12 @@ mod tests {
         );
         assert_eq!(
             hidden_pre(&nav, step)?,
-            vec![cmd::set_gprm(4, 2), cmd::set_gprm(0, 0), cmd::jump_tt(3),]
+            vec![
+                cmd::set_gprm(4, 2),
+                cmd::set_gprm(0, 0),
+                cmd::set_gprm(super::GPRM_KEEP, 1),
+                cmd::jump_tt(3),
+            ]
         );
         assert_eq!(
             hidden_pre(&nav, end)?,
@@ -1918,6 +2119,18 @@ mod tests {
         );
 
         for title_nav in &nav.titles {
+            // M6.841: a title forgets the playlist that played before, unless it is the playlist's.
+            assert_eq!(
+                title_nav.pre.get(..3),
+                Some(
+                    [
+                        cmd::if_eq_goto(super::GPRM_KEEP, 1, 3),
+                        cmd::set_gprm(3, 0),
+                        cmd::set_gprm(super::GPRM_KEEP, 0),
+                    ]
+                    .as_slice()
+                )
+            );
             assert_eq!(
                 title_nav.post.first().copied().ok_or("missing post")?,
                 cmd::set_gprm(5, 0)
@@ -1961,6 +2174,33 @@ mod tests {
         assert_eq!(slide_nav.title, 2);
         assert!(slide_nav.pre.is_empty());
         assert_eq!(slide_nav.post, vec![cmd::exit()]);
+        // M6.843: the remote's MENU key goes back to the last menu, and the disc's operations are prohibited in it too.
+        let last_menu = find_hidden(&nav, |kind| matches!(kind, HiddenKind::LastMenu))?;
+        assert_eq!(
+            slide_nav.menu_remote,
+            vec![cmd::jump_ss_vmgm_pgcn(last_menu)]
+        );
+        assert_eq!(slide_nav.prohibited_ops, 0);
+        let mut strict = project.clone();
+        strict.settings.prohibited_ops = vec![disccraft_project::UserOp::Stop];
+        let mask = disccraft_project::dvd_uop_mask(&strict.settings.prohibited_ops);
+        assert!(mask != 0);
+        assert_eq!(
+            compile(&strict)?
+                .slideshows
+                .first()
+                .map(|show| show.prohibited_ops),
+            Some(mask)
+        );
+        let mut plain = Project::default();
+        let _ = plain.add_slideshow(None)?;
+        let menuless = compile(&plain)?;
+        assert!(
+            menuless
+                .slideshows
+                .iter()
+                .all(|show| show.menu_remote.is_empty())
+        );
 
         assert_eq!(
             nav.menus
@@ -2043,7 +2283,7 @@ mod tests {
         assert_eq!(compiled.title, 3);
         assert_eq!(compiled.vts_ttn, 2);
         assert_eq!(compiled.programs, vec![3, 1, 3]);
-        assert_eq!(compiled.pre, compile_title_pre(3)?);
+        assert_eq!(compiled.pre, chapter_dispatch(3)?);
         assert_eq!(compiled.post, vec![cmd::call_ss_vmgm_pgcn(1, 0)]);
         assert_eq!(
             nav.menus
@@ -2219,12 +2459,25 @@ mod tests {
                 dispatch,
             ),
         ];
-        // The warning sets override 1 and then plays the feature.
+        // The warning sets override 1 and then plays the feature, by way of the VMGM.
+        let play_feature = find_hidden(&nav, |kind| {
+            matches!(
+                kind,
+                HiddenKind::ChapterEntry {
+                    title: 2,
+                    chapter: 1
+                }
+            )
+        })?;
         assert_eq!(
             post(warning),
             [
                 check.to_vec(),
-                vec![cmd::set_gprm(super::GPRM_OVERRIDE, 1), cmd::jump_tt(2)]
+                vec![
+                    cmd::set_gprm(super::GPRM_OVERRIDE, 1),
+                    cmd::set_gprm(super::GPRM_KEEP, 1),
+                    cmd::call_ss_vmgm_pgcn(play_feature, 0)
+                ]
             ]
             .concat()
         );
@@ -2233,11 +2486,16 @@ mod tests {
             post(feature),
             [check.to_vec(), vec![cmd::call_ss_vmgm_pgcn(1, 0)]].concat()
         );
-        // Menus clear a pending override.
+        // A title started without one forgets it (M6.841: menus keep it, for a title a viewer resumes).
+        let forget = [
+            cmd::if_eq_goto(super::GPRM_KEEP, 1, 3),
+            cmd::set_gprm(super::GPRM_OVERRIDE, 0),
+            cmd::set_gprm(super::GPRM_KEEP, 0),
+        ];
         assert!(
-            nav.menus
+            nav.titles
                 .iter()
-                .all(|menu| menu.pre.contains(&cmd::set_gprm(super::GPRM_OVERRIDE, 0)))
+                .all(|title| title.pre.starts_with(&forget))
         );
         Ok(())
     }
@@ -2264,9 +2522,9 @@ mod tests {
                 .all(|hidden| !matches!(hidden.kind, HiddenKind::Override { .. }))
         );
         assert!(
-            nav.menus
+            nav.titles
                 .iter()
-                .all(|menu| !menu.pre.contains(&cmd::set_gprm(super::GPRM_OVERRIDE, 0)))
+                .all(|title| !title.pre.contains(&cmd::set_gprm(super::GPRM_OVERRIDE, 0)))
         );
         Ok(())
     }
@@ -2374,7 +2632,7 @@ mod tests {
             ]
             .concat()
         };
-        // The first title asks 3 and plays the second in its place; the disc asks nothing.
+        // The first title asks 3 and plays the second in its place (by way of the VMGM, M6.842); the disc asks nothing.
         if let Some(timeline) = project.timeline_mut(first) {
             timeline.parental_level = Some(3);
             timeline.parental_alternative = Link::Timeline {
@@ -2392,7 +2650,7 @@ mod tests {
         };
         assert_eq!(
             pre(&nav, 0),
-            [guard(3, vec![cmd::jump_tt(2)]), pre(&plain, 0)].concat()
+            [guard(3, vec![cmd::call_ss_vmgm_pgcn(1, 0)]), pre(&plain, 0)].concat()
         );
         assert_eq!(pre(&nav, 1), pre(&plain, 1));
         // The disc asks 6: the second title (none of its own) asks 6, the first still 3; 0 asks none.
@@ -2404,7 +2662,7 @@ mod tests {
         );
         assert_eq!(
             pre(&nav, 0),
-            [guard(3, vec![cmd::jump_tt(2)]), pre(&plain, 0)].concat()
+            [guard(3, vec![cmd::call_ss_vmgm_pgcn(1, 0)]), pre(&plain, 0)].concat()
         );
         if let Some(timeline) = project.timeline_mut(second) {
             timeline.parental_level = Some(0);
@@ -2491,7 +2749,7 @@ mod tests {
             .find(|pgc| matches!(pgc.kind, HiddenKind::ButtonOverride { menu: 1, button: 1 }))
             .ok_or("missing override PGC")?;
         assert_eq!(
-            hidden.pre.get(1),
+            hidden.pre.get(2),
             Some(&cmd::set_stn(Some(1), Some((false, 0))))
         );
         Ok(())
@@ -2519,7 +2777,11 @@ mod tests {
         let nav = compile(&project)?;
         assert_eq!(
             nav.first_play,
-            vec![cmd::set_gprm(super::GPRM_OVERRIDE, 1), cmd::jump_tt(1)]
+            vec![
+                cmd::set_gprm(super::GPRM_OVERRIDE, 1),
+                cmd::set_gprm(super::GPRM_KEEP, 1),
+                cmd::jump_tt(1)
+            ]
         );
         let dispatch = find_hidden(&nav, |kind| matches!(kind, HiddenKind::OverrideDispatch))?;
         assert!(nav.titles.first().is_some_and(|title| {
@@ -2565,6 +2827,7 @@ mod tests {
             nav.menus.first().map(|menu| menu.post.clone()),
             Some(vec![
                 cmd::set_gprm(super::GPRM_OVERRIDE, 1),
+                cmd::set_gprm(super::GPRM_KEEP, 1),
                 cmd::jump_tt(1)
             ])
         );
@@ -2630,7 +2893,11 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(
             pre,
-            vec![cmd::set_gprm(super::GPRM_OVERRIDE, 1), cmd::jump_tt(1)]
+            vec![
+                cmd::set_gprm(super::GPRM_OVERRIDE, 1),
+                cmd::set_gprm(super::GPRM_KEEP, 1),
+                cmd::jump_tt(1)
+            ]
         );
         // The feature checks the pending override before its own end action.
         let dispatch = find_hidden(&nav, |kind| matches!(kind, HiddenKind::OverrideDispatch))?;
@@ -2641,6 +2908,135 @@ mod tests {
                 dispatch,
             ))
         }));
+        Ok(())
+    }
+
+    /// M6.842: a title goes on to another title set through a hidden PGC of the VMGM, which jumps, and to a title of
+    /// its own set by that title's number there.
+    #[test]
+    fn a_title_leaves_its_title_set_through_the_vmgm() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("movie.mp4"))?;
+        let (first, second) = (
+            project.add_timeline(asset, None)?,
+            project.add_timeline(asset, None)?,
+        );
+        let at = disccraft_project::Tick(254_016_000_000 * 10);
+        let _ = project.add_chapter(second, at, None)?;
+        let show = project.add_slideshow(None)?;
+        let lists = [
+            project.add_chapter_playlist(second, None)?,
+            project.add_chapter_playlist(second, None)?,
+        ];
+        for list in lists {
+            let _ = project.add_chapter_playlist_entry(list, 1, None)?;
+        }
+        let end = |project: &mut Project, id, link| {
+            if let Some(timeline) = project.timeline_mut(id) {
+                timeline.end_action = link;
+            }
+        };
+        let again = Link::Timeline {
+            id: second,
+            chapter: 1,
+        };
+        // The titles are 1 and 2 the timelines, 3 the slideshow, 4 and 5 the chapter playlists (2 and 3 of the second
+        // timeline's title set).
+        for (link, from_first, from_second) in [
+            (
+                Link::Timeline {
+                    id: first,
+                    chapter: 0,
+                },
+                vec![cmd::jump_vts_tt(1)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+            ),
+            (
+                again,
+                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::set_gprm(super::GPRM_REQUESTED, 2), cmd::jump_vts_tt(1)],
+            ),
+            (
+                Link::Slideshow { id: show },
+                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+            ),
+            (
+                Link::ChapterPlaylist { id: lists[1] },
+                vec![cmd::call_ss_vmgm_pgcn(1, 0)],
+                vec![cmd::jump_vts_tt(3)],
+            ),
+        ] {
+            end(&mut project, first, link.clone());
+            end(&mut project, second, link);
+            let nav = compile(&project)?;
+            let posts: Vec<_> = nav.titles.iter().map(|title| title.post.clone()).collect();
+            assert_eq!(posts, [from_first, from_second]);
+            let jumps = |commands: &[super::Cmd]| commands.iter().any(|one| one[..2] == [0x30, 2]);
+            assert!(
+                nav.titles
+                    .iter()
+                    .all(|one| !jumps(&one.post) && !jumps(&one.pre))
+            );
+            assert!(nav.hidden.iter().all(|one| jumps(&one.pre)));
+        }
+        Ok(())
+    }
+
+    /// M6.841: every link to a menu's button asks for the button, from wherever it is followed, and a button without a
+    /// link leaves its menu on itself.
+    #[test]
+    fn links_from_everywhere_ask_for_their_menus_button() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut project = Project::default();
+        let asset = project.add_asset(std::path::Path::new("movie.mp4"))?;
+        let feature = project.add_timeline(asset, None)?;
+        let menu = project.add_menu(None)?;
+        for name in ["Play", "Language"] {
+            project.add_button(menu, name.to_string(), None, Link::NotSet)?;
+        }
+        let second = Link::Menu {
+            id: menu,
+            button: Some(1),
+        };
+        let list = project.add_playlist(None)?;
+        let item = disccraft_project::PlaylistItem::Timeline(feature);
+        let _ = project.add_playlist_entry(list, item, None)?;
+        if let Some(list) = project.playlists.get_mut(&list) {
+            list.end_action = second.clone();
+        }
+        project
+            .timeline_mut(feature)
+            .ok_or("missing timeline")?
+            .menu_remote = second.clone();
+        project.settings.first_play = second;
+        let button = project
+            .menu_mut(menu)
+            .and_then(|menu| menu.buttons.get_mut(1))
+            .ok_or("missing button")?;
+        button.audio = Some(2);
+
+        let nav = compile(&project)?;
+        let ask = cmd::set_gprm(super::GPRM_SELECT, cmd::highlight_value(2));
+        let from_elsewhere = vec![ask, cmd::jump_ss_vmgm_pgcn(1)];
+        assert_eq!(nav.first_play, from_elsewhere);
+        assert_eq!(
+            nav.titles.first().map(|title| title.menu_remote.clone()),
+            Some(from_elsewhere)
+        );
+        let _ = project.add_button(menu, "List".to_string(), None, Link::Playlist { id: list })?;
+        let nav = compile(&project)?;
+        let end = find_hidden(&nav, |kind| matches!(kind, HiddenKind::PlaylistEnd { .. }))?;
+        assert!(hidden_pre(&nav, end)?.ends_with(&[ask, cmd::link_pgcn(1)]));
+        let buttons = nav.menus.first().map(|menu| menu.buttons.clone());
+        let buttons = buttons.ok_or("missing menu")?;
+        assert_eq!(buttons.first(), Some(&cmd::link_pgn(1, 1)));
+        // One that selects a stream goes back to its menu, on itself.
+        let streams = find_hidden(&nav, |kind| {
+            matches!(kind, HiddenKind::ButtonStreams { .. })
+        })?;
+        assert_eq!(buttons.get(1), Some(&cmd::link_pgcn(streams)));
+        assert!(hidden_pre(&nav, streams)?.ends_with(&[ask, cmd::link_pgcn(1)]));
         Ok(())
     }
 

@@ -1,7 +1,8 @@
 //! SPU encoder.
 
 use crate::{
-    Bitmap, MAX_HEIGHT, MAX_SPU_SIZE, MAX_WIDTH, SpuError, SpuParams, rle::encode_line, spu_error,
+    Bitmap, LineChange, MAX_HEIGHT, MAX_SPU_SIZE, MAX_WIDTH, SpuError, SpuParams, rle::encode_line,
+    spu_error,
 };
 
 const HEADER_SIZE: usize = 4;
@@ -20,11 +21,23 @@ struct Layout {
 
 /// Encode a bitmap and parameters into an SPU byte string.
 pub fn encode_spu(bitmap: &Bitmap, params: &SpuParams) -> Result<Vec<u8>, SpuError> {
+    encode_changed(bitmap, params, &[])
+}
+
+/// [`encode_spu`] with `changes` of the colours in some lines (CHG_COLCON, M6.833).
+pub(crate) fn encode_changed(
+    bitmap: &Bitmap,
+    params: &SpuParams,
+    changes: &[LineChange],
+) -> Result<Vec<u8>, SpuError> {
     validate_inputs(bitmap, params)?;
+    let changes = crate::changes::command(changes)
+        .ok_or_else(|| spu_error("colour changes do not fit in a command"))?;
     let (top_data, bottom_data) = encode_fields(bitmap)?;
     let layout = compute_layout(
         top_data.len(),
         bottom_data.len(),
+        changes.len(),
         params.stop_delay.is_some(),
     )?;
 
@@ -32,7 +45,7 @@ pub fn encode_spu(bitmap: &Bitmap, params: &SpuParams) -> Result<Vec<u8>, SpuErr
     push_header(&mut out, layout.total_size, layout.dcsq1_offset)?;
     out.extend_from_slice(&top_data);
     out.extend_from_slice(&bottom_data);
-    push_dcsq1(&mut out, bitmap, params, &layout)?;
+    push_dcsq1(&mut out, bitmap, params, &changes, &layout)?;
 
     if let Some(delay) = params.stop_delay {
         push_dcsq2(&mut out, delay, layout.dcsq2_offset)?;
@@ -138,7 +151,12 @@ fn encode_field(
     Ok(out)
 }
 
-fn compute_layout(top_len: usize, bottom_len: usize, has_stop: bool) -> Result<Layout, SpuError> {
+fn compute_layout(
+    top_len: usize,
+    bottom_len: usize,
+    changes_len: usize,
+    has_stop: bool,
+) -> Result<Layout, SpuError> {
     let top_offset = HEADER_SIZE;
     let bottom_offset = top_offset
         .checked_add(top_len)
@@ -147,10 +165,13 @@ fn compute_layout(top_len: usize, bottom_len: usize, has_stop: bool) -> Result<L
         .checked_add(bottom_len)
         .ok_or_else(|| spu_error("size overflow"))?;
     let dcsq1_offset = pixel_end;
+    let dcsq1_len = DCSQ1_LEN
+        .checked_add(changes_len)
+        .ok_or_else(|| spu_error("size overflow"))?;
 
     let dcsq2_offset = if has_stop {
         dcsq1_offset
-            .checked_add(DCSQ1_LEN)
+            .checked_add(dcsq1_len)
             .ok_or_else(|| spu_error("size overflow"))?
     } else {
         dcsq1_offset
@@ -162,7 +183,7 @@ fn compute_layout(top_len: usize, bottom_len: usize, has_stop: bool) -> Result<L
             .ok_or_else(|| spu_error("size overflow"))?
     } else {
         dcsq1_offset
-            .checked_add(DCSQ1_LEN)
+            .checked_add(dcsq1_len)
             .ok_or_else(|| spu_error("size overflow"))?
     };
 
@@ -201,6 +222,7 @@ fn push_dcsq1(
     out: &mut Vec<u8>,
     bitmap: &Bitmap,
     params: &SpuParams,
+    changes: &[u8],
     layout: &Layout,
 ) -> Result<(), SpuError> {
     push_u16(out, 0);
@@ -215,6 +237,7 @@ fn push_dcsq1(
     push_set_contr(out, params);
     push_set_darea(out, params.x, params.y, bitmap.width, bitmap.height)?;
     push_set_dspxa(out, layout.top_offset, layout.bottom_offset)?;
+    out.extend_from_slice(changes);
     push_u8(out, if params.forced { 0x00 } else { 0x01 });
     push_u8(out, 0xFF);
     Ok(())

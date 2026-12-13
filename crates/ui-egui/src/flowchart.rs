@@ -340,6 +340,10 @@ pub(crate) enum Port {
     },
     /// A chapter playlist's override: where to go after the title its end action leads to.
     ChapterPlaylistOverride(u64),
+    /// A slideshow's override: where to go after the title its end action leads to.
+    SlideshowOverride(u64),
+    /// A slideshow's remote menu (the remote's Menu key while the slideshow plays).
+    SlideshowMenuRemote(u64),
     /// A playlist's item list: a drop appends the title (timeline, slideshow or chapter playlist).
     PlaylistItems(u64),
 }
@@ -361,6 +365,8 @@ pub(crate) fn port_accepts(port: &Port, node: NodeId) -> bool {
         | Port::MenuOverride(_)
         | Port::DiscOverride
         | Port::ChapterPlaylistOverride(_)
+        | Port::SlideshowOverride(_)
+        | Port::SlideshowMenuRemote(_)
         | Port::ButtonOverride { .. } => node != NodeId::FirstPlay,
     }
 }
@@ -1469,6 +1475,14 @@ fn source_link<'a>(project: &'a Project, port: &Port) -> Option<&'a Link> {
             .chapter_playlists
             .get(id)
             .and_then(|playlist| playlist.override_link.as_ref()),
+        Port::SlideshowOverride(id) => project
+            .slideshows
+            .get(id)
+            .and_then(|slideshow| slideshow.override_link.as_ref()),
+        Port::SlideshowMenuRemote(id) => project
+            .slideshows
+            .get(id)
+            .map(|slideshow| &slideshow.menu_remote),
         // An item list holds many links; it is never drawn as a single edge.
         Port::PlaylistItems(_) => None,
         Port::ButtonOverride { menu, index } => project
@@ -2670,6 +2684,16 @@ pub(crate) fn command_for_port(port: &Port) -> Option<(&'static str, Map<String,
             let mut map = Map::new();
             let _ = map.insert("chapterPlaylist".to_owned(), Value::from(*id));
             Some(("chapterplaylist.setOverride", map))
+        }
+        Port::SlideshowOverride(id) => {
+            let mut map = Map::new();
+            let _ = map.insert("slideshow".to_owned(), Value::from(*id));
+            Some(("slideshow.setOverride", map))
+        }
+        Port::SlideshowMenuRemote(id) => {
+            let mut map = Map::new();
+            let _ = map.insert("slideshow".to_owned(), Value::from(*id));
+            Some(("slideshow.setMenuRemote", map))
         }
         Port::PlaylistItems(id) => {
             let mut map = Map::new();

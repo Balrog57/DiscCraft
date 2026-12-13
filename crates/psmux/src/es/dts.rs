@@ -131,6 +131,27 @@ fn parse_header(data: &[u8], offset: usize) -> Result<Header, EsError> {
     })
 }
 
+/// What the first frame of a DTS stream states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtsFrame {
+    /// Its bytes.
+    pub len: usize,
+    /// Sampling frequency in Hz.
+    pub sample_rate: u32,
+    /// Channel count including the low frequency effects channel.
+    pub channels: u8,
+}
+
+/// What the first frame of a DTS stream states, from the stream's first bytes alone.
+#[must_use]
+pub fn first_frame(data: &[u8]) -> Option<DtsFrame> {
+    parse_header(data, 0).ok().map(|header| DtsFrame {
+        len: header.len,
+        sample_rate: header.sample_rate,
+        channels: header.channels,
+    })
+}
+
 /// The bit rate (kbit/s) a DTS stream uses, from its first frame alone: the frame's bytes over the time it plays.
 #[must_use]
 pub fn first_frame_bit_rate_kbps(data: &[u8]) -> Option<u32> {

@@ -5,7 +5,8 @@
 //! 23.976 (black bands beside it, some pictures left out), a wide one at 23.976 into 720p at 59.94 (bands above and
 //! below, pictures shown two or three times) and a progressive one into 1080i (each frame coded as its two fields)
 //! show, frame by frame, the pictures the CPU's path shows (ffmpeg decodes both); M12.57: so do MP4s turned by their
-//! matrix (a phone held upright) a quarter either way and a half, turned on the card; a mirrored one goes the other
+//! matrix (a phone held upright) a quarter either way and a half, turned on the card (M6.847: and Matroska files by
+//! their projection); a mirrored one goes the other
 //! way. M12.58: so do HLG and PQ (HDR) at 10 bits and BT.2020 at 8, their colours converted on the card by a table of
 //! the processor's path's conversion. M12.59: so do H.264 and HEVC in transport streams (`.m2ts`, `.ts`); M12.60 and M12.69:
 //! so do interlaced sources, into an interlaced disc, a progressive one or one of other lines. The system's
@@ -461,19 +462,23 @@ fn the_card_takes_other_shapes_rates_and_fields() {
     // other paths show it. Coded 1080 x 608, shown 608 x 1080 in the middle of 1080p (not scaled).
     let side = dir.join("side.mp4");
     pattern(&ffmpeg, &side, (1080, 608, "24000/1001"), 24);
-    for (rotation, coded, columns) in [
-        ("90", &side, vec![0..654, 1266..1920]),
-        ("-90", &side, vec![0..654, 1266..1920]),
-        ("180", &progressive, vec![]),
+    // M6.847: and a Matroska file turned by its projection.
+    for (rotation, coded, columns, container) in [
+        ("90", &side, vec![0..654, 1266..1920], "mp4"),
+        ("-90", &side, vec![0..654, 1266..1920], "mp4"),
+        ("180", &progressive, vec![], "mp4"),
+        ("90", &side, vec![0..654, 1266..1920], "mkv"),
+        ("-90", &side, vec![0..654, 1266..1920], "mkv"),
+        ("180", &progressive, vec![], "mkv"),
     ] {
-        let turned = dir.join(format!("turned{rotation}.mp4"));
+        let turned = dir.join(format!("turned{rotation}.{container}"));
         turn(&ffmpeg, coded, &turned, &["-display_rotation:v", rotation]);
         let rate = if coded == &side {
             options()
         } else {
             i1080.clone()
         };
-        let what = format!("turned {rotation}");
+        let what = format!("turned {rotation} {container}");
         match on_card_and_cpu(&ffmpeg, &turned, &rate, &dir) {
             Some((card, cpu, _)) => same_frames((&card, &cpu), 1920, (&columns, &[]), &what),
             // 1080i needs a card whose encoder codes fields.

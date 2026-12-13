@@ -633,6 +633,10 @@ const NON_LINEAR_SCALE: [u16; 31] = [
     80, 88, 96, 104, 112,
 ];
 
+/// M6.816: the quantiser scale a still starts at ([`Encoder::encode_still`]): a photograph's luma comes back at 48 dB and
+/// its 720 x 480 picture takes 120 to 140 KB of the 224 a DVD's buffer holds (39 dB and 50 to 60 KB at the 8 of before).
+const STILL_SCALE: f64 = 2.0;
+
 /// The finest and the coarsest quantiser scale.
 const SCALE_RANGE: (f64, f64) = (1.0, 112.0);
 
@@ -2429,29 +2433,29 @@ impl Encoder {
         }
     }
 
-    /// Encodes `frame` as a sequence of one I picture at quantiser_scale_code `code` (1 to 31; coarser when the
-    /// picture would not fit the VBV buffer), ended by a sequence end code: a menu's still. The encoder's rate
-    /// control is not used and does not change.
+    /// Encodes `frame` as a sequence of one I picture, ended by a sequence end code: a menu's still. It is coded at
+    /// [`STILL_SCALE`], or the finest quantiser after it that fits `max_bytes` and the VBV buffer (M6.816). The
+    /// encoder's rate control is not used and does not change.
     ///
     /// # Errors
     ///
-    /// When the frame has the wrong size, or does not fit the buffer at the coarsest quantiser.
-    pub fn encode_still(&self, frame: &Frame420, code: u8) -> Result<Vec<u8>, EncodeError> {
+    /// When the frame has the wrong size, or does not fit at the coarsest quantiser.
+    pub fn encode_still(&self, frame: &Frame420, max_bytes: usize) -> Result<Vec<u8>, EncodeError> {
+        const END: [u8; 4] = [0, 0, 1, 0xB7];
         validate_frame(frame, self.params.coded)?;
-        // `code` is on the linear scale (twice the code); the pictures are coded on the non-linear one (M6.643).
-        let mut code = code_of_scale(f64::from(code.clamp(1, 31)) * 2.0);
+        let buffer = usize::try_from(self.params.vbv_bits / 8).unwrap_or(usize::MAX);
+        let most = max_bytes.min(buffer);
+        let mut code = code_of_scale(STILL_SCALE);
         loop {
             let (mut data, _, _, _) = self.encode_picture(frame, PictureType::I, true, 0, code)?;
-            let bits = u64::try_from(data.len())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(8);
-            if bits <= self.params.vbv_bits {
-                data.extend_from_slice(&[0, 0, 1, 0xB7]);
+            data.extend_from_slice(&END);
+            if data.len() <= most {
                 return Ok(data);
             }
             if code >= 31 {
                 return Err(EncodeError(format!(
-                    "the still takes {bits} bits at quantiser 31, more than the buffer"
+                    "the still takes {} bytes at quantiser 31, more than {most}",
+                    data.len()
                 )));
             }
             code = code.saturating_add(1);

@@ -23,7 +23,8 @@ mod streams;
 pub use disccraft_dvd::Estimate;
 pub use disccraft_project::{Problem, Severity, has_errors};
 
-use disccraft_project::Project;
+use disccraft_dvd::StopItem;
+use disccraft_project::{DiscKind, Project};
 
 /// Checks the whole project before building.
 pub fn check_project(project: &Project) -> Vec<Problem> {
@@ -42,10 +43,15 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     let base_errors = has_errors(&problems);
 
     reach::check(project, &mut problems);
+    // What would stop the build at its files, clips and chapters (M6.867): an error, also where the project's own check
+    // only warns of it (a menu without buttons, a slideshow without slides, a file that is offline).
+    let stops = disccraft_dvd::build_stops(project);
+    let stopped = |asset| stops.iter().any(|stop| stop.item == StopItem::Asset(asset));
     // A video the build would have to convert but whose picture does not decode: the build would stop at it.
     problems.extend(
         disccraft_dvd::undecodable_videos(project)
             .into_iter()
+            .filter(|(asset, _)| !stopped(*asset))
             .map(|(asset, name)| {
                 error(
                     "undecodableVideo",
@@ -58,16 +64,30 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     );
 
     if !base_errors {
-        check_navigation(project, &mut problems);
+        // (A DVD's commands; a Blu-ray has no limit on its titles.)
+        if project.settings.kind == DiscKind::Dvd {
+            check_navigation(project, &mut problems);
+        }
         // M6.698: buttons the arrow keys never reach.
         routing::check(project, &mut problems);
         capacity::check(project, &mut problems);
         streams::check(project, &mut problems);
-        problems.extend(
-            disccraft_dvd::passthrough_chapter_problems(project)
-                .into_iter()
-                .map(|message| error("chapterNotAtClosedGop", message)),
-        );
+        // The estimate failed at what is said above.
+        let of_the_same =
+            |code: &str| ["assetOffline", "unreadableFile", "emptySlideshow"].contains(&code);
+        if stops.iter().any(|stop| of_the_same(stop.code)) {
+            problems.retain(|problem| problem.code != "unsupportedMedia");
+        }
+    }
+    for stop in &stops {
+        let message = stop.message();
+        let known = problems
+            .iter_mut()
+            .find(|problem| problem.code == stop.code && problem.message == message);
+        match known {
+            Some(problem) => problem.severity = Severity::Error,
+            None => problems.push(error(stop.code, message)),
+        }
     }
 
     problems
@@ -153,6 +173,43 @@ mod tests {
                 .any(|problem| problem.code == "emptyTimeline"
                     && problem.severity == Severity::Error)
         );
+        Ok(())
+    }
+
+    /// M6.867: what the model only warns about, as a project on its way has it, is an error here when the build stops at
+    /// it; and what stops a DVD alone is not said of a Blu-ray (its hundredth title).
+    #[test]
+    fn what_stops_the_build_is_an_error() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let _ = project.add_slideshow(None)?;
+        let _ = project.add_menu(None)?;
+        let gone = project.add_asset(Path::new("not-there.m2v"))?;
+        let _ = project.add_timeline(gone, None)?;
+        let errors = |project: &Project| -> Vec<String> {
+            check_project(project)
+                .into_iter()
+                .filter(|problem| problem.severity == Severity::Error)
+                .map(|problem| problem.code)
+                .collect()
+        };
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            project.settings.kind = kind;
+            let errors = errors(&project);
+            for code in ["emptySlideshow", "menuWithoutButtons", "assetOffline"] {
+                assert_eq!(
+                    errors.iter().filter(|at| *at == code).count(),
+                    1,
+                    "{kind:?} {code}"
+                );
+            }
+        }
+
+        for _ in 0..99 {
+            let _ = project.add_timeline(gone, None)?;
+        }
+        assert!(!errors(&project).iter().any(|code| code == "tooManyTitles"));
+        project.settings.kind = DiscKind::Dvd;
+        assert!(errors(&project).iter().any(|code| code == "tooManyTitles"));
         Ok(())
     }
 

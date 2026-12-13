@@ -14,12 +14,13 @@ const DROP_RADIUS: f32 = 8.0;
 const DROP_TEXT: f32 = 22.0;
 
 /// The file types DiscCraft imports as assets (the File ▸ Import ▸ Asset dialog's list).
-pub(crate) const MEDIA_EXTENSIONS: [&str; 62] = [
+pub(crate) const MEDIA_EXTENSIONS: [&str; 71] = [
     "mp4", "mov", "m4v", "avi", "mkv", "webm", "mxf", "m2v", "m1v", "mpg", "mpeg", "vob", "m2ts",
     "mts", "m2t", "ts", "dv", "dif", "ogv", "3gp", "3g2", "wav", "ac3", "eac3", "ec3", "dts",
-    "mp3", "aac", "m4a", "mka", "mp2", "ogg", "oga", "opus", "flac", "aif", "aiff", "png", "jpg",
-    "jpeg", "bmp", "tif", "tiff", "psd", "psb", "pcraft", "svg", "srt", "vtt", "ass", "ssa", "scc",
-    "mcc", "stl", "ttml", "dfxp", "smi", "sami", "idx", "sup", "ecproj", "scraft",
+    "mp3", "aac", "m4a", "mka", "mp2", "ogg", "oga", "opus", "flac", "aif", "aiff", "caf", "png",
+    "jpg", "jpeg", "jpe", "bmp", "tif", "tiff", "psd", "psb", "pcraft", "svg", "heic", "heif",
+    "hif", "avif", "webp", "gif", "tga", "srt", "vtt", "ass", "ssa", "scc", "mcc", "stl", "ttml",
+    "dfxp", "smi", "sami", "idx", "sup", "ecproj", "scraft",
 ];
 
 /// The most files one drop imports (a folder of thousands of pictures would otherwise stall the window).
@@ -145,8 +146,16 @@ fn paint_drop_hint(ctx: &egui::Context, count: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_media, media_files};
+    use super::{MEDIA_EXTENSIONS, is_media, media_files};
     use std::path::{Path, PathBuf};
+
+    /// M6.797: every kind of picture the project takes can be chosen and dropped.
+    #[test]
+    fn every_kind_of_picture_is_taken() {
+        for extension in disccraft_project::IMAGE_EXTENSIONS {
+            assert!(MEDIA_EXTENSIONS.contains(&extension), "{extension}");
+        }
+    }
 
     /// M6.621: files dragged over the window are told how many a drop imports; a drop imports the media files (a
     /// dropped folder's too), selects the last in the Project panel and says how many; a drop of nothing DiscCraft

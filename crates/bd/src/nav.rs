@@ -100,8 +100,12 @@ const LOOP_GPR: u32 = 1;
 const SELECT_GPR: u32 = 2;
 
 /// The GPR that holds the pending override (its number, 1-based; 0 for none): the title that ends next goes there
-/// instead of to its own end action. Menus clear it.
+/// instead of to its own end action. It stays while a menu is on screen, so that a title a viewer goes back to
+/// (Resume) goes there as before; another title forgets it as it starts ([`KEEP_GPR`]).
 const OVERRIDE_GPR: u32 = 3;
+
+/// M6.848: 1 when the title about to start has the override [`OVERRIDE_GPR`] names.
+const KEEP_GPR: u32 = 6;
 
 /// M6.555: the GPR that holds which parental version of an item a project playlist plays (0 the top one).
 const VERSION_GPR: u32 = 5;
@@ -420,6 +424,7 @@ impl<'a> NavBuilder<'a> {
 
         // M6.543: a chapter of a title with a parental level asks it as the title does.
         let mut commands = self.parental_guard(parental.as_ref())?;
+        commands.extend(self.forget_unless_kept());
         commands.extend(self.version_commands(title_index, 0, Some(chapter))?);
         Ok(commands)
     }
@@ -546,7 +551,7 @@ impl<'a> NavBuilder<'a> {
     }
 
     /// The movie object that runs `link` in a title's place on a player below its parental level (M6.543): a NOP
-    /// for nothing (the object ends and the player stops).
+    /// for nothing (the object ends and the player stops), as a Stop button goes to.
     fn refused_object(&mut self, link: &Link) -> Result<u16, BdError> {
         if let Some((_, object)) = self.refused.iter().find(|(known, _)| known == link) {
             return Ok(*object);
@@ -560,7 +565,12 @@ impl<'a> NavBuilder<'a> {
             title_search_mask: false,
             commands: Vec::new(),
         });
-        let mut commands = link_commands(link, self)?;
+        let mut commands = Vec::new();
+        // A title in its place has its override; a menu ends that.
+        if matches!(link, Link::Menu { .. } | Link::LastMenu) && !self.overrides.is_empty() {
+            commands.push(NavCommand::set_reg(KEEP_GPR, 0));
+        }
+        commands.extend(after_a_title(link, self)?);
         if commands.is_empty() {
             commands.push(NavCommand::nop());
         }
@@ -570,14 +580,33 @@ impl<'a> NavBuilder<'a> {
         Ok(object_number)
     }
 
-    /// `set GPR3 = n` for a link with override `link` (number n); nothing without one.
-    fn set_override(&self, link: Option<&Link>) -> Option<NavCommand> {
+    /// Makes override `link` the next title's (`set GPR3 = n`, its number n, and [`KEEP_GPR`]); nothing without one.
+    fn set_override(&self, link: Option<&Link>) -> Vec<NavCommand> {
         let number = self
             .overrides
             .iter()
-            .position(|known| Some(known) == link)?;
-        let number = u32::try_from(number).ok()?.checked_add(1)?;
-        Some(NavCommand::set_reg(OVERRIDE_GPR, number))
+            .position(|known| Some(known) == link)
+            .and_then(|number| u32::try_from(number).ok()?.checked_add(1));
+        match number {
+            Some(number) => vec![
+                NavCommand::set_reg(OVERRIDE_GPR, number),
+                NavCommand::set_reg(KEEP_GPR, 1),
+            ],
+            None => Vec::new(),
+        }
+    }
+
+    /// M6.848: a title's first commands, which forget the override of what played before unless it is this title's;
+    /// none on a disc without overrides.
+    fn forget_unless_kept(&self) -> Vec<NavCommand> {
+        if self.overrides.is_empty() {
+            return Vec::new();
+        }
+        vec![
+            NavCommand::if_eq(KEEP_GPR, 0),
+            NavCommand::set_reg(OVERRIDE_GPR, 0),
+            NavCommand::set_reg(KEEP_GPR, 0),
+        ]
     }
 
     /// The movie object that clears the pending override `index` and follows it.
@@ -595,7 +624,7 @@ impl<'a> NavBuilder<'a> {
             .cloned()
             .ok_or_else(|| invalid("missing override"))?;
         let mut commands = vec![NavCommand::set_reg(OVERRIDE_GPR, 0)];
-        commands.extend(link_commands(&target, self)?);
+        commands.extend(after_a_title(&target, self)?);
         if let Some(object) = self.extra.get_mut(slot) {
             *object = finish_object(commands);
         }
@@ -620,7 +649,7 @@ impl<'a> NavBuilder<'a> {
             commands.push(NavCommand::jump_object(u32::from(object)));
         }
         commands.extend(self.set_override(end_override));
-        commands.extend(link_commands(end_action, self)?);
+        commands.extend(after_a_title(end_action, self)?);
         Ok(commands)
     }
 }
@@ -777,7 +806,8 @@ fn title_object(
 ) -> Result<MovieObject, BdError> {
     // M6.555: a project playlist plays its items' titles in turn, then its end action.
     if !title.items.is_empty() {
-        let mut commands = builder.sequence_commands(&title.items)?;
+        let mut commands = builder.forget_unless_kept();
+        commands.extend(builder.sequence_commands(&title.items)?);
         commands
             .extend(builder.title_end_commands(&title.end_action, title.end_override.as_ref())?);
         return Ok(finish_object(commands));
@@ -785,10 +815,20 @@ fn title_object(
     // M6.543: a title asks its parental level before it plays (as a DVD's does); M6.548: then plays the version of
     // its parental chapters for the player's age.
     let mut commands = builder.parental_guard(title.parental.as_ref())?;
+    commands.extend(builder.forget_unless_kept());
     commands.extend(builder.version_commands(index, 0, None)?);
     // M6.528: the Top Menu key suspends the title instead of ending it (M6.628: every movie object has the resume
     // intention, as Encore's do).
     Ok(finish_object(commands))
+}
+
+/// A link followed when a title has ended: there is nothing to resume (Project Check warns), so playback stops
+/// (M6.848: a title the Top Menu key left long before came back).
+fn after_a_title(link: &Link, builder: &mut NavBuilder<'_>) -> Result<Vec<NavCommand>, BdError> {
+    match link {
+        Link::Resume => Ok(Vec::new()),
+        link => link_commands(link, builder),
+    }
 }
 
 fn link_commands(link: &Link, builder: &mut NavBuilder<'_>) -> Result<Vec<NavCommand>, BdError> {
@@ -916,15 +956,7 @@ fn menu_object(
         commands.push(NavCommand::set_button_page(id, 0));
     }
     commands.push(NavCommand::set_reg(SELECT_GPR, 0));
-    // Reaching a menu ends a pending override.
-    if !builder.overrides.is_empty() {
-        commands.push(NavCommand::set_reg(OVERRIDE_GPR, 0));
-    }
-    let mut end: Vec<NavCommand> = builder
-        .set_override(menu.end_override.as_ref())
-        .into_iter()
-        .collect();
-    end.extend(link_commands(&menu.end_action, builder)?);
+    let end = menu_end_commands(menu, index, builder)?;
     match menu.motion {
         None => {
             // A timed still ends the playlist: on to the end action (Encore's menu end action and duration).
@@ -956,15 +988,7 @@ fn pages_object(
         Line::Command(NavCommand::set_reg(0, u32::from(menu_value(index)?))),
         Line::Command(NavCommand::set_reg(SELECT_GPR, 0)),
     ];
-    // Reaching a menu ends a pending override.
-    if !builder.overrides.is_empty() {
-        lines.push(Line::Command(NavCommand::set_reg(OVERRIDE_GPR, 0)));
-    }
-    let mut end: Vec<NavCommand> = builder
-        .set_override(menu.end_override.as_ref())
-        .into_iter()
-        .collect();
-    end.extend(link_commands(&menu.end_action, builder)?);
+    let end = menu_end_commands(menu, index, builder)?;
     let end = || end.iter().copied().map(Line::Command);
     const CHECKED: usize = 1;
     const AGAIN: usize = 2;
@@ -1072,6 +1096,22 @@ fn motion_commands(
     Ok(commands)
 }
 
+/// What a menu that is shown for a time does at its end: its own override set for the next title, its end action.
+fn menu_end_commands(
+    menu: &MenuNav,
+    index: usize,
+    builder: &mut NavBuilder<'_>,
+) -> Result<Vec<NavCommand>, BdError> {
+    let mut commands = builder.set_override(menu.end_override.as_ref());
+    commands.extend(link_commands(&menu.end_action, builder)?);
+    if menu.end_action == Link::Resume {
+        // M6.848: with no title to go back to the menu comes up again, as on a DVD (playback stopped).
+        let object = builder.menu_object(index)?;
+        commands.push(NavCommand::jump_object(u32::from(object)));
+    }
+    Ok(commands)
+}
+
 fn dispatcher_object(builder: &NavBuilder<'_>) -> Result<MovieObject, BdError> {
     let mut commands = Vec::new();
 
@@ -1117,6 +1157,12 @@ fn build_button_commands(
             button.extend(builder.set_override(own));
             match turn_page(menu, link, builder)? {
                 Some(turn) => button.extend(turn),
+                // M6.848: a button without a command leaves its menu on screen, so Stop goes to an object that ends
+                // (it did nothing).
+                None if *link == Link::Stop => {
+                    let object = builder.refused_object(&Link::Stop)?;
+                    button.push(NavCommand::jump_object(u32::from(object)));
+                }
                 None => button.extend(link_commands(link, builder)?),
             }
             commands.push(button);
@@ -1510,7 +1556,8 @@ mod tests {
         }];
 
         let navigation = build_navigation(&Link::Stop, &titles, &menus, &map)?;
-        assert_eq!(navigation.objects.len(), 5);
+        // The last one is what the Stop button goes to.
+        assert_eq!(navigation.objects.len(), 6);
 
         let object = navigation
             .objects
@@ -1531,12 +1578,26 @@ mod tests {
         .collect();
         let got: Vec<[u8; 12]> = object.commands.iter().map(|command| command.0).collect();
         assert_eq!(got, expected);
+        // M6.848: a button that did nothing left the menu on screen; Stop goes to an object that ends.
+        let stop = navigation
+            .button_commands
+            .first()
+            .and_then(|menu| menu.first())
+            .ok_or_else(|| invalid("missing button"))?;
+        assert_eq!(stop, &vec![NavCommand::jump_object(5)]);
+        let ends = navigation
+            .objects
+            .get(5)
+            .ok_or_else(|| invalid("missing object"))?;
+        assert_eq!(ends.commands, vec![NavCommand::nop()]);
         Ok(())
     }
 
     #[test]
     fn an_override_replaces_the_next_titles_end_action() -> Result<(), BdError> {
-        // Title 1 plays title 2 when it ends, with the menu as override: after title 2, the menu.
+        // Title 1 plays title 2 when it ends, with the menu as override: after title 2, the menu. A title forgets the
+        // override of what played before unless it is its own (GPR6, M6.848); the menu leaves it, for a title the
+        // viewer goes back to from there.
         let mut map = TitleMap::default();
         let _ = map.timelines.insert(5, 1);
         let _ = map.timelines.insert(6, 2);
@@ -1588,19 +1649,33 @@ mod tests {
         // Objects: first play, top menu, titles 1 and 2, the menu, the dispatcher, then the override's object.
         let (first_title, second_title, menu) = (object(2)?, object(3)?, object(4)?);
         let follow = object(6)?;
-        let check = [NavCommand::if_eq(3, 1), NavCommand::jump_object(6)];
-        assert!(first_title.starts_with(&[NavCommand::play_pl(1)]));
-        assert_eq!(first_title.get(1..3), Some(&check[..]));
+        let starts = |playlist| {
+            [
+                NavCommand::if_eq(6, 0),
+                NavCommand::set_reg(3, 0),
+                NavCommand::set_reg(6, 0),
+                NavCommand::play_pl(playlist),
+                NavCommand::if_eq(3, 1),
+                NavCommand::jump_object(6),
+            ]
+        };
+        assert_eq!(first_title.get(..6), Some(&starts(1)[..]));
         assert_eq!(
-            first_title.get(3..),
-            Some(&[NavCommand::set_reg(3, 1), NavCommand::jump_title(2)][..])
+            first_title.get(6..),
+            Some(
+                &[
+                    NavCommand::set_reg(3, 1),
+                    NavCommand::set_reg(6, 1),
+                    NavCommand::jump_title(2)
+                ][..]
+            )
         );
-        assert_eq!(second_title.get(1..3), Some(&check[..]));
+        assert_eq!(second_title.get(..6), Some(&starts(2)[..]));
         assert_eq!(
             follow,
             vec![NavCommand::set_reg(3, 0), NavCommand::jump_object(4)]
         );
-        assert!(menu.contains(&NavCommand::set_reg(3, 0)));
+        assert!(!menu.contains(&NavCommand::set_reg(3, 0)));
         Ok(())
     }
 
@@ -1890,7 +1965,8 @@ mod tests {
         ];
 
         let navigation = build_navigation(&Link::Stop, &titles, &menus, &map)?;
-        assert_eq!(navigation.objects.len(), 6);
+        // The last one is what the Stop button goes to.
+        assert_eq!(navigation.objects.len(), 7);
 
         let dispatcher = navigation
             .objects
@@ -1945,7 +2021,8 @@ mod tests {
         }];
 
         let navigation = build_navigation(&Link::Stop, &titles, &menus, &map)?;
-        assert_eq!(navigation.objects.len(), 5);
+        // The last one is what the Stop button goes to.
+        assert_eq!(navigation.objects.len(), 6);
 
         let title_object = navigation
             .objects
@@ -2134,7 +2211,8 @@ mod tests {
         }];
 
         let navigation = build_navigation(&Link::NotSet, &titles, &menus, &map)?;
-        assert_eq!(navigation.objects.len(), 5);
+        // The last one is what the Stop button goes to.
+        assert_eq!(navigation.objects.len(), 6);
 
         let first = navigation
             .objects

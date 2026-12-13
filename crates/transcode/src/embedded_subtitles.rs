@@ -153,7 +153,16 @@ pub fn extract_embedded_subtitle(
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     let language = language(track);
     let (content, extension) = match format {
-        EmbeddedFormat::Text => (srt(&frames, &track.codec_id).into_bytes(), "srt"),
+        EmbeddedFormat::Text if track.codec_id.contains("WEBVTT") => {
+            (webvtt(&frames, &track.codec_id).into_bytes(), "vtt")
+        }
+        EmbeddedFormat::Text if is_ass(&track.codec_id) => {
+            // The header that Matroska keeps apart from the events: the script's styles among it.
+            let header =
+                undone(&track.encodings, track.codec_private.clone(), 2).unwrap_or_default();
+            (ass_as_srt(&frames, &header).into_bytes(), "srt")
+        }
+        EmbeddedFormat::Text => (srt(&frames).into_bytes(), "srt"),
         EmbeddedFormat::Pgs => (sup(&frames), "sup"),
         EmbeddedFormat::VobSub => {
             let private = undone(&track.encodings, track.codec_private.clone(), 2)
@@ -431,7 +440,7 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
         }
     }
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let content = srt(&frames, "S_TEXT/UTF8");
+    let content = srt(&frames);
     if content.is_empty() {
         return Err(fail(format!(
             "subtitle stream {} holds nothing",
@@ -780,19 +789,48 @@ fn ass_text(event: &str) -> String {
         .replace("\\h", " ")
 }
 
-/// Text frames as a SubRip file: each frame a subtitle from its start for its duration (else until the next one,
-/// at most [`DEFAULT_SECONDS`]); empty ones left out.
-fn srt(frames: &[(f64, f64, Vec<u8>)], codec: &str) -> String {
-    let ass = matches!(codec, "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA");
+fn is_ass(codec: &str) -> bool {
+    matches!(codec, "S_TEXT/ASS" | "S_TEXT/SSA" | "S_ASS" | "S_SSA")
+}
+
+/// Text frames as a SubRip file ([`blocks`]).
+fn srt(frames: &[(f64, f64, Vec<u8>)]) -> String {
+    blocks(frames, |bytes| (String::new(), text_of(bytes)))
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// ASS / SSA events as a SubRip file ([`blocks`]), their script's `header` apart. M6.834: one that does not stand at
+/// the bottom in the middle has its alignment in front of its text, as SubRip files give it (`{\an8}`).
+fn ass_as_srt(frames: &[(f64, f64, Vec<u8>)], header: &[u8]) -> String {
+    let places = disccraft_project::AssPlaces::of_script(&text_of(header));
+    blocks(frames, |bytes| {
+        let event = text_of(bytes);
+        let mut text = ass_text(&event);
+        let mut fields = event.splitn(9, ',').skip(2);
+        let (style, own) = (fields.next(), fields.nth(5));
+        if let (Some(style), Some(own)) = (style, own)
+            && !text.trim().is_empty()
+        {
+            let alignment = places.alignment(style, own);
+            if alignment != 2 {
+                text.insert_str(0, &format!("{{\\an{alignment}}}"));
+            }
+        }
+        (String::new(), text)
+    })
+}
+
+/// Frames as the blocks of a SubRip file: each a subtitle from its start for its duration (else until the next one,
+/// at most [`DEFAULT_SECONDS`]), of which `read` gives what stands behind its times and its text; those without text
+/// are left out.
+fn blocks(frames: &[(f64, f64, Vec<u8>)], read: impl Fn(&[u8]) -> (String, String)) -> String {
     let mut out = String::new();
     let mut number = 0usize;
     for (at, (start, duration, bytes)) in frames.iter().enumerate() {
-        let raw = String::from_utf8_lossy(bytes);
-        let text = if ass {
-            ass_text(&raw)
-        } else {
-            raw.into_owned()
-        };
+        let (behind, text) = read(bytes);
         let lines: Vec<&str> = text
             .lines()
             .map(str::trim_end)
@@ -813,11 +851,46 @@ fn srt(frames: &[(f64, f64, Vec<u8>)], codec: &str) -> String {
         number += 1;
         let _ = write!(
             out,
-            "{number}\r\n{} --> {}\r\n{}\r\n\r\n",
+            "{number}\r\n{} --> {}{behind}\r\n{}\r\n\r\n",
             timecode(*start),
             timecode(end),
             lines.join("\r\n")
         );
+    }
+    out
+}
+
+/// WebVTT frames as a WebVTT file, whose reader knows its tags. A WebM track's frame (`D_WEBVTT/...`) is the cue's
+/// identifier and its settings, a line each (often empty), and then its text ("WebVTT in WebM", The WebM Project);
+/// M6.808: the two lines were shown with the text. M6.834: the settings go behind the times, where the file has them.
+/// Matroska's own (`S_TEXT/WEBVTT`) is the text alone.
+fn webvtt(frames: &[(f64, f64, Vec<u8>)], codec: &str) -> String {
+    let webm = codec.starts_with("D_WEBVTT/");
+    let cues = blocks(frames, |bytes| {
+        if !webm {
+            return (String::new(), text_of(bytes));
+        }
+        let mut parts = bytes.splitn(3, |byte| *byte == b'\n').skip(1);
+        let settings = text_of(parts.next().unwrap_or_default());
+        let mut behind = String::new();
+        // The block's times are written with a comma, which becomes a point below; a setting's stays.
+        for setting in settings.split_whitespace().filter(|one| one.contains(':')) {
+            behind.push(' ');
+            behind.push_str(setting);
+        }
+        (behind, text_of(parts.next().unwrap_or_default()))
+    });
+    if cues.is_empty() {
+        return cues;
+    }
+    // The same blocks as a SubRip file's, a time's fraction behind a point.
+    let mut out = String::from("WEBVTT\r\n\r\n");
+    for line in cues.split_inclusive('\n') {
+        if line.contains(" --> ") {
+            out.push_str(&line.replacen(',', ".", 2));
+        } else {
+            out.push_str(line);
+        }
     }
     out
 }
@@ -956,12 +1029,67 @@ mod tests {
             (7.0, 0.0, b"Last".to_vec()),
         ];
         assert_eq!(
-            srt(&frames, "S_TEXT/UTF8"),
+            srt(&frames),
             "1\r\n00:00:01,000 --> 00:00:03,500\r\nFirst\r\nline two\r\n\r\n\
              2\r\n00:00:04,000 --> 00:00:06,000\r\nNo duration\r\n\r\n\
              3\r\n00:00:07,000 --> 00:00:12,000\r\nLast\r\n\r\n"
         );
         assert_eq!(timecode(3_725.004_9), "01:02:05,005");
+    }
+
+    /// M6.834: an ASS event's place, its style's or its own, goes with its text.
+    #[test]
+    fn ass_events_keep_their_alignment() {
+        let header =
+            b"[Script Info]\nPlayResX: 640\nPlayResY: 480\n[V4+ Styles]\nFormat: Name, Alignment\n\
+                       Style: Default,2\nStyle: Sign,8\n";
+        let event = |at: f64, text: &str| (at, 1.0, text.as_bytes().to_vec());
+        let frames = [
+            event(0.0, "0,0,Default,,0,0,0,,plain"),
+            event(1.0, "1,0,Sign,,0,0,0,,a sign,\\Nin two"),
+            event(2.0, "2,0,Default,,0,0,0,,{\\an4}{\\i1}left"),
+            event(3.0, "3,0,Sign,,0,0,0,,{\\pos(320,460)}at the foot"),
+            event(4.0, "4,0,Sign,,0,0,0,,{\\p1}m 0 0{\\p0}"),
+            event(5.0, "5,0,Sign"),
+        ];
+        let written = super::ass_as_srt(&frames, header);
+        let texts: Vec<&str> = written
+            .split("\r\n\r\n")
+            .filter_map(|block| block.splitn(3, "\r\n").nth(2))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "plain",
+                "{\\an8}a sign,\r\nin two",
+                "{\\an4}left",
+                "at the foot"
+            ]
+        );
+        assert!(super::ass_as_srt(&frames, b"").contains("\r\na sign,"));
+    }
+
+    /// M6.808: a WebM's WebVTT frames begin with the cue's identifier and settings, which are no text.
+    #[test]
+    fn webvtt_frames_become_a_webvtt_file() {
+        let webm = vec![
+            (
+                1.0,
+                1.0,
+                b"id1\nline:0,end align:start\n<v Bob>Hi, &amp; bye\ntwo".to_vec(),
+            ),
+            (3.0, 1.0, b"\n\nplain".to_vec()),
+            (5.0, 1.0, b"\n\n".to_vec()),
+        ];
+        assert_eq!(
+            super::webvtt(&webm, "D_WEBVTT/SUBTITLES"),
+            "WEBVTT\r\n\r\n1\r\n00:00:01.000 --> 00:00:02.000 line:0,end align:start\r\n\
+             <v Bob>Hi, &amp; bye\r\ntwo\r\n\r\n\
+             2\r\n00:00:03.000 --> 00:00:04.000\r\nplain\r\n\r\n"
+        );
+        let matroska = vec![(1.0, 1.0, b"first\nsecond\nthird".to_vec())];
+        assert!(super::webvtt(&matroska, "S_TEXT/WEBVTT").contains("first\r\nsecond\r\nthird"));
+        assert_eq!(super::webvtt(&[], "S_TEXT/WEBVTT"), "");
     }
 
     /// M6.542: a VobSub's two files: the header kept (without its own `id:` and `timestamp:` lines), the stream's

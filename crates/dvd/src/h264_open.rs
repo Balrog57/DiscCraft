@@ -19,6 +19,8 @@ use crate::h264_cut::frame_of;
 /// A Blu-ray's most bits of video a second, and the bits its player's video buffer holds.
 const MOST_BITS_A_SECOND: i64 = 40_000_000;
 const BUFFER_BITS: i64 = 30_000_000;
+/// The bits it holds of MPEG-2 (the largest buffer of Main Profile at High Level).
+const MPEG2_BUFFER_BITS: i64 = 9_781_248;
 
 /// The units of a recording, in decoding order, as its start made anew leaves them.
 #[derive(Debug, Default)]
@@ -201,7 +203,11 @@ pub(crate) fn start(
             Some((picture.bytes, unit))
         })
         .collect::<Option<_>>()?;
-    fits_the_buffer(made.iter().map(|(_, unit)| (unit.dts, unit.len))).then_some(Opened {
+    in_time(
+        made.iter().map(|(_, unit)| (unit.dts, unit.len)),
+        BUFFER_BITS,
+    )
+    .then_some(Opened {
         made,
         replaced,
         shift,
@@ -239,17 +245,34 @@ pub(crate) fn count_from_start(
     first.checked_add(total)
 }
 
+/// Whether the pictures of a title's video are all in a player's buffer when they are decoded (M6.788: where some of them
+/// are encoded beside a file's own ones).
+#[must_use]
+pub fn fits_the_buffer(units: &[AccessUnit]) -> bool {
+    fits_a_buffer(units, false)
+}
+
+/// [`fits_the_buffer`], or (`mpeg2`) the smaller one of MPEG-2 video.
+#[must_use]
+pub fn fits_a_buffer(units: &[AccessUnit], mpeg2: bool) -> bool {
+    let buffer = if mpeg2 {
+        MPEG2_BUFFER_BITS
+    } else {
+        BUFFER_BITS
+    };
+    in_time(units.iter().map(|unit| (unit.dts, unit.len)), buffer)
+}
+
 /// Whether the first pictures of a stream, each decoded at a time (90 kHz) and that many bytes long, are in a player's
-/// buffer when they are decoded: the I picture that opens the stream is there twice.
-fn fits_the_buffer(pictures: impl Iterator<Item = (i64, u32)>) -> bool {
-    let mut held = BUFFER_BITS;
+/// buffer (of `buffer` bits) when they are decoded: the I picture that opens the stream is there twice.
+fn in_time(pictures: impl Iterator<Item = (i64, u32)>, buffer: i64) -> bool {
+    let mut held = buffer;
     let mut before = None;
     for (decoded, bytes) in pictures {
         let passed = decoded
             .saturating_sub(before.unwrap_or(decoded))
             .clamp(0, 90_000);
-        held =
-            (held + passed * MOST_BITS_A_SECOND / 90_000).min(BUFFER_BITS) - i64::from(bytes) * 8;
+        held = (held + passed * MOST_BITS_A_SECOND / 90_000).min(buffer) - i64::from(bytes) * 8;
         if held < 0 {
             return false;
         }
@@ -260,14 +283,14 @@ fn fits_the_buffer(pictures: impl Iterator<Item = (i64, u32)>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::fits_the_buffer;
+    use super::{BUFFER_BITS, in_time};
 
     #[test]
     fn an_i_picture_twice_at_the_start_fits_when_it_is_no_larger_than_half_the_buffer() {
         // 1.5 MB (12 Mbit) twice, a frame of 25 a second apart (1.6 Mbit come in between), then small ones.
         let pictures =
             |first: u32| [(0, first), (3600, first), (7200, 20_000), (10_800, 20_000)].into_iter();
-        assert!(fits_the_buffer(pictures(1_500_000)));
-        assert!(!fits_the_buffer(pictures(2_100_000)));
+        assert!(in_time(pictures(1_500_000), BUFFER_BITS));
+        assert!(!in_time(pictures(2_100_000), BUFFER_BITS));
     }
 }

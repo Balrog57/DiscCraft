@@ -14,7 +14,10 @@ const MOST_STREAM_LIST: u32 = 1 << 20;
 /// A stream's header: its type (`vids`, `auds`, `iavs`, …), its handler, its format's compression (the
 /// `biCompression` of a video stream's BITMAPINFOHEADER), and its time base: a chunk of a video stream lasts
 /// `scale / rate` seconds (`dwScale` and `dwRate`; 0 when the header does not say). M6.561: where its format (`strf`,
-/// a video stream's BITMAPINFOHEADER and the codec's own data after it) is in the file, and its length.
+/// a video stream's BITMAPINFOHEADER and the codec's own data after it) is in the file, and its length. M6.794: what its
+/// OpenDML video properties header (`vprp`) says of its frames: how many fields one has (`nbFieldPerFrame`; 0 without the
+/// header), and the line the first two start at (`VideoYValidStartLine`). M6.859: how many chunks long the stream says it
+/// is (`dwLength`), and how many the OpenDML index of its indexes (`indx`) lists (0 without one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Stream {
     pub(crate) kind: [u8; 4],
@@ -23,12 +26,17 @@ pub(crate) struct Stream {
     pub(crate) scale: u32,
     pub(crate) rate: u32,
     pub(crate) format: (u64, u32),
+    pub(crate) fields: [u32; 3],
+    length: u32,
+    indexed: u64,
 }
 
-/// An AVI's streams (in order: the index is the stream's number) and where its `movi` lists are.
+/// An AVI's streams (in order: the index is the stream's number), where its `movi` lists are, and where its index
+/// (`idx1`, of the chunks of the first part) is and its length.
 pub(crate) struct Avi {
     pub(crate) streams: Vec<Stream>,
     movies: Vec<(u64, u64)>,
+    index: Option<(u64, u32)>,
 }
 
 /// `len` bytes at `at`, when the file has them all.
@@ -95,6 +103,7 @@ pub(crate) fn read_avi(reader: &SharedReader) -> Option<Avi> {
     let mut avi = Avi {
         streams: Vec::new(),
         movies: Vec::new(),
+        index: None,
     };
     let mut at = 0u64;
     for _ in 0..MOST_PARTS {
@@ -131,6 +140,9 @@ fn walk_lists(reader: &SharedReader, start: u64, end: u64, avi: &mut Avi, depth:
                 b"movi" => avi.movies.push((at + 12, body_end)),
                 _ => {}
             }
+        } else if code_at(&head, 0) == *b"idx1" && avi.index.is_none() {
+            let size = u32::try_from(body_end.saturating_sub(at + 8)).unwrap_or(0);
+            avi.index = Some((at + 8, size));
         }
         at = body_end.saturating_add(size & 1);
         if at >= end {
@@ -158,11 +170,23 @@ fn stream(reader: &SharedReader, start: u64, end: u64) -> Stream {
                 // fccType, fccHandler, dwFlags, wPriority, wLanguage, dwInitialFrames, then dwScale and dwRate.
                 found.scale = le32(&list, body + 20);
                 found.rate = le32(&list, body + 24);
+                // dwStart, then dwLength.
+                found.length = le32(&list, body + 32);
+            }
+            b"indx" => {
+                let end = body.saturating_add(size).min(list.len());
+                found.indexed = indexed_chunks(list.get(body..end).unwrap_or_default());
             }
             b"strf" => {
                 found.compression = code_at(&list, body + 16);
                 let kept = u32::try_from(size.min(list.len().saturating_sub(body))).unwrap_or(0);
                 found.format = (start.saturating_add(body as u64), kept);
+            }
+            // Nine values (the fields a frame last), then eight for each field (the first line last).
+            b"vprp" => {
+                let end = body.saturating_add(size).min(list.len());
+                let properties = list.get(body..end).unwrap_or_default();
+                found.fields = [32, 36 + 28, 36 + 32 + 28].map(|at| le32(properties, at));
             }
             _ => {}
         }
@@ -171,7 +195,69 @@ fn stream(reader: &SharedReader, start: u64, end: u64) -> Stream {
     found
 }
 
+/// How many chunks the OpenDML index of indexes `index` (the body of an `indx` chunk: `wLongsPerEntry`, `bIndexSubType`,
+/// `bIndexType`, `nEntriesInUse`, `dwChunkId` and three reserved values, then an offset, a size and a `dwDuration` for
+/// each index) says the stream has.
+fn indexed_chunks(index: &[u8]) -> u64 {
+    const OF_INDEXES: u8 = 0;
+    const HEADER: usize = 24;
+    const ENTRY: usize = 16;
+    if index.get(3) != Some(&OF_INDEXES) {
+        return 0;
+    }
+    let used = le32(index, 4) as usize;
+    index
+        .get(HEADER..)
+        .unwrap_or_default()
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
+        .take(used)
+        .map(|entry| u64::from(le32(entry, 12)))
+        .sum()
+}
+
 impl Avi {
+    /// M6.859: how many frames video stream `number` has, from the file's indexes: the OpenDML one of a file of several
+    /// parts, else `idx1`; as many as its header says when that is more. `None` without an index: the chunks would have
+    /// to be walked through, a read of the file for each.
+    pub(crate) fn pictures(&self, reader: &SharedReader, number: usize) -> Option<u64> {
+        let stream = self.streams.get(number)?;
+        let indexed = if stream.indexed > 0 {
+            stream.indexed
+        } else if self.movies.len() > 1 {
+            return None;
+        } else {
+            self.listed(reader, number)?
+        };
+        (indexed > 0).then(|| indexed.max(u64::from(stream.length)))
+    }
+
+    /// How many chunks of stream `number` `idx1` lists (an entry is a chunk's id, its flags, where it is and its
+    /// length; a change of the palette, `pc`, is no frame).
+    fn listed(&self, reader: &SharedReader, number: usize) -> Option<u64> {
+        const ENTRY: usize = 16;
+        /// Entries read at once.
+        const AT_ONCE: usize = 4_096;
+        let (mut at, size) = self.index?;
+        let digits = [b'0' + (number / 10 % 10) as u8, b'0' + (number % 10) as u8];
+        let mut left = (size as usize / ENTRY).min(MOST_CHUNKS.saturating_mul(4));
+        let mut found = 0u64;
+        while left > 0 {
+            let now = left.min(AT_ONCE);
+            let entries = read(reader, at, now * ENTRY)?;
+            found += entries
+                .as_chunks::<ENTRY>()
+                .0
+                .iter()
+                .filter(|entry| entry.starts_with(&digits) && entry.get(2..4) != Some(b"pc"))
+                .count() as u64;
+            at = at.saturating_add((now * ENTRY) as u64);
+            left -= now;
+        }
+        Some(found)
+    }
+
     /// Whether a stream is of type `kind`.
     pub(crate) fn has(&self, kind: &[u8; 4]) -> bool {
         self.streams.iter().any(|stream| &stream.kind == kind)
@@ -183,7 +269,7 @@ impl Avi {
         let digits = [b'0' + (number / 10 % 10) as u8, b'0' + (number % 10) as u8];
         let mut chunks = Vec::new();
         for &(start, end) in &self.movies {
-            collect_chunks(reader, (start, end), digits, &mut chunks, 0);
+            collect_chunks(reader, (start, end), digits, &mut chunks, (0, MOST_CHUNKS));
             if chunks.len() >= MOST_CHUNKS {
                 break;
             }
@@ -191,18 +277,33 @@ impl Avi {
         chunks.truncate(MOST_CHUNKS);
         chunks
     }
+
+    /// M6.794: the first chunk of stream `number` that has data, as [`Avi::chunks`] gives it, among its first ones.
+    pub(crate) fn first_chunk(&self, reader: &SharedReader, number: usize) -> Option<(u64, u32)> {
+        const LOOKED_AT: usize = 16;
+        let digits = [b'0' + (number / 10 % 10) as u8, b'0' + (number % 10) as u8];
+        let mut chunks = Vec::new();
+        for &movie in &self.movies {
+            collect_chunks(reader, movie, digits, &mut chunks, (0, LOOKED_AT));
+            if chunks.len() >= LOOKED_AT {
+                break;
+            }
+        }
+        chunks.into_iter().find(|&(_, size)| size > 0)
+    }
 }
 
-/// Collects the chunks of stream `digits` between `start` and `end`, going into `rec ` lists.
+/// Collects the chunks of stream `digits` between `start` and `end`, going into `rec ` lists (`depth` lists deep), until
+/// there are `most`.
 fn collect_chunks(
     reader: &SharedReader,
     (start, end): (u64, u64),
     digits: [u8; 2],
     chunks: &mut Vec<(u64, u32)>,
-    depth: u32,
+    (depth, most): (u32, usize),
 ) {
     let mut at = start;
-    while at.saturating_add(8) <= end && chunks.len() < MOST_CHUNKS {
+    while at.saturating_add(8) <= end && chunks.len() < most {
         // A chunk's id and size (an empty chunk is no more, at the very end of the file too), and a list's kind.
         let Some(head) = read(reader, at, 12).or_else(|| read(reader, at, 8)) else {
             return;
@@ -215,7 +316,13 @@ fn collect_chunks(
         let id = code_at(&head, 0);
         if id == *b"LIST" {
             if depth < 2 {
-                collect_chunks(reader, (at + 12, body_end), digits, chunks, depth + 1);
+                collect_chunks(
+                    reader,
+                    (at + 12, body_end),
+                    digits,
+                    chunks,
+                    (depth + 1, most),
+                );
             }
         } else if [id[0], id[1]] == digits {
             chunks.push((at + 8, size));

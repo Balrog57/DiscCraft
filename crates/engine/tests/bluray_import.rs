@@ -95,6 +95,8 @@ fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
     );
     let mut project = Project::default();
     project.settings.kind = DiscKind::BluRay;
+    // As the video: it goes on as it is.
+    project.settings.widescreen = true;
     let asset = project.add_asset(&video).unwrap();
     let timeline = project
         .add_timeline(asset, Some("Main".to_owned()))
@@ -121,9 +123,11 @@ fn built_bluray_with(ffmpeg: &Path, dir: &Path, dts: bool) -> PathBuf {
         .unwrap()
         .subtitles
         .push(SubtitleTrack {
+            stream: 0,
             asset: subtitles,
             language: "ja".to_owned(),
             group: 0,
+            spans: Vec::new(),
         });
     for frames in [60, 120] {
         project

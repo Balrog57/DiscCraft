@@ -442,3 +442,52 @@ fn matroska_frames_whose_times_are_rounded_up_are_found() {
         }
     }
 }
+
+/// M6.792: QuickTime Animation in a MOV (with transparency too, and a key frame every tenth frame), HuffYUV and UT
+/// Video in an AVI, a Matroska and a QuickTime file, jumped about in: each frame shows as ffmpeg shows it, exactly
+/// when it is RGB (a Y'CbCr one goes through DiscCraft's own conversion to RGB, so it is compared by PSNR).
+#[test]
+fn animation_huffyuv_and_ut_video_decode() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("own-lossless").unwrap();
+    let size = (352, 288);
+    let all: &[&str] = &["avi", "mkv", "mov"];
+    for (codec, format, options, containers, exact) in [
+        ("qtrle", "rgb24", &["-g", "10"][..], &["mov"][..], true),
+        ("qtrle", "argb", &["-g", "10"], &["mov"], true),
+        ("huffyuv", "rgb24", &["-pred", "plane"], all, true),
+        ("huffyuv", "yuv422p", &["-pred", "median"], all, false),
+        ("utvideo", "gbrp", &["-pred", "median"], all, true),
+        ("utvideo", "yuv420p", &["-pred", "left"], all, false),
+        ("utvideo", "yuv422p", &["-pred", "median"], all, false),
+    ] {
+        for container in containers {
+            let name = format!("{codec} {format} in {container}");
+            let path = dir.path().join(format!("{codec}-{format}.{container}"));
+            let mut args = vec!["-c:v", codec, "-pix_fmt", format];
+            args.extend(options);
+            make(&ffmpeg, &path, size, &args);
+            let reader = disccraft_transcode::FrameReader::open(&path).unwrap();
+            for index in [0_u32, 13, 4, 24] {
+                let seconds = f64::from(index) / 25.0;
+                let (width, height, rgb) = reader
+                    .frame_sized(seconds, size.0, size.1)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!((width, height), size, "{name}");
+                let expected = ffmpeg_frame(&ffmpeg, &path, index);
+                let quality = psnr(&rgb, &expected);
+                assert!(
+                    if exact {
+                        quality.is_infinite()
+                    } else {
+                        quality > 30.0
+                    },
+                    "{name} frame {index}: {quality:.1} dB against ffmpeg"
+                );
+            }
+        }
+    }
+}

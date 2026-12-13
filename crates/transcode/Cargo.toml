@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 disccraft-mpeg2venc.workspace = true
 disccraft-photo.workspace = true
+disccraft-project.workspace = true
 disccraft-sound.workspace = true
 disccraft-motion.workspace = true
 disccraft-psmux.workspace = true
@@ -29,6 +30,7 @@ png.workspace = true
 # FFV1 (M6.562) and H.263 (M6.563): the media reader lists them but has no decoder for them.
 disccraft-ffv1.workspace = true
 disccraft-h263.workspace = true
+disccraft-lossless.workspace = true
 filmcraft-media.workspace = true
 filmcraft-codecs.workspace = true
 filmcraft-frame.workspace = true

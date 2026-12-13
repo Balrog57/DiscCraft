@@ -14,7 +14,7 @@
 )]
 
 use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order, write_dvd_iso_with_gaps};
-use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
+use disccraft_udf::tree::{TreeContent, TreeFile, write_udf250_iso_with_dirs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,17 +25,22 @@ use disccraft_bd::{BdBuildReport, build_bdmv_with};
 /// A pop-up menu's pages built as one composition over the title (GitHub issue #13), for the preview.
 pub use disccraft_bd::{PAGE_PICTURE_BUTTON, menu_page_groups, popup_page_groups};
 pub use disccraft_dvd::TranscodeStatus;
-/// Whether a video asset fits the project's disc as it is (a DVD preset of its own transcodes it all the same).
-pub use disccraft_dvd::video_fits_as_is;
 /// Whether a video asset would fit a Blu-ray title in a format as it is (for a format being chosen).
 pub use disccraft_dvd::video_fits_bluray_as;
 /// Whether a video asset would fit a disc of a kind as it is (for the column of the other kind of disc).
 pub use disccraft_dvd::video_fits_disc;
 /// The usual target and peak bitrate (kbit/s) of HD video, MPEG-2 or H.264 (the New Project dialog says them).
 pub use disccraft_dvd::{BdMismatch, BdVideoFormat, bd_mismatch, hd_default_kbps};
+/// What a drawn subtitle track shows at one moment, as the disc draws it (the Monitor and the preview show that).
+pub use disccraft_dvd::{CueColors, cues_drawn_at, subtitle_picture};
 use disccraft_dvd::{DvdBuildReport, DvdError, build_video_ts_with};
+/// What a track of a disc's own subtitle pictures (`.sup`, VobSub) shows, as the disc shows it.
+pub use disccraft_dvd::{PictureTrack, SubtitlePicture, is_picture_track};
 /// A slide's pan and zoom as the build moves its picture (the preview shows it the same way).
 pub use disccraft_dvd::{SlideMotion, slide_motion};
+/// Whether a video asset fits the project's disc as it is (a quality preset of its own transcodes it all the same), and
+/// whether it goes on it as it is.
+pub use disccraft_dvd::{asset_goes_as_is, video_fits_as_is};
 
 /// The transcode status of every asset in `project` (`disccraft_dvd::transcode_status`). On an HD Blu-ray, a
 /// video whose H.264 for the project's format is in `cache_dir` is [`TranscodeStatus::Transcoded`] (the DVD
@@ -127,7 +132,7 @@ fn for_build(project: &Project) -> Result<Project, String> {
         .map(|located| disccraft_dvd::with_clip_sounds(&located))
         .map_err(|error| error.to_string())
 }
-use disccraft_project::{DiscKind, Project};
+use disccraft_project::{BD_ROOT_NAMES, DiscKind, Project};
 
 mod layer;
 mod source;
@@ -734,56 +739,43 @@ fn remove_disc_folder(folder: &Path, own: &[&str]) {
     }
 }
 
-/// The names in the root of a Blu-ray disc that ROM content may not use.
-const BD_ROOT_NAMES: [&str; 2] = ["BDMV", "CERTIFICATE"];
-
 /// The project's ROM content (Encore's DVD-ROM / BD-ROM content: files a computer sees beside the video) as files
-/// of the disc's root; none when the project has none.
+/// and folders of the disc's root; none when the project has none.
 ///
 /// # Errors
 ///
-/// When the folder cannot be read, or its top holds a name the disc uses itself (`VIDEO_TS`, `BDMV`).
-fn rom_tree(project: &Project) -> Result<Vec<TreeFile>, String> {
-    let reserved: &[&str] = match project.settings.kind {
-        DiscKind::Dvd => &DVD_ROOT_NAMES,
-        DiscKind::BluRay => &BD_ROOT_NAMES,
-    };
-    let files = project.rom_files()?;
-    for file in &files {
-        let top = file.path.split('/').next().unwrap_or_default();
-        if reserved.iter().any(|name| name.eq_ignore_ascii_case(top)) {
-            return Err(format!(
-                "ROM content: \"{top}\" is the disc's own folder; take it out of the ROM content folder"
-            ));
-        }
-    }
-    Ok(files
-        .into_iter()
-        .map(|file| TreeFile {
-            path: file.path,
-            source: file.source,
-        })
-        .collect())
+/// As [`Project::disc_rom_content`].
+fn rom_tree(project: &Project) -> Result<TreeContent, String> {
+    let content = project.disc_rom_content()?;
+    Ok(TreeContent {
+        files: content
+            .files
+            .into_iter()
+            .map(|file| TreeFile {
+                path: file.path,
+                source: file.source,
+            })
+            .collect(),
+        folders: content.folders,
+    })
 }
 
-/// The first ROM content file whose path holds a name too long for a disc image's UDF file system (M6.691: 127
+/// The first ROM content file (or folder) whose path holds a name too long for a disc image's UDF file system (M6.691: 127
 /// characters of a Japanese name, 254 of a Latin one), as the message the build gives.
-fn check_rom_names(rom: &[TreeFile]) -> Result<(), String> {
-    match rom.iter().find(|file| {
-        file.path
-            .split('/')
+fn check_rom_names(rom: &TreeContent) -> Result<(), String> {
+    let files = rom.files.iter().map(|file| &file.path);
+    match files.chain(&rom.folders).find(|path| {
+        path.split('/')
             .any(|name| !disccraft_udf::desc::name_fits(name))
     }) {
-        Some(file) => Err(format!(
-            "ROM content: \"{}\": a name is too long for a disc's file system ({}); shorten it",
-            file.path,
+        Some(path) => Err(format!(
+            "ROM content: \"{path}\": a name is too long for a disc's file system ({}); shorten it",
             disccraft_udf::desc::NAME_LIMIT
         )),
         None => Ok(()),
     }
 }
 
-/// Copies the ROM content into the disc folder `root` (beside `VIDEO_TS` / `BDMV`) and returns its bytes.
 /// M6.689: a disc folder whose ROM content was cut short (stopped between its files, or a file that could not be
 /// copied) is made to look as unfinished as one stopped before its navigation (M6.684): the file a player starts
 /// from goes with its backup (DVD `VIDEO_TS/VIDEO_TS.IFO` and `.BUP`, Blu-ray `BDMV/index.bdmv` and
@@ -801,8 +793,9 @@ fn unfinish_folder(root: &Path, kind: DiscKind) {
     }
 }
 
-fn copy_rom(project: &Project, rom: &[TreeFile], root: &Path) -> Result<u64, String> {
-    if rom.is_empty() {
+/// Copies the ROM content into the disc folder `root` (beside `VIDEO_TS` / `BDMV`) and returns its bytes.
+fn copy_rom(project: &Project, rom: &TreeContent, root: &Path) -> Result<u64, String> {
+    if rom.files.is_empty() && rom.folders.is_empty() {
         return Ok(0);
     }
     // A disc folder inside the content folder would become part of the content of the next build.
@@ -814,8 +807,14 @@ fn copy_rom(project: &Project, rom: &[TreeFile], root: &Path) -> Result<u64, Str
             "the output folder is inside the ROM content folder; choose another place".to_string(),
         );
     }
+    for folder in &rom.folders {
+        let mut target = root.to_path_buf();
+        target.extend(folder.split('/'));
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("ROM content: {}: {e}", target.display()))?;
+    }
     let mut bytes = 0_u64;
-    for file in rom {
+    for file in &rom.files {
         stop_before_step()?;
         let mut target = root.to_path_buf();
         target.extend(file.path.split('/'));
@@ -858,7 +857,7 @@ fn build_bd_folder(
 /// Build the `BDMV` folder next to the image (`<name>.files`), then write a UDF 2.50 image of it.
 fn build_bd_iso(
     project: &Project,
-    (iso, rom): (&Path, &[TreeFile]),
+    (iso, rom): (&Path, &TreeContent),
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
@@ -881,7 +880,8 @@ fn build_bd_iso(
         collect_dirs(&folder, &signing_folder, &mut dirs)?;
         collect_tree(&folder, &signing_folder, &mut files)?;
     }
-    files.extend(rom.iter().cloned());
+    files.extend(rom.files.iter().cloned());
+    dirs.extend(rom.folders.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1027,7 +1027,7 @@ fn build_video_ts_checked(
 
 fn build_dvd_iso(
     project: &Project,
-    (iso, rom): (&Path, &[TreeFile]),
+    (iso, rom): (&Path, &TreeContent),
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
@@ -1070,7 +1070,7 @@ const ECC_BLOCK_SECTORS: u32 = 16;
 /// `VIDEO_TS.IFO` / `.BUP`) and the image is written again. Returns the image's sectors and its layer break.
 fn write_dvd_image_with_break(
     (project, dvd): (&Project, &disccraft_dvd::DvdBuildReport),
-    (folder, rom, label): (&Path, &[TreeFile], &str),
+    (folder, rom, label): (&Path, &TreeContent, &str),
     image: &Path,
     note: &Path,
 ) -> Result<(u32, Option<layer::LayerBreak>), String> {
@@ -1107,7 +1107,7 @@ fn write_dvd_image_with_break(
 /// what was written of it is no image.
 fn write_dvd_image(
     folder: &Path,
-    rom: &[TreeFile],
+    rom: &TreeContent,
     label: &str,
     image: &Path,
     gaps: &[(String, u32)],
@@ -1131,7 +1131,7 @@ fn write_dvd_image(
 /// [`write_dvd_image`] of the video files `files` (named as on the disc, in the disc's order).
 fn write_dvd_files(
     files: &[ImageFile],
-    rom: &[TreeFile],
+    rom: &TreeContent,
     label: &str,
     image: &Path,
     gaps: &[(String, u32)],
@@ -1156,7 +1156,7 @@ fn write_dvd_files(
 /// (M14.4, [`disccraft_ddp::LAYER_FOLDERS`]).
 fn build_dvd_ddp(
     project: &Project,
-    (dir, rom): (&Path, &[TreeFile]),
+    (dir, rom): (&Path, &TreeContent),
     (cache, started): (&Path, Instant),
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
@@ -1242,7 +1242,7 @@ mod tests {
         move_project_cache, project_cache_dir,
     };
     use disccraft_project::{DiscKind, Project};
-    use disccraft_udf::tree::TreeFile;
+    use disccraft_udf::tree::{TreeContent, TreeFile};
     use std::error::Error;
     use std::path::{Path, PathBuf};
 
@@ -1456,14 +1456,24 @@ mod tests {
             path,
             source: PathBuf::from("x"),
         };
-        let fits = vec![file(format!("おまけ/{}.txt", "あ".repeat(123)))];
+        let content = |path: String| TreeContent {
+            files: vec![file(path)],
+            folders: Vec::new(),
+        };
+        let fits = content(format!("おまけ/{}.txt", "あ".repeat(123)));
         assert!(super::check_rom_names(&fits).is_ok());
         let long = format!("おまけ/写真/{}.txt", "あ".repeat(124));
-        let said = super::check_rom_names(&[file(long.clone())])
+        let said = super::check_rom_names(&content(long.clone()))
             .err()
             .ok_or("a name of 128 characters")?;
         assert!(said.contains(&long) && said.contains("too long"), "{said}");
-        assert!(super::check_rom_names(&[file(format!("a/{}", "x".repeat(255)))]).is_err());
+        assert!(super::check_rom_names(&content(format!("a/{}", "x".repeat(255)))).is_err());
+        // M6.791: a folder without files is on the disc too, so its name counts as well.
+        let folder = TreeContent {
+            files: Vec::new(),
+            folders: vec!["あ".repeat(128)],
+        };
+        assert!(super::check_rom_names(&folder).is_err());
 
         // Through a build: the source is missing, so a build that got as far as transcoding would say that.
         let dir = disccraft_test_support::TempDir::new("build-rom-names")?;

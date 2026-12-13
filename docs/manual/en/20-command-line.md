@@ -82,5 +82,6 @@ cargo run -p disccraft-cli -- disc-info [--recorder E:]
 - `disc-info` outputs information reported by the drive about the disc in the recorder: media IDs for DVD+R and DVD+RW,
   whether it is blank, appendable, or closed, the number of sessions, start and size per track, whether space is
   reserved, if it is empty, the next write position, the last written sector, and for dual-layer discs, layer 0 (a
-  previous interrupted write might exist on a blank DVD+R DL). Nothing is written. Use this to check what remains on a
+  previous interrupted write might exist on a blank DVD+R DL), and for rewritable discs, the sizes that the drive can
+  format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).

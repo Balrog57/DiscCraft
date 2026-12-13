@@ -264,12 +264,21 @@ fn h264_coded_as_fields_is_read_in_frames_and_goes_on_the_disc_as_it_is() {
             // M6.781: on a disc too.
             assert_eq!(as_it_is(&ffmpeg, &dir, &copy, &whole), FRAMES, "{name}");
         } else {
+            // M6.788: those before the next group of pictures are encoded, the others go on the disc as they are.
             let format = disccraft_dvd::BdVideoFormat::of_video(BdVideo::Hd1080i59).unwrap();
-            assert_eq!(
-                disccraft_dvd::bd_mismatch(&copy, format),
-                Some(disccraft_dvd::BdMismatch::Start),
-                "{name}"
-            );
+            assert_eq!(disccraft_dvd::bd_mismatch(&copy, format), None, "{name}");
+            let out = dir.join(format!("{name}-disc"));
+            let _ = build_bdmv(&disc(&copy, false), &out).unwrap();
+            assert!(!encodes(&out).is_empty(), "{name}");
+            let made = frame_md5s(&ffmpeg, &out.join("BDMV/STREAM/00001.m2ts"));
+            assert_eq!(made.len(), FRAMES - 10, "{name}");
+            let own = made
+                .iter()
+                .rev()
+                .zip(whole.iter().rev())
+                .take_while(|(made, whole)| made == whole)
+                .count();
+            assert!((FRAMES / 2..FRAMES - 10).contains(&own), "{name}: {own}");
         }
         let at = |path: &Path, time: f64| disccraft_transcode::frame_at(path, time).unwrap().2;
         for frame in [12, 20, 33, 44] {

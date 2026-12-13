@@ -89,9 +89,9 @@ fn check_menu(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
 }
 
 /// M6.529: a menu's Resume (a button's, or its end action) goes back to a title only when the menu is shown from
-/// one. On a DVD that is a title's Menu button (its menu remote: this menu, or the last menu) or the Title button;
-/// on a Blu-ray, a pop-up over the title, or the menu the Top Menu key opens (the Title button's, else the first
-/// menu). Shown any other way, Resume does nothing there.
+/// one. On a DVD that is a title's Menu button (its menu remote: this menu, or the last menu, as a slideshow's) or the
+/// Title button; on a Blu-ray, a pop-up over the title, or the menu the Top Menu key opens (the Title button's, else the
+/// first menu). Shown any other way, Resume does nothing there.
 fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     let resumes = menu.end_action == Link::Resume
         || menu
@@ -117,10 +117,12 @@ fn check_resume(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
         };
         menu.popup || top_menu
     } else {
+        let timelines = project.timelines.values().map(|found| &found.menu_remote);
+        let slideshows = project.slideshows.values().map(|found| &found.menu_remote);
         shows_this(&project.settings.title_remote)
-            || project.timelines.values().any(|timeline| {
-                shows_this(&timeline.menu_remote) || timeline.menu_remote == Link::LastMenu
-            })
+            || timelines
+                .chain(slideshows)
+                .any(|remote| shows_this(remote) || *remote == Link::LastMenu)
     };
     if !reached {
         problems.push(warning(
@@ -529,6 +531,16 @@ mod tests {
                 button: None,
             };
         }
+        assert!(!has_warning_code(
+            &problems_for(&project),
+            "resumeUnreachable"
+        ));
+
+        // A slideshow's Menu button shows the last menu, whichever it is.
+        if let Some(found) = project.timeline_mut(timeline) {
+            found.menu_remote = Link::NotSet;
+        }
+        let _ = project.add_slideshow(None)?;
         assert!(!has_warning_code(
             &problems_for(&project),
             "resumeUnreachable"

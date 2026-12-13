@@ -3,7 +3,7 @@
 use crate::desc::{self, Extent, Fid};
 use crate::iso9660::{self, DirEntry, PvdParams};
 use crate::rom::{RomTree, RootRefs};
-use crate::tree::TreeFile;
+use crate::tree::TreeContent;
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
@@ -180,14 +180,14 @@ pub fn write_dvd_iso(
     out: &Path,
     unix_time: i64,
 ) -> Result<IsoReport, UdfError> {
-    write_dvd_iso_with_rom(video_ts, &[], label, out, unix_time)
+    write_dvd_iso_with_rom(video_ts, &TreeContent::default(), label, out, unix_time)
 }
 
 /// The names in the root of a DVD-Video image that DVD-ROM content may not use.
 pub const DVD_ROOT_NAMES: [&str; 2] = ["VIDEO_TS", "AUDIO_TS"];
 
-/// Write a DVD-Video ISO image with DVD-ROM content: `rom` files (paths with `/` between folder names) that a
-/// computer sees in the root beside `VIDEO_TS`. They are placed after the video files, which stay where they
+/// Write a DVD-Video ISO image with DVD-ROM content: `rom` files and folders (paths with `/` between folder names)
+/// that a computer sees in the root beside `VIDEO_TS`. They are placed after the video files, which stay where they
 /// are without the content.
 ///
 /// # Errors
@@ -196,7 +196,7 @@ pub const DVD_ROOT_NAMES: [&str; 2] = ["VIDEO_TS", "AUDIO_TS"];
 /// named `VIDEO_TS`, a path more than seven folders deep, a file of 4 GB or more).
 pub fn write_dvd_iso_with_rom(
     video_ts: &[ImageFile],
-    rom: &[TreeFile],
+    rom: &TreeContent,
     label: &str,
     out: &Path,
     unix_time: i64,
@@ -213,7 +213,7 @@ pub fn write_dvd_iso_with_rom(
 pub fn write_dvd_iso_with_gaps(
     video_ts: &[ImageFile],
     gaps: &[(String, u32)],
-    rom: &[TreeFile],
+    rom: &TreeContent,
     label: &str,
     out: &Path,
     unix_time: i64,
@@ -1677,11 +1677,12 @@ mod tests {
         Ok(files)
     }
 
-    /// DVD-ROM content files under `dir/rom`: (path in the image, bytes).
+    /// DVD-ROM content files under `dir/rom`: (path in the image, bytes), and the folders `folders`.
     fn rom_files(
         dir: &Path,
         content: &[(&str, Vec<u8>)],
-    ) -> Result<Vec<crate::tree::TreeFile>, UdfError> {
+        folders: &[&str],
+    ) -> Result<super::TreeContent, UdfError> {
         let root = dir.join("rom");
         fs::create_dir_all(&root).map_err(|e| io_error("rom", e))?;
         let mut files = Vec::new();
@@ -1693,7 +1694,10 @@ mod tests {
                 source,
             });
         }
-        Ok(files)
+        Ok(super::TreeContent {
+            files,
+            folders: folders.iter().map(|path| (*path).to_string()).collect(),
+        })
     }
 
     /// M13.11: DVD-ROM content is in both file systems beside VIDEO_TS, with its own names in UDF (Japanese too)
@@ -1714,7 +1718,14 @@ mod tests {
             ("Extras/\u{65e5}\u{672c}\u{8a9e}.txt", vec![0x22_u8; 100]),
             ("Extras/Pictures/EMPTY.DAT", Vec::new()),
         ];
-        let rom = rom_files(dir, &content)?;
+        // M6.791: the folders without files are there too, one of them in a folder that has some.
+        let folders = [
+            "Extras",
+            "Extras/Nothing yet",
+            "Projects/\u{7a7a}",
+            "Saved games",
+        ];
+        let rom = rom_files(dir, &content, &folders)?;
         let plain = dir.join("plain.iso");
         let with_rom = dir.join("rom.iso");
         let _ = write_dvd_iso(&video_ts, "TEST", &plain, 0)?;
@@ -1761,16 +1772,31 @@ mod tests {
         }
         assert_eq!(udf.len(), 8);
         assert_eq!(iso.len(), 8);
+        let source = crate::browse::ImageSource::open(std::slice::from_ref(&with_rom))?;
+        let mut listed = crate::browse::list_all(&source)?.folders;
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                "Extras",
+                "Extras/Nothing yet",
+                "Extras/Pictures",
+                "Projects",
+                "Projects/\u{7a7a}",
+                "Saved games",
+                "VIDEO_TS",
+            ]
+        );
 
-        // The volume counts its directories (root, VIDEO_TS, Extras, Pictures) and files.
+        // The volume counts its directories (the root and those) and files.
         let lvid = read_test_sector(&with_rom, super::LVID_SECTOR)?;
         let u32_at =
             |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
         assert_eq!(u32_at(&lvid, 120), 8, "files");
-        assert_eq!(u32_at(&lvid, 124), 4, "directories");
+        assert_eq!(u32_at(&lvid, 124), 8, "directories");
         verify_vds_and_anchors(&with_rom, report.sectors)?;
 
-        // The path table: root, EXTRAS and VIDEO_TS in the root, PICTURES in EXTRAS (number 2).
+        // The path table: root, the folders in the root, then those in EXTRAS (number 2) and PROJECTS (3).
         let table = read_test_sector(&with_rom, super::iso9660::PATH_TABLE_L_SECTOR)?;
         let mut rows = Vec::new();
         let mut at = 0;
@@ -1787,8 +1813,12 @@ mod tests {
             vec![
                 ("\0".to_string(), 1),
                 ("EXTRAS".to_string(), 1),
+                ("PROJECTS".to_string(), 1),
+                ("SAVED_GA".to_string(), 1),
                 ("VIDEO_TS".to_string(), 1),
+                ("NOTHING".to_string(), 2),
                 ("PICTURES".to_string(), 2),
+                ("DIR".to_string(), 3),
             ]
         );
         Ok(())
@@ -1812,7 +1842,7 @@ mod tests {
                 .iter()
                 .map(|(path, bytes)| (path.as_str(), bytes.clone()))
                 .collect();
-            let rom = rom_files(&dir, &borrowed)?;
+            let rom = rom_files(&dir, &borrowed, &[])?;
             let out = dir.join("large.iso");
             let report = super::write_dvd_iso_with_rom(&video_ts, &rom, "TEST", &out, 0)?;
             let udf = list_udf(&out)?;

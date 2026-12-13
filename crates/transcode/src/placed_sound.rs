@@ -23,29 +23,103 @@ pub(crate) struct Run {
     pub(crate) frame: u64,
 }
 
+/// How long the sound frames of a stream are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameLength {
+    /// The samples of one, and how many there are a second (M6.854: at 44.1 kHz a frame is no whole number of the
+    /// clock's ticks, so frames counted in those move away from their times).
+    pub(crate) samples: i64,
+    pub(crate) rate: i64,
+}
+
+impl FrameLength {
+    /// Frames of `ticks` of the clock (90 kHz; 0: not known).
+    pub(crate) fn of_ticks(ticks: i64) -> Self {
+        Self {
+            samples: ticks.max(0),
+            rate: 90_000,
+        }
+    }
+
+    /// How long `frames` of them last (90 kHz).
+    pub(crate) fn ticks(self, frames: i64) -> i64 {
+        let rate = i128::from(self.rate.max(1));
+        let ticks = i128::from(self.samples) * i128::from(frames) * 90_000;
+        i64::try_from((ticks + rate / 2).div_euclid(rate)).unwrap_or(i64::MAX)
+    }
+}
+
 /// The runs of the sound frames that are heard at `times` (90 kHz, in the file's order; `None`: after the one before):
 /// a new one where a frame is off from where the ones before it put it by more than half a frame (and a hundredth of a
 /// second, as a clock may be a little uneven).
-pub(crate) fn runs(times: &[Option<i64>], length: i64) -> Vec<Run> {
+///
+/// M6.854: only when none of the frames of a second from there on is where those before put it. Some programs write
+/// times that are up to 60 ms off in turn, of sound that has no gap (an MPEG-1 program stream of ffmpeg's, for one): a tenth of it and
+/// more was cut or silent. Near the end, where too few are left to tell, such times are left as they are. (A disc that
+/// gets the sound as it is goes by the same rule: M6.826, `in_time` in disccraft-dvd's `demux`.)
+pub(crate) fn runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
+    let ticks = length.ticks(1).max(1);
+    let second = usize::try_from((90_000 + ticks - 1) / ticks).unwrap_or(usize::MAX);
+    agreed_runs(times, length, second)
+}
+
+/// The runs a new one of which starts wherever a frame is off: [`runs`] before M6.854, and how the media reader plays a
+/// stream.
+pub(crate) fn strict_runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
+    agreed_runs(times, length, 1)
+}
+
+/// The runs that start where none of the `agreeing` frames from there on is where the ones before put it.
+fn agreed_runs(times: &[Option<i64>], length: FrameLength, agreeing: usize) -> Vec<Run> {
     // Frames of no known length follow each other.
-    let allowed = if length > 0 {
-        (length / 2).max(900)
+    let allowed = if length.samples > 0 {
+        (length.ticks(1) / 2).max(900)
     } else {
         i64::MAX
     };
     let mut runs: Vec<Run> = Vec::new();
-    for (frame, time) in (0_u64..).zip(times) {
-        let Some(at) = *time else {
+    let mut wavers = false;
+    for (frame, time) in times.iter().enumerate() {
+        let Some(mut at) = *time else {
             continue;
         };
-        let follows = runs.last().is_some_and(|run| {
-            let frames = i64::try_from(frame.saturating_sub(run.frame)).unwrap_or(i64::MAX);
-            let due = run.at.saturating_add(length.saturating_mul(frames));
-            at.saturating_sub(due).saturating_abs() <= allowed
-        });
-        if !follows {
-            runs.push(Run { at, frame });
+        if let Some(run) = runs.last() {
+            // How much later than where its run puts it the frame `number` is heard.
+            let off = |number: usize, time: i64| {
+                let frames = u64::try_from(number).unwrap_or(u64::MAX);
+                let frames = i64::try_from(frames.saturating_sub(run.frame)).unwrap_or(i64::MAX);
+                time.saturating_sub(run.at.saturating_add(length.ticks(frames)))
+            };
+            let first = off(frame, at);
+            if first.saturating_abs() <= allowed {
+                continue;
+            }
+            let ahead = times.get(frame..).unwrap_or_default();
+            // How much of it each of those is off too (negative: the other way).
+            let (mut least, mut returns) = (i64::MAX, false);
+            for (number, time) in (frame..).zip(ahead).take(agreeing) {
+                if let Some(time) = *time {
+                    let off = off(number, time);
+                    returns |= off.saturating_abs() <= allowed;
+                    least = least.min(off.saturating_mul(first.signum()));
+                }
+            }
+            // Where it was a second ago; frames off both ways by more are two gaps, unless the times waver anyway.
+            if returns || (wavers && least <= allowed) {
+                wavers = true;
+                continue;
+            }
+            if wavers {
+                if ahead.len() < agreeing {
+                    continue;
+                }
+                at = at.saturating_sub(first.saturating_sub(least.saturating_mul(first.signum())));
+            }
         }
+        runs.push(Run {
+            at,
+            frame: u64::try_from(frame).unwrap_or(u64::MAX),
+        });
     }
     runs
 }
@@ -108,6 +182,76 @@ impl PlacedSound {
             channels,
             places,
         })
+    }
+}
+
+/// A file some of whose sound streams are played where they are placed, and all else as the media reader reads it
+/// (M6.854).
+struct Steadied {
+    media: Arc<dyn MediaSource>,
+    info: MediaInfo,
+    sounds: Vec<Option<PlacedSound>>,
+}
+
+/// `media` with those of its sound streams that `sounds` holds played from there; `media` itself when it holds none.
+pub(crate) fn steadied(
+    media: Arc<dyn MediaSource>,
+    sounds: Vec<Option<PlacedSound>>,
+) -> Arc<dyn MediaSource> {
+    if sounds.iter().all(Option::is_none) {
+        return media;
+    }
+    let mut info = media.info().clone();
+    for (stream, sound) in info.audio_streams.iter_mut().zip(&sounds) {
+        if let Some(own) = sound
+            .as_ref()
+            .and_then(|sound| sound.info.audio_streams.first())
+        {
+            stream.channels = own.channels;
+        }
+    }
+    Arc::new(Steadied {
+        media,
+        info,
+        sounds,
+    })
+}
+
+impl MediaSource for Steadied {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn video_frame(
+        &self,
+        req: FrameRequest,
+    ) -> Result<Arc<filmcraft_frame::VideoFrame>, MediaError> {
+        self.media.video_frame(req)
+    }
+
+    fn audio(
+        &self,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, MediaError> {
+        match self.sounds.first() {
+            Some(Some(sound)) => sound.audio(start, frames, sample_rate),
+            _ => self.media.audio(start, frames, sample_rate),
+        }
+    }
+
+    fn audio_stream(
+        &self,
+        stream: usize,
+        start: i64,
+        frames: usize,
+        sample_rate: u32,
+    ) -> Result<AudioBuffer, MediaError> {
+        match self.sounds.get(stream) {
+            Some(Some(sound)) => sound.audio(start, frames, sample_rate),
+            _ => self.media.audio_stream(stream, start, frames, sample_rate),
+        }
     }
 }
 
@@ -184,7 +328,7 @@ impl MediaSource for PlacedSound {
 
 #[cfg(test)]
 mod tests {
-    use super::{Place, Run, parts, runs};
+    use super::{FrameLength, Place, Run, parts, runs, strict_runs};
     use crate::TICKS_PER_SECOND;
     use filmcraft_time::Tick;
 
@@ -192,18 +336,35 @@ mod tests {
         of.iter().copied().map(Some).collect()
     }
 
+    /// Ten minutes of AAC at 44.1 kHz (a frame is 2 089.8 ticks of the clock) are one run; with frames a whole number of
+    /// ticks long, a new one starts every half a minute.
+    #[test]
+    fn frames_of_a_broken_number_of_ticks_follow_each_other() {
+        let exact = FrameLength {
+            samples: 1_024,
+            rate: 44_100,
+        };
+        let even: Vec<i64> = (0..26_000).map(|frame| 500 + exact.ticks(frame)).collect();
+        assert_eq!(runs(&times(&even), exact), [Run { at: 500, frame: 0 }]);
+        assert!(runs(&times(&even), FrameLength::of_ticks(2_089)).len() > 15);
+    }
+
     /// Sound frames of 32 ms.
     #[test]
     fn runs_start_where_frames_do_not_follow() {
+        let length = FrameLength::of_ticks(2880);
         let even: Vec<i64> = (0..10).map(|frame| 500 + frame * 2880).collect();
-        assert_eq!(runs(&times(&even), 2880), [Run { at: 500, frame: 0 }]);
+        assert_eq!(runs(&times(&even), length), [Run { at: 500, frame: 0 }]);
         // A clock a little uneven, a frame without a time, and nothing.
         let uneven: Vec<Option<i64>> = (0..10)
             .map(|frame| (frame != 4).then_some(500 + frame * 2880 + frame % 3 * 400))
             .collect();
-        assert_eq!(runs(&uneven, 2880), [Run { at: 500, frame: 0 }]);
-        assert_eq!(runs(&[], 2880), []);
-        assert_eq!(runs(&times(&[0, 90_000]), 0), [Run { at: 0, frame: 0 }]);
+        assert_eq!(runs(&uneven, length), [Run { at: 500, frame: 0 }]);
+        assert_eq!(runs(&[], length), []);
+        assert_eq!(
+            runs(&times(&[0, 90_000]), FrameLength::of_ticks(0)),
+            [Run { at: 0, frame: 0 }]
+        );
         // Two frames lost, then one that starts 20 ms before the one before it ends.
         let broken: Vec<i64> = (0..3)
             .map(|frame| frame * 2880)
@@ -211,7 +372,7 @@ mod tests {
             .chain((0..2).map(|frame| 8 * 2880 - 1800 + frame * 2880))
             .collect();
         assert_eq!(
-            runs(&times(&broken), 2880),
+            runs(&times(&broken), length),
             [
                 Run { at: 0, frame: 0 },
                 Run {
@@ -224,6 +385,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// M6.854: times that waver by up to 60 ms (an MPEG-1 program stream of ffmpeg's) leave sound without a gap alone; one
+    /// where three frames are missing is where they are, though the times waver on.
+    #[test]
+    fn times_that_waver_are_no_gaps() {
+        let length = FrameLength::of_ticks(2880);
+        let waver = [0, -1200, 2100, -3600, 900, 1800, -2400];
+        let off = |frame: i64| {
+            let number = usize::try_from(frame).unwrap() % waver.len();
+            waver.get(number).copied().unwrap()
+        };
+        let even: Vec<i64> = (0..300)
+            .map(|frame| 9000 + frame * 2880 + off(frame))
+            .collect();
+        assert_eq!(runs(&times(&even), length), [Run { at: 9000, frame: 0 }]);
+        assert!(strict_runs(&times(&even), length).len() > 100);
+        let lossy: Vec<i64> = (0..100)
+            .chain(103..300)
+            .map(|frame| 9000 + frame * 2880 + off(frame))
+            .collect();
+        let found = runs(&times(&lossy), length);
+        let [_, after] = found.as_slice() else {
+            panic!("{found:?}");
+        };
+        assert!((99..=101).contains(&after.frame), "{found:?}");
+        // Within half a frame and the waver of where they are.
+        let due = 9000 + (i64::try_from(after.frame).unwrap() + 3) * 2880;
+        assert!((after.at - due).abs() <= 3600, "{found:?}");
+        // Steady times again, whose last frames are too few to tell.
+        let end: Vec<i64> = (0..40)
+            .map(|frame| frame * 2880)
+            .chain([41 * 2880 + 1800])
+            .collect();
+        assert_eq!(runs(&times(&end), length).len(), 2);
     }
 
     #[test]

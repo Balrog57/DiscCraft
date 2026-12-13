@@ -284,25 +284,43 @@ impl Volume {
     }
 }
 
+/// What an image holds.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// Its files.
+    pub files: Vec<DiscFile>,
+    /// Its folders (paths as a file's, the root not among them), those without files too.
+    pub folders: Vec<String>,
+}
+
 /// Lists the files of the UDF image `image` (every folder walked, the folders themselves not listed).
 ///
 /// # Errors
 ///
 /// When the image cannot be read or is not UDF as ECMA-167 has it.
 pub fn list_files(image: &ImageSource) -> Result<Vec<DiscFile>, UdfError> {
-    list_files_within(image, MAX_LISTING_BYTES)
+    list_all(image).map(|listing| listing.files)
 }
 
-/// [`list_files`], reading at most `budget` bytes of folders' identifiers. M6.706: when the metadata partition's
+/// Lists the files and the folders of the UDF image `image`.
+///
+/// # Errors
+///
+/// As [`list_files`].
+pub fn list_all(image: &ImageSource) -> Result<Listing, UdfError> {
+    list_within(image, MAX_LISTING_BYTES)
+}
+
+/// [`list_all`], reading at most `budget` bytes of folders' identifiers. M6.706: when the metadata partition's
 /// main copy cannot be listed, the listing is made again from its mirror (UDF 2.50 2.2.13: the same folders and
 /// entries, kept for this), within what is left of the budget; when that fails too, the error is the main copy's,
 /// or the mirror's when the image could not be read.
-fn list_files_within(image: &ImageSource, budget: u64) -> Result<Vec<DiscFile>, UdfError> {
+fn list_within(image: &ImageSource, budget: u64) -> Result<Listing, UdfError> {
     let mut budget = budget;
     let main_error = match read_volume(image, MetadataCopy::Main)
         .and_then(|volume| list_volume(image, &volume, &mut budget))
     {
-        Ok(files) => return Ok(files),
+        Ok(listing) => return Ok(listing),
         Err(error) => error,
     };
     match read_volume(image, MetadataCopy::Mirror) {
@@ -316,12 +334,12 @@ fn list_files_within(image: &ImageSource, budget: u64) -> Result<Vec<DiscFile>, 
     }
 }
 
-/// The files of `volume`, its folders' identifiers counted against `budget`.
+/// The files and folders of `volume`, its folders' identifiers counted against `budget`.
 fn list_volume(
     image: &ImageSource,
     volume: &Volume,
     budget: &mut u64,
-) -> Result<Vec<DiscFile>, UdfError> {
+) -> Result<Listing, UdfError> {
     let (reference, block) = volume.file_set;
     let fsd = image.sector(volume.sector(reference, block)?)?;
     expect_tag(&fsd, TAG_FILE_SET, "file set descriptor")?;
@@ -330,12 +348,12 @@ fn list_volume(
     let mut walk = Walk {
         image,
         volume,
-        files: Vec::new(),
+        listing: Listing::default(),
         seen: std::collections::HashSet::new(),
         budget,
     };
     walk.folder((root.reference, root.block), "", 0)?;
-    Ok(walk.files)
+    Ok(walk.listing)
 }
 
 /// The image's anchor, volume descriptors and partition maps, a metadata partition through its `copy`.
@@ -569,7 +587,7 @@ fn long_ad(buf: &[u8], at: usize) -> Result<LongAd, UdfError> {
 struct Walk<'a> {
     image: &'a ImageSource,
     volume: &'a Volume,
-    files: Vec<DiscFile>,
+    listing: Listing,
     /// The entries walked into (a folder that holds itself is not walked again).
     seen: std::collections::HashSet<(u16, u32)>,
     /// What is left of the bytes of folders' identifiers the listing may read.
@@ -648,7 +666,7 @@ impl Walk<'_> {
         };
         let bytes = listing.read(self.image, 0, usize::try_from(entry.size).unwrap_or(0))?;
         for fid in identifiers(&bytes)? {
-            if self.files.len() >= MAX_ENTRIES {
+            if self.listing.files.len() >= MAX_ENTRIES {
                 return Err(invalid("too many files"));
             }
             let path = if prefix.is_empty() {
@@ -657,11 +675,15 @@ impl Walk<'_> {
                 format!("{prefix}/{}", fid.name)
             };
             if fid.folder {
+                if self.listing.folders.len() >= MAX_ENTRIES {
+                    return Err(invalid("too many folders"));
+                }
+                self.listing.folders.push(path.clone());
                 self.folder(fid.icb, &path, depth + 1)?;
             } else {
                 let (file, entry_sector) = self.entry(fid.icb)?;
                 let pieces = self.pieces(&file, fid.icb.0)?;
-                self.files.push(DiscFile {
+                self.listing.files.push(DiscFile {
                     path,
                     size: file.size,
                     pieces,
@@ -807,7 +829,7 @@ fn io_error(path: &Path, error: &std::io::Error) -> UdfError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscFile, ImageSource, list_files, list_files_within};
+    use super::{DiscFile, ImageSource, list_files, list_within};
     use crate::image::{ImageFile, write_dvd_iso};
     use crate::tree::{TreeFile, write_udf250_iso};
     use std::error::Error;
@@ -983,14 +1005,14 @@ mod tests {
         let whole = blu_ray_image(dir.path(), &contents)?;
         let image = damaged(dir.path(), &whole, &[], "whole.iso")?;
         // Three folders: the root, BDMV and STREAM.
-        assert!(list_files_within(&image, 3 * 2048).is_ok());
-        assert!(list_files_within(&image, 3 * 2048 - 1).is_err());
+        assert!(list_within(&image, 3 * 2048).is_ok());
+        assert!(list_within(&image, 3 * 2048 - 1).is_err());
         // The main copy's files' entries damaged: its listing reads at least the root and BDMV before it fails, and
         // the mirror's then has too little left.
         let main_files: Vec<usize> = tagged(&whole, 266, Some(5)).into_iter().take(2).collect();
         let image = damaged(dir.path(), &whole, &main_files, "files.iso")?;
-        assert!(list_files_within(&image, 3 * 2048).is_err());
-        assert_eq!(list_files_within(&image, 6 * 2048)?.len(), contents.len());
+        assert!(list_within(&image, 3 * 2048).is_err());
+        assert_eq!(list_within(&image, 6 * 2048)?.files.len(), contents.len());
         Ok(())
     }
 

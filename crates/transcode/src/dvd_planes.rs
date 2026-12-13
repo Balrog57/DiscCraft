@@ -12,17 +12,17 @@
 //! 4:2:0 from two lines of the same field (13818-2 6.1.1.8: a 4:2:0 chroma line of an interlaced frame belongs to one
 //! field), the chroma is scaled a field at a time, and the colours are moved a field at a time.
 //!
-//! What the planes do not take is rendered through RGB as before: RGB pictures, 4:4:4, alpha, BT.2020 or HDR colours,
-//! odd sizes or places in the frame.
+//! What the planes do not take is rendered through RGB as before: RGB pictures, odd sizes or places in the frame. A progressive picture in HDR or BT.2020 colours is made BT.601's first, by a table (M12.71,
+//! [`crate::colour_table::standard_picture`]).
 
 use std::borrow::Cow;
 
 use filmcraft_color::Matrix;
-use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+use filmcraft_frame::VideoFrame;
 
 use crate::picture::{Target, target_geometry};
-use crate::plane_colour::{ColourMap, PlanePicture, colour_map_to, plane_picture};
-use crate::resample::Shrink;
+use crate::plane_colour::{ColourMap, PlanePicture, colour_map_to};
+use crate::resample::{Samples, Shrink};
 
 /// [`plane_frame420_as`], made smaller as a progressive picture is.
 #[cfg(test)]
@@ -46,12 +46,20 @@ pub(crate) fn plane_frame420_as(
     (max_quality, fields): (bool, bool),
     shrink: Shrink,
 ) -> Option<disccraft_mpeg2venc::Frame420> {
-    let map = colour_map_to(frame.color, Matrix::Bt601)?;
-    let picture = if fields {
-        field_picture(frame)?
-    } else {
-        plane_picture(frame)?
+    let Some(map) = colour_map_to(frame.color, Matrix::Bt601) else {
+        // M12.71: HDR and BT.2020, by a table of the conversion through RGB.
+        let standard = (!fields)
+            .then(|| crate::colour_table::standard_picture(frame, Matrix::Bt601))
+            .flatten()?;
+        return plane_frame420_as(
+            &standard,
+            (width, height),
+            target,
+            (max_quality, fields),
+            shrink,
+        );
     };
+    let (picture, map) = crate::plane_colour::mapped_picture(frame, map, fields)?;
     let (ow, oh) = (usize::from(width), usize::from(height));
     let geometry = target_geometry(
         frame.width,
@@ -94,8 +102,7 @@ pub(crate) fn plane_frame420_as(
             picture.u.into_owned(),
             picture.v.into_owned(),
         );
-        apply(
-            &map,
+        map.apply(
             (&mut y, &mut u, &mut v),
             (picture.width, picture.height),
             fields,
@@ -115,7 +122,14 @@ pub(crate) fn plane_frame420_as(
     // second).
     let part = match after {
         Some(map) if map.mixes() && !fills => {
-            Some(scaled_part(&map, &picture, (ow, oh), place, fields)?)
+            let part = scaled_part(
+                &map,
+                &picture,
+                (ow, oh),
+                place,
+                (max_quality, fields, shrink),
+            )?;
+            Some(part)
         }
         _ => None,
     };
@@ -137,7 +151,7 @@ pub(crate) fn plane_frame420_as(
     if let Some(map) = after {
         match &part {
             Some(part) => map.apply_with_part((&mut y, &mut u, &mut v), part, (ow, oh))?,
-            None => apply(&map, (&mut y, &mut u, &mut v), (ow, oh), fields)?,
+            None => map.apply((&mut y, &mut u, &mut v), (ow, oh), fields)?,
         }
     }
     Some(disccraft_mpeg2venc::Frame420 {
@@ -175,11 +189,18 @@ fn scaled(
             &mut out_y,
             ow,
             place,
-            (enlarge, shrink),
+            (Samples::Pixels, enlarge, shrink),
         )?;
     } else if max_quality {
         // M6.651: an interlaced picture's fields each filtered in its own lines, at its place in the frame.
-        crate::resample::scale_plane_fields_filtered(&picture.y, (sw, sh), &mut out_y, ow, place)?;
+        crate::resample::scale_plane_fields_filtered(
+            &picture.y,
+            (sw, sh),
+            &mut out_y,
+            ow,
+            place,
+            Samples::Pixels,
+        )?;
     } else {
         crate::hd::scale_plane_bilinear_as(&picture.y, (sw, sh), &mut out_y, ow, place, fields)?;
     }
@@ -193,6 +214,7 @@ fn scaled(
                 out,
                 ow / 2,
                 (x / 2, y / 2, w / 2, h / 2),
+                Samples::Chroma,
             )?;
         } else if fields {
             // Each field's chroma lines on their own: a quarter of the luma's lines each.
@@ -208,7 +230,7 @@ fn scaled(
                     half,
                     ow / 2,
                     (x / 2, y / 4, w / 2, h / 4),
-                    (enlarge, Shrink::Whole),
+                    (Samples::Chroma, enlarge, Shrink::Whole),
                 )?;
             }
             let [top, bottom] = &halves;
@@ -220,7 +242,7 @@ fn scaled(
                 out,
                 ow / 2,
                 (x / 2, y / 2, w / 2, h / 2),
-                (enlarge, shrink),
+                (Samples::Chroma, enlarge, shrink),
             )?;
         }
     }
@@ -228,50 +250,37 @@ fn scaled(
 }
 
 /// The luma's part of `picture`'s chroma for `map` ([`ColourMap::luma_part`]) scaled into `place` of an `ow` x `oh`
-/// luma plane as the luma is (bilinear; with `fields` from the chroma lines of each line's own field), none (128)
+/// luma plane as the luma is ([`scaled`]: M6.795, filtered too under "Use Maximum Render Quality", each chroma sample
+/// from where it lies; bilinear otherwise; with `fields` from the chroma lines of each line's own field), none (128)
 /// around it.
 fn scaled_part(
     map: &ColourMap,
     picture: &PlanePicture<'_>,
     (ow, oh): (usize, usize),
     place: (usize, usize, usize, usize),
-    fields: bool,
+    (max_quality, fields, shrink): (bool, bool, Shrink),
 ) -> Option<Vec<u8>> {
     let part = map.luma_part(&picture.u, &picture.v);
     let mut out = vec![128_u8; ow.checked_mul(oh)?];
-    crate::hd::scale_plane_bilinear_as(
-        &part,
-        (picture.width / 2, picture.height / 2),
-        &mut out,
-        ow,
-        place,
-        fields,
-    )?;
-    Some(out)
-}
-
-/// `map` applied to 4:2:0 planes of `width` x `height`: as a whole, or with `fields` a field at a time (each field's
-/// luma lines with its own chroma lines, a 4:2:0 picture of half the height).
-fn apply(
-    map: &ColourMap,
-    (y, u, v): (&mut Vec<u8>, &mut Vec<u8>, &mut Vec<u8>),
-    (width, height): (usize, usize),
-    fields: bool,
-) -> Option<()> {
-    if !fields {
-        return map.apply(
-            (y.as_mut_slice(), u.as_mut_slice(), v.as_mut_slice()),
-            (width, height),
-        );
+    let size = (picture.width / 2, picture.height / 2);
+    let samples = Samples::ChromaToPixels;
+    match (max_quality, fields) {
+        (true, true) => {
+            crate::resample::scale_plane_fields_filtered(&part, size, &mut out, ow, place, samples)?
+        }
+        (true, false) => crate::resample::scale_plane_filtered(
+            &part,
+            size,
+            &mut out,
+            ow,
+            place,
+            (samples, crate::resample::Enlarge::Lanczos, shrink),
+        )?,
+        _ => {
+            crate::hd::scale_plane_bilinear_as(&part, size, &mut out, ow, place, fields)?;
+        }
     }
-    let [mut y0, mut y1] = split_fields(y, width);
-    let [mut u0, mut u1] = split_fields(u, width / 2);
-    let [mut v0, mut v1] = split_fields(v, width / 2);
-    map.apply((&mut y0, &mut u0, &mut v0), (width, height / 2))?;
-    map.apply((&mut y1, &mut u1, &mut v1), (width, height / 2))?;
-    merge_fields([&y0, &y1], width, y)?;
-    merge_fields([&u0, &u1], width / 2, u)?;
-    merge_fields([&v0, &v1], width / 2, v)
+    Some(out)
 }
 
 /// The even lines and the odd lines of a plane `width` samples a row.
@@ -304,29 +313,20 @@ fn merge_fields([top, bottom]: [&[u8]; 2], width: usize, out: &mut [u8]) -> Opti
     Some(())
 }
 
-/// [`plane_picture`] of an interlaced picture: 4:2:2 chroma made 4:2:0 from two lines of the same field (4:2:0 line
-/// `j` belongs to field `j % 2` and is the mean of that field's lines `2·(j / 2)` and the next, which are frame lines
-/// `4·(j / 2) + j % 2` and two below). 4:2:0 as decoded (its lines already alternate between the fields).
+/// [`crate::plane_colour::plane_picture`] of an interlaced picture: 4:2:2 chroma (M6.790: of 8 to 16 bits) made 4:2:0 a field at a time,
+/// 4:2:0 line `j` from two lines of field `j % 2`. M6.790: as far from each as it is: in a field's lines a top field's
+/// chroma lines sit a quarter of a line below the first of the two luma lines they belong to, a bottom field's three
+/// quarters (H.264 figure 6-3; the places of 13818-2 6.1.1.8), so it takes three quarters of the nearer line and a
+/// quarter of the other. The mean of the two moved the two fields' colours half a frame line each, towards one
+/// another. 4:2:0 as decoded (its lines already alternate between the fields).
 pub(crate) fn field_picture(frame: &VideoFrame) -> Option<PlanePicture<'_>> {
-    let PixelData::Yuv8 {
-        planes: [_, u, v],
-        chroma: Chroma::C422,
-        alpha: None,
-    } = &frame.data
-    else {
-        // 4:2:0, and what the frame-based route turns away; 16-bit 4:2:2 goes through RGB.
-        return match &frame.data {
-            PixelData::Yuv8 {
-                chroma: Chroma::C420,
-                ..
-            } => plane_picture(frame),
-            _ => None,
-        };
-    };
-    let picture = plane_picture(frame)?;
+    let picture = crate::plane_colour::full_chroma(frame)?;
+    if picture.chroma_lines() != picture.height {
+        return Some(picture);
+    }
     let half = picture.width / 2;
     let lines = picture.height;
-    if half == 0 || lines < 4 || u.len() != half.checked_mul(lines)? || v.len() != u.len() {
+    if half == 0 || lines < 4 {
         return None;
     }
     let pair = |plane: &[u8]| -> Option<Vec<u8>> {
@@ -334,17 +334,23 @@ pub(crate) fn field_picture(frame: &VideoFrame) -> Option<PlanePicture<'_>> {
         for (j, row) in out.chunks_exact_mut(half).enumerate() {
             let first = 4 * (j / 2) + j % 2;
             let second = (first + 2).min(lines - 2 + j % 2);
-            let a = plane.get(first * half..(first + 1) * half)?;
-            let b = plane.get(second * half..(second + 1) * half)?;
-            for ((out, a), b) in row.iter_mut().zip(a).zip(b) {
-                *out = u8::try_from((u16::from(*a) + u16::from(*b)).div_ceil(2)).unwrap_or(u8::MAX);
+            let (near, far) = if j % 2 == 0 {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let near = plane.get(near * half..(near + 1) * half)?;
+            let far = plane.get(far * half..(far + 1) * half)?;
+            for ((out, near), far) in row.iter_mut().zip(near).zip(far) {
+                let sum = 3 * u16::from(*near) + u16::from(*far);
+                *out = u8::try_from((sum + 2) / 4).unwrap_or(u8::MAX);
             }
         }
         Some(out)
     };
     Some(PlanePicture {
-        u: Cow::Owned(pair(u)?),
-        v: Cow::Owned(pair(v)?),
+        u: Cow::Owned(pair(&picture.u)?),
+        v: Cow::Owned(pair(&picture.v)?),
         ..picture
     })
 }

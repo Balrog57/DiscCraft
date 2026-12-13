@@ -22,7 +22,7 @@ pub struct Sps {
     pub pixel_aspect: Option<(u32, u32)>,
     /// `num_units_in_tick` and `time_scale`, when the stream says them: a frame lasts two ticks.
     pub timing: Option<(u32, u32)>,
-    /// What a slice header's first fields depend on (M12.42, [`top_field_first_in_annex_b`]).
+    /// What a slice header's first fields depend on (M12.42, [`field_order_in_annex_b`]).
     pub slice: SliceSyntax,
     /// M6.556: `video_full_range_flag` (E.2.1): the samples use the whole 0–255 rather than 16–235.
     pub full_range: bool,
@@ -326,41 +326,78 @@ fn nal_units(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> + '_ {
     })
 }
 
-/// Whether the first picture of interlaced Annex B `data` (with its sequence parameter set `sps`) shows its top
-/// field first: M6.645, first by its picture timing SEI message's `pic_struct` when the stream has them (how it is
-/// shown, Table D-1; ffmpeg's libx264 writes the order there and can leave the order counts the other way); else
-/// (M12.42) a field picture's `bottom_field_flag` (the field coded first), or a frame's
-/// `delta_pic_order_cnt_bottom` (7.3.3; 8.2.1: the bottom field's order count less the top field's, negative when
-/// the bottom field comes first), the picture parameter set saying whether frames carry it (7.3.2.2). `None` when
-/// the stream does not say so this way (no picture parameter set or slice in `data`, a picture order count of type
-/// 1 or 2, a frame whose two fields have the same order count).
+/// What the first picture of an interlaced stream says of the order of its frame's two fields (`true`: the top one
+/// first), each `None` where it says nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FieldOrder {
+    /// By the two fields' order counts, the order in which a decoder gives them out (8.2.1), or by the parity of the
+    /// field that is coded first. Nothing when the two counts are the same (clause 8.2.1 lets them be).
+    pub counted: Option<bool>,
+    /// M6.645: by its picture timing SEI message's `pic_struct`, "only a hint" of how to display it (D.2.3, Table D-1).
+    pub hinted: Option<bool>,
+}
+
+impl FieldOrder {
+    /// Whether the top field is first: as hinted, or as counted where there is no hint.
+    #[must_use]
+    pub fn top_first(self) -> Option<bool> {
+        self.hinted.or(self.counted)
+    }
+
+    /// M6.799: the hint and the counts contradict each other, which Table D-1 does not allow: neither can be believed
+    /// ([`crate::shown_order`]).
+    #[must_use]
+    pub fn is_disputed(self) -> bool {
+        matches!((self.counted, self.hinted), (Some(counted), Some(hinted)) if counted != hinted)
+    }
+}
+
+/// Whether the first picture of interlaced Annex B `data` (with its sequence parameter set `sps`) shows its top field
+/// first ([`FieldOrder::top_first`]); `None` when the stream does not say.
+#[must_use]
 pub fn top_field_first_in_annex_b(data: &[u8], sps: &Sps) -> Option<bool> {
+    field_order_in_annex_b(data, sps).top_first()
+}
+
+/// What the first picture of interlaced Annex B `data` (with its sequence parameter set `sps`) says of the order of its
+/// fields. Counted (M12.42): a field picture's `bottom_field_flag` (the field coded first), or a frame's
+/// `delta_pic_order_cnt_bottom` (7.3.3; 8.2.1: the bottom field's order count less the top field's, negative when
+/// the bottom field comes first), the picture parameter set saying whether frames carry it (7.3.2.2); nothing when
+/// the stream does not say so this way (no picture parameter set or slice in `data`, a picture order count of type
+/// 1 or 2, a frame whose two fields have the same order count). Hinted (M6.645): its picture timing SEI message's
+/// `pic_struct`, when the stream has them.
+#[must_use]
+pub fn field_order_in_annex_b(data: &[u8], sps: &Sps) -> FieldOrder {
     // Each picture parameter set's id and whether frames say their bottom field's order count.
     let mut parameter_sets: Vec<(u32, bool)> = Vec::new();
-    let mut shown = None;
+    let mut hinted = None;
     for (kind, payload) in nal_units(data) {
         match kind {
             6 => {
                 if let Some(delays) = sps.pic_timing {
-                    shown = shown.or_else(|| shown_top_field_first(payload, delays));
+                    hinted = hinted.or_else(|| shown_top_field_first(payload, delays));
                 }
             }
             8 => {
                 let mut bits = Bits::new(payload);
-                let id = bits.ue()?;
-                let _sps_id = bits.ue()?;
-                let _entropy = bits.read(1)?;
-                let bottom_present = bits.read(1)? == 1;
-                parameter_sets.push((id, bottom_present));
+                let mut read = || {
+                    let id = bits.ue()?;
+                    let _sps_id = bits.ue()?;
+                    let _entropy = bits.read(1)?;
+                    Some((id, bits.read(1)? == 1))
+                };
+                parameter_sets.extend(read());
             }
             1 | 5 => {
-                return shown
-                    .or_else(|| slice_top_field_first(payload, kind == 5, sps, &parameter_sets));
+                return FieldOrder {
+                    counted: slice_top_field_first(payload, kind == 5, sps, &parameter_sets),
+                    hinted,
+                };
             }
             _ => {}
         }
     }
-    None
+    FieldOrder::default()
 }
 
 /// M6.645: the field an SEI NAL unit's picture timing message (payload type 1, D.1.3) shows first: its `pic_struct`
@@ -399,7 +436,7 @@ fn sei_number(bits: &mut Bits<'_>) -> Option<u32> {
     }
 }
 
-/// [`top_field_first_in_annex_b`] from a slice header's first fields (7.3.3).
+/// [`FieldOrder::counted`], from a slice header's first fields (7.3.3).
 fn slice_top_field_first(
     payload: &[u8],
     idr: bool,
@@ -803,6 +840,41 @@ pub(crate) mod tests {
             top_field_first_in_annex_b(&stream_with_timing(3, bottom), &untimed),
             Some(false)
         );
+        // M6.799: the two may not contradict each other (Table D-1); equal counts and a hint, or one of them alone, do
+        // not.
+        for (stream, counted, hinted, disputed) in [
+            (stream_with_timing(3, bottom), Some(false), Some(true), true),
+            (stream_with_timing(5, bottom), Some(false), Some(true), true),
+            (stream_with_timing(4, top), Some(true), Some(false), true),
+            (stream_with_timing(3, top), Some(true), Some(true), false),
+            (
+                stream_with_timing(4, bottom),
+                Some(false),
+                Some(false),
+                false,
+            ),
+            (stream_with_timing(0, bottom), Some(false), None, false),
+            (
+                stream_with_timing(4, "0 1 00000 1"),
+                None,
+                Some(false),
+                false,
+            ),
+            // Field pictures: the bottom one coded first, hinted as a top one; and as what it is.
+            (stream_with_timing(1, "1 1"), Some(false), Some(true), true),
+            (
+                stream_with_timing(2, "1 1"),
+                Some(false),
+                Some(false),
+                false,
+            ),
+            (stream(true, top), Some(true), None, false),
+        ] {
+            let order = field_order_in_annex_b(&stream, &sps);
+            assert_eq!(order, FieldOrder { counted, hinted });
+            assert_eq!(order.is_disputed(), disputed, "{order:?}");
+            assert_eq!(order.top_first(), hinted.or(counted));
+        }
         // Cut anywhere: no panic.
         let whole = stream_with_timing(4, top);
         for len in 0..whole.len() {

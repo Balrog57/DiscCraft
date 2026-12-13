@@ -5,15 +5,9 @@ use std::path::Path;
 use disccraft_ifo::{
     AudioAttr, AudioCoding, BcdTime, Cell, CellAddress, MenuPgc, Pgc, Standard, VmCommand, VmgMenus,
 };
-use disccraft_menu::{
-    ButtonGeometry, MenuPictures, RenderedMenu, ThumbnailPicture, render_disc_menu,
-};
-use disccraft_mpeg2venc::{
-    Standard as StillStandard, StillOptions, encode_still,
-    encoder::{Encoder, EncoderConfig},
-    rgb_to_frame420,
-};
-use disccraft_nav::{CompiledNav, MenuNav};
+use disccraft_menu::{ButtonGeometry, MenuPictures, RenderedMenu, render_disc_menu};
+use disccraft_mpeg2venc::{Standard as StillStandard, StillOptions, encode_still, rgb_to_frame420};
+use disccraft_nav::{CompiledNav, HiddenKind, MenuNav};
 use disccraft_project::{
     LETTERBOX_MOST_BUTTONS, MAX_MENU_AUDIO_SECONDS, MAX_MENU_SECONDS, Menu, MenuBackground, Project,
 };
@@ -25,15 +19,16 @@ use disccraft_psmux::mux::{
 };
 use disccraft_psmux::sink::MemorySink;
 use disccraft_spu::{Bitmap, SpuParams, encode_spu};
-use disccraft_transcode::{Standard as TranscodeStandard, for_each_frame};
+use disccraft_transcode::Standard as TranscodeStandard;
 
-use crate::thumbnails::{MovingThumbnails, pictures, still_thumbnails};
+use crate::thumbnails::{pictures, still_thumbnails};
 use crate::{DvdError, output, vm_commands};
 
 mod hd_cache;
+mod play;
+use play::{Play, PlayFormat};
 
 const START_DTS: i64 = 8_100_000;
-const QUANTISER_SCALE_CODE: u8 = 4;
 const MAX_STILL_BYTES: usize = 224 * 1024;
 const NTSC_FPS_NUM: f64 = 30000.0;
 const NTSC_FPS_DEN: f64 = 1001.0;
@@ -80,7 +75,7 @@ pub(crate) fn build_menus(
             ..Pgc::default()
         };
         pgcs.push(MenuPgc {
-            title_menu: false,
+            title_menu: hidden.kind == HiddenKind::TitleButton,
             pgc,
         });
     }
@@ -169,7 +164,6 @@ fn build_still_menu_vob(
 
     let options = StillOptions {
         standard: still_standard(standard),
-        quantiser_scale_code: QUANTISER_SCALE_CODE,
         max_bytes: MAX_STILL_BYTES,
         wide: project.menus_wide(),
     };
@@ -278,6 +272,7 @@ fn build_motion_menu_vob(
         first,
         video: video_data,
         audio,
+        loop_start,
     } = motion_parts(context, menu)?;
 
     let video = parse_video(&video_data, START_DTS).map_err(|err| mux_menu_error(menu, err))?;
@@ -311,7 +306,8 @@ fn build_motion_menu_vob(
         video_data: &video_data,
         audio: audio.iter().map(AudioSource::Lpcm).collect(),
         audio_start_pts: first_pts,
-        cell_starts: motion_cell_starts(menu),
+        // One cell, or two split at the loop point, where a GOP starts.
+        cell_starts: std::iter::once(0).chain(loop_start).collect(),
         vob_id,
         ntsc: standard == Standard::Ntsc,
         subpictures,
@@ -342,6 +338,9 @@ pub struct MotionMenu {
     pub video: Vec<u8>,
     /// The menu audio as 48 kHz 16-bit stereo LPCM, cut or padded to the menu's length.
     pub audio: Option<LpcmStream>,
+    /// Where the later plays start (27 MHz from the first picture): the picture at the menu's loop point, where a GOP
+    /// starts (M6.804). `None`: from the first picture.
+    pub loop_start: Option<i64>,
 }
 
 /// Encodes one play of a motion menu (see [`Menu::is_motion`]): its video background, or its still picture with
@@ -373,6 +372,9 @@ pub struct HdMotionMenu {
     pub units: Vec<disccraft_transcode::hd::AccessUnit>,
     /// The menu audio as 48 kHz 16-bit stereo LPCM, cut or padded to the menu's length.
     pub audio: Option<LpcmStream>,
+    /// The time of the picture at the menu's loop point, in the access units' time. Later plays start on the last
+    /// picture up to it a player can start decoding at. `None`: from the first picture.
+    pub loop_start: Option<i64>,
 }
 
 /// Encodes one play of a motion menu (see [`Menu::is_motion`]) as H.264 of `options`' size and rate (an HD
@@ -400,77 +402,22 @@ pub fn encode_hd_motion_menu(
     };
     let rate = (options.fps_num, options.fps_den);
     let frames = hd_frame_count(seconds, rate).map_err(|err| invalid_menu(menu, err))?;
+    let play = Play::open(project, menu, source, PlayFormat::Hd(options));
+    // Also with a play kept in the cache: the buttons' geometry and highlight.
+    let first = play.first().map_err(|err| unsupported_menu(menu, err))?;
+    let loop_frame = play::loop_frame(menu, rate, frames);
     let cache = hd_motion_cache(&context, menu, options);
-    let kept = cache.as_ref().and_then(hd_cache::HdMotionCache::read);
-    // Kept: only the first picture (the buttons' geometry and highlight) is made again.
-    let mut encoder = match kept {
-        Some(_) => None,
-        None => Some(
-            disccraft_transcode::hd::H264Frames::new(options)
-                .map_err(|err| unsupported_menu(menu, err))?,
-        ),
-    };
-    let frames = if encoder.is_some() { frames } else { 1 };
-    let moving = menu
-        .plays_buttons()
-        .then(|| MovingThumbnails::open(project, menu));
-    let still = if moving.is_some() {
-        Vec::new()
-    } else {
-        still_thumbnails(project, menu)
-    };
-    let (width, height) = disccraft_project::frame_size(&project.settings);
-    let mut first: Option<RenderedMenu> = None;
-    let mut frame = |index: u64, background: Option<&[u8]>| -> Result<(), String> {
-        let now = moving
-            .as_ref()
-            .map(|moving| moving.frames_at(hd_seconds(index, rate)));
-        let thumbnails = pictures(now.as_deref().unwrap_or(&still));
-        let rendered = render_disc_menu(
-            project,
-            menu,
-            MenuPictures {
-                background: background.map(|rgb| (rgb, usize::from(width), usize::from(height))),
-                thumbnails: &thumbnails,
-            },
-        )
-        .map_err(|err| err.to_string())?;
-        if let Some(encoder) = encoder.as_mut() {
-            encoder
-                .push_rgb(&rendered.rgb)
-                .map_err(|err| err.to_string())?;
-        }
-        if first.is_none() {
-            first = Some(rendered);
-        }
-        Ok(())
-    };
-    match source {
-        MotionSource::Video { path, .. } => {
-            disccraft_transcode::hd::for_each_hd_frame(path, options, frames, &mut |index, rgb| {
-                frame(index, Some(rgb))
-            })
-            .map_err(|err| unsupported_menu(menu, err))?;
-        }
-        MotionSource::Still { .. } => {
-            for index in 0..frames {
-                frame(index, None).map_err(|err| unsupported_menu(menu, err))?;
-            }
-        }
-    }
-    let first = first.ok_or_else(|| invalid_menu(menu, "motion menu produced no frames"))?;
-    let (data, units) = match (kept, encoder) {
-        (Some(kept), _) => kept,
-        (None, Some(encoder)) => {
-            let (data, units) = encoder
-                .finish()
+    let (data, units) = match cache.as_ref().and_then(hd_cache::HdMotionCache::read) {
+        Some(kept) => kept,
+        None => {
+            let (data, units) = play
+                .hd_video(options, frames, loop_frame)
                 .map_err(|err| unsupported_menu(menu, err))?;
             if let Some(cache) = &cache {
                 cache.store(options.codec, &data, &units);
             }
             (data, units)
         }
-        (None, None) => return Err(invalid_menu(menu, "motion menu has no encoder")),
     };
     let audio = menu_audio(&context, menu, seconds)?;
     Ok(HdMotionMenu {
@@ -478,6 +425,7 @@ pub fn encode_hd_motion_menu(
         data,
         units,
         audio,
+        loop_start: loop_frame.and_then(|frame| play::frame_time(frame, rate, 90_000)),
     })
 }
 
@@ -508,12 +456,6 @@ fn hd_frame_count(seconds: f64, (num, den): (u32, u32)) -> Result<u64, DvdError>
     Ok(rounded as u64)
 }
 
-/// The time of frame `index` at `rate`, in seconds.
-fn hd_seconds(index: u64, (num, den): (u32, u32)) -> f64 {
-    // Frame counts of a menu are small; the float holds them exactly.
-    index as f64 * f64::from(den) / f64::from(num.max(1))
-}
-
 /// The pictures and sound of one play of a motion menu.
 fn motion_parts(context: &MenuContext<'_>, menu: &Menu) -> Result<MotionMenu, DvdError> {
     let (project, standard) = (context.project, context.standard);
@@ -522,28 +464,30 @@ fn motion_parts(context: &MenuContext<'_>, menu: &Menu) -> Result<MotionMenu, Dv
         MotionSource::Video { seconds, .. } | MotionSource::Still { seconds } => seconds,
     };
     let frames = frame_count(seconds, standard).map_err(|err| invalid_menu(menu, err))?;
+    let format = PlayFormat::Dvd(transcode_standard(standard));
+    let play = Play::open(project, menu, source, format);
+    // Also with a play kept in the cache: the buttons' geometry and highlight.
+    let first = play.first().map_err(|err| unsupported_menu(menu, err))?;
     // A play encoded before (File ▸ Render ▸ Motion Menu, or an earlier build of the same project) is taken
-    // from the cache; its first picture (the buttons' geometry and highlight) is made again from one frame.
+    // from the cache.
     let cached = motion_cache_path(context, menu);
     let kept = cached
         .as_ref()
         .filter(|(video, marker)| video.is_file() && marker.is_file())
         .and_then(|(video, _)| std::fs::read(video).ok())
         .filter(|video| !video.is_empty());
-    let encode = |frames: u64| match source {
-        MotionSource::Video { path, .. } => {
-            encode_motion_video(project, menu, path, frames, standard)
-        }
-        MotionSource::Still { .. } => encode_still_loop(project, menu, frames, standard),
-    };
-    let (first, video) = match kept {
-        Some(video) => (encode(1)?.0, video),
+    let loop_frame = play::loop_frame(menu, format.rate(), frames);
+    let video = match kept {
+        Some(video) => video,
         None => {
-            let (first, video) = encode(frames)?;
+            let mut video = play
+                .dvd_video(transcode_standard(standard), frames, loop_frame)
+                .map_err(|err| unsupported_menu(menu, err))?;
+            ensure_sequence_end(&mut video);
             if let Some((path, marker)) = &cached {
                 store_motion_video(path, marker, &video);
             }
-            (first, video)
+            video
         }
     };
     let audio = menu_audio(context, menu, seconds)?;
@@ -551,6 +495,7 @@ fn motion_parts(context: &MenuContext<'_>, menu: &Menu) -> Result<MotionMenu, Dv
         first,
         video,
         audio,
+        loop_start: loop_frame.and_then(|frame| play::frame_time(frame, format.rate(), 27_000_000)),
     })
 }
 
@@ -576,7 +521,13 @@ fn motion_cache_key(
 ) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    disccraft_project::to_json(context.project)
+    // M6.827, M6.859: a project saved before is made of the same (its marks are not written when they are not set).
+    let as_before = Project {
+        counts_last_pictures: false,
+        ends_with_pictures: false,
+        ..context.project.clone()
+    };
+    disccraft_project::to_json(&as_before)
         .ok()?
         .hash(&mut hasher);
     menu.id.0.hash(&mut hasher);
@@ -595,9 +546,99 @@ fn motion_cache_key(
                 .map(|since| since.as_nanos())
                 .hash(&mut hasher);
         }
+        // M6.797: a picture whose colours are not sRGB's was drawn in the wrong colours.
+        if asset.kind == disccraft_project::AssetKind::Image
+            && disccraft_transcode::has_own_colours(&file)
+        {
+            "in srgb".hash(&mut hasher);
+        }
+    }
+    // M6.804: the later plays started up to half a second away from the loop point.
+    if menu.effective_loop_point().is_some() {
+        "from its picture".hash(&mut hasher);
+    }
+    // M6.815: the two fields of an interlaced video in the menu were mixed.
+    for asset in menu_videos(context.project, menu) {
+        let scan = disccraft_transcode::field_type(&asset.media_file());
+        if scan.is_some_and(|scan| scan != disccraft_transcode::FieldType::Progressive) {
+            (asset.id.0, "its fields").hash(&mut hasher);
+        }
+        // M6.828: pictures whose times are rounded, and film with 3:2 pulldown, were taken at the wrong times.
+        let rate = hd.map_or_else(
+            || crate::prepare::disc_rate(context.project.settings.standard),
+            |options| (options.fps_num, options.fps_den),
+        );
+        if disccraft_transcode::times_are_rounded(&asset.media_file(), rate) {
+            (asset.id.0, "rounded times").hash(&mut hasher);
+        }
+        if disccraft_transcode::film_is_pulled_down(&asset.media_file(), rate) {
+            (asset.id.0, "pulled down").hash(&mut hasher);
+        }
+        // M6.827: the last pictures of an MP4 that holds them back were left out.
+        if disccraft_transcode::seconds_without_the_last_pictures(&asset.media_file()).is_some() {
+            (asset.id.0, "last pictures").hash(&mut hasher);
+        }
+        // M6.859: the last picture of an AVI was held for as long as its sound ran on.
+        if disccraft_transcode::seconds_with_the_sound_after(&asset.media_file()).is_some() {
+            (asset.id.0, "held picture").hash(&mut hasher);
+        }
+    }
+    // M6.863: a button's video was the timeline's first whatever clip plays at the chapter, from its file's head.
+    for thumbnail in menu_thumbnails(context.project, menu) {
+        let source = thumbnail.source;
+        let before = source.on_timeline.and_then(|(timeline, time)| {
+            let first = context.project.timeline(timeline)?.video;
+            Some((first, time, None))
+        });
+        let now = (source.asset, source.start, source.end);
+        if before.is_some_and(|before| before != now) {
+            (thumbnail.button, "its clip").hash(&mut hasher);
+        }
+    }
+    // M6.836: a background between black bars at its left and right (a 4:3 video in a 16:9 menu) was too narrow on an SD
+    // disc.
+    if hd.is_none()
+        && let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::was_drawn_narrow(
+            &asset.media_file(),
+            transcode_standard(context.standard),
+            context.project.menus_wide(),
+        )
+    {
+        "side bars".hash(&mut hasher);
+    }
+    // M6.838: a background's first picture was the one before its file's cut.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::started_before_its_cut(&asset.media_file())
+    {
+        "cut start".hash(&mut hasher);
     }
     MOTION_CACHE_VERSION.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// The video thumbnails of `menu`, each from the clip that plays at its chapter.
+fn menu_thumbnails(project: &Project, menu: &Menu) -> Vec<disccraft_project::MenuThumbnail> {
+    project.menu_thumbnails(menu, &|video| crate::prepare::video_frames(project, video))
+}
+
+/// The videos that play in `menu`: its background's and its motion buttons'.
+fn menu_videos<'a>(project: &'a Project, menu: &Menu) -> Vec<&'a disccraft_project::Asset> {
+    let background = match &menu.background {
+        MenuBackground::Video { asset, .. } => Some(*asset),
+        _ => None,
+    };
+    let buttons = menu_thumbnails(project, menu)
+        .into_iter()
+        .filter(|thumbnail| !thumbnail.source.still)
+        .map(|thumbnail| thumbnail.source.asset);
+    background
+        .into_iter()
+        .chain(buttons)
+        .filter_map(|asset| project.assets.get(&asset))
+        .collect()
 }
 
 /// Changed when the motion menus' encoding changes, so that older plays in a cache are not taken.
@@ -722,17 +763,6 @@ fn render_motion_menus_with(
     Ok(menus.len())
 }
 
-/// The cells of a motion menu (27 MHz from the first picture): one, or two split at its loop point (the muxer
-/// starts the second at the VOBU there).
-fn motion_cell_starts(menu: &Menu) -> Vec<i64> {
-    let mut starts = vec![0];
-    if let Some(point) = menu.effective_loop_point() {
-        // Seconds of a motion menu are small; the product fits i64.
-        starts.push((point.seconds() * 27_000_000.0).round() as i64);
-    }
-    starts
-}
-
 /// Where a moving menu's pictures come from, and how long it loops.
 #[derive(Clone, Copy)]
 enum MotionSource<'a> {
@@ -791,91 +821,6 @@ fn menu_audio(
     Ok(Some(stream))
 }
 
-/// Encode the menu's still picture (background and button text) `frames` times.
-fn encode_still_loop(
-    project: &Project,
-    menu: &Menu,
-    frames: u64,
-    standard: Standard,
-) -> Result<(RenderedMenu, Vec<u8>), DvdError> {
-    if menu.plays_buttons() {
-        return encode_moving_buttons(project, menu, frames, standard);
-    }
-    let still = still_thumbnails(project, menu);
-    let thumbnails = pictures(&still);
-    let rendered = render_disc_menu(
-        project,
-        menu,
-        MenuPictures {
-            background: None,
-            thumbnails: &thumbnails,
-        },
-    )
-    .map_err(|err| invalid_menu(menu, err))?;
-    let frame = rgb_to_frame420(rendered.width, rendered.height, &rendered.rgb)
-        .map_err(|err| invalid_menu(menu, err))?;
-    let mut encoder = motion_encoder(standard, menu, project.menus_wide())?;
-    let mut video_data = Vec::new();
-    for _ in 0..frames {
-        let au = encoder
-            .encode_frame(&frame)
-            .map_err(|err| invalid_menu(menu, err))?;
-        video_data.extend_from_slice(&au);
-    }
-    video_data.extend_from_slice(&encoder.finish());
-    ensure_sequence_end(&mut video_data);
-    Ok((rendered, video_data))
-}
-
-/// Encode `frames` pictures of a still background whose motion buttons play (Encore's モーションボタン).
-fn encode_moving_buttons(
-    project: &Project,
-    menu: &Menu,
-    frames: u64,
-    standard: Standard,
-) -> Result<(RenderedMenu, Vec<u8>), DvdError> {
-    let moving = MovingThumbnails::open(project, menu);
-    let mut encoder = motion_encoder(standard, menu, project.menus_wide())?;
-    let mut first: Option<RenderedMenu> = None;
-    let mut video_data = Vec::new();
-    for index in 0..frames {
-        let pictures_now = moving.frames_at(frame_seconds(index, standard));
-        let thumbnails = pictures(&pictures_now);
-        let rendered = render_disc_menu(
-            project,
-            menu,
-            MenuPictures {
-                background: None,
-                thumbnails: &thumbnails,
-            },
-        )
-        .map_err(|err| invalid_menu(menu, err))?;
-        let frame = rgb_to_frame420(rendered.width, rendered.height, &rendered.rgb)
-            .map_err(|err| invalid_menu(menu, err))?;
-        let au = encoder
-            .encode_frame(&frame)
-            .map_err(|err| invalid_menu(menu, err))?;
-        video_data.extend_from_slice(&au);
-        if first.is_none() {
-            first = Some(rendered);
-        }
-    }
-    let first = first.ok_or_else(|| invalid_menu(menu, "motion menu produced no frames"))?;
-    video_data.extend_from_slice(&encoder.finish());
-    ensure_sequence_end(&mut video_data);
-    Ok((first, video_data))
-}
-
-/// The time of frame `index` of a menu, in seconds.
-fn frame_seconds(index: u64, standard: Standard) -> f64 {
-    // Frame counts of a menu are small; the float holds them exactly.
-    let index = index as f64;
-    match standard {
-        Standard::Ntsc => index * NTSC_FPS_DEN / NTSC_FPS_NUM,
-        Standard::Pal => index / PAL_FPS,
-    }
-}
-
 /// Resolve the video asset path and duration for a motion menu.
 fn video_source<'a>(project: &'a Project, menu: &'a Menu) -> Result<(&'a Path, f64), DvdError> {
     match &menu.background {
@@ -914,100 +859,6 @@ fn frame_count(seconds: f64, standard: Standard) -> Result<u64, DvdError> {
     }
 
     Ok(frames)
-}
-
-/// Encode motion menu frames into an MPEG-2 video elementary stream.
-fn encode_motion_video(
-    project: &Project,
-    menu: &Menu,
-    path: &Path,
-    frames: u64,
-    standard: Standard,
-) -> Result<(RenderedMenu, Vec<u8>), DvdError> {
-    let mut encoder = motion_encoder(standard, menu, project.menus_wide())?;
-    let mut first: Option<RenderedMenu> = None;
-    let mut video_data = Vec::new();
-    let moving = menu
-        .plays_buttons()
-        .then(|| MovingThumbnails::open(project, menu));
-    let still = if moving.is_some() {
-        Vec::new()
-    } else {
-        still_thumbnails(project, menu)
-    };
-
-    // Letterboxed for the menu's screen (M6.406: a widescreen menu's video had a 4:3 screen's bars).
-    for_each_frame(
-        path,
-        transcode_standard(standard),
-        frames,
-        project.menus_wide(),
-        &mut |index, rgb| {
-            let now = moving
-                .as_ref()
-                .map(|moving| moving.frames_at(frame_seconds(index, standard)));
-            let thumbnails = pictures(now.as_deref().unwrap_or(&still));
-            let au =
-                encode_motion_frame(project, menu, &thumbnails, &mut encoder, &mut first, rgb)?;
-            video_data.extend_from_slice(&au);
-            Ok(())
-        },
-    )
-    .map_err(|err| unsupported_menu(menu, err))?;
-
-    let first = first.ok_or_else(|| invalid_menu(menu, "motion menu produced no frames"))?;
-    video_data.extend_from_slice(&encoder.finish());
-    ensure_sequence_end(&mut video_data);
-
-    Ok((first, video_data))
-}
-
-/// Encode one motion menu background frame.
-fn encode_motion_frame(
-    project: &Project,
-    menu: &Menu,
-    thumbnails: &[ThumbnailPicture<'_>],
-    encoder: &mut Encoder,
-    first: &mut Option<RenderedMenu>,
-    rgb: &[u8],
-) -> Result<Vec<u8>, String> {
-    let (width, height) = disccraft_project::frame_size(&project.settings);
-    let rendered = render_disc_menu(
-        project,
-        menu,
-        MenuPictures {
-            background: Some((rgb, usize::from(width), usize::from(height))),
-            thumbnails,
-        },
-    )
-    .map_err(|err| err.to_string())?;
-    if first.is_none() {
-        *first = Some(rendered.clone());
-    }
-
-    let frame = rgb_to_frame420(rendered.width, rendered.height, &rendered.rgb)
-        .map_err(|err| err.to_string())?;
-    encoder.encode_frame(&frame).map_err(|err| err.to_string())
-}
-
-/// Create the motion menu encoder.
-fn motion_encoder(standard: Standard, menu: &Menu, wide: bool) -> Result<Encoder, DvdError> {
-    let (encoder_standard, gop_size) = match standard {
-        Standard::Ntsc => (StillStandard::Ntsc, 15),
-        Standard::Pal => (StillStandard::Pal, 12),
-    };
-
-    let config = EncoderConfig {
-        standard: encoder_standard,
-        gop_size,
-        bitrate: 6_000_000,
-        max_bitrate: 8_000_000,
-        wide,
-        format: disccraft_mpeg2venc::encoder::Format::Sd,
-        pulldown: false,
-    };
-
-    Encoder::new(config).map_err(|err| unsupported_menu(menu, err))
 }
 
 /// Map the IFO standard to the transcoder standard.

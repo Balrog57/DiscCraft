@@ -300,22 +300,10 @@ impl Project {
             .clamp(1, chapters);
         let mut pages = vec![menu];
         // The copies are pages of the menu's first page, with its name, in no folder of their own.
-        let root = self.menu_root(menu);
-        let root_name = self.menu(root).map(|found| found.name.clone());
         for _ in 1..count {
-            let crate::Duplicate::Menu(copy) = self
-                .duplicate(crate::Duplicate::Menu(menu))
-                .map_err(|_| FillChapterIndexError::NoMenu)?
-            else {
-                return Err(FillChapterIndexError::NoMenu);
-            };
-            if let Some(page) = self.menu_mut(copy) {
-                page.page_of = Some(root);
-                if let Some(name) = &root_name {
-                    page.name.clone_from(name);
-                }
-            }
-            let _ = self.placements.remove(&copy.0);
+            let copy = self
+                .copy_menu_as_page(menu)
+                .map_err(|_| FillChapterIndexError::NoMenu)?;
             pages.push(copy);
         }
 
@@ -769,6 +757,50 @@ mod tests {
                 ],
                 "{preset}"
             );
+        }
+        Ok(())
+    }
+
+    /// M6.865: a menu that has pages already gets only the pages it needs, as copies of the page that was filled (every
+    /// page came along with each copy, as pages of a page that no list shows).
+    #[test]
+    fn filling_a_menu_with_pages_copies_the_one_page() -> Result<(), Box<dyn Error>> {
+        for from_second in [false, true] {
+            let (mut project, timeline) = project_with_chapters(5)?;
+            let menu = project.add_menu(Some("Scenes".to_owned()))?;
+            let _ = project.add_button(menu, "Play".to_owned(), None, Link::Stop)?;
+            let second = project.add_menu_page(menu)?;
+            let filled = if from_second { second } else { menu };
+            let chapter = |chapter| Link::Timeline {
+                id: timeline,
+                chapter,
+            };
+            for link in [chapter(0), Link::NotSet] {
+                let index = project.add_button(filled, "Scene".to_owned(), None, link)?;
+                let page = project.menu_mut(filled).ok_or("no menu")?;
+                page.buttons[index].kind = crate::menu::ButtonKind::Chapter;
+            }
+            let pages = project
+                .fill_chapter_index_pages(filled)
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(pages.len(), 3);
+            assert_eq!(project.menus.len(), 4);
+            assert_eq!(project.menu_pages(menu).len(), 4);
+            for (page, links) in pages.iter().zip([
+                vec![chapter(0), chapter(1)],
+                vec![chapter(2), chapter(3)],
+                vec![chapter(4)],
+            ]) {
+                let found = project.menu(*page).ok_or("no page")?;
+                let scenes = found.buttons.iter().filter(|b| b.label == "Scene");
+                assert_eq!(scenes.map(|b| b.link.clone()).collect::<Vec<_>>(), links);
+                assert_eq!(found.name, "Scenes");
+                // (The first page's own button, on the copies of it alone.)
+                assert_eq!(
+                    found.buttons.iter().any(|b| b.label == "Play"),
+                    !from_second
+                );
+            }
         }
         Ok(())
     }

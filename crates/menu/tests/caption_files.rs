@@ -55,6 +55,59 @@ fn check(path: &Path, want: &[(f64, f64, String)], slack: f64) {
     }
 }
 
+/// M6.834: the subtitles of an ASS / SSA file stand where its styles and their own tags put them: two that are on
+/// screen together, one a sign's at the top, lay over each other at the bottom.
+#[test]
+fn ass_files_keep_their_places() {
+    use disccraft_project::SubtitleJustify::{Left, Right};
+    let dir = disccraft_test_support::TempDir::new("ass-places").unwrap();
+    let path = dir.path().join("places.ass");
+    let script = "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 480\n\n[V4+ Styles]\n\
+        Format: Name, Fontname, Alignment\nStyle: Default,Arial,2\nStyle: Sign,Arial,8\nStyle: Side,Arial,6\n\n\
+        [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello, you\n\
+        Dialogue: 0,0:00:01.00,0:00:02.00,Sign,,0,0,0,,{\\b1}EXIT{\\b0}\\Nhere\n\
+        Dialogue: 0,0:00:03.50,0:00:04.00,Side,,0,0,0,,side\n\
+        Dialogue: 0,0:00:05.00,0:00:06.00,Sign,,0,0,0,,{\\an2}down\n\
+        Comment: 0,0:00:07.00,0:00:08.00,Sign,,0,0,0,,at the point\n\
+        Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\\pos(20,30)}at the point\n";
+    let read = |script: &str| -> Vec<(
+        String,
+        Option<u8>,
+        Option<disccraft_project::SubtitleJustify>,
+    )> {
+        std::fs::write(&path, script).unwrap();
+        let cues = read_subtitles(&path, &DiscSettings::default()).unwrap();
+        cues.into_iter()
+            .map(|cue| (cue.text, cue.look.align, cue.look.justify))
+            .collect()
+    };
+    let mut got = read(script);
+    // Those that begin together, in either order.
+    got[..2].sort_by(|a, b| a.0.cmp(&b.0));
+    let want = [
+        ("EXIT\nhere", Some(0), None),
+        ("Hello, you", None, None),
+        ("side", Some(50), Some(Right)),
+        ("down", None, None),
+        ("at the point", Some(0), Some(Left)),
+    ];
+    assert_eq!(
+        got,
+        want.map(|(text, align, justify)| (text.to_owned(), align, justify))
+    );
+    // SSA counts in the older way.
+    let old = script
+        .replace("V4+ Styles", "V4 Styles")
+        .replace("v4.00+", "v4.00")
+        .replace("Layer", "Marked")
+        .replace("Dialogue: 0", "Dialogue: Marked=0")
+        .replace("Arial,8", "Arial,6");
+    let got = read(&old);
+    let sign = got.iter().find(|cue| cue.0.starts_with("EXIT")).unwrap();
+    assert_eq!(sign.1, Some(0), "{got:?}");
+}
+
 #[test]
 fn caption_files_read_as_the_srt_they_were_made_from() {
     let dir = std::env::temp_dir().join(format!("disccraft-captions-{}", std::process::id()));

@@ -394,6 +394,39 @@ fn checked_indexes(indexes: &[usize], len: usize) -> Result<Vec<usize>, ProjectE
     Ok(sorted)
 }
 
+/// M6.860: keeps the hand-set routes of `buttons` (by button number, from 1) on their buttons where the numbers are
+/// about to change: `new_index` gives each old index its new one, `None` for a button that goes. An arrow that led to
+/// that one leads where its own arrow of the same direction did.
+fn renumber_routes(buttons: &mut [Button], new_index: &dyn Fn(usize) -> Option<usize>) {
+    let old: Vec<Option<[u8; 4]>> = buttons.iter().map(|button| button.routes).collect();
+    for button in buttons {
+        let Some(routes) = button.routes.as_mut() else {
+            continue;
+        };
+        for (direction, route) in routes.iter_mut().enumerate() {
+            let mut at = usize::from(*route);
+            let mut now = 0;
+            // (At most once through every button: the ones that go can lead to one another.)
+            for _ in 0..old.len() {
+                let Some(index) = at.checked_sub(1) else {
+                    break;
+                };
+                if let Some(new) = new_index(index) {
+                    now = u8::try_from(new.saturating_add(1)).unwrap_or(0);
+                    break;
+                }
+                at = old
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|routes| routes.get(direction).copied())
+                    .map_or(0, usize::from);
+            }
+            *route = now;
+        }
+    }
+}
+
 impl Project {
     /// Adds copies of `buttons` to the end of a menu (paste and duplicate) and returns their indexes. Each copy is
     /// renamed after its new number. A link whose target does not exist in this project (a copy from another
@@ -461,7 +494,7 @@ impl Project {
     }
 
     /// Removes several buttons at once. The default button keeps pointing at the same button, or goes back to the
-    /// first when it was removed.
+    /// first when it was removed; hand-set routes and links to a button of the menu follow theirs too.
     pub fn remove_buttons(&mut self, menu: MenuId, indexes: &[usize]) -> Result<(), ProjectError> {
         let target = self
             .menu_mut(menu)
@@ -472,6 +505,11 @@ impl Project {
         }
 
         let default = usize::try_from(target.default_button).unwrap_or(usize::MAX);
+        let new_index = |old: usize| {
+            (!sorted.contains(&old))
+                .then(|| old - sorted.iter().filter(|index| **index < old).count())
+        };
+        renumber_routes(&mut target.buttons, &new_index);
         for index in sorted.iter().rev() {
             target.buttons.remove(*index);
         }
@@ -482,11 +520,7 @@ impl Project {
                 && let Some(number) = button
                 && let Ok(old) = usize::try_from(*number)
             {
-                *button = if sorted.contains(&old) {
-                    None
-                } else {
-                    u32::try_from(old - sorted.iter().filter(|index| **index < old).count()).ok()
-                };
+                *button = new_index(old).and_then(|index| u32::try_from(index).ok());
             }
         });
         let target = self
@@ -506,8 +540,8 @@ impl Project {
     }
 
     /// Renumbers the buttons of a menu: `order[i]` is the old index of the button that gets number `i + 1`
-    /// (Object ▸ Arrange and the button sheet's Number). The default button and every link that picks a button of
-    /// this menu follow their button.
+    /// (Object ▸ Arrange and the button sheet's Number). The default button, the hand-set routes and every link that
+    /// picks a button of this menu follow their button.
     pub fn reorder_buttons(&mut self, menu: MenuId, order: &[usize]) -> Result<(), ProjectError> {
         let target = self
             .menu_mut(menu)
@@ -524,12 +558,13 @@ impl Project {
             return Err(invalid("the order must name every button once"));
         }
 
+        let new_index = |old: usize| order.iter().position(|index| *index == old);
+        renumber_routes(&mut target.buttons, &new_index);
         let buttons: Vec<Button> = order
             .iter()
             .filter_map(|old| target.buttons.get(*old).cloned())
             .collect();
         target.buttons = buttons;
-        let new_index = |old: usize| order.iter().position(|index| *index == old);
         let default = usize::try_from(target.default_button).unwrap_or(usize::MAX);
         target.default_button = new_index(default)
             .and_then(|index| u32::try_from(index).ok())
@@ -888,6 +923,73 @@ mod tests {
         project.remove_buttons(menu, &[1])?;
         assert_eq!(project.menu(menu).ok_or("missing menu")?.default_button, 0);
         assert!(project.remove_buttons(menu, &[5]).is_err());
+        Ok(())
+    }
+
+    /// M6.860: hand-set routes and links name buttons by number: they stay on their buttons when others go or are
+    /// renumbered, whether one button goes or several. A route to a button that goes leads where that one's did.
+    #[test]
+    fn routes_and_links_follow_their_buttons() -> Result<(), Box<dyn Error>> {
+        let start = || -> Result<(Project, MenuId), Box<dyn Error>> {
+            let mut project = Project::default();
+            let menu = menu_with(&mut project, 5)?;
+            let target = project.menu_mut(menu).ok_or("missing menu")?;
+            target.default_button = 3;
+            target.auto_route = false;
+            // A chain downwards; B4 leads back to B0 and nowhere else.
+            for (index, button) in target.buttons.iter_mut().enumerate() {
+                let next = u8::try_from((index + 1) % 5 + 1)?;
+                button.routes = Some([0, next, 4, 2]);
+            }
+            project.settings.title_remote = Link::Menu {
+                id: menu,
+                button: Some(4),
+            };
+            project.settings.first_play_override = Some(Link::Menu {
+                id: menu,
+                button: Some(1),
+            });
+            Ok((project, menu))
+        };
+        let down = |project: &Project, menu| -> Vec<[u8; 4]> {
+            project
+                .menu(menu)
+                .map(|menu| menu.buttons.iter().filter_map(|b| b.routes).collect())
+                .unwrap_or_default()
+        };
+        let link = |menu, button| Link::Menu { id: menu, button };
+        for one_at_a_time in [false, true] {
+            let (mut project, menu) = start()?;
+            if one_at_a_time {
+                project.remove_button(menu, 2)?;
+                project.remove_button(menu, 1)?;
+            } else {
+                project.remove_buttons(menu, &[1, 2])?;
+            }
+            // B0, B3 and B4 are 1 to 3 now: B0's down leads past the two that went to B3; right led to B1, whose right
+            // was itself: nowhere.
+            assert_eq!(
+                down(&project, menu),
+                [[0, 2, 2, 0], [0, 3, 2, 0], [0, 1, 2, 0]]
+            );
+            let edited = project.menu(menu).ok_or("missing menu")?;
+            assert_eq!(edited.default_button, 1);
+            assert_eq!(project.settings.title_remote, link(menu, Some(2)));
+            assert_eq!(project.settings.first_play_override, Some(link(menu, None)));
+        }
+        let (mut project, menu) = start()?;
+        project.reorder_buttons(menu, &[4, 3, 2, 1, 0])?;
+        // (old number n is 6 - n now)
+        assert_eq!(
+            down(&project, menu),
+            [
+                [0, 5, 2, 4],
+                [0, 1, 2, 4],
+                [0, 2, 2, 4],
+                [0, 3, 2, 4],
+                [0, 4, 2, 4]
+            ]
+        );
         Ok(())
     }
 

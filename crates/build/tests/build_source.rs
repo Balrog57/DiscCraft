@@ -7,6 +7,7 @@
 use disccraft_build::{BuildOptions, OutputKind, Source, build_from_source};
 use disccraft_project::{DiscKind, Project};
 use disccraft_test_support::TempDir;
+use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -142,6 +143,35 @@ fn a_dvd_folder_becomes_an_image_and_the_image_the_folder_again() -> Result<(), 
     )?;
     assert!(!out.join("VIDEO_TS").join("VTS_02_1.VOB").exists());
     assert_files(&out.join("VIDEO_TS"), &DVD);
+    Ok(())
+}
+
+/// M6.791: an image's folders without files (its ROM content's, an empty `AUDIO_TS`) are in the folder made from it.
+#[test]
+fn an_images_empty_folders_are_in_the_folder_made_from_it() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("source-empty")?;
+    write_files(dir.path(), &BD);
+    let files: Vec<TreeFile> = BD
+        .iter()
+        .map(|(path, _)| TreeFile {
+            path: (*path).to_owned(),
+            source: dir.path().join(path),
+        })
+        .collect();
+    let folders = ["AUDIO_TS", "Extras/Nothing yet"].map(ToOwned::to_owned);
+    let image = dir.path().join("disc.iso");
+    write_udf250_iso_with_dirs(&files, &folders, "DISC", &image, 0)?;
+    let out = dir.path().join("out");
+    from(
+        DiscKind::BluRay,
+        Source::Image(image),
+        OutputKind::Folder,
+        &out,
+    )?;
+    assert_files(&out, &BD);
+    for folder in folders {
+        assert!(out.join(&folder).is_dir(), "{folder}");
+    }
     Ok(())
 }
 

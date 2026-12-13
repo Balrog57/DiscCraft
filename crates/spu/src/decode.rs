@@ -1,9 +1,11 @@
 //! SPU decoder.
 
+use std::rc::Rc;
+
 use crate::rle::decode_field;
 use crate::{
-    Bitmap, DecodedSpu, MAX_DCSQS, MAX_HEIGHT, MAX_PIXELS, MAX_SPU_SIZE, MAX_WIDTH, SpuError,
-    SpuParams, spu_error,
+    Bitmap, DecodedSpu, LineChange, MAX_DCSQS, MAX_HEIGHT, MAX_PIXELS, MAX_SPU_SIZE, MAX_WIDTH,
+    SpuError, SpuParams, spu_error,
 };
 
 #[derive(Debug, Clone)]
@@ -16,11 +18,40 @@ struct DcsqState {
     bottom: Option<u16>,
     colors: [u8; 4],
     alpha: [u8; 4],
+    changes: Rc<Vec<LineChange>>,
     forced: bool,
+    start_delay: Option<u16>,
     stop_delay: Option<u16>,
+    /// What the colours were after each control sequence.
+    looks: Vec<Look>,
+}
+
+/// M6.833: the colours of a unit from a time on.
+#[derive(Debug, Clone)]
+struct Look {
+    delay: u16,
+    colors: [u8; 4],
+    alpha: [u8; 4],
+    changes: Rc<Vec<LineChange>>,
 }
 
 impl DcsqState {
+    /// The colours that the unit shows for the longest time between its start and its stop (a later one of two that
+    /// it shows as long).
+    fn longest_look(&self) -> Option<&Look> {
+        let end = self.stop_delay.map_or(u32::MAX, u32::from);
+        let start = u32::from(self.start_delay.unwrap_or(0));
+        let ends = self.looks.iter().skip(1).map(|look| u32::from(look.delay));
+        self.looks
+            .iter()
+            .zip(ends.chain([u32::MAX]))
+            .max_by_key(|(look, next)| {
+                let from = u32::from(look.delay).max(start);
+                (*next).min(end).saturating_sub(from)
+            })
+            .map(|(look, _)| look)
+    }
+
     fn new() -> Self {
         Self {
             x1: None,
@@ -31,8 +62,11 @@ impl DcsqState {
             bottom: None,
             colors: [0, 0, 0, 0],
             alpha: [0, 0, 0, 0],
+            changes: Rc::default(),
             forced: false,
+            start_delay: None,
             stop_delay: None,
+            looks: Vec::new(),
         }
     }
 }
@@ -44,6 +78,9 @@ pub fn decode_spu(data: &[u8]) -> Result<DecodedSpu, SpuError> {
 
     let mut state = DcsqState::new();
     parse_dcsqs(data, total, first, &mut state)?;
+    if let Some(look) = state.longest_look().cloned() {
+        (state.colors, state.alpha, state.changes) = (look.colors, look.alpha, look.changes);
+    }
 
     let pixels = decode_pixels(data, total, first, &state)?;
     let (x, y, x2, y2) = get_area(&state)?;
@@ -62,7 +99,11 @@ pub fn decode_spu(data: &[u8]) -> Result<DecodedSpu, SpuError> {
         height,
         pixels,
     };
-    Ok(DecodedSpu { bitmap, params })
+    Ok(DecodedSpu {
+        bitmap,
+        params,
+        changes: state.changes.to_vec(),
+    })
 }
 
 fn parse_header(data: &[u8]) -> Result<usize, SpuError> {
@@ -98,6 +139,12 @@ fn parse_dcsqs(
             .ok_or_else(|| spu_error("DCSQ count overflow"))?;
         let (delay, next, cmd_start, limit) = parse_dcsq_header(data, total, offset)?;
         parse_commands(data, limit, cmd_start, delay, state)?;
+        state.looks.push(Look {
+            delay,
+            colors: state.colors,
+            alpha: state.alpha,
+            changes: Rc::clone(&state.changes),
+        });
         let next = usize::from(next);
         if next == offset {
             return Ok(());
@@ -179,13 +226,16 @@ fn parse_one_command(
         0x03 | 0x04 => parse_color_contr(cmd, data, limit, next, state),
         0x05 => parse_area(data, limit, next, state),
         0x06 => parse_dspxa(data, limit, next, state),
-        0x07 => Err(spu_error("CHG_COLCON is not supported")),
+        0x07 => parse_changes(data, limit, next, state),
         0xFF => Ok(next),
         _ => Err(spu_error("unknown command")),
     }
 }
 
 fn parse_no_arg(cmd: u8, delay: u16, state: &mut DcsqState) -> Result<(), SpuError> {
+    if cmd < 0x02 {
+        state.start_delay.get_or_insert(delay);
+    }
     match cmd {
         0x00 => state.forced = true,
         0x01 => state.forced = false,
@@ -218,6 +268,25 @@ fn parse_color_contr(
     } else {
         state.alpha = values;
     }
+    Ok(end)
+}
+
+/// M6.833: CHG_COLCON, whose parameters start with their size.
+fn parse_changes(
+    data: &[u8],
+    limit: usize,
+    pos: usize,
+    state: &mut DcsqState,
+) -> Result<usize, SpuError> {
+    let size = read_u16(data, limit, pos).ok_or_else(|| spu_error("missing CHG_COLCON size"))?;
+    let end = pos
+        .checked_add(usize::from(size))
+        .filter(|end| size >= 2 && *end <= limit)
+        .ok_or_else(|| spu_error("bad CHG_COLCON size"))?;
+    let area = data
+        .get(pos..end)
+        .ok_or_else(|| spu_error("CHG_COLCON args missing"))?;
+    state.changes = Rc::new(crate::changes::line_changes(area));
     Ok(end)
 }
 

@@ -1486,6 +1486,53 @@ mod tests {
         Ok(())
     }
 
+    /// M6.797: the pictures of phones and of the web come in as pictures, with a thumbnail.
+    #[test]
+    fn pictures_of_phones_and_of_the_web_are_imported() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("engine-pictures")?;
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../photo/tests/data");
+        // One red pixel each: a palette of two colours and the codes clear, 0, end; blue, green and red bytes.
+        let gif = dir.path().join("red.gif");
+        std::fs::write(
+            &gif,
+            b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;",
+        )?;
+        let tga = dir.path().join("red.tga");
+        std::fs::write(
+            &tga,
+            b"\0\0\x02\0\0\0\0\0\0\0\0\0\x01\0\x01\0\x18\x20\0\0\xff",
+        )?;
+        for (path, red) in [
+            (data.join("four_colours.heic"), 186),
+            (data.join("four_colours.avif"), 186),
+            (gif, 255),
+            (tga, 255),
+        ] {
+            let mut session = Session::default();
+            let id = session
+                .execute("asset.import", &json!({"path": path.to_string_lossy()}))?
+                .get("asset")
+                .and_then(Value::as_u64)
+                .ok_or("no asset id")?;
+            let kind = session
+                .project
+                .assets
+                .values()
+                .next()
+                .map(|asset| asset.kind);
+            assert_eq!(kind, Some(AssetKind::Image), "{}", path.display());
+            let made = session.execute("asset.thumbnail", &json!({"asset": id}))?;
+            let first = made
+                .get("rgb")
+                .and_then(Value::as_array)
+                .and_then(|rgb| rgb.first())
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            assert!(first.abs_diff(red) <= 24, "{}: {first}", path.display());
+        }
+        Ok(())
+    }
+
     /// M6.325: whether a video goes on a title of a Blu-ray format as it is, asked of any format (SD too); an unknown
     /// format or asset is refused.
     #[test]

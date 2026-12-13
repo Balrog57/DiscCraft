@@ -483,6 +483,82 @@ fn a_popups_pages_turn_over_the_playing_title() {
     }
 }
 
+/// M6.849: a timeline's pop-up is over everything that plays its clip: its chapter playlists (all their entries) and
+/// the version of it for younger viewers, which had none.
+#[test]
+fn a_timelines_pop_up_is_over_its_chapter_playlists_and_parental_versions() {
+    let Some(video) = video() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let mut p = Project::default();
+    p.settings.kind = DiscKind::BluRay;
+    let v = p.add_asset(&video).unwrap();
+    let t = p.add_timeline(v, Some("Main".to_string())).unwrap();
+    p.add_chapter(t, Tick(3 * TICKS_PER_SECOND), None).unwrap();
+    p.timeline_mut(t).unwrap().parental_chapters = vec![disccraft_project::ParentalChapter {
+        chapter: 1,
+        level: 4,
+        alternative: v,
+    }];
+    let list = p.add_chapter_playlist(t, None).unwrap();
+    for chapter in [1, 0] {
+        let _ = p.add_chapter_playlist_entry(list, chapter, None).unwrap();
+    }
+    let popup = p.add_menu(Some("Scenes".to_string())).unwrap();
+    p.menu_mut(popup).unwrap().buttons.clear();
+    p.menu_mut(popup).unwrap().popup = true;
+    for chapter in 0..2 {
+        let link = Link::Timeline { id: t, chapter };
+        p.add_button(popup, format!("{chapter}"), None, link)
+            .unwrap();
+    }
+    p.timeline_mut(t).unwrap().popup_menu = Link::Menu {
+        id: popup,
+        button: None,
+    };
+    p.settings.first_play = Link::ChapterPlaylist { id: list };
+
+    let dir = disccraft_test_support::TempDir::new("popup-lists").unwrap();
+    let _ = build_bdmv(&p, dir.path()).unwrap();
+    let disc = load_bdmv(dir.path()).unwrap();
+    // The title, its chapter playlist and its version below level 4 (2 is the alternative video's), every play item of
+    // each with the same pop-up.
+    for number in [1, 3, 4] {
+        let list = disccraft_bdmv::mpls::read_mpls(
+            &std::fs::read(dir.path().join(format!("BDMV/PLAYLIST/0000{number}.mpls"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list.sub_paths.len(), 1, "playlist {number}");
+        assert!(
+            list.items
+                .iter()
+                .all(|item| item.streams.ig.len() == 1 && item.streams.ig_sub_path == Some(0)),
+            "playlist {number}"
+        );
+        assert!(
+            dir.path()
+                .join(format!("BDMV/BACKUP/PLAYLIST/0000{number}.mpls"))
+                .is_file()
+        );
+    }
+    let at = |vm: &BdVm<'_>| vm.state().location;
+    let playing = |playlist, mark| BdLocation::Playing { playlist, mark };
+    let mut vm = BdVm::start(&disc).unwrap();
+    assert_eq!(at(&vm), playing(3, 0));
+    assert!(vm.has_popup());
+    vm.popup_key();
+    vm.press(Key::Down).unwrap();
+    vm.press(Key::Enter).unwrap();
+    assert_eq!(at(&vm), playing(1, 1));
+    // A player set to eight years: the timeline's own version for it.
+    let mut vm = BdVm::start_with_player(&disc, (None, None), Some(8)).unwrap();
+    vm.popup_key();
+    vm.press(Key::Enter).unwrap();
+    assert_eq!(at(&vm), playing(4, 0));
+    assert!(vm.has_popup());
+}
+
 /// M6.543: a title with a parental level asks the player's parental setting (PSR13, an age): a player set below
 /// its age plays what the title names in its place, one set to it or older (or with no setting) plays the title; a
 /// disc level the player is below stops it before anything plays.

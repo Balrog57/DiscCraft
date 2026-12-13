@@ -7,9 +7,13 @@ use disccraft_project::{DiscKind, Problem, Project};
 /// Minimum acceptable video bitrate in bits per second.
 const LOW_BITRATE_THRESHOLD: u32 = 3_000_000;
 
-/// Appends capacity and media problems for DVD projects.
+/// Appends capacity and media problems.
 pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     if project.settings.kind != DiscKind::Dvd {
+        // M6.867: a Blu-ray whose video is encoded at a rate that fits the disc, when none does.
+        if let Err(err) = disccraft_dvd::hd_budget(project) {
+            problems.push(capacity_error(err.to_string()));
+        }
         return;
     }
 

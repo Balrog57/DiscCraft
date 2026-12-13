@@ -41,7 +41,9 @@ const AC3_DATA_CAPACITY: usize =
 const LPCM_DATA_CAPACITY: usize =
     SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - AUDIO_HDR_LEN - LPCM_SUBHEADER_LEN;
 /// Maximum video elementary data bytes in one pack with no PES optional header.
-const VIDEO_NO_HDR_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE;
+pub(crate) const VIDEO_NO_HDR_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE;
+/// Maximum video elementary data bytes in one pack whose PES packet has a PTS and a DTS.
+pub(crate) const VIDEO_PTS_CAPACITY: usize = VIDEO_NO_HDR_CAPACITY - PTS_DTS_LEN;
 /// LPCM frame duration in 27 MHz units.
 const LPCM_FRAME_PTS: i64 = 45_000;
 /// Subpicture private stream sub stream base.
@@ -66,7 +68,7 @@ impl VideoBuffer {
     const CAPACITY_PACKS: usize = 232 * 1024 / SECTOR;
 
     /// The earliest SCR (27 MHz) at which one more pack fits, given that none is sent before `now`.
-    fn room_at(&mut self, now: i128) -> i128 {
+    pub(crate) fn room_at(&mut self, now: i128) -> i128 {
         while self
             .packs
             .front()
@@ -87,7 +89,7 @@ impl VideoBuffer {
         }
     }
 
-    fn push(&mut self, dts: i64) {
+    pub(crate) fn push(&mut self, dts: i64) {
         self.packs.push_back(dts);
     }
 }

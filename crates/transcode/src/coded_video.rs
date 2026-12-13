@@ -257,6 +257,13 @@ impl CodedVideo {
             Codec::Hevc { hvcc } => (CodedCodec::Hevc, hevc_sets(&HevcConfig::parse(hvcc).ok()?)?),
             _ => return None,
         };
+        // M6.847: turned by its projection, counter-clockwise.
+        let turn = match info.video.as_ref().map_or(0, crate::turned::quarters_of) {
+            1 => [0, -1, 1, 0],
+            2 => [-1, 0, 0, -1],
+            3 => [0, 1, -1, 0],
+            _ => UPRIGHT,
+        };
         // M6.779: the file's start, not its first picture's time: its sound may start before it, and an AVCHD
         // recording's first picture has two B pictures shown before it.
         let origin = fs::File::open(path)
@@ -265,7 +272,7 @@ impl CodedVideo {
             .and_then(|start| i64::try_from(start).ok());
         Some(Self {
             codec,
-            turn: UPRIGHT,
+            turn,
             container: Container::Mkv {
                 demuxer: Box::new(demuxer),
                 track,

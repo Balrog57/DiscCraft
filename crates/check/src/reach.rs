@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
     let mut state = ReachState::new();
     state.visit(project, &effective_first_play(project));
-    state.visit(project, &project.settings.title_remote);
+    let settings = &project.settings;
+    state.push_override(&settings.first_play, settings.first_play_override.as_ref());
+    state.visit(project, &settings.title_remote);
     state.drain(project);
     add_warnings(project, &state, problems);
     // M6.699: reachable menus that never lead out of the menus.
@@ -67,14 +69,14 @@ impl ReachState {
             Link::ChapterPlaylist { id } if self.lists.insert(*id) => {
                 if let Some(list) = project.chapter_playlists.get(id) {
                     self.push_pending(&list.end_action);
-                    if let Some(link) = &list.override_link {
-                        self.push_pending(link);
-                    }
+                    self.push_override(&list.end_action, list.override_link.as_ref());
                 }
             }
             Link::Slideshow { id } if self.lists.insert(*id) => {
                 if let Some(show) = project.slideshows.get(id) {
                     self.push_pending(&show.end_action);
+                    self.push_pending(&show.menu_remote);
+                    self.push_override(&show.end_action, show.override_link.as_ref());
                 }
             }
             _ => {}
@@ -93,6 +95,14 @@ impl ReachState {
         }
     }
 
+    /// Queues the override beside `link` (where the title it plays goes on instead of by its own end action): it counts
+    /// only beside a link that plays a title.
+    fn push_override(&mut self, link: &Link, override_link: Option<&Link>) {
+        if let Some(target) = override_link.filter(|_| link.plays_title()) {
+            self.push_pending(target);
+        }
+    }
+
     /// Queues edges from a timeline.
     fn push_timeline_edges(&mut self, project: &Project, id: TimelineId) {
         let Some(timeline) = project.timelines.get(&id) else {
@@ -100,10 +110,10 @@ impl ReachState {
         };
 
         self.push_pending(&timeline.end_action);
-        if let Some(link) = &timeline.override_link {
-            self.push_pending(link);
-        }
+        self.push_override(&timeline.end_action, timeline.override_link.as_ref());
         self.push_pending(&timeline.menu_remote);
+        // What a player below the title's parental level plays in its place.
+        self.push_pending(&timeline.parental_alternative);
         // M6.579: the pop-up menu the title opens is reached from it.
         self.push_pending(&timeline.popup_menu);
     }
@@ -115,8 +125,10 @@ impl ReachState {
         };
 
         self.push_pending(&menu.end_action);
+        self.push_override(&menu.end_action, menu.override_link.as_ref());
         for button in &menu.buttons {
             self.push_pending(&button.link);
+            self.push_override(&button.link, button.override_link.as_ref());
         }
     }
 
@@ -168,6 +180,8 @@ fn add_warnings(project: &Project, state: &ReachState, problems: &mut Vec<Proble
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
+
     use super::check;
     use disccraft_project::{Link, Problem, Project, Severity};
     use std::error::Error;
@@ -319,6 +333,64 @@ mod tests {
             !has_warning_code(&problems, "unreachableMenu"),
             "{problems:?}"
         );
+        Ok(())
+    }
+
+    /// M6.866: what only an override or a parental alternative leads to is reached; an override beside a link that
+    /// plays no title does nothing, so what only it names is not.
+    #[test]
+    fn reachability_follows_overrides_and_alternatives() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let asset = project.add_asset(Path::new("movie.mp4"))?;
+        let timeline = |project: &mut Project| project.add_timeline(asset, None);
+        let menu = |project: &mut Project| project.add_menu(None);
+        let play = |id| Link::Timeline { id, chapter: 0 };
+        let show = |id| Link::Menu { id, button: None };
+        let (title, other) = (timeline(&mut project)?, timeline(&mut project)?);
+        let main = menu(&mut project)?;
+        let after: Vec<_> = (0..5)
+            .map(|_| menu(&mut project))
+            .collect::<Result<_, _>>()?;
+        project.settings.first_play = play(title);
+        project.settings.first_play_override = Some(show(after[0]));
+        project.settings.title_remote = show(main);
+        let found = project.timeline_mut(title).ok_or("no timeline")?;
+        found.parental_alternative = play(other);
+        // Beside an end action that plays a title, and one that stops.
+        let found = project.timeline_mut(other).ok_or("no timeline")?;
+        found.end_action = Link::Stop;
+        found.override_link = Some(show(after[3]));
+        let button = project.add_button(main, "Play".to_string(), None, play(title))?;
+        let found = project.menu_mut(main).ok_or("no menu")?;
+        found.buttons[button].override_link = Some(show(after[1]));
+        found.end_action = play(title);
+        found.override_link = Some(show(after[2]));
+        // A slideshow's counts in the same way.
+        let pictures = project.add_slideshow(None)?;
+        project.add_button(
+            main,
+            "Look".to_string(),
+            None,
+            Link::Slideshow { id: pictures },
+        )?;
+        let found = project
+            .slideshows
+            .get_mut(&pictures)
+            .ok_or("no slideshow")?;
+        found.end_action = Link::Stop;
+        found.override_link = Some(show(after[4]));
+
+        let mut problems = Vec::new();
+        check(&project, &mut problems);
+
+        assert!(!has_warning_code(&problems, "unreachableTimeline"));
+        let orphaned: Vec<&str> = problems
+            .iter()
+            .filter(|problem| problem.code == "unreachableMenu")
+            .map(|problem| problem.message.as_str())
+            .collect();
+        let unread = [after[3], after[4]].map(|id| format!("menu {} is unreachable", id.0));
+        assert_eq!(orphaned, unread);
         Ok(())
     }
 

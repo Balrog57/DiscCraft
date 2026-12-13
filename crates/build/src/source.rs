@@ -14,9 +14,9 @@ use crate::{
     publish_image, stop_before_step, unfinish_folder, write_dvd_files,
 };
 use disccraft_project::{DiscKind, Project, VideoStandard};
-use disccraft_udf::browse::{DiscFile, ImageSource, list_files};
+use disccraft_udf::browse::{DiscFile, ImageSource, Listing, list_all, list_files};
 use disccraft_udf::image::{DVD_ROOT_NAMES, ImageFile, dvd_file_order};
-use disccraft_udf::tree::{TreeFile, write_udf250_iso_with_dirs};
+use disccraft_udf::tree::{TreeContent, TreeFile, write_udf250_iso_with_dirs};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ const NOT_THE_DISCS: [&str; 3] = [
 /// The bytes copied at a time.
 const CHUNK: usize = 4 * 1024 * 1024;
 
-/// The empty folders a Blu-ray's `BDMV` has (as DiscCraft builds it), which an image does not list.
+/// The empty folders a Blu-ray's `BDMV` has (as DiscCraft builds it), which another program's image may not have.
 const BD_FOLDERS: [&str; 11] = [
     "BDMV/PLAYLIST",
     "BDMV/CLIPINF",
@@ -239,15 +239,15 @@ fn disc_folder(kind: DiscKind, chosen: &Path) -> Result<DiscFolder, String> {
     })
 }
 
-/// The files beside a drive's disc folders (its DVD-ROM / BD-ROM content), as files of the disc's root.
-fn volume_content(folder: &DiscFolder) -> Result<Vec<TreeFile>, String> {
+/// The files and folders beside a drive's disc folders (its DVD-ROM / BD-ROM content), as ones of the disc's root.
+fn volume_content(folder: &DiscFolder) -> Result<TreeContent, String> {
+    let mut content = TreeContent::default();
     if !folder.volume {
-        return Ok(Vec::new());
+        return Ok(content);
     }
     let reserved = own_names(folder.kind);
     let entries =
         std::fs::read_dir(&folder.root).map_err(|e| format!("{}: {e}", folder.root.display()))?;
-    let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", folder.root.display()))?;
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -260,16 +260,18 @@ fn volume_content(folder: &DiscFolder) -> Result<Vec<TreeFile>, String> {
         }
         let path = entry.path();
         if path.is_dir() {
-            collect_tree(&folder.root, &path, &mut files)?;
+            content.folders.push(name);
+            collect_dirs(&folder.root, &path, &mut content.folders)?;
+            collect_tree(&folder.root, &path, &mut content.files)?;
         } else {
-            files.push(TreeFile {
+            content.files.push(TreeFile {
                 path: name,
                 source: path,
             });
         }
     }
-    check_rom_names(&files)?;
-    Ok(files)
+    check_rom_names(&content)?;
+    Ok(content)
 }
 
 /// An output inside the folder it is made from would be read while it is written (or be part of the disc).
@@ -406,7 +408,7 @@ impl Drop for ManagerCopies {
 /// is moved later in the image as a build moves it, in copies of `VIDEO_TS.IFO` / `.BUP` (the folder stays as it is).
 fn dvd_image(
     folder: &DiscFolder,
-    (content, label): (&[TreeFile], &str),
+    (content, label): (&TreeContent, &str),
     image: &Path,
     note: &Path,
 ) -> Result<(u32, Option<LayerBreak>), String> {
@@ -484,11 +486,11 @@ fn under_top(top: &str, files: Vec<TreeFile>) -> Vec<TreeFile> {
         .collect()
 }
 
-/// The Blu-ray image of `folder` (`BDMV` and `CERTIFICATE`, with their empty folders) with the drive's other files
-/// `content`, labelled `label`, written to `image`; its sectors.
+/// The Blu-ray image of `folder` (`BDMV` and `CERTIFICATE`, with their empty folders) with the drive's other files and
+/// folders `content`, labelled `label`, written to `image`; its sectors.
 fn bd_image(
     folder: &DiscFolder,
-    (content, label): (&[TreeFile], &str),
+    (content, label): (&TreeContent, &str),
     image: &Path,
 ) -> Result<u32, String> {
     let mut files = Vec::new();
@@ -511,7 +513,8 @@ fn bd_image(
             folder.main.display()
         ));
     }
-    files.extend(content.iter().cloned());
+    files.extend(content.files.iter().cloned());
+    dirs.extend(content.folders.iter().cloned());
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -524,17 +527,18 @@ fn bd_image(
     .map(|written| written.sectors)
 }
 
-/// The files of the disc image `image`, which must be a disc of `kind`.
-fn image_files(kind: DiscKind, image: &Path) -> Result<(ImageSource, Vec<DiscFile>), String> {
+/// The files and folders of the disc image `image`, which must be a disc of `kind`.
+fn image_files(kind: DiscKind, image: &Path) -> Result<(ImageSource, Listing), String> {
     let source = ImageSource::open(&[image.to_path_buf()])
         .map_err(|e| format!("{}: {e}", image.display()))?;
-    let files = list_files(&source).map_err(|e| format!("{}: {e}", image.display()))?;
+    let listing = list_all(&source).map_err(|e| format!("{}: {e}", image.display()))?;
     let start = start_file(kind);
     let what = match kind {
         DiscKind::Dvd => "DVD",
         DiscKind::BluRay => "Blu-ray",
     };
-    if !files
+    if !listing
+        .files
         .iter()
         .any(|file| file.path.eq_ignore_ascii_case(start))
     {
@@ -543,7 +547,7 @@ fn image_files(kind: DiscKind, image: &Path) -> Result<(ImageSource, Vec<DiscFil
             image.display()
         ));
     }
-    Ok((source, files))
+    Ok((source, listing))
 }
 
 /// Where the image's file `path` goes in the folder `root`, when every name in it is one a folder can hold (an image
@@ -601,15 +605,16 @@ fn copy_out(
     })
 }
 
-/// The disc folder of the image `image` at `root`: its files taken out, the disc's own folders an earlier build left
-/// there taken away first. A Blu-ray's empty folders (which the image does not list) are made as a build makes them.
+/// The disc folder of the image `image` at `root`: its files and folders taken out, the disc's own folders an earlier
+/// build left there taken away first. The folders a Blu-ray's `BDMV` has are made as a build makes them, though the
+/// image has none of them.
 fn folder_from_image(
     kind: DiscKind,
     image: &Path,
     root: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
-    let (source, files) = image_files(kind, image)?;
+    let (source, Listing { files, folders }) = image_files(kind, image)?;
     let image_at = from_root(image);
     if own_names(kind)
         .iter()
@@ -620,21 +625,29 @@ fn folder_from_image(
             image.display()
         ));
     }
+    let place = |path: &str| {
+        place_in(root, path).ok_or_else(|| {
+            format!(
+                "{}: \"{path}\" is a name a folder cannot hold",
+                image.display()
+            )
+        })
+    };
     let mut plan = Vec::with_capacity(files.len());
     for file in &files {
-        let place = place_in(root, &file.path).ok_or_else(|| {
-            format!(
-                "{}: \"{}\" is a name a folder cannot hold",
-                image.display(),
-                file.path
-            )
-        })?;
-        plan.push((place, file));
+        plan.push((place(&file.path)?, file));
     }
+    // M6.791: the folders without files too (they were left out).
+    let folders = folders
+        .iter()
+        .map(|folder| place(folder))
+        .collect::<Result<Vec<PathBuf>, String>>()?;
     for name in own_names(kind) {
         let _ = std::fs::remove_dir_all(root.join(name));
     }
-    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for dir in std::iter::once(root).chain(folders.iter().map(PathBuf::as_path)) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let total = files
         .iter()
         .fold(0_u64, |sum, file| sum.saturating_add(file.size));
@@ -849,7 +862,7 @@ mod tests {
             "VIDEO_TS",
             "AUDIO_TS",
             "System Volume Information",
-            "Extras",
+            "Extras/Nothing yet",
         ] {
             std::fs::create_dir_all(root.join(folder))?;
         }
@@ -862,17 +875,18 @@ mod tests {
             root: root.clone(),
             volume: true,
         };
-        let mut paths: Vec<String> = volume_content(&drive)?
-            .into_iter()
-            .map(|file| file.path)
-            .collect();
+        let content = volume_content(&drive)?;
+        let mut paths: Vec<String> = content.files.into_iter().map(|file| file.path).collect();
         paths.sort();
         assert_eq!(paths, ["Extras/a.txt", "Read me.txt"]);
+        // M6.791: with its folders, those without files too.
+        assert_eq!(content.folders, ["Extras", "Extras/Nothing yet"]);
         let folder = DiscFolder {
             volume: false,
             ..drive
         };
-        assert!(volume_content(&folder)?.is_empty());
+        let content = volume_content(&folder)?;
+        assert!(content.files.is_empty() && content.folders.is_empty());
         Ok(())
     }
 }

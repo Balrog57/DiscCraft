@@ -384,7 +384,8 @@ fn a_built_dvd_passes_and_each_defect_is_named_alike_in_its_folder_and_image() {
         disccraft_vm::load_video_ts(&folder.join("VIDEO_TS"))
             .unwrap()
             .title_sets
-            .is_empty()
+            .iter()
+            .all(|set| set.menus.is_empty())
     );
     let model = disccraft_vm::load_video_ts(&menus_folder.join("VIDEO_TS")).unwrap();
     let set = &model.title_sets[0];

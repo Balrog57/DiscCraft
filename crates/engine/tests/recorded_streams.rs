@@ -1,6 +1,7 @@
 //! M6.780: the timeline of a recording in a transport stream whose MPEG-2 goes on a DVD as it is: its chapters go to
 //! its GOPs, and its ends are trimmed to them, as an elementary or a program stream's are; also when the recording
-//! starts in the middle of a GOP. ffmpeg makes the recording; skipped without it.
+//! starts in the middle of a GOP. M6.789: HD MPEG-2 that goes on a Blu-ray as it is is cut where it can be without
+//! encoding it. ffmpeg makes the recordings; skipped without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -70,4 +71,47 @@ fn a_recordings_chapters_and_trims_are_on_its_gops() {
         );
         assert_eq!(trimmed, json!({"start": next, "end": last}));
     }
+}
+
+/// M6.789: an HD elementary stream of open GOPs (12 pictures, two of them shown before the I picture) on a Blu-ray. A clip
+/// starts on an I picture and ends in front of the pictures a GOP shows before its own; its chapters are on its GOPs.
+#[test]
+fn an_hd_elementary_stream_is_cut_where_it_goes_on_a_bluray_as_it_is() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("recorded-hd-streams").unwrap();
+    let video = dir.join("hd.m2v");
+    let args = "-v error -y -f lavfi -i testsrc2=size=1920x1080:rate=25 -t 3 -c:v mpeg2video -profile:v 4 -level:v 4 \
+                -b:v 18M -maxrate 25M -bufsize 9M -aspect 16:9 -g 12 -bf 2 -sc_threshold 1000000000 -flags +ildct+ilme \
+                -pix_fmt yuv420p";
+    let made = Command::new(&ffmpeg)
+        .args(args.split_whitespace())
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let mut session = Session::new();
+    let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap();
+    let _ = run("file.new", json!({"kind": "bluRay", "standard": "pal"}));
+    let _ = run("disc.setBlurayVideo", json!({"video": "1080i50"}));
+    let asset = run("asset.import", json!({"path": video.to_string_lossy()}))["asset"].clone();
+    let timeline = run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+    // The I pictures are the frames 0, 12, 24, ...; each GOP but the first shows its first picture two before its own.
+    let mut trim = |edge: &str, frame: i64| {
+        run(
+            "timeline.trimVideo",
+            json!({"timeline": timeline, "clip": 0, "edge": edge, "time": frame * FRAME}),
+        )
+    };
+    assert_eq!(trim("out", 59), json!({"start": 0, "end": 58}));
+    assert_eq!(trim("in", 11), json!({"start": 12, "end": 58}));
+    // (The clip's 10th picture is the first one that the file's GOP after it shows.)
+    let mut chapter = |frame: i64| {
+        let params = json!({"timeline": timeline, "time": frame * FRAME});
+        run("timeline.addChapter", params)["time"].clone()
+    };
+    assert_eq!(chapter(15), json!(10 * FRAME));
 }

@@ -305,16 +305,21 @@ fn a_stream_cut_at_an_open_gop_starts_with_a_closed_one() {
         let (es, pictures) = encode(&sources, (true, film), &[], 5_000_000);
         let whole = decode(&es);
         let cut = cut_at_gop(&pictures, 1, &es);
-        let start = close_start(&cut).unwrap();
+        let start = close_start(&cut, false).unwrap();
         assert!(!start.is_empty() && start.len() < cut.len());
         let mut closed = cut.clone();
         closed[..start.len()].copy_from_slice(&start);
 
         // The same from a head cut off after the pictures it needs, and nothing to do the second time.
-        assert_eq!(close_start(&cut[..start.len() + 4096]).unwrap(), start);
-        assert_eq!(close_start(&cut[..start.len()]), None);
-        assert_eq!(close_start(&closed), Some(Vec::new()));
-        assert_eq!(close_start(&es), Some(Vec::new()));
+        assert_eq!(
+            close_start(&cut[..start.len() + 4096], false).unwrap(),
+            start
+        );
+        assert_eq!(close_start(&cut[..start.len()], false), None);
+        // M6.867: nor needs it more when the stream ends there.
+        assert_eq!(close_start(&cut[..start.len()], true).unwrap(), start);
+        assert_eq!(close_start(&closed, false), Some(Vec::new()));
+        assert_eq!(close_start(&es, false), Some(Vec::new()));
 
         let units = craft_video::mpeg2::access_units(&cut);
         let remade = craft_video::mpeg2::access_units(&closed);

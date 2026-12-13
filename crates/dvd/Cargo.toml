@@ -21,6 +21,8 @@ disccraft-psmux.workspace = true
 disccraft-m2tsmux.workspace = true
 disccraft-ifo.workspace = true
 disccraft-vm.workspace = true
+# M6.804: a moving menu's pictures are drawn several at once.
+rayon.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -93,30 +93,15 @@ impl Project {
         };
         let names: Vec<String> = self.menus.values().map(|menu| menu.name.clone()).collect();
         let taken: Vec<&str> = names.iter().map(String::as_str).collect();
-        let mut copies = Vec::with_capacity(pages.len());
-        for (page, twin) in &twins {
-            let Some(mut copy) = self.menus.get(page).cloned() else {
-                continue;
-            };
-            copy.id = *twin;
-            copy.name = copy_name(&copy.name, &taken);
-            copy.page_of = copy.page_of.and_then(twin_of);
-            // Links among the pages (and a menu's links to itself) go to the copies.
-            let retarget = |link: &mut Link| {
-                if let Link::Menu { id, .. } = link
-                    && let Some(twin) = twin_of(*id)
-                {
-                    *id = twin;
-                }
-            };
-            retarget(&mut copy.end_action);
-            copy.override_link.iter_mut().for_each(retarget);
-            for button in &mut copy.buttons {
-                retarget(&mut button.link);
-                button.override_link.iter_mut().for_each(retarget);
-            }
-            copies.push(copy);
-        }
+        let copies: Vec<_> = twins
+            .iter()
+            .filter_map(|(page, twin)| {
+                let mut copy = self.menu_twin(*page, *twin, &twin_of)?;
+                copy.name = copy_name(&copy.name, &taken);
+                copy.page_of = copy.page_of.and_then(twin_of);
+                Some(copy)
+            })
+            .collect();
         for copy in copies {
             let (original, twin) = twins
                 .iter()
@@ -130,6 +115,51 @@ impl Project {
             .first()
             .map(|(_, twin)| *twin)
             .ok_or_else(|| ProjectError::Invalid(format!("menu {id} does not exist")))
+    }
+
+    /// Menu `page` as the menu `twin`, its links to menus that are copied (`twin_of`) going to the copies: the links
+    /// among the pages, and a menu's links to itself.
+    fn menu_twin(
+        &self,
+        page: MenuId,
+        twin: MenuId,
+        twin_of: &dyn Fn(MenuId) -> Option<MenuId>,
+    ) -> Option<crate::Menu> {
+        let mut copy = self.menus.get(&page).cloned()?;
+        copy.id = twin;
+        let retarget = |link: &mut Link| {
+            if let Link::Menu { id, .. } = link
+                && let Some(twin) = twin_of(*id)
+            {
+                *id = twin;
+            }
+        };
+        retarget(&mut copy.end_action);
+        copy.override_link.iter_mut().for_each(retarget);
+        for button in &mut copy.buttons {
+            retarget(&mut button.link);
+            button.override_link.iter_mut().for_each(retarget);
+        }
+        Some(copy)
+    }
+
+    /// Copies the one menu `menu` as another page of the menu it belongs to, after the pages there are (M6.865: copied
+    /// as [`Project::duplicate`] copies it, every page it already had came along, as pages no list showed).
+    ///
+    /// # Errors
+    ///
+    /// When the menu does not exist or no id is left.
+    pub(crate) fn copy_menu_as_page(&mut self, menu: MenuId) -> Result<MenuId, ProjectError> {
+        let root = self.menu_root(menu);
+        let name = self.menu(root).map(|first| first.name.clone());
+        let twin = MenuId(self.alloc_id()?);
+        let mut copy = self
+            .menu_twin(menu, twin, &|id| (id == menu).then_some(twin))
+            .ok_or_else(|| ProjectError::Invalid(format!("menu {menu} does not exist")))?;
+        copy.name = name.unwrap_or(copy.name);
+        copy.page_of = Some(root);
+        let _ = self.menus.insert(twin, copy);
+        Ok(twin)
     }
 
     fn duplicate_timeline(&mut self, id: TimelineId) -> Result<TimelineId, ProjectError> {
@@ -152,6 +182,7 @@ impl Project {
         retarget(&mut copy.end_action);
         retarget(&mut copy.menu_remote);
         retarget(&mut copy.popup_menu);
+        retarget(&mut copy.parental_alternative);
         copy.override_link.iter_mut().for_each(retarget);
         let _ = self.timelines.insert(twin, copy);
         self.place_like(id.0, twin.0);
@@ -168,9 +199,14 @@ impl Project {
         let names: Vec<&str> = self.slideshows.values().map(|s| s.name.as_str()).collect();
         copy.name = copy_name(&copy.name, &names);
         copy.id = twin;
-        if matches!(copy.end_action, Link::Slideshow { id: target } if target == id) {
-            copy.end_action = Link::Slideshow { id: twin };
-        }
+        let retarget = |link: &mut Link| {
+            if matches!(link, Link::Slideshow { id: target } if *target == id) {
+                *link = Link::Slideshow { id: twin };
+            }
+        };
+        retarget(&mut copy.end_action);
+        retarget(&mut copy.menu_remote);
+        copy.override_link.iter_mut().for_each(retarget);
         let _ = self.slideshows.insert(twin, copy);
         self.place_like(id, twin);
         Ok(twin)
@@ -255,6 +291,7 @@ mod tests {
                 id: menu,
                 button: None,
             };
+            found.parental_alternative = found.end_action.clone();
         }
         if let Some(found) = project.menu_mut(menu) {
             found.end_action = Link::Menu {
@@ -280,6 +317,7 @@ mod tests {
                 chapter: 0
             }
         );
+        assert_eq!(copy.parental_alternative, copy.end_action);
         assert_eq!(
             copy.menu_remote,
             Link::Menu {

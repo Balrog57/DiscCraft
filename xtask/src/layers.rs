@@ -16,6 +16,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("disccraft-dv", 0),
     ("disccraft-ffv1", 0),
     ("disccraft-h263", 0),
+    ("disccraft-lossless", 0),
     ("disccraft-photo", 0),
     ("disccraft-motion", 0),
     ("disccraft-sound", 0),

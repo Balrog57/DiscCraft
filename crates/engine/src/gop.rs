@@ -2,8 +2,10 @@
 //!
 //! Encore puts a chapter on the first displayed frame of a GOP (docs/encore-behavior.md 7.1 and 9.9): the last
 //! GOP start at or before the playhead, or the next one when a chapter is already there. A GOP's first displayed
-//! frame is the number of pictures coded before its header: an open GOP's leading B pictures follow the I
-//! picture in the stream but are shown before it, and after every picture of the GOPs before.
+//! frame is the number of frames the pictures coded before its header are shown for: an open GOP's leading B pictures
+//! follow the I picture in the stream but are shown before it, and after every picture of the GOPs before. (M6.812: a
+//! film DVD's four pictures are shown for five frames; counted by its pictures, such a file was a fifth too short on the
+//! timeline, and its chapters and trims went to other scenes.)
 //!
 //! Written from ISO/IEC 13818-2 (start codes: sequence header `00 00 01 B3`, group `00 00 01 B8`, picture
 //! `00 00 01 00`). Only streams that are used as they are have GOPs to respect; an asset that is transcoded gets
@@ -16,8 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
+use disccraft_psmux::es::FrameCounter;
+
 /// The most GOP starts kept for one file (hours of video at one GOP every few frames).
 const MAX_GOPS: usize = 4_000_000;
+/// How much of a file's start is looked at to tell what it is: the zero bytes before a stream's first start code.
+const MOST_ZEROS: u64 = 64 << 10;
 /// How much of the file is read at a time.
 const CHUNK: usize = 1 << 20;
 
@@ -26,8 +32,32 @@ const CHUNK: usize = 1 << 20;
 pub(crate) struct Gops {
     /// The display frame each GOP starts on, in order.
     pub(crate) starts: Vec<i64>,
-    /// How many pictures the stream has (its length in frames).
-    pub(crate) pictures: i64,
+    /// How many frames the stream's pictures are shown for.
+    pub(crate) frames: i64,
+    /// How long one of its frames is, in 27 MHz units; 0 when it does not say.
+    pub(crate) frame: i64,
+}
+
+impl Gops {
+    /// The same, counted in frames of `frame` 27 MHz units: the timeline's, which are not the file's for video of an HD
+    /// Blu-ray at another rate (two pictures of 59.94 a second are shown in a frame of the timeline).
+    pub(crate) fn counted_in(self: &Arc<Self>, frame: i64) -> Arc<Self> {
+        if self.frame <= 0 || frame <= 0 || self.frame == frame {
+            return Arc::clone(self);
+        }
+        let count = |frames: i64| {
+            let time = i128::from(frames) * i128::from(self.frame);
+            let frame = i128::from(frame);
+            i64::try_from((time + frame / 2) / frame).unwrap_or(i64::MAX)
+        };
+        let mut starts: Vec<i64> = self.starts.iter().map(|start| count(*start)).collect();
+        starts.dedup();
+        Arc::new(Self {
+            starts,
+            frames: count(self.frames),
+            frame,
+        })
+    }
 }
 
 /// GOP starts of the files scanned so far. Every session of the process shares them ([`known`]): a file is scanned
@@ -59,8 +89,9 @@ enum Entry {
 
 static FILES: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
 
-/// The name the GOP starts are remembered under on disk (`disccraft_transcode::store_blob`).
-const BLOB: &str = "gops1";
+/// The name the GOP starts are remembered under on disk (`disccraft_transcode::store_blob`). ("gops1" had them counted in
+/// pictures.)
+const BLOB: &str = "gops2";
 
 /// What the file's stamp is now; `None` for a file that cannot be read.
 fn stamp_of(path: &Path) -> Option<Stamp> {
@@ -169,25 +200,33 @@ fn forget(path: &Path) {
     }
 }
 
-/// The GOPs remembered on disk for the file as it is, else scanned (and remembered).
+/// The GOPs remembered on disk for the file as it is, else scanned (and remembered). M6.800: a file that is no MPEG-2
+/// video stream by its first bytes has none, whatever was remembered of it before.
 fn remembered_or_scanned(path: &Path) -> Option<Gops> {
+    let mut file = File::open(path).ok()?;
+    let kind = Kind::of(&mut file)?;
     if let Some(blob) = disccraft_transcode::cached_blob(BLOB, path)
         && let Some(remembered) = decode(&blob)
     {
         return remembered;
     }
-    let gops = File::open(path).ok().and_then(scan_file);
+    let gops = match kind {
+        Kind::Program => scan_program_stream(file),
+        Kind::Elementary => scan(file),
+    };
     disccraft_transcode::store_blob(BLOB, path, &encode(gops.as_ref()));
     gops
 }
 
-/// The bytes GOPs are remembered as: `none`, or the picture count and the starts (64-bit little endian).
+/// The bytes GOPs are remembered as: `none`, or how many frames there are, how long one is, and the starts (64-bit little
+/// endian).
 fn encode(gops: Option<&Gops>) -> Vec<u8> {
     let Some(gops) = gops else {
         return b"none".to_vec();
     };
-    let mut bytes = Vec::with_capacity(8 * (gops.starts.len() + 1));
-    bytes.extend_from_slice(&gops.pictures.to_le_bytes());
+    let mut bytes = Vec::with_capacity(8 * (gops.starts.len() + 2));
+    bytes.extend_from_slice(&gops.frames.to_le_bytes());
+    bytes.extend_from_slice(&gops.frame.to_le_bytes());
     for start in &gops.starts {
         bytes.extend_from_slice(&start.to_le_bytes());
     }
@@ -199,27 +238,34 @@ fn decode(bytes: &[u8]) -> Option<Option<Gops>> {
     if bytes == b"none" {
         return Some(None);
     }
-    if bytes.len() < 16 || !bytes.len().is_multiple_of(8) || bytes.len() / 8 > MAX_GOPS + 1 {
+    if bytes.len() < 24 || !bytes.len().is_multiple_of(8) || bytes.len() / 8 > MAX_GOPS + 2 {
         return None;
     }
     let (chunks, _) = bytes.as_chunks::<8>();
     let mut numbers = chunks.iter().map(|chunk| i64::from_le_bytes(*chunk));
-    let pictures = numbers.next()?;
+    let frames = numbers.next()?;
+    let frame = numbers.next()?;
     let starts: Vec<i64> = numbers.collect();
     // Starts in order within the stream, as a scan gives them, from frame 0 on (M6.672: a record changed on disk
     // with a start before 0 put a chapter there).
     let ordered = starts.windows(2).all(|pair| pair.first() < pair.get(1));
     let from_zero = starts.first().is_none_or(|first| *first >= 0);
-    (pictures >= 0 && ordered && from_zero && starts.last().is_none_or(|last| *last <= pictures))
-        .then_some(Some(Gops { starts, pictures }))
+    // A second at most: no stream's frame is as long.
+    let whole = frames >= 0 && (0..=27_000_000).contains(&frame);
+    (whole && ordered && from_zero && starts.last().is_none_or(|last| *last <= frames)).then_some(
+        Some(Gops {
+            starts,
+            frames,
+            frame,
+        }),
+    )
 }
 
 /// Follows an MPEG-2 video elementary stream as its bytes come, noting where its GOPs start.
 struct Scanner {
     starts: Vec<i64>,
-    pictures: i64,
-    /// The last three bytes seen, to find start codes across the borders of what is fed.
-    window: [u8; 3],
+    /// Finds the start codes, across the borders of what is fed, and counts the frames.
+    counter: FrameCounter,
     first_code: bool,
     /// The stream is not one whose GOPs can be told (it does not begin with a sequence header, or has too many).
     failed: bool,
@@ -229,8 +275,7 @@ impl Scanner {
     fn new() -> Self {
         Self {
             starts: Vec::new(),
-            pictures: 0,
-            window: [0xFF; 3],
+            counter: FrameCounter::default(),
             first_code: true,
             failed: false,
         }
@@ -241,32 +286,38 @@ impl Scanner {
             return;
         }
         for &byte in bytes {
-            if self.window == [0, 0, 1] {
-                if self.first_code && byte != 0xB3 {
-                    self.failed = true;
-                    return;
-                }
-                self.first_code = false;
-                match byte {
-                    0x00 => self.pictures = self.pictures.saturating_add(1),
-                    0xB8 => {
-                        if self.starts.len() >= MAX_GOPS {
-                            self.failed = true;
-                            return;
-                        }
-                        self.starts.push(self.pictures);
+            let Some(code) = self.counter.feed(byte) else {
+                continue;
+            };
+            if self.first_code && code != 0xB3 {
+                self.failed = true;
+                return;
+            }
+            self.first_code = false;
+            if code == 0xB8 {
+                let start = self.frames();
+                // (A group without a picture is none: the starts are in order, each once.)
+                if self.starts.last() != Some(&start) {
+                    if self.starts.len() >= MAX_GOPS {
+                        self.failed = true;
+                        return;
                     }
-                    _ => {}
+                    self.starts.push(start);
                 }
             }
-            self.window = [self.window[1], self.window[2], byte];
         }
     }
 
+    /// The frames the pictures so far are shown for.
+    fn frames(&self) -> i64 {
+        i64::try_from(self.counter.frames()).unwrap_or(i64::MAX)
+    }
+
     fn finish(self) -> Option<Gops> {
-        (!self.failed && !self.starts.is_empty()).then_some(Gops {
+        (!self.failed && !self.starts.is_empty()).then(|| Gops {
+            frames: self.frames(),
+            frame: self.counter.frame_duration().unwrap_or(0),
             starts: self.starts,
-            pictures: self.pictures,
         })
     }
 }
@@ -311,24 +362,30 @@ pub(crate) fn scan_program_stream(input: impl Read) -> Option<Gops> {
     scanner.finish()
 }
 
-/// Scans a file: a program stream by its video, anything else as an elementary stream.
-fn scan_file(mut file: File) -> Option<Gops> {
-    use std::io::{Seek, SeekFrom};
-    let mut head = [0_u8; 16];
-    let mut filled = 0;
-    while let Some(rest) = head.get_mut(filled..).filter(|rest| !rest.is_empty()) {
-        match file.read(rest) {
-            Ok(0) => break,
-            Ok(read) => filled = filled.saturating_add(read),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+/// The files whose GOPs can be read here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Program,
+    Elementary,
+}
+
+impl Kind {
+    /// What `file` is by its first bytes, and back to its start: a program stream, or an elementary stream, which
+    /// begins with a sequence header (zero bytes may come before its start code: 13818-2 5.2.3). `None` for any other
+    /// file. M6.800: an MP4, a Matroska file or an AVI was read through as an elementary stream, and was taken for one
+    /// when the first three bytes 00 00 01 anywhere in it happened to have a B3 after them (the length of a picture of
+    /// 435 bytes in an MP4, say): its chapters then went to the starts of GOPs that were not there.
+    fn of(file: &mut File) -> Option<Self> {
+        use std::io::{Seek, SeekFrom};
+        let mut head = Vec::new();
+        let _ = file.by_ref().take(MOST_ZEROS).read_to_end(&mut head).ok()?;
+        let _ = file.seek(SeekFrom::Start(0)).ok()?;
+        if disccraft_psmux::demux::is_program_stream(&head) {
+            return Some(Self::Program);
         }
-    }
-    let _ = file.seek(SeekFrom::Start(0)).ok()?;
-    if disccraft_psmux::demux::is_program_stream(head.get(..filled)?) {
-        scan_program_stream(file)
-    } else {
-        scan(file)
+        let zeros = head.iter().take_while(|&&byte| byte == 0).count();
+        let after = head.get(zeros..)?;
+        (zeros >= 2 && after.starts_with(&[0x01, 0xB3])).then_some(Self::Elementary)
     }
 }
 
@@ -351,7 +408,7 @@ pub(crate) fn chapter_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{Gops, chapter_frame, decode, encode, known, prefetch, scan};
+    use super::{Gops, Kind, chapter_frame, decode, encode, known, prefetch, scan};
 
     /// A stream of start codes: sequence header, then per GOP a group header and `pictures` picture headers.
     fn stream(gops: &[usize]) -> Vec<u8> {
@@ -376,11 +433,54 @@ mod tests {
             gops.as_ref().map(|gops| gops.starts.clone()),
             Some(vec![0, 10, 22])
         );
-        assert_eq!(gops.map(|gops| gops.pictures), Some(34));
+        assert_eq!(gops.map(|gops| (gops.frames, gops.frame)), Some((34, 0)));
         // Not a video elementary stream, and one without a GOP header.
         assert_eq!(scan(&[0_u8, 0, 1, 0xBA, 0, 0, 1, 0xB8][..]), None);
         assert_eq!(scan(&[0_u8, 0, 1, 0xB3, 0, 0, 1, 0x00][..]), None);
         assert_eq!(scan(&[][..]), None);
+    }
+
+    /// M6.812: frames are counted, not pictures: film with soft pulldown has four pictures in five of them. In a
+    /// timeline of another rate, the frames are its own.
+    #[test]
+    fn gops_are_counted_in_frames() {
+        let mut film = vec![0, 0, 1, 0xB3, 0x2D, 0x01, 0xE0, 0x24];
+        for picture in 0..24 {
+            if picture % 12 == 0 {
+                film.extend_from_slice(&[0, 0, 1, 0xB8, 0, 8, 0, 0x40]);
+            }
+            let flags = [0x82, 0, 0x02, 0x80][picture % 4];
+            film.extend_from_slice(&[0, 0, 1, 0, 0, 0x0F, 0xFF, 0xF8]);
+            film.extend_from_slice(&[0, 0, 1, 0xB5, 0x8F, 0xFF, 0xF3, flags, 0x80]);
+        }
+        let gops = std::sync::Arc::new(scan(film.as_slice()).unwrap());
+        assert_eq!(
+            *gops,
+            Gops {
+                starts: vec![0, 15],
+                frames: 30,
+                frame: 900_900,
+            }
+        );
+        assert!(std::sync::Arc::ptr_eq(&gops, &gops.counted_in(900_900)));
+        // 59.94 frames a second on a timeline of 29.97, and 25 on one of 29.97.
+        let of = |frame: i64| {
+            std::sync::Arc::new(Gops {
+                starts: vec![0, 1, 15, 250],
+                frames: 500,
+                frame,
+            })
+        };
+        assert_eq!(
+            *of(450_450).counted_in(900_900),
+            Gops {
+                starts: vec![0, 1, 8, 125],
+                frames: 250,
+                frame: 900_900,
+            }
+        );
+        assert_eq!(of(1_080_000).counted_in(900_900).frames, 599);
+        assert_eq!(of(0).counted_in(900_900).frames, 500);
     }
 
     #[test]
@@ -429,24 +529,22 @@ mod tests {
     fn remembered_gops_read_back() {
         let gops = Gops {
             starts: vec![0, 10, 22],
-            pictures: 34,
+            frames: 34,
+            frame: 900_900,
         };
         assert_eq!(decode(&encode(Some(&gops))), Some(Some(gops)));
         assert_eq!(decode(&encode(None)), Some(None));
         assert_eq!(decode(b"nonsense"), None);
         assert_eq!(decode(&[0_u8; 12]), None);
-        // Starts out of order, or past the picture count.
-        let mut bytes = 5_i64.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&3_i64.to_le_bytes());
-        bytes.extend_from_slice(&1_i64.to_le_bytes());
-        assert_eq!(decode(&bytes), None);
-        let mut bytes = 5_i64.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&9_i64.to_le_bytes());
-        assert_eq!(decode(&bytes), None);
+        // Starts out of order, or past the frame count.
+        for numbers in [&[5_i64, 0, 3, 1][..], &[5, 0, 9]] {
+            let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+            assert_eq!(decode(&bytes), None);
+        }
     }
 
     /// M6.672: a record changed on disk is refused or read as a sane one, whatever its bytes: starts from 0, in
-    /// order, within the picture count; a record longer than the most GOPs kept is refused before it is read.
+    /// order, within the frame count; a record longer than the most GOPs kept is refused before it is read.
     #[test]
     fn hostile_records_are_refused_or_sane() {
         let record = |numbers: &[i64]| -> Vec<u8> {
@@ -455,17 +553,21 @@ mod tests {
                 .flat_map(|number| number.to_le_bytes())
                 .collect()
         };
-        assert_eq!(decode(&record(&[10, -3, 4])), None);
-        assert_eq!(decode(&record(&[10, i64::MIN, 0])), None);
-        assert_eq!(decode(&record(&[-1, 0])), None);
+        assert_eq!(decode(&record(&[10, 0, -3, 4])), None);
+        assert_eq!(decode(&record(&[10, 0, i64::MIN, 0])), None);
+        assert_eq!(decode(&record(&[-1, 0, 0])), None);
+        assert_eq!(decode(&record(&[10, -1, 0])), None);
+        assert_eq!(decode(&record(&[10, i64::MAX, 0])), None);
+        assert_eq!(decode(&record(&[10, 900_900])), None);
         assert_eq!(
-            decode(&record(&[i64::MAX, 0, i64::MAX])),
+            decode(&record(&[i64::MAX, 1, 0, i64::MAX])),
             Some(Some(Gops {
                 starts: vec![0, i64::MAX],
-                pictures: i64::MAX,
+                frames: i64::MAX,
+                frame: 1,
             }))
         );
-        assert_eq!(decode(&vec![0_u8; 8 * (super::MAX_GOPS + 2)]), None);
+        assert_eq!(decode(&vec![0_u8; 8 * (super::MAX_GOPS + 3)]), None);
         assert_eq!(decode(b"none\0"), None);
         assert_eq!(decode(&[]), None);
         // Random records of every length up to a few hundred bytes.
@@ -486,18 +588,50 @@ mod tests {
                     .collect();
             }
             if let Some(Some(gops)) = decode(&bytes) {
-                assert!(gops.pictures >= 0);
+                assert!(gops.frames >= 0);
                 assert!(gops.starts.first().is_some_and(|first| *first >= 0));
                 assert!(
                     gops.starts
                         .windows(2)
                         .all(|pair| pair.first() < pair.get(1))
                 );
-                assert!(
-                    gops.starts
-                        .last()
-                        .is_some_and(|last| *last <= gops.pictures)
-                );
+                assert!(gops.starts.last().is_some_and(|last| *last <= gops.frames));
+            }
+        }
+    }
+
+    /// M6.800: a file is a program stream or an elementary stream by its first bytes; a sequence header further on makes
+    /// it none, and neither does a box of an MP4 whose length starts with 00 00 01 or is 1 (its length follows).
+    #[test]
+    fn only_streams_have_gops() {
+        let dir = disccraft_test_support::TempDir::new("gops-kind").unwrap();
+        let path = dir.path().join("file");
+        let gops = stream(&[3, 2]);
+        let zeros = |count: usize| [&vec![0; count][..], &gops].concat();
+        for (bytes, kind) in [
+            (gops.clone(), Some(Kind::Elementary)),
+            (zeros(1), Some(Kind::Elementary)),
+            (zeros(60_000), Some(Kind::Elementary)),
+            (
+                vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1],
+                Some(Kind::Program),
+            ),
+            (zeros(70_000), None),
+            ([&b"\0\0\x01\xB4ftypisom"[..], &gops].concat(), None),
+            ([&b"\0\0\0\x01mdat\0\0\0\0"[..], &gops].concat(), None),
+            ([&[0x47], &gops[..]].concat(), None),
+            (gops[1..].to_vec(), None),
+            (gops[..3].to_vec(), None),
+            (vec![0; 100_000], None),
+            (Vec::new(), None),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            let head = &bytes[..bytes.len().min(16)];
+            assert_eq!(Kind::of(&mut file), kind, "{head:02X?}");
+            if kind != Some(Kind::Program) {
+                let found = known(&path).map(|gops| gops.starts.clone());
+                assert_eq!(found, kind.map(|_| vec![0, 3]), "{head:02X?}");
             }
         }
     }
@@ -513,7 +647,7 @@ mod tests {
         // The same answer, the same allocation: not scanned again.
         assert!(std::sync::Arc::ptr_eq(&first, &known(&path).unwrap()));
         std::fs::write(&path, stream(&[2, 2])).unwrap();
-        assert_eq!(known(&path).map(|gops| gops.pictures), Some(4));
+        assert_eq!(known(&path).map(|gops| gops.frames), Some(4));
     }
 
     /// M6.668: GOPs read ahead ([`prefetch`]) answer the asks that come after, without the file being read on the

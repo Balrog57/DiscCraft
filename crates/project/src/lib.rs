@@ -14,6 +14,8 @@
 )]
 
 mod arrange;
+mod ass_place;
+pub use ass_place::AssPlaces;
 mod built_layer_break;
 pub use built_layer_break::{ImageLayerBreak, LayerBreak, LayerBreakPlace};
 mod chapter_index;
@@ -46,6 +48,7 @@ mod remove;
 mod replace;
 mod rom;
 mod subpicture;
+mod subtitle_span;
 mod text_span;
 mod thumbnail;
 mod timecode;
@@ -116,8 +119,8 @@ pub use model::BdVideo;
 pub use model::NO_VIDEO;
 pub use model::{
     Asset, AssetKind, AudioClip, AudioTrack, Capacity, Chapter, DiscKind, DiscSettings,
-    MAX_AUDIO_CLIPS, Menu, Project, SubtitleColor, SubtitleColorSet, SubtitleDefault,
-    SubtitleGroup, SubtitleTrack, Timeline, VideoStandard,
+    IMAGE_EXTENSIONS, MAX_AUDIO_CLIPS, MAX_AUDIO_TRACKS, Menu, Project, SubtitleColor,
+    SubtitleColorSet, SubtitleDefault, SubtitleGroup, SubtitleTrack, Timeline, VideoStandard,
 };
 pub use model::{
     BEST_QUALITY, BdCodec, BlurayTranscode, MAX_TRANSCODE_KBPS, MIN_QUALITY, MIN_TRANSCODE_KBPS,
@@ -129,12 +132,15 @@ pub use model::{
 };
 pub use model::{FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, LayerBreakPoint};
 pub use model::{MAX_PARENTAL_CHAPTERS, ParentalChapter, ParentalVariant, bd_parental_age};
-pub use quantize::reduce_colors;
+pub use quantize::{diffuse_colors, reduce_colors};
 pub use replace::{DesignButton, MenuDesign};
-pub use rom::{MAX_ROM_DEPTH, MAX_ROM_ENTRIES, RomFile, rom_disc_bytes, rom_files};
+pub use rom::{
+    BD_ROOT_NAMES, MAX_ROM_DEPTH, MAX_ROM_ENTRIES, RomContent, RomFile, rom_content, rom_disc_bytes,
+};
 pub use subpicture::{ColorLayer, MAX_LAYER_COLORS, MAX_SUBPICTURE_SIDE, Subpicture};
+pub use subtitle_span::{MAX_SUBTITLE_SPANS, SubtitleSpan};
 pub use text_span::{MAX_TEXT_SPANS, SpanStyle, TextSpan};
-pub use thumbnail::{MenuThumbnail, THUMBNAIL_PARTS, ThumbnailArea, ThumbnailSource};
+pub use thumbnail::{ClipFrames, MenuThumbnail, THUMBNAIL_PARTS, ThumbnailArea, ThumbnailSource};
 pub use timecode::{format_frames, format_time, parse_time};
 pub use user_ops::{UserOp, dvd_uop_mask, normalized_ops};
 pub use words::{Words, default_chapter_number};

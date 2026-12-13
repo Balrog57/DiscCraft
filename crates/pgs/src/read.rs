@@ -605,7 +605,7 @@ mod tests {
         for segment in crate::segment::ods(2, 0, 24, 8, &rle).unwrap() {
             stream.extend(segment);
         }
-        let entries = [crate::segment::rgba_to_entry(1, 200, 30, 30, 255)];
+        let entries = [crate::segment::rgba_to_entry(1, [200, 30, 30, 255], 1080)];
         stream.extend(crate::segment::pds(0, 0, &entries).unwrap());
         disccraft_test_support::hostile::for_each_variant(&stream, 4000, |_, variant| {
             let _ = segments(variant);

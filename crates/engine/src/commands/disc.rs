@@ -340,8 +340,12 @@ fn run_set_layer_break(session: &mut Session, params: &Value) -> CommandResult {
             .map(disccraft_project::TimelineId)
             .ok_or_else(|| "parameter \"timeline\" must be a timeline id or null".to_string())?,
     };
-    if session.project.timeline(timeline).is_none() {
-        return Err(format!("timeline {} does not exist", timeline.0));
+    match session.project.timeline(timeline) {
+        None => return Err(format!("timeline {} does not exist", timeline.0)),
+        Some(found) if found.is_empty() => {
+            return Err(format!("timeline {} has no video", timeline.0));
+        }
+        Some(_) => {}
     }
     let time = match (params.get("time"), params.get("timecode")) {
         (Some(value), _) => value
@@ -355,6 +359,8 @@ fn run_set_layer_break(session: &mut Session, params: &Value) -> CommandResult {
         }
         _ => return Err("give \"time\" (ticks) or \"timecode\"".to_string()),
     };
+    // On a frame of the timeline (M6.864): past its end, the build stopped.
+    let time = super::timeline::time_on_timeline(session, timeline, time)?;
     session.project.settings.layer_break =
         Some(disccraft_project::LayerBreakPoint { timeline, time });
     Ok(empty_object())
@@ -608,11 +614,12 @@ mod tests {
         assert_eq!(point.time.0, 37 * 8_475_667_200);
         session.execute(
             "disc.setLayerBreak",
-            &json!({"timeline": timeline.0, "time": 5}),
+            &json!({"timeline": timeline.0, "time": 5 * 8_475_667_200_i64 + 5}),
         )?;
+        let fifth = Some(5 * 8_475_667_200);
         assert_eq!(
             session.project.settings.layer_break.map(|p| p.time.0),
-            Some(5)
+            fifth
         );
         for bad in [
             json!({"timeline": 999, "time": 0}),
@@ -630,7 +637,7 @@ mod tests {
         session.execute("edit.undo", &json!({}))?;
         assert_eq!(
             session.project.settings.layer_break.map(|p| p.time.0),
-            Some(5)
+            fifth
         );
         Ok(())
     }

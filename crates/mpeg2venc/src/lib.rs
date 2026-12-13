@@ -22,7 +22,6 @@ mod lookahead;
 mod motion;
 mod opening;
 mod quant;
-mod still;
 mod trellis;
 mod vlc;
 
@@ -73,20 +72,17 @@ pub struct Frame420 {
 pub struct StillOptions {
     /// Target broadcast standard.
     pub standard: Standard,
-    /// Initial quantiser scale code, 1..=31.
-    pub quantiser_scale_code: u8,
-    /// Maximum accepted encoded size in bytes.
+    /// The most bytes it may take (at most the VBV buffer's 224 KiB): the picture is coded as finely as fits.
     pub max_bytes: usize,
     /// 16:9 display (aspect_ratio_information 3) instead of 4:3 (2).
     pub wide: bool,
 }
 
 impl Default for StillOptions {
-    /// Default DVD-menu still options: NTSC, quantiser scale code 4, 224 KiB.
+    /// Default DVD-menu still options: NTSC, 224 KiB.
     fn default() -> Self {
         Self {
             standard: Standard::Ntsc,
-            quantiser_scale_code: 4,
             max_bytes: 224 * 1024,
             wide: false,
         }
@@ -107,7 +103,21 @@ pub fn rgb_to_frame420_fields(
     color::rgb_to_frame420_as(width, height, rgb, true)
 }
 
-/// Encode one 4:2:0 frame as an MPEG-2 I picture.
+/// Encode one 4:2:0 frame of a DVD's size as an MPEG-2 I picture, a sequence of its own (a menu's still):
+/// [`encoder::Encoder::encode_still`]. M6.816: by the titles' encoder, as finely as fits; a coder of its own had
+/// quantised every menu alike (scale 8), coarser than the titles' pictures.
 pub fn encode_still(frame: &Frame420, options: &StillOptions) -> Result<Vec<u8>, EncodeError> {
-    still::encode_still(frame, options)
+    let encoder = encoder::Encoder::new(encoder::EncoderConfig {
+        standard: options.standard,
+        gop_size: 1,
+        bitrate: STILL_RATE,
+        max_bitrate: STILL_RATE,
+        wide: options.wide,
+        format: encoder::Format::Sd,
+        pulldown: false,
+    })?;
+    encoder.encode_still(frame, options.max_bytes)
 }
+
+/// The bit rate in a still's sequence header: the most a DVD's video has.
+const STILL_RATE: u32 = 9_800_000;

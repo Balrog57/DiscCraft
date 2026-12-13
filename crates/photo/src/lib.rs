@@ -29,10 +29,12 @@ pub struct Image8 {
 }
 
 mod doc_cache;
+mod still;
 mod svg;
 pub mod taps;
 mod write;
 
+pub use still::{OwnStill, own_still};
 pub use svg::{is_svg, render_svg_fill, render_svg_fit};
 pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
@@ -226,7 +228,7 @@ pub fn load_image(path: &Path) -> Result<Image8, PhotoError> {
     let (doc, canvas) = (&loaded.doc, loaded.canvas);
     let image = image_from_rgba8(flatten(doc).to_rgba8())?;
     validate_image_size(&image, canvas)?;
-    Ok(image)
+    Ok(still::DocumentColours::of(doc).shown(image))
 }
 
 /// Read a PSD / PSB as a menu background: every visible layer except the highlight layers (`(=1)`, `(=2)`, `(=3)`),
@@ -429,6 +431,7 @@ pub fn psd_pieces(path: &Path) -> Result<((u32, u32), Vec<PsdPiece>), PhotoError
         },
         all => all,
     };
+    let colours = still::DocumentColours::of(doc);
     let mut pieces = Vec::new();
     for layer in layers.iter().filter(|layer| layer.visible) {
         let buffer = render_layer(layer, canvas);
@@ -442,7 +445,7 @@ pub fn psd_pieces(path: &Path) -> Result<((u32, u32), Vec<PsdPiece>), PhotoError
             name: layer.name.clone(),
             x: u32::try_from(bbox.x0).unwrap_or(0),
             y: u32::try_from(bbox.y0).unwrap_or(0),
-            image,
+            image: colours.shown(image),
         });
     }
     Ok((size, pieces))
@@ -526,6 +529,7 @@ pub fn load_menu_pages_over_video(path: &Path) -> Result<PsdPages, PhotoError> {
 }
 
 fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
+    let colours = still::DocumentColours::of(doc);
     let render = |keep: &dyn Fn(usize, &Layer) -> bool| -> Result<Image8, PhotoError> {
         let mut doc = doc.clone();
         for (index, layer) in doc.layers.iter_mut().enumerate() {
@@ -548,7 +552,7 @@ fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
         hide_highlights_in_layers(&mut doc.layers);
         let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
         validate_image_size(&image, canvas)?;
-        Ok(image)
+        Ok(colours.shown(image))
     };
     // The highest layer at the top level that is a page, a button set or a group holding button sets: what lies
     // above it covers the buttons.
@@ -584,13 +588,14 @@ fn menu_pages(doc: &Document, canvas: Rect) -> Result<PsdPages, PhotoError> {
     let mut buttons = vec![button_pictures(
         &collect_button_layers(&doc.layers, paged),
         canvas,
+        &colours,
     )];
     for group in groups {
         let sets = match doc.layers.get(group).map(|layer| &layer.content) {
             Some(LayerContent::Group(group)) => collect_button_layers(&group.children, false),
             _ => Vec::new(),
         };
-        buttons.push(button_pictures(&sets, canvas));
+        buttons.push(button_pictures(&sets, canvas, &colours));
     }
     Ok(PsdPages {
         shared,
@@ -628,13 +633,21 @@ fn hide_button_sets(layers: &mut [Layer]) {
 
 /// The pictures of `sets` (button sets), as [`PsdButtonPicture`]s; a set that is no button or covers nothing is left
 /// out, as [`load_psd_menu`] leaves its button out.
-fn button_pictures(sets: &[Layer], canvas: Rect) -> Vec<PsdButtonPicture> {
+fn button_pictures(
+    sets: &[Layer],
+    canvas: Rect,
+    colours: &still::DocumentColours,
+) -> Vec<PsdButtonPicture> {
     sets.iter()
-        .filter_map(|set| button_picture(set, canvas))
+        .filter_map(|set| button_picture(set, canvas, colours))
         .collect()
 }
 
-fn button_picture(layer: &Layer, canvas: Rect) -> Option<PsdButtonPicture> {
+fn button_picture(
+    layer: &Layer,
+    canvas: Rect,
+    colours: &still::DocumentColours,
+) -> Option<PsdButtonPicture> {
     let name = button_name(&layer.name)?;
     let rect = button_rect(layer, canvas)?;
     let mut set = layer.clone();
@@ -643,12 +656,12 @@ fn button_picture(layer: &Layer, canvas: Rect) -> Option<PsdButtonPicture> {
         .filter(|frame| frame.visible)
         .cloned();
     hide_thumbnail_layer(&mut set);
-    let picture = crop_buffer(&render_layer(&set, canvas), rect)?;
+    let picture = colours.shown(crop_buffer(&render_layer(&set, canvas), rect)?);
     let frame = frame_layer.and_then(|frame| {
         let area = thumbnail_bbox(layer, canvas)?;
         Some((
             rect_array(area)?,
-            crop_buffer(&render_layer(&frame, canvas), area)?,
+            colours.shown(crop_buffer(&render_layer(&frame, canvas), area)?),
         ))
     });
     Some(PsdButtonPicture {
@@ -728,6 +741,23 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
         )));
     }
     doc_cache::load(path, || {
+        // M6.797: a photo whose colours are not sRGB's, and a HEIC or AVIF picture.
+        if let Some(still) = own_still(path)
+            && still != OwnStill::Layered
+        {
+            match still.read(path) {
+                Ok(image) => {
+                    let doc = write::one_layer(file_name(path), image)?;
+                    let canvas = canvas_rect(&doc)?;
+                    return Ok(doc_cache::Loaded { doc, canvas });
+                }
+                Err(error) if matches!(still, OwnStill::Heic | OwnStill::Avif) => {
+                    return Err(error);
+                }
+                // What cannot be decoded here is read as it was before.
+                Err(_) => {}
+            }
+        }
         let bytes = read_bytes(path)?;
         let name = file_name(path);
         let started = std::time::Instant::now();
@@ -1000,7 +1030,7 @@ fn render_background(doc: &Document, canvas: Rect) -> Result<Image8, PhotoError>
 
     let image = image_from_rgba8(flatten(&doc).to_rgba8())?;
     validate_image_size(&image, canvas)?;
-    Ok(image)
+    Ok(still::DocumentColours::of(&doc).shown(image))
 }
 
 /// The `(+)` groups in `layers` and the groups under them, bottom to top; `skip_pages`: not inside `(#)` groups

@@ -1266,12 +1266,10 @@ impl DiscCraftApp {
                 modified: None,
             });
         }
+        let shows: Vec<u64> = self.session.project.slideshows.keys().copied().collect();
+        let lengths: Vec<i64> = shows.iter().map(|id| self.slideshow_ticks(*id)).collect();
         let project = &self.session.project;
-        for (id, slideshow) in &project.slideshows {
-            let ticks = slideshow
-                .slides
-                .iter()
-                .fold(0_i64, |sum, slide| sum.saturating_add(slide.duration.0));
+        for ((id, slideshow), ticks) in project.slideshows.iter().zip(lengths) {
             rows.push(ProjectRow {
                 selection: Selection::Slideshow(*id),
                 node: Some(NodeId::Slideshow(*id)),
@@ -1409,6 +1407,40 @@ impl DiscCraftApp {
     /// アセットの長さ（秒）。
     pub(crate) fn asset_seconds(&mut self, id: AssetId) -> Option<f64> {
         self.asset_probe(id).seconds
+    }
+
+    /// The lengths of a slideshow's slides as the disc plays them: their own, or, with "Fit Slideshow to Audio
+    /// Duration" and the sound's length known, stretched or shrunk to the sound.
+    pub(crate) fn slide_ticks(&mut self, show: u64) -> Vec<i64> {
+        let Some(found) = self.session.project.slideshow(show) else {
+            return Vec::new();
+        };
+        let own: Vec<i64> = found
+            .slides
+            .iter()
+            .map(|slide| slide.duration.0.max(0))
+            .collect();
+        if !found.fit_to_audio {
+            return own;
+        }
+        let clips = found.audio_list();
+        let sound: Option<f64> = clips.into_iter().map(|clip| self.asset_seconds(clip)).sum();
+        let total: f64 = own.iter().map(|ticks| ticks_to_seconds(*ticks)).sum();
+        match sound {
+            // `as` saturates.
+            Some(sound) if sound > 0.0 && total > 0.0 => own
+                .iter()
+                .map(|ticks| (*ticks as f64 * sound / total).round() as i64)
+                .collect(),
+            _ => own,
+        }
+    }
+
+    /// The length of a slideshow as the disc plays it ([`Self::slide_ticks`]).
+    pub(crate) fn slideshow_ticks(&mut self, show: u64) -> i64 {
+        self.slide_ticks(show)
+            .into_iter()
+            .fold(0_i64, i64::saturating_add)
     }
 
     /// 概要のサムネールに使うアセット（映像か画像のアセット、またはタイムラインの本編）。

@@ -298,7 +298,7 @@ impl DiscCraftApp {
                         let at =
                             self.draw_shown_subtitle(ui.ctx(), &painter, (shown, shown), subtitle);
                         // A picture subtitle has no text to change (as in Encore).
-                        if subtitle.image.is_none() {
+                        if subtitle.editable {
                             let response = ui
                                 .interact(
                                     at,
@@ -547,6 +547,7 @@ impl DiscCraftApp {
                 path,
                 seconds: at,
                 size,
+                fps,
                 key,
             });
             self.monitor_wanted = Some((key, size));
@@ -956,54 +957,6 @@ pub(crate) fn subtitle_color(color: disccraft_project::SubtitleColor) -> egui::C
     crate::theme::rgba_unmultiplied(r, g, b, u8::try_from(alpha).unwrap_or(255))
 }
 
-/// 字幕を映像の下の方に、カラーグループの色（文字とストローク）で重ねる。
-pub(crate) fn draw_subtitle(
-    painter: &egui::Painter,
-    picture: egui::Rect,
-    text: &str,
-    (colors, look): (disccraft_project::SubtitleGroup, disccraft_project::CueLook),
-) -> egui::Rect {
-    let size = (picture.height() / 18.0).clamp(10.0, 40.0);
-    let font = egui::FontId::proportional(size);
-    // The subtitle area leaves a margin at the top and the bottom; the place is a percentage of the way down.
-    let margin = picture.height() * 0.06;
-    let lines = text.lines().count().max(1) as f32;
-    let room = (picture.height() - margin * 2.0 - size * 1.2 * lines).max(0.0);
-    let bottom =
-        picture.min.y + margin + size * 1.2 * lines + room * f32::from(look.vertical()) / 100.0;
-    // Left and right stand on the title-safe edges (a tenth of the width in), as on the disc.
-    let (x, side) = match look.justify.unwrap_or_default() {
-        disccraft_project::SubtitleJustify::Left => (
-            picture.min.x + picture.width() * 0.10,
-            egui::Align2::LEFT_BOTTOM,
-        ),
-        disccraft_project::SubtitleJustify::Center => {
-            (picture.center().x, egui::Align2::CENTER_BOTTOM)
-        }
-        disccraft_project::SubtitleJustify::Right => (
-            picture.max.x - picture.width() * 0.10,
-            egui::Align2::RIGHT_BOTTOM,
-        ),
-    };
-    let anchor = egui::pos2(x, bottom);
-    let edge = f32::from(look.outline()) * 0.75;
-    let offsets: &[(f32, f32)] = if edge > 0.0 {
-        &[(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
-    } else {
-        &[]
-    };
-    for (dx, dy) in offsets.iter().map(|(dx, dy)| (dx * edge, dy * edge)) {
-        painter.text(
-            anchor + egui::vec2(dx, dy),
-            side,
-            text,
-            font.clone(),
-            subtitle_color(colors.stroke),
-        );
-    }
-    painter.text(anchor, side, text, font, subtitle_color(colors.fill))
-}
-
 /// `preview.*` の戻り値を画面表示用にまとめる。
 pub(crate) fn parse_preview_state(value: &Value) -> PreviewState {
     let mut state = parse_preview_location(value);
@@ -1246,11 +1199,7 @@ mod tests {
     fn the_enter_that_commits_a_field_is_not_the_remotes() {
         use crate::i18n::tl;
         let mut window = crate::ui_test::Window::new();
-        let made = window.run("timeline.create", json!({ "name": "Main" }));
-        let timeline = made
-            .get("timeline")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap();
+        let timeline = window.timeline_with_video();
         let _ = window.run("disc.setCapacity", json!({ "capacity": "dvd9" }));
         let _ = window.run(
             "disc.setLayerBreak",

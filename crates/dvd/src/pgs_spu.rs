@@ -36,11 +36,15 @@ const MAX_OBJECTS: usize = 64;
 const MAX_OBJECT_DATA: usize = 4 << 20;
 /// The most pictures read from one track.
 const MAX_PICTURES: usize = 100_000;
+/// The most runs of one colour the pictures read from one track have together (512 MiB).
+const MAX_RUNS: usize = 1 << 26;
 /// The most pixels of one object (a 4096 × 4096 plane).
 const MAX_OBJECT_PIXELS: usize = 4096 * 4096;
 /// The most pixels of an epoch's objects together (M6.705: one 4096 × 4096 plane's worth, eight 1920 × 1080 screens;
 /// before, 64 objects of the size above could take 1 GiB).
 const MAX_EPOCH_PIXELS: u64 = 4096 * 4096;
+/// The most pixels of objects read and drawn for one picture of [`screen`].
+const MAX_SCREEN_PIXELS: u64 = 4 * MAX_EPOCH_PIXELS;
 /// Pixels less opaque than this are the background.
 const SOLID: u8 = 64;
 /// The most pixels the track's colours are found from.
@@ -58,15 +62,36 @@ pub(crate) struct PgsUnits {
 
 /// One picture a track shows, scaled to the DVD's frame: from `pts` for `duration` (90 kHz), at `x`, `y`, its pixels
 /// (straight RGBA).
-struct Picture {
+pub(crate) struct Picture {
     pts: i64,
     duration: i64,
     forced: bool,
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-    rgba: Vec<[u8; 4]>,
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) rgba: Pixels,
+}
+
+/// The pixels of a picture as runs of one colour: all the pictures of a track are held at once, and a subtitle is
+/// mostly nothing and a few colours (M6.830: before, each pixel took its four bytes, some hundred megabytes a film).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Pixels(Vec<(u32, [u8; 4])>);
+
+impl Pixels {
+    fn push(&mut self, pixel: [u8; 4]) {
+        match self.0.last_mut() {
+            Some((count, same)) if *same == pixel && *count < u32::MAX => *count += 1,
+            _ => self.0.push((1, pixel)),
+        }
+    }
+
+    /// Each pixel in turn, line by line.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
+        self.0
+            .iter()
+            .flat_map(|(count, pixel)| (0..*count).map(|_| *pixel))
+    }
 }
 
 /// A composition object of a PCS.
@@ -93,26 +118,317 @@ struct Partial {
     data: Vec<u8>,
 }
 
-/// Reads the PGS track `path` as subpicture units for a DVD whose frame is `frame` (720 × 480 or 576).
+/// Reads the PGS file `path` as subpicture units for a DVD whose frame is `frame` (720 × 480 or 576), at their times on
+/// the timeline of `track`.
 ///
 /// # Errors
 ///
 /// When the file cannot be read or is not PGS.
-pub(crate) fn read_pgs_for_dvd(path: &Path, frame: (u16, u16)) -> Result<PgsUnits, DvdError> {
+pub(crate) fn read_pgs_for_dvd(
+    path: &Path,
+    frame: (u16, u16),
+    track: &disccraft_project::SubtitleTrack,
+) -> Result<PgsUnits, DvdError> {
     let segments = crate::sup::read_sup(path)?;
-    let pictures = pictures(&segments, frame);
+    let pictures = on_timeline(pictures(&segments, frame), track);
     units(&pictures).map_err(|error| DvdError::Invalid(format!("{}: {error}", path.display())))
+}
+
+/// When the timeline of `track` shows what its `.sup` shows from `start` to `end` (90 kHz).
+fn shown(track: &disccraft_project::SubtitleTrack, start: i64, end: i64) -> Option<(i64, i64)> {
+    /// Ticks in 1/90000 second.
+    const TICKS: i64 = 2_822_400;
+    let tick = |time: i64| disccraft_project::Tick(time.saturating_mul(TICKS));
+    let nearest = |tick: disccraft_project::Tick| tick.0.saturating_add(TICKS / 2) / TICKS;
+    track
+        .on_timeline(tick(start), tick(end))
+        .map(|(start, end)| (nearest(start), nearest(end)))
+        .filter(|(start, end)| start < end)
+}
+
+/// M6.820: the pictures at their times on the timeline of `track`; those in a part that was cut out of it are gone.
+fn on_timeline(pictures: Vec<Picture>, track: &disccraft_project::SubtitleTrack) -> Vec<Picture> {
+    if track.spans.is_empty() {
+        return pictures;
+    }
+    pictures
+        .into_iter()
+        .filter_map(|mut picture| {
+            let end = picture.pts.saturating_add(picture.duration);
+            let (start, end) = shown(track, picture.pts, end)?;
+            (picture.pts, picture.duration) = (start, end - start);
+            Some(picture)
+        })
+        .collect()
+}
+
+/// M6.820: the track's display sets moved to where the timeline of `track` shows them, as they are but for their times.
+/// `None` when that cannot be done without drawing them anew: a subtitle of which a part was cut out, or a display set
+/// that goes on from one that went (it uses the objects and the palette of that one).
+fn moved_whole(
+    segments: &[crate::sup::PgSegment],
+    track: &disccraft_project::SubtitleTrack,
+) -> Option<Vec<crate::sup::PgSegment>> {
+    // Each display set: where its segments start, its time, whether it starts an epoch and whether it shows anything.
+    let mut sets: Vec<(usize, i64, bool, bool)> = Vec::new();
+    for (at, segment) in segments.iter().enumerate() {
+        if let Some((&PCS, rest)) = segment.data.split_first() {
+            let body = rest.get(2..)?;
+            let objects = parse_pcs(0, body)?.objects.len();
+            let epoch = body.get(7).is_some_and(|state| state & EPOCH_START != 0);
+            sets.push((at, segment.pts, epoch, objects > 0));
+        }
+    }
+    let mut kept = Vec::with_capacity(segments.len());
+    // How far the set before this one moved (`None`: it went), and when it ends.
+    let mut before: Option<i64> = None;
+    for (number, (at, start, epoch, shows)) in sets.iter().copied().enumerate() {
+        let next = sets.get(number.saturating_add(1));
+        let by = if shows {
+            let end = next.map_or(start.saturating_add(LAST_SHOWS), |next| next.1);
+            match shown(track, start, end) {
+                // Shown for no time at all: what it draws may still be used by the next one.
+                None if end <= start => return None,
+                None => None,
+                Some((from, to)) if to - from == end - start => Some(from - start),
+                Some(_) => return None,
+            }
+        } else {
+            // It takes the subtitle before it off the screen, unless the next one takes its place at once.
+            before.filter(|by| {
+                let follows = next.and_then(|next| {
+                    let end = sets
+                        .get(number.saturating_add(2))
+                        .map_or(next.1.saturating_add(LAST_SHOWS), |after| after.1);
+                    shown(track, next.1, end).filter(|_| next.3)
+                });
+                follows.is_none_or(|(from, _)| from > start.saturating_add(*by))
+            })
+        };
+        if by.is_some() && !epoch && before.is_none() {
+            return None;
+        }
+        if let Some(by) = by {
+            let end = next.map_or(segments.len(), |next| next.0);
+            kept.extend(
+                segments
+                    .get(at..end)?
+                    .iter()
+                    .map(|segment| crate::sup::PgSegment {
+                        pts: segment.pts.saturating_add(by),
+                        dts: segment.dts.saturating_add(by),
+                        data: segment.data.clone(),
+                    }),
+            );
+        }
+        before = by;
+    }
+    Some(kept)
+}
+
+/// The `segments` of `track`'s file for a title whose graphics frame is `frame`, at their times on its timeline: as they
+/// are when their pictures are placed in a frame of that size, else (M6.809: a 1920 × 1080 disc's subtitles on a 720p
+/// or an SD title, where they lay too low and too far right, most of them outside the picture) each picture scaled to
+/// it.
+///
+/// # Errors
+///
+/// When the scaled pictures cannot be written as PGS.
+pub(crate) fn pgs_for_title(
+    segments: Vec<crate::sup::PgSegment>,
+    frame: (u16, u16),
+    track: &disccraft_project::SubtitleTrack,
+) -> Result<Vec<crate::sup::PgSegment>, String> {
+    let fits = segments
+        .iter()
+        .filter_map(|segment| segment.data.split_first())
+        .filter(|(kind, _)| **kind == PCS)
+        .filter_map(|(_, rest)| parse_pcs(0, rest.get(2..)?))
+        .all(|composition| composition.video == frame);
+    if fits && track.spans.is_empty() {
+        return Ok(segments);
+    }
+    if fits && let Some(moved) = moved_whole(&segments, track) {
+        return Ok(moved);
+    }
+    let subtitles: Vec<disccraft_pgs::Subtitle> = on_timeline(pictures(&segments, frame), track)
+        .iter()
+        .filter_map(|picture| indexed(picture, frame.1))
+        .collect();
+    let scaled = disccraft_pgs::encode_subtitles(&subtitles, frame.0, frame.1)
+        .map_err(|error| error.to_string())?;
+    Ok(scaled
+        .into_iter()
+        .filter_map(|segment| {
+            Some(crate::sup::PgSegment {
+                pts: i64::try_from(segment.pts).ok()?,
+                dts: i64::try_from(segment.dts).ok()?,
+                data: segment.data,
+            })
+        })
+        .collect())
+}
+
+/// A picture with at most 255 colours and the transparent one (a PGS palette's 256 entries): those of its own when
+/// they are no more, else brought down to that many (M6.818: [`disccraft_project::reduce_colors`]). `None` when its time
+/// is none of a file's. `lines`: the frame's, for its colours.
+fn indexed(picture: &Picture, lines: u16) -> Option<disccraft_pgs::Subtitle> {
+    let mut counts: BTreeMap<[u8; 4], u64> = BTreeMap::new();
+    for (pixels, pixel) in picture.rgba.0.iter().filter(|(_, pixel)| pixel[3] != 0) {
+        let count = counts.entry(*pixel).or_default();
+        *count = count.saturating_add(u64::from(*pixels));
+    }
+    let found: Vec<([u8; 4], u64)> = counts.into_iter().collect();
+    let (colours, mapping) = disccraft_project::reduce_colors(&found, 255);
+    let mut palette = vec![disccraft_pgs::rgba_to_entry(0, [0; 4], lines)];
+    palette.extend(
+        (1u8..=255)
+            .zip(&colours)
+            .map(|(id, colour)| disccraft_pgs::rgba_to_entry(id, *colour, lines)),
+    );
+    let numbers: BTreeMap<[u8; 4], u8> = found
+        .iter()
+        .zip(mapping)
+        .filter_map(|((colour, _), index)| Some((*colour, u8::try_from(index + 1).ok()?)))
+        .collect();
+    let pixels = picture
+        .rgba
+        .iter()
+        .map(|pixel| numbers.get(&pixel).copied().unwrap_or(0))
+        .collect();
+    let start = u64::try_from(picture.pts).ok()?;
+    Some(disccraft_pgs::Subtitle {
+        start,
+        end: start.saturating_add(u64::try_from(picture.duration).ok()?),
+        x: picture.x,
+        y: picture.y,
+        width: picture.width,
+        height: picture.height,
+        pixels,
+        palette,
+        forced: picture.forced,
+    })
+}
+
+/// A picture of a track of display sets: when it shows (90 kHz), and the segments that decide it, from the start of
+/// its epoch to the end of its own display set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScreenAt {
+    pub(crate) from: i64,
+    pub(crate) to: i64,
+    pub(crate) segments: std::ops::Range<usize>,
+}
+
+/// M6.830: where each picture that `segments` show is found, in time order, without drawing any: [`screen`] draws one
+/// of them.
+pub(crate) fn screens(segments: &[crate::sup::PgSegment]) -> Vec<ScreenAt> {
+    // Each composition: its time, whether it shows anything, its epoch's first segment and its own last.
+    let mut sets: Vec<(i64, bool, std::ops::Range<usize>)> = Vec::new();
+    let mut epoch = 0usize;
+    let mut pending: Option<(i64, bool)> = None;
+    for (at, segment) in segments.iter().enumerate() {
+        let Some((&kind, rest)) = segment.data.split_first() else {
+            continue;
+        };
+        let body = rest.get(2..).unwrap_or_default();
+        match kind {
+            PCS => {
+                let Some(composition) = parse_pcs(segment.pts, body) else {
+                    continue;
+                };
+                if body.get(7).is_some_and(|state| state & EPOCH_START != 0) {
+                    epoch = at;
+                }
+                pending = Some((composition.pts, !composition.objects.is_empty()));
+            }
+            END => {
+                if let Some((pts, shows)) = pending.take() {
+                    sets.push((pts, shows, epoch..at.saturating_add(1)));
+                    if sets.len() >= MAX_PICTURES {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sets.sort_by_key(|(pts, _, _)| *pts);
+    let ends: Vec<Option<i64>> = (0..sets.len())
+        .map(|at| sets.get(at + 1).map(|(pts, _, _)| *pts))
+        .collect();
+    sets.into_iter()
+        .zip(ends)
+        .filter(|((_, shows, _), _)| *shows)
+        .map(|((from, _, segments), end)| ScreenAt {
+            from,
+            to: end.unwrap_or(from.saturating_add(LAST_SHOWS)),
+            segments,
+        })
+        .filter(|screen| screen.from < screen.to)
+        .collect()
+}
+
+/// The picture that `segments`, those of a [`ScreenAt`], come to, scaled to `frame`. `None` when it shows nothing, or
+/// when so much would have to be read for it that a window that draws it would stand still (no disc has that).
+pub(crate) fn screen(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Option<Picture> {
+    // The pixels of all the objects, read once and drawn as often as the picture shows objects.
+    let (mut pixels, mut objects) = (0u64, 0u64);
+    for (kind, rest) in segments.iter().filter_map(|one| one.data.split_first()) {
+        let body = rest.get(2..).unwrap_or_default();
+        if *kind == ODS
+            && body
+                .get(3)
+                .is_some_and(|flags| flags & FIRST_IN_SEQUENCE != 0)
+        {
+            let (width, height) = (be16(body, 7).unwrap_or(0), be16(body, 9).unwrap_or(0));
+            pixels = pixels.saturating_add(u64::from(width) * u64::from(height));
+        } else if *kind == PCS {
+            objects = u64::from(body.get(10).copied().unwrap_or(0));
+        }
+    }
+    if pixels.saturating_mul(objects.saturating_add(1)) > MAX_SCREEN_PIXELS {
+        return None;
+    }
+    let last = segments
+        .iter()
+        .rposition(|segment| segment.data.first() == Some(&END))?;
+    compositions(segments, frame, |at| at == last)
+        .pop()
+        .and_then(|(_, picture)| picture)
 }
 
 /// The pictures the segments show, in time order, scaled to `frame`.
 fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Picture> {
+    let mut shown = compositions(segments, frame, |_| true);
+    shown.sort_by_key(|(pts, _)| *pts);
+    let ends: Vec<Option<i64>> = (0..shown.len())
+        .map(|at| shown.get(at + 1).map(|(pts, _)| *pts))
+        .collect();
+    shown
+        .into_iter()
+        .zip(ends)
+        .filter_map(|((pts, picture), end)| {
+            let mut picture = picture?;
+            picture.duration = end.map_or(LAST_SHOWS, |end| end.saturating_sub(pts));
+            (picture.duration > 0).then_some(picture)
+        })
+        .collect()
+}
+
+/// Each composition of the segments, in their order: its time and what it shows, scaled to `frame` (nothing for one
+/// that clears the screen, and for one whose END segment, counted from 0, `draws` does not ask for).
+fn compositions(
+    segments: &[crate::sup::PgSegment],
+    frame: (u16, u16),
+    draws: impl Fn(usize) -> bool,
+) -> Vec<(i64, Option<Picture>)> {
     let mut palettes: BTreeMap<u8, BTreeMap<u8, [u8; 4]>> = BTreeMap::new();
     let mut objects: BTreeMap<u16, (u16, u16, Vec<u8>)> = BTreeMap::new();
     let mut partial: BTreeMap<u16, Partial> = BTreeMap::new();
     let mut pending: Option<Composition> = None;
-    // Each composition: its time and what it shows (nothing for one that clears the screen).
     let mut shown: Vec<(i64, Option<Picture>)> = Vec::new();
-    for segment in segments {
+    let mut runs = 0usize;
+    for (at, segment) in segments.iter().enumerate() {
         let Some((&kind, rest)) = segment.data.split_first() else {
             continue;
         };
@@ -138,9 +454,12 @@ fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Pictur
                         .cloned()
                         .unwrap_or_default();
                     let hd = composition.video.1 > 576;
-                    let picture = draw(&composition, &objects, &colours, hd, frame);
+                    let picture = draws(at)
+                        .then(|| draw(&composition, &objects, &colours, hd, frame))
+                        .flatten();
+                    runs = runs.saturating_add(picture.as_ref().map_or(0, |one| one.rgba.0.len()));
                     shown.push((composition.pts, picture));
-                    if shown.len() >= MAX_PICTURES {
+                    if shown.len() >= MAX_PICTURES || runs >= MAX_RUNS {
                         break;
                     }
                 }
@@ -148,19 +467,7 @@ fn pictures(segments: &[crate::sup::PgSegment], frame: (u16, u16)) -> Vec<Pictur
             _ => {}
         }
     }
-    shown.sort_by_key(|(pts, _)| *pts);
-    let ends: Vec<Option<i64>> = (0..shown.len())
-        .map(|at| shown.get(at + 1).map(|(pts, _)| *pts))
-        .collect();
     shown
-        .into_iter()
-        .zip(ends)
-        .filter_map(|((pts, picture), end)| {
-            let mut picture = picture?;
-            picture.duration = end.map_or(LAST_SHOWS, |end| end.saturating_sub(pts));
-            (picture.duration > 0).then_some(picture)
-        })
-        .collect()
 }
 
 fn be16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -284,7 +591,7 @@ fn parse_ods(
 }
 
 /// A palette entry (Y, Cr, Cb, alpha) as straight RGBA (`hd`: BT.709, else BT.601; video range).
-fn rgba([y, cr, cb, alpha]: [u8; 4], hd: bool) -> [u8; 4] {
+pub(crate) fn rgba([y, cr, cb, alpha]: [u8; 4], hd: bool) -> [u8; 4] {
     let y = 1.164 * (f64::from(y) - 16.0);
     let cr = f64::from(cr) - 128.0;
     let cb = f64::from(cb) - 128.0;
@@ -306,6 +613,7 @@ fn draw(
     hd: bool,
     frame: (u16, u16),
 ) -> Option<Picture> {
+    let (video_width, video_height) = composition.video;
     // Each object's part shown: where it goes in the video, its size, and where in the object it starts.
     let mut parts = Vec::new();
     for shown in &composition.objects {
@@ -313,8 +621,12 @@ fn draw(
             continue;
         };
         let [cx, cy, cw, ch] = shown.crop.unwrap_or([0, 0, *width, *height]);
-        let cw = cw.min(width.saturating_sub(cx));
-        let ch = ch.min(height.saturating_sub(cy));
+        let cw = cw
+            .min(width.saturating_sub(cx))
+            .min(video_width.saturating_sub(shown.x));
+        let ch = ch
+            .min(height.saturating_sub(cy))
+            .min(video_height.saturating_sub(shown.y));
         if cw == 0 || ch == 0 {
             continue;
         }
@@ -330,7 +642,6 @@ fn draw(
         .iter()
         .map(|part| u32::from(part.1) + u32::from(part.3))
         .max()?;
-    let (video_width, video_height) = composition.video;
     let right = right.min(u32::from(video_width));
     let bottom = bottom.min(u32::from(video_height));
     if right <= left || bottom <= top {
@@ -338,7 +649,11 @@ fn draw(
     }
     let (source_width, source_height) = (right - left, bottom - top);
     let width = usize::try_from(source_width).ok()?;
-    let mut canvas = vec![[0u8; 4]; width.checked_mul(usize::try_from(source_height).ok()?)?];
+    // M6.830: a composition's video may say 65535 × 65535, which took 16 GiB here.
+    let dots = width
+        .checked_mul(usize::try_from(source_height).ok()?)
+        .filter(|dots| *dots <= MAX_OBJECT_PIXELS)?;
+    let mut canvas = vec![[0u8; 4]; dots];
     let lookup: BTreeMap<u8, [u8; 4]> = colours
         .iter()
         .map(|(index, entry)| (*index, rgba(*entry, hd)))
@@ -421,7 +736,7 @@ fn scale(
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
-    let mut rgba = Vec::with_capacity(usize::try_from((x1 - x0) * (y1 - y0)).ok()?);
+    let mut rgba = Pixels::default();
     // The video's pixels from `a` to `b` of the frame's (rounded to whole pixels, at least one), within the canvas.
     let span = |a: u32, b: u32, scale: f64, origin: u32, size: u32| {
         let from = ((f64::from(a) / scale).round() as u32).max(origin);
@@ -487,14 +802,17 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 /// into three groups; each group's colour is then its commonest (so that white letters stay white and a black edge
 /// black, not the mean of the blend at their border).
 fn track_colours(pictures: &[Picture]) -> [([f64; 3], f64); 3] {
-    let solid: Vec<[f64; 4]> = pictures
-        .iter()
-        .flat_map(|picture| picture.rgba.iter())
-        .filter(|pixel| pixel[3] >= SOLID)
+    let solid = || {
+        pictures
+            .iter()
+            .flat_map(|picture| picture.rgba.iter())
+            .filter(|pixel| pixel[3] >= SOLID)
+    };
+    let step = solid().count().div_ceil(MAX_SAMPLES).max(1);
+    let samples: Vec<[f64; 4]> = solid()
+        .step_by(step)
         .map(|pixel| pixel.map(f64::from))
         .collect();
-    let step = solid.len().div_ceil(MAX_SAMPLES).max(1);
-    let samples: Vec<[f64; 4]> = solid.into_iter().step_by(step).collect();
     let colour = |pixel: &[f64; 4]| [pixel[0], pixel[1], pixel[2]];
     let Some(first) = commonest(samples.iter()) else {
         return [([255.0; 3], 255.0), ([0.0; 3], 255.0), ([128.0; 3], 255.0)];
@@ -648,7 +966,10 @@ fn units(pictures: &[Picture]) -> Result<PgsUnits, String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{Composition, PgsUnits, Shown, draw, over, parse_ods, pictures, rgba, units};
+    use super::{
+        Composition, PgsUnits, Shown, draw, indexed, over, parse_ods, pgs_for_title, pictures,
+        rgba, units,
+    };
     use crate::sup::PgSegment;
     use std::collections::BTreeMap;
 
@@ -685,9 +1006,9 @@ mod tests {
             height,
             pixels,
             palette: vec![
-                disccraft_pgs::rgba_to_entry(0, 0, 0, 0, 0),
-                disccraft_pgs::rgba_to_entry(1, 255, 255, 255, 255),
-                disccraft_pgs::rgba_to_entry(2, 0, 0, 0, 255),
+                disccraft_pgs::rgba_to_entry(0, [0, 0, 0, 0], 480),
+                disccraft_pgs::rgba_to_entry(1, [255, 255, 255, 255], 480),
+                disccraft_pgs::rgba_to_entry(2, [0, 0, 0, 255], 480),
             ],
         }
     }
@@ -738,6 +1059,235 @@ mod tests {
         assert!(decoded.params.stop_delay.is_some());
     }
 
+    /// A track that shows its whole file at its own times.
+    fn whole_file() -> disccraft_project::SubtitleTrack {
+        disccraft_project::SubtitleTrack {
+            stream: 0,
+            asset: disccraft_project::AssetId(1),
+            language: String::new(),
+            group: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    /// M6.820: a `.sup` follows the timeline's edits. Where no subtitle is cut its segments move as they are, each
+    /// screen with what clears it; one that is cut is drawn anew for the time it has left.
+    #[test]
+    fn a_tracks_segments_follow_the_timelines_edits() {
+        let span = |start: i64, end: Option<i64>, offset: i64| disccraft_project::SubtitleSpan {
+            start: disccraft_project::Tick(start * 254_016_000_000),
+            end: end.map(|end| disccraft_project::Tick(end * 254_016_000_000)),
+            offset: disccraft_project::Tick(offset * 254_016_000_000),
+        };
+        let full = segments(&[
+            letters(90_000, 3 * 90_000),
+            letters(5 * 90_000, 6 * 90_000),
+            letters(8 * 90_000, 10 * 90_000),
+        ]);
+        let frame = (1920, 1080);
+        let shown = |segments: &[PgSegment]| -> Vec<(i64, i64)> {
+            pictures(segments, frame)
+                .iter()
+                .map(|picture| (picture.pts / 900, picture.duration / 900))
+                .collect()
+        };
+        let edited = |spans: Vec<disccraft_project::SubtitleSpan>| {
+            let track = disccraft_project::SubtitleTrack {
+                spans,
+                ..whole_file()
+            };
+            let moved = pgs_for_title(full.clone(), frame, &track).unwrap();
+            // A subtitle that passes through is the same bytes but for its times.
+            let same = moved
+                .iter()
+                .all(|segment| full.iter().any(|old| old.data == segment.data));
+            (shown(&moved), same)
+        };
+        // Four seconds off the head: the first one goes with what clears it.
+        assert_eq!(
+            edited(vec![span(4, None, -4)]),
+            (vec![(100, 100), (400, 200)], true)
+        );
+        // Two seconds: one second of the first is left.
+        assert_eq!(
+            edited(vec![span(2, None, -2)]),
+            (vec![(0, 100), (300, 100), (600, 200)], false)
+        );
+        // From the sixth to the eighth second taken out: the last follows the one before at once.
+        assert_eq!(
+            edited(vec![span(0, Some(6), 0), span(8, None, -2)]),
+            (vec![(100, 200), (500, 100), (600, 200)], true)
+        );
+        // The second clip moved away by a second.
+        assert_eq!(
+            edited(vec![span(0, Some(4), 0), span(4, None, 1)]),
+            (vec![(100, 200), (600, 100), (900, 200)], true)
+        );
+        assert_eq!(edited(vec![span(0, Some(0), 0)]), (vec![], true));
+    }
+
+    /// M6.809: a 1920 × 1080 track on a 720p title: the same subtitles at the same times, at two thirds of the size
+    /// and the place; one already in the title's frame passes through.
+    #[test]
+    fn a_track_of_another_frame_is_scaled_to_the_titles() {
+        let full = segments(&[letters(90_000, 270_000), letters(450_000, 540_000)]);
+        assert_eq!(
+            pgs_for_title(full.clone(), (1920, 1080), &whole_file()).unwrap(),
+            full
+        );
+        let scaled = pgs_for_title(full.clone(), (1280, 720), &whole_file()).unwrap();
+        let shown = pictures(&scaled, (1280, 720));
+        let places: Vec<_> = shown
+            .iter()
+            .map(|p| (p.pts, p.duration, p.x, p.y, p.width, p.height))
+            .collect();
+        // 856 × 2/3 = 570.7 to 709.3, 900 × 2/3 = 600 to 632.
+        assert_eq!(
+            places,
+            [
+                (90_000, 180_000, 570, 600, 140, 32),
+                (450_000, 90_000, 570, 600, 140, 32)
+            ]
+        );
+        // The frame the compositions name, and a white middle.
+        assert!(
+            scaled
+                .iter()
+                .filter(|segment| segment.data[0] == 0x16)
+                .all(|segment| segment.data[3..7] == [0x05, 0x00, 0x02, 0xD0])
+        );
+        let middle = shown[0].rgba.iter().nth(16 * 140 + 70).unwrap();
+        assert!(middle.iter().all(|value| *value >= 253), "{middle:?}");
+        // On an SD title as well.
+        let sd = pictures(
+            &pgs_for_title(full, (720, 480), &whole_file()).unwrap(),
+            (720, 480),
+        );
+        assert_eq!((sd[0].x, sd[0].y), (321, 400));
+    }
+
+    /// M6.830: each picture of a track drawn on its own is the one drawn with all of them, also one whose display set
+    /// uses the object of the set before it; nothing else of the track is read for it.
+    #[test]
+    fn one_picture_is_drawn_as_with_the_whole_track() {
+        let mut all = segments(&[letters(90_000, 270_000), letters(450_000, 540_000)]);
+        // Two seconds into the second: the same object 100 pixels further left, in a display set of a normal case.
+        let mut moved = all
+            .iter()
+            .rfind(|one| one.data[0] == super::PCS && one.data[13] > 0)
+            .unwrap()
+            .clone();
+        moved.pts = 500_000;
+        moved.data[10] = 0;
+        let x = u16::from_be_bytes([moved.data[18], moved.data[19]]) - 100;
+        moved.data[18..20].copy_from_slice(&x.to_be_bytes());
+        let end = PgSegment {
+            pts: 500_000,
+            dts: 500_000,
+            data: vec![super::END, 0, 0],
+        };
+        // Before the display set that clears the screen (its PCS, its window and its END).
+        let clears = all
+            .iter()
+            .rposition(|one| one.data[0] == super::PCS)
+            .unwrap();
+        drop(all.splice(clears..clears, [moved, end]));
+        for frame in [(1920, 1080), (720, 480)] {
+            let whole = pictures(&all, frame);
+            let screens = super::screens(&all);
+            assert_eq!((whole.len(), screens.len()), (3, 3));
+            assert!(screens[1].segments.start > 0, "only its own epoch is read");
+            assert!(whole[2].x < whole[1].x);
+            for (picture, screen) in whole.iter().zip(&screens) {
+                assert_eq!(screen.from, picture.pts);
+                assert_eq!(screen.to, picture.pts + picture.duration);
+                let one = super::screen(&all[screen.segments.clone()], frame).unwrap();
+                assert_eq!(
+                    (one.x, one.y, one.width, one.height),
+                    (picture.x, picture.y, picture.width, picture.height)
+                );
+                assert_eq!(one.rgba, picture.rgba);
+            }
+        }
+    }
+
+    /// M6.830: a track from outside is hostile: its pictures are found and drawn one by one without a panic, and a
+    /// composition that says its video is 65535 pixels square takes no memory for it (16 GiB before).
+    #[test]
+    fn hostile_tracks_are_drawn_without_a_panic() {
+        let all = segments(&[letters(90_000, 270_000), letters(450_000, 540_000)]);
+        let bytes: Vec<u8> = all.iter().flat_map(|one| one.data.clone()).collect();
+        disccraft_test_support::hostile::for_each_variant_at(&bytes, 150, 150, |_, variant| {
+            let mut rest = variant;
+            let mut segments = Vec::new();
+            while let Some(head) = rest.get(1..3) {
+                let length = 3 + usize::from(u16::from_be_bytes([head[0], head[1]]));
+                let data = rest.get(..length).unwrap_or(rest);
+                rest = rest.get(length..).unwrap_or_default();
+                segments.push(PgSegment {
+                    pts: 90_000 * segments.len() as i64,
+                    dts: 0,
+                    data: data.to_vec(),
+                });
+            }
+            for found in super::screens(&segments) {
+                let _ = super::screen(&segments[found.segments], (720, 480));
+            }
+        });
+        let shown = |x: u16| Shown {
+            object: 1,
+            x,
+            y: x,
+            crop: None,
+            forced: false,
+        };
+        let composition = Composition {
+            pts: 0,
+            video: (65_535, 65_535),
+            palette: 0,
+            objects: vec![shown(0), shown(65_000)],
+        };
+        let objects = BTreeMap::from([(1, (4, 4, vec![1; 16]))]);
+        let colours = BTreeMap::from([(1, [235, 128, 128, 255])]);
+        assert!(draw(&composition, &objects, &colours, true, (720, 480)).is_none());
+    }
+
+    /// M6.809: more colours than a palette holds are put together, close ones first, and a colour comes back as it
+    /// was through either matrix.
+    #[test]
+    fn many_colours_fit_a_palette() {
+        let mut picture = pictures(&segments(&[letters(90_000, 270_000)]), (1280, 720)).remove(0);
+        let mut rgba_of = super::Pixels::default();
+        for at in 0..picture.rgba.iter().count() {
+            let at = at as u8;
+            rgba_of.push([at, at.wrapping_mul(3), at.wrapping_mul(7), 255 - at / 2]);
+        }
+        picture.rgba = rgba_of;
+        // 256 colours, of which none share their high bits before the low three are put together: a pixel is at most
+        // 7 from its group's mean, and the matrix rounds by up to 2.
+        let subtitle = indexed(&picture, 1080).unwrap();
+        assert!(subtitle.palette.len() <= 256);
+        assert_eq!(subtitle.pixels.len(), picture.rgba.iter().count());
+        for (pixel, index) in picture.rgba.iter().zip(&subtitle.pixels) {
+            let entry = &subtitle.palette[usize::from(*index)];
+            let back = rgba([entry.y, entry.cr, entry.cb, entry.alpha], true);
+            assert!(
+                pixel.iter().zip(&back).all(|(a, b)| a.abs_diff(*b) <= 9),
+                "{pixel:?} {back:?}"
+            );
+        }
+        for (hd, lines) in [(true, 1080), (false, 480)] {
+            for colour in [[255, 255, 0, 255], [0, 0, 0, 128], [40, 200, 90, 17]] {
+                let entry = disccraft_pgs::rgba_to_entry(1, colour, lines);
+                let back = rgba([entry.y, entry.cr, entry.cb, entry.alpha], hd);
+                assert!(
+                    colour.iter().zip(&back).all(|(a, b)| a.abs_diff(*b) <= 2),
+                    "{colour:?} {back:?}"
+                );
+            }
+        }
+    }
+
     /// M6.705: a translucent object drawn over another lets it show through (source-over), where before it replaced
     /// it: a half-transparent blue over a solid red is purple and solid, not a half-transparent blue.
     #[test]
@@ -768,9 +1318,9 @@ mod tests {
         let expected = over(rgba(blue, false), rgba(red, false));
         assert_eq!(expected[3], 255);
         assert!(
-            picture.rgba.iter().all(|pixel| *pixel == expected),
+            picture.rgba.iter().all(|pixel| pixel == expected),
             "{:?}",
-            picture.rgba[0]
+            picture.rgba
         );
     }
 

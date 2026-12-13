@@ -53,6 +53,14 @@ impl Project {
         }
         self.clear_links(Target::Timeline(id));
         let _ = self.placements.remove(&id.0);
+        // The manual layer break goes with its timeline: it is chosen automatically again (M6.864).
+        if self
+            .settings
+            .layer_break
+            .is_some_and(|point| point.timeline == id)
+        {
+            self.settings.layer_break = None;
+        }
         // A pop-up menu shown over this timeline in the editor loses its background.
         for menu in self.menus.values_mut() {
             if menu
@@ -199,7 +207,11 @@ impl Project {
                     .audio
                     .iter()
                     .any(|track| track.assets().any(|asset| asset == id))
-                || timeline.subtitles.iter().any(|track| track.asset == id);
+                || timeline.subtitles.iter().any(|track| track.asset == id)
+                || timeline
+                    .parental_chapters
+                    .iter()
+                    .any(|chapter| chapter.alternative == id);
             if uses {
                 return Some(timeline.name.clone());
             }
@@ -226,7 +238,8 @@ impl Project {
             }
         }
         for slideshow in self.slideshows.values() {
-            if slideshow.audio == Some(id) || slideshow.slides.iter().any(|slide| slide.asset == id)
+            if slideshow.audio_list().contains(&id)
+                || slideshow.slides.iter().any(|slide| slide.asset == id)
             {
                 return Some(slideshow.name.clone());
             }
@@ -266,12 +279,17 @@ impl Project {
             visit(&mut timeline.end_action);
             visit(&mut timeline.menu_remote);
             visit(&mut timeline.popup_menu);
+            visit(&mut timeline.parental_alternative);
             if let Some(link) = timeline.override_link.as_mut() {
                 visit(link);
             }
         }
         for slideshow in self.slideshows.values_mut() {
             visit(&mut slideshow.end_action);
+            visit(&mut slideshow.menu_remote);
+            if let Some(link) = slideshow.override_link.as_mut() {
+                visit(link);
+            }
         }
         for playlist in self.playlists.values_mut() {
             visit(&mut playlist.end_action);
@@ -397,6 +415,56 @@ mod tests {
         Ok(())
     }
 
+    /// M6.864: what nothing looked at: the alternatives of parental chapters and timelines, every sound of a slideshow,
+    /// and the manual layer break.
+    #[test]
+    fn nothing_stays_that_points_at_what_is_gone() -> Result<(), Box<dyn Error>> {
+        let (mut project, timeline, _) = project_with_timeline()?;
+        let alternative = project.add_asset(Path::new("b.m2v"))?;
+        let (first, second) = (
+            project.add_asset(Path::new("1.wav"))?,
+            project.add_asset(Path::new("2.wav"))?,
+        );
+        let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+        found.parental_chapters.push(crate::model::ParentalChapter {
+            chapter: 0,
+            level: 4,
+            alternative,
+        });
+        let slideshow = project.add_slideshow(None)?;
+        let slides = project.slideshow_mut(slideshow).ok_or("no slideshow")?;
+        slides.audio_clips = vec![first, second];
+        assert!(project.remove_asset(alternative).is_err());
+        assert!(project.remove_asset(second).is_err());
+
+        // A timeline as another's alternative, and its twin as its own.
+        let other = project.add_timeline(alternative, None)?;
+        let link = |id| Link::Timeline { id, chapter: 0 };
+        let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+        found.parental_alternative = link(other);
+        project.settings.layer_break = Some(crate::LayerBreakPoint {
+            timeline: other,
+            time: crate::Tick::ZERO,
+        });
+        project.remove_timeline(other)?;
+        let left = project.timeline(timeline).ok_or("no timeline")?;
+        assert_eq!(left.parental_alternative, Link::NotSet);
+        assert_eq!(project.settings.layer_break, None);
+        let broken = |project: &Project| {
+            let problems = project.check();
+            problems
+                .iter()
+                .filter(|p| p.code == "missingTarget")
+                .count()
+        };
+        assert_eq!(broken(&project), 0);
+        // A link to a timeline that is not there is a problem wherever it is.
+        let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+        found.parental_alternative = link(other);
+        assert_eq!(broken(&project), 1);
+        Ok(())
+    }
+
     #[test]
     fn removing_a_missing_object_is_an_error() {
         let mut project = Project::default();
@@ -448,6 +516,13 @@ mod tests {
         }
         let path = dir.join("old.dcproj");
         crate::io::save(&project, &path)?;
+        // M6.865: saved now, it says itself which are the menus': a PSD imported as an asset and given to a menu stays
+        // one (it left the Project panel when the project was opened, and the project with the menu's next background).
+        assert_eq!(crate::io::load(&path)?, project);
+        let saved = std::fs::read_to_string(&path)?;
+        let old = saved.replace("  \"menuFilesKnown\": true,\n", "");
+        assert_ne!(old, saved);
+        std::fs::write(&path, old)?;
         let opened = crate::io::load(&path)?;
         let _ = std::fs::remove_dir_all(&dir);
         let marked = |id| opened.assets.get(&id).map(|asset| asset.menu_file);

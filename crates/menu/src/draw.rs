@@ -448,8 +448,8 @@ pub(crate) fn document_pages(
     Ok(Some(pages))
 }
 
-/// Draws the RGBA picture `src` stretched over the frame onto `rgb` by its opacity (bilinear, on premultiplied
-/// colours so transparent pixels do not darken the edges).
+/// Draws the RGBA picture `src` stretched over the frame onto `rgb` by its opacity ([`crate::graphic::scaled_rgba`], on
+/// premultiplied colours so transparent pixels do not darken the edges).
 fn blend_scaled(src: &SourceImage, dst_w: u16, dst_h: u16, rgb: &mut [u8]) {
     let whole = Rect {
         x: 0,
@@ -467,6 +467,12 @@ fn blend_scaled_into(src: &SourceImage, place: Rect, frame_w: u16, frame_h: u16,
         return;
     }
     let (dst_w, dst_h) = (usize::from(place.w), usize::from(place.h));
+    // M6.819: made the place's size with the filter the menu's background is, then drawn pixel by pixel: sampled two by
+    // two, the buttons and layers of a PSD larger than the disc's picture had jagged edges and broken thin lines.
+    let scaled = ((src.width, src.height) != (dst_w, dst_h))
+        .then(|| crate::graphic::scaled_rgba(src, dst_w, dst_h))
+        .flatten();
+    let src = scaled.as_ref().unwrap_or(src);
     let (frame_w, frame_h) = (usize::from(frame_w), usize::from(frame_h));
     let (left, top) = (usize::from(place.x), usize::from(place.y));
     let pixel = |x: usize, y: usize| -> [f32; 4] {
@@ -1708,9 +1714,6 @@ fn formatted_layout_spans(
         if !vertical {
             paragraph.leading = pitch - own_line_height(style);
         }
-        if spacing.is_empty() && spans.is_empty() {
-            return (layout(text, style, &paragraph), Vec::new());
-        }
         // The spans' characters in their own style, then each character set closer or spread (in its span's
         // style), which wins where they meet.
         let mut runs: Vec<StyleRun> = spans
@@ -1731,8 +1734,22 @@ fn formatted_layout_spans(
                 style: tighter,
             }
         }));
+        let own = match runs.as_slice() {
+            [] => layout(text, style, &paragraph),
+            runs => layout_rich(text, style, runs, &paragraph),
+        };
+        // M6.835: what the fonts lack, in a family that has it.
+        let borrowed = crate::borrowed::runs(text, style, &runs, &own);
+        let lent = borrowed.len();
+        runs.extend(borrowed);
         let ranges = runs.iter().map(|run| run.range.clone()).collect();
-        (layout_rich(text, style, &runs, &paragraph), ranges)
+        let laid = match lent {
+            0 => own,
+            lent => Arc::new(crate::borrowed::lay_out(
+                text, style, &runs, lent, &paragraph,
+            )),
+        };
+        (laid, ranges)
     };
     let (mut laid, runs) = lay(&style);
     if let (Some(full_style), Some(shift)) = (full_style, script_shift) {
@@ -1880,7 +1897,8 @@ pub(crate) fn draw_labels(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) 
 }
 
 /// Loads a background image. A vector drawing (SVG) is rendered at the frame size, so its edges stay sharp;
-/// PNG is read directly; other images (JPEG, PSD, TIFF, ...) go through PhotoCraft.
+/// an 8-bit RGB PNG in sRGB is read directly; other images (JPEG, PSD, TIFF, a grey or 16-bit PNG, ...) go through
+/// PhotoCraft.
 pub(crate) fn load_image(
     project: &Project,
     asset: AssetId,
@@ -1893,8 +1911,8 @@ pub(crate) fn load_image(
         .ok_or_else(|| MenuError::Invalid("background asset does not exist".to_string()))?;
 
     let path = Path::new(&asset.path);
-    let mut image = if is_png(path) {
-        decode_png(path)?
+    let mut image = if let Some(image) = plain_png(path) {
+        image
     } else {
         rgba_source(
             if disccraft_photo::is_svg(path) {
@@ -1937,6 +1955,15 @@ fn rgba_source(image: disccraft_photo::Image8) -> Result<SourceImage, MenuError>
     })
 }
 
+/// The picture of a PNG file of 8-bit RGB or RGBA in sRGB; `None` for another file (M6.797: a PNG with a colour profile
+/// of its own, and a grey or 16-bit one, which had been refused, so that a menu with one could not be drawn).
+fn plain_png(path: &Path) -> Option<SourceImage> {
+    if !is_png(path) || disccraft_photo::own_still(path).is_some() {
+        return None;
+    }
+    decode_png(path).ok()
+}
+
 fn is_png(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -1949,9 +1976,30 @@ fn is_png(path: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// When the PNG cannot be read or is not 8-bit RGB / RGBA.
+/// When the PNG cannot be read.
 pub fn subpicture_from_png(path: &Path) -> Result<(u32, u32, Vec<u8>), MenuError> {
-    let image = decode_png(path)?;
+    let image = match decode_png(path) {
+        Ok(image) => image,
+        // M6.797: a grey or 16-bit PNG, through PhotoCraft (which gives every picture an alpha: opaque all over, it is
+        // a picture with none).
+        Err(_) => {
+            let mut image = rgba_source(
+                disccraft_photo::load_menu_background(path)
+                    .map_err(|error| MenuError::Invalid(error.to_string()))?,
+            )?;
+            if image.data.iter().skip(3).step_by(4).all(|a| *a == 255) {
+                image.data = image
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|&[r, g, b, _]| [r, g, b])
+                    .collect();
+                image.channels = 3;
+            }
+            image
+        }
+    };
     let values = image
         .data
         .chunks_exact(image.channels)
@@ -2786,6 +2834,50 @@ pub(crate) fn text_rgba(menu: &Menu, text: &MenuText, width: u16, height: u16) -
     rgba
 }
 
+/// M6.835: the characters of the menu's texts and of its buttons' that no font of this computer has, each once.
+pub(crate) fn characters_without_a_font(menu: &Menu) -> Vec<char> {
+    // The family and the face are all that decides which characters a style has.
+    let set = |style: &mut TextStyle, family: Option<&str>, face: Option<&str>| {
+        if let Some(family) = family {
+            style.family = family_for(Some(family));
+        }
+        if let Some(face) = face.map(str::trim).filter(|face| !face.is_empty()) {
+            style.style = face.to_owned();
+        }
+    };
+    let plain = text_style(&family_for(None), MIN_TEXT_SIZE.into());
+    let texts = menu.texts.iter().filter(|text| !text.hidden).map(|text| {
+        let mut style = plain.clone();
+        set(&mut style, text.font.as_deref(), text.font_style.as_deref());
+        let runs: Vec<StyleRun> = byte_spans(text)
+            .into_iter()
+            .map(|(range, span)| {
+                let mut own = style.clone();
+                set(&mut own, span.font.as_deref(), span.font_style.as_deref());
+                StyleRun { range, style: own }
+            })
+            .collect();
+        crate::borrowed::missing(&text.text, &style, &runs)
+    });
+    let labels = menu
+        .buttons
+        .iter()
+        .filter(|button| !button.hidden)
+        .map(|button| {
+            let mut style = plain.clone();
+            let face = button.label_font_style.as_deref();
+            set(&mut style, menu.label_font.as_deref(), face);
+            crate::borrowed::missing(&button.label, &style, &[])
+        });
+    let mut found = Vec::new();
+    for character in texts.chain(labels).flatten() {
+        if !found.contains(&character) {
+            found.push(character);
+        }
+    }
+    found
+}
+
 /// A transparent RGBA canvas with a button's text drawn in the menu's text colour.
 pub(crate) fn label_rgba(menu: &Menu, button: &Button, width: u16, height: u16) -> Vec<u8> {
     let mut rgba = vec![0u8; usize::from(width) * usize::from(height) * 4];
@@ -3087,7 +3179,40 @@ fn blend_channel(old: u8, color: u8, alpha: f32) -> u8 {
 
 #[cfg(test)]
 mod scale_tests {
-    use super::{SourceImage, scale_bilinear};
+    use super::{SourceImage, blend_scaled, scale_bilinear};
+
+    /// M6.819: a layer of a PSD of 1920 x 1080 with fine detail in its transparency (lines a pixel thick, a pixel apart)
+    /// on a DVD's menu: the lines become an even half of their colour (sampled two by two, some kept their colour and
+    /// some were gone), and what is clear stays as it was.
+    #[test]
+    fn a_layer_is_scaled_with_the_filter() {
+        let (width, height) = (1920usize, 1080usize);
+        let data: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let there = x < width / 2 && (x + y) % 2 == 0;
+                    [255, 255, 255, if there { 255 } else { 0 }]
+                })
+            })
+            .collect();
+        let layer = SourceImage {
+            data,
+            width,
+            height,
+            channels: 4,
+        };
+        let mut rgb = vec![0u8; 720 * 480 * 3];
+        blend_scaled(&layer, 720, 480, &mut rgb);
+        for (index, pixel) in rgb.chunks(3).enumerate() {
+            let x = index % 720;
+            // Away from the edge between the two halves.
+            if x < 350 {
+                assert!(pixel[0] >= 100 && pixel[0] <= 155, "{x}: {pixel:?}");
+            } else if x >= 370 {
+                assert_eq!(pixel, [0, 0, 0], "{x}");
+            }
+        }
+    }
 
     /// M6.652: a background picture with fine detail (a one-pixel checkerboard) made smaller for a menu averages
     /// to grey (sampled two by two it showed a pattern); a flat one stays its colour, made larger too.
@@ -3381,6 +3506,49 @@ mod alpha_tests {
     use super::load_image;
     use disccraft_project::Project;
 
+    /// M6.797: a grey and a 16-bit PNG are read as a menu's background, and a button's subpicture from a grey one: they
+    /// had been refused, and the menu with them.
+    #[test]
+    fn grey_and_16_bit_pngs_are_read() -> Result<(), Box<dyn std::error::Error>> {
+        use png::{BitDepth, ColorType};
+        let dir = disccraft_test_support::TempDir::new("menu-grey-png")?;
+        let write = |name: &str, color, depth, data: &[u8]| {
+            let path = dir.path().join(name);
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut encoder = png::Encoder::new(file, 4, 1);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            encoder.write_header()?.write_image_data(data)?;
+            Ok::<_, Box<dyn std::error::Error>>(path)
+        };
+        let grey = write(
+            "grey.png",
+            ColorType::Grayscale,
+            BitDepth::Eight,
+            &[0, 60, 128, 250],
+        )?;
+        let deep: Vec<u8> = [200u16, 40, 60]
+            .repeat(4)
+            .into_iter()
+            .flat_map(|value| (value * 257).to_be_bytes())
+            .collect();
+        let deep = write("deep.png", ColorType::Rgb, BitDepth::Sixteen, &deep)?;
+        let mut project = Project::default();
+        for (path, first, last) in [
+            (&grey, [0, 0, 0, 255], [250, 250, 250, 255]),
+            (&deep, [200, 40, 60, 255], [200, 40, 60, 255]),
+        ] {
+            let id = project.add_asset(path)?;
+            let image = load_image(&project, id, 720, 480)?;
+            assert_eq!((image.width, image.height, image.channels), (4, 1, 4));
+            assert_eq!(image.data.get(..4), Some(&first[..]));
+            assert_eq!(image.data.get(12..), Some(&last[..]));
+        }
+        // Black is no part of a picture without an alpha channel; the rest by how light it is.
+        assert_eq!(super::subpicture_from_png(&grey)?, (4, 1, vec![0, 1, 2, 3]));
+        Ok(())
+    }
+
     /// M6.294: a picture whose alpha channel is ignored (Interpret Footage) is drawn opaque, its colours as they
     /// are; otherwise its alpha is kept.
     #[test]
@@ -3418,5 +3586,203 @@ mod alpha_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+}
+
+/// M6.835: characters that a menu text's font lacks.
+#[cfg(test)]
+mod borrowed_tests {
+    use super::{characters_without_a_font, text_rgba};
+    use disccraft_project::{Menu, MenuText};
+
+    /// A menu with one `text` in `font` (its first character red with `red`), and nothing else.
+    fn menu(text: &str, font: Option<&str>, red: bool) -> Menu {
+        let spans = match red {
+            true => serde_json::json!([{ "start": 0, "end": 1, "color": [255, 0, 0] }]),
+            false => serde_json::json!([]),
+        };
+        let text: MenuText = serde_json::from_value(serde_json::json!({
+            "text": text, "x": 40, "y": 40, "size": 60, "font": font, "spans": spans,
+        }))
+        .unwrap();
+        Menu {
+            texts: vec![text],
+            buttons: Vec::new(),
+            ..Menu::default()
+        }
+    }
+
+    fn drawn(text: &str, font: Option<&str>, red: bool) -> Vec<u8> {
+        let menu = menu(text, font, red);
+        text_rgba(&menu, &menu.texts[0], 720, 480)
+    }
+
+    /// Korean, Thai, Hindi and pictographs were all the same box, in every font; now each is drawn in a font that has
+    /// it.
+    #[test]
+    fn characters_that_were_boxes_are_drawn_in_another_font() {
+        let arial = Some("Arial");
+        for (font, text) in [("Arial", "한국"), ("Yu Gothic UI", "กม")] {
+            let families = borrowed(text, font, 40.0);
+            assert!(!cfg!(windows) || families.len() == 1, "{text} {families:?}");
+        }
+        for (font, first, second) in [
+            (None, "한", "국"),
+            (arial, "한", "국"),
+            (arial, "ก", "ม"),
+            (None, "म", "न"),
+            (None, "😀", "🎬"),
+        ] {
+            let mut both = menu(&format!("{first}{second}"), font, false);
+            let missing = characters_without_a_font(&both);
+            if !missing.is_empty() {
+                // A computer without a font for them; Windows has one for each.
+                if cfg!(windows) {
+                    panic!("{missing:?}");
+                }
+                continue;
+            }
+            let (a, b) = (drawn(first, font, false), drawn(second, font, false));
+            assert!(
+                a.iter().any(|value| *value > 0) && a != b,
+                "{first} {second}"
+            );
+            // With a colour of its own, and in a vertical text.
+            let red = |rgba: &[u8]| {
+                let (pixels, _) = rgba.as_chunks::<4>();
+                pixels
+                    .iter()
+                    .any(|[r, g, _, alpha]| *r > 200 && *g < 50 && *alpha > 200)
+            };
+            assert!(red(&drawn(&format!("{first}A"), font, true)), "{first}");
+            assert!(!red(&drawn(&format!("{first}A"), font, false)), "{first}");
+            both.texts[0].vertical = true;
+            let vertical = text_rgba(&both, &both.texts[0], 720, 480);
+            both.texts[0].text = format!("{second}{first}");
+            let other = text_rgba(&both, &both.texts[0], 720, 480);
+            assert!(vertical != other, "{first} {second}");
+        }
+    }
+
+    /// The families the parts of `text` are borrowed from, in `font` and `size`.
+    fn borrowed(text: &str, font: &str, size: f32) -> Vec<(std::ops::Range<usize>, String)> {
+        let format = disccraft_project::TextFormat::default();
+        let setting = (size, None, &format);
+        let (laid, ranges) = super::formatted_layout_spans(text, font, setting, (false, &[]), &[]);
+        let family = |range: &std::ops::Range<usize>| {
+            let mut glyphs = laid.glyphs.iter();
+            let first = glyphs.find(|glyph| range.contains(&glyph.cluster));
+            let face = first.map(|glyph| filmcraft_text::fonts::face(glyph.face));
+            face.map_or_else(String::new, |face| face.info.family.clone())
+        };
+        ranges
+            .into_iter()
+            .map(|range| (range.clone(), family(&range)))
+            .collect()
+    }
+
+    /// The text engine draws a character that the chosen font lacks in any font that something has read before, and
+    /// as a box when nothing has: the editor and a build of the same menu differed. The family is the same now
+    /// whatever was read, and a character that the fonts of the engine have is left to them.
+    #[test]
+    fn a_borrowed_character_is_in_the_same_font_whatever_was_drawn_before() {
+        let texts = [("Arial", "A漢字B", 1..7), ("Yu Gothic", "한국", 0..6)];
+        let first = texts
+            .clone()
+            .map(|(font, text, _)| borrowed(text, font, 40.0));
+        // What the window of the editor does sooner or later: it reads other fonts that have them.
+        for family in ["MS Mincho", "Batang", "SimSun", "Gulim", "Meiryo"] {
+            let found = filmcraft_text::fonts::resolve(family, "Regular");
+            filmcraft_text::fonts::face(found.face).has_char('漢');
+        }
+        for ((font, text, range), first) in texts.into_iter().zip(first) {
+            // Another size, as layouts are kept.
+            let second = borrowed(text, font, 41.0);
+            assert_eq!(first, second, "{font} {text}");
+            if cfg!(windows) {
+                let ranges: Vec<_> = first.iter().map(|(range, _)| range.clone()).collect();
+                assert_eq!(ranges, [range], "{font} {text}");
+            }
+        }
+        for text in ["A⇒B", "AB", "\u{200b}a\tb"] {
+            assert_eq!(borrowed(text, "Arial", 40.0), [], "{text}");
+        }
+        // Japanese letters given an English font in a text of a Japanese one stay in the text's font.
+        let style = super::text_style("MS Mincho", 40.0);
+        let arial = filmcraft_text::StyleRun {
+            range: 3..9,
+            style: super::text_style("Arial", 40.0),
+        };
+        let paragraph = filmcraft_text::ParagraphStyle::default();
+        let given = [arial];
+        let laid = filmcraft_text::layout_rich("日本語", &style, &given, &paragraph);
+        let lent = crate::borrowed::runs("日本語", &style, &given, &laid);
+        if cfg!(windows) {
+            let lent: Vec<_> = lent
+                .iter()
+                .map(|run| (run.range.clone(), &*run.style.family))
+                .collect();
+            assert_eq!(lent, [(3..9, "MS Mincho")]);
+        }
+    }
+
+    /// The lines of a text stand as far apart when one has characters from another font (higher ones pushed them
+    /// apart), with their letters and their underlines.
+    #[test]
+    fn borrowed_characters_keep_the_lines_apart() {
+        type Lines = (Vec<f32>, Vec<[f32; 2]>);
+        let lines = |text: &str, font: &str| -> Lines {
+            let format = disccraft_project::TextFormat {
+                underline: true,
+                ..Default::default()
+            };
+            let setting = (40.0, None, &format);
+            let (laid, _) = super::formatted_layout_spans(text, font, setting, (false, &[]), &[]);
+            for line in &laid.lines {
+                let mut letters = laid.glyphs[line.glyphs.clone()].iter();
+                assert!(
+                    letters.all(|glyph| glyph.y == line.baseline),
+                    "{font} {text}"
+                );
+            }
+            // One underline for a line, though it is made of one for each font.
+            let mut under: Vec<_> = laid
+                .underlines
+                .iter()
+                .map(|[_, y0, _, y1]| [*y0, *y1])
+                .collect();
+            under.dedup();
+            (laid.lines.iter().map(|line| line.baseline).collect(), under)
+        };
+        for (font, text) in [
+            ("Arial", "A\n한국\nA"),
+            ("Arial", "กม\nA\n한"),
+            ("Yu Gothic", "A\nB한국\nA"),
+        ] {
+            assert_eq!(lines(text, font), lines("A\nB\nA", font), "{font} {text}");
+        }
+    }
+
+    /// The check names what no font has, in texts and in buttons, and nothing that another font has.
+    #[test]
+    fn characters_without_any_font_are_found_in_a_menu() {
+        let mut menu = menu("A\u{f0000}\n\u{f0000} 한", Some("Arial"), false);
+        let mut project = disccraft_project::Project::default();
+        let id = project.add_menu(None).unwrap();
+        project
+            .add_button(
+                id,
+                "\u{f0001}".to_owned(),
+                None,
+                disccraft_project::Link::NotSet,
+            )
+            .unwrap();
+        menu.buttons = project.menu(id).unwrap().buttons.clone();
+        if cfg!(windows) {
+            assert_eq!(characters_without_a_font(&menu), ['\u{f0000}', '\u{f0001}']);
+        }
+        menu.texts[0].hidden = true;
+        menu.buttons[0].hidden = true;
+        assert!(characters_without_a_font(&menu).is_empty());
     }
 }

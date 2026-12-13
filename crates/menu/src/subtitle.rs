@@ -2,8 +2,13 @@
 
 use crate::MenuError;
 use disccraft_project::Tick;
-use filmcraft_text::{Align, Caps, Mask, ParagraphStyle, TextStyle, families, layout, render};
-use std::sync::OnceLock;
+use filmcraft_text::{
+    Align, Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, families, fonts, layout_rich,
+    render,
+};
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const MAX_SRT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_CUES: usize = 20_000;
@@ -17,8 +22,10 @@ const SIDE_MARGIN: f32 = 0.10;
 
 const FILL_THRESHOLD: f32 = 0.5;
 const DILATE_THRESHOLD: f32 = 0.5;
-/// The widest outline around a cue's letters, in pixels.
+/// The widest outline around a cue's letters, in pixels of an SD frame.
 const MAX_OUTLINE: u8 = 4;
+/// The lines of the frame an outline's width is given for, and of the tallest one it is drawn in as it is.
+const SD_LINES: (u16, u16) = (480, 576);
 
 const TRANSPARENT: u8 = 0;
 const FILL: u8 = 1;
@@ -38,6 +45,48 @@ const FONT_FAMILIES: [&str; 7] = [
     "Inter",
 ];
 
+/// The families asked, in this order, for characters the subtitles' own family lacks ([`fonts_for`]): those of
+/// Windows, macOS and Linux that hold the other scripts, and pictographs.
+const OTHER_FAMILIES: [&str; 35] = [
+    // Vietnamese, Arabic, Hebrew, Armenian, Georgian.
+    "Segoe UI",
+    "Segoe UI Symbol",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Microsoft JhengHei UI",
+    "Malgun Gothic",
+    // Thai, Lao, Khmer; the scripts of India; those of Africa.
+    "Leelawadee UI",
+    "Nirmala UI",
+    "Ebrima",
+    "PingFang SC",
+    "Apple SD Gothic Neo",
+    "Geeza Pro",
+    "Arial Hebrew",
+    "Thonburi",
+    "Kohinoor Devanagari",
+    "Apple Symbols",
+    "Arial Unicode MS",
+    "Noto Sans",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Noto Sans CJK TC",
+    "Noto Sans TC",
+    "Noto Sans CJK KR",
+    "Noto Sans KR",
+    "Noto Sans Arabic",
+    "Noto Sans Hebrew",
+    "Noto Sans Armenian",
+    "Noto Sans Georgian",
+    "Noto Sans Thai",
+    "Noto Sans Devanagari",
+    "Noto Sans Bengali",
+    "Noto Sans Tamil",
+    "Noto Sans Symbols2",
+    "Noto Sans Symbols",
+    "DejaVu Sans",
+];
+
 /// One parsed subtitle cue.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
@@ -47,7 +96,8 @@ pub struct Cue {
     pub end: Tick,
     /// Cue text, with lines joined by `\n`.
     pub text: String,
-    /// The cue's own colour group, stroke and place (the default for cues read from a file).
+    /// The cue's own colour group, stroke and place (the default for cues read from a file, but for a place an SRT
+    /// gives with `{\an8}`).
     pub look: disccraft_project::CueLook,
     /// The picture the cue shows instead of its text (an image script's subtitle).
     pub image: Option<disccraft_project::CueImage>,
@@ -80,6 +130,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
     }
 
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = &*with_line_feeds(body);
     let mut cues = Vec::new();
     let mut block: Vec<&str> = Vec::new();
     let mut block_no = 1usize;
@@ -89,7 +140,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
 
         if line.trim().is_empty() {
             if !block.is_empty() {
-                process_block(&block, block_no, &mut cues)?;
+                process_block(&block, block_no, &mut cues, strip_tags_line)?;
                 block_no = block_no
                     .checked_add(1)
                     .ok_or_else(|| MenuError::Invalid("too many srt blocks".to_string()))?;
@@ -102,7 +153,7 @@ pub fn parse_srt(text: &str) -> Result<Vec<Cue>, MenuError> {
     }
 
     if !block.is_empty() {
-        process_block(&block, block_no, &mut cues)?;
+        process_block(&block, block_no, &mut cues, strip_tags_line)?;
     }
     keep_shown(&mut cues);
 
@@ -127,7 +178,8 @@ pub fn render_cue(text: &str, frame_width: u16, frame_height: u16) -> Result<Cue
 /// How a cue is drawn (Encore's subtitle Stroke and Alignment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CueStyle {
-    /// The outline around the letters, in pixels (0: none).
+    /// The outline around the letters, in pixels of an SD frame (0: none); in an HD one as many times wider as the
+    /// letters are larger.
     pub outline: u8,
     /// Where the text sits between the top (0) and the bottom (100) of the subtitle area, in percent.
     pub vertical: u8,
@@ -151,21 +203,12 @@ impl Default for CueStyle {
 /// text reaches into the edges a television may hide, or off the frame. Text that cannot be laid out fits.
 #[must_use]
 pub fn cue_overflows(text: &str, frame_width: u16, frame_height: u16) -> bool {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = strip_tags_text(text);
-    if text.trim().is_empty() || frame_width == 0 || frame_height == 0 {
+    let text = drawn_text(text);
+    if !text_shows(&text) || frame_width == 0 || frame_height == 0 {
         return false;
     }
-    let family = choose_family();
-    let style = text_style(&family, font_size(frame_height));
-    let safe_width = f32::from(frame_width) * (1.0 - 2.0 * SIDE_MARGIN);
-    // Laid out in the title-safe width, as the text frame of Encore's subtitles.
-    let para = ParagraphStyle {
-        align: Align::Center,
-        width: Some(safe_width),
-        ..ParagraphStyle::default()
-    };
-    let [x0, y0, x1, y1] = layout(&text, &style, &para).bounds;
+    let safe_width = title_safe_width(frame_width);
+    let [x0, y0, x1, y1] = lay_out(&text, Align::Center, frame_width, frame_height).bounds;
     let (width, height) = (x1 - x0, y1 - y0);
     if !width.is_finite() || !height.is_finite() {
         return false;
@@ -187,33 +230,25 @@ pub fn render_cue_styled(
     frame_height: u16,
     cue_style: CueStyle,
 ) -> Result<CueBitmap, MenuError> {
-    let radius = i64::from(cue_style.outline.min(MAX_OUTLINE));
+    let outline = Outline::new(cue_style.outline, frame_height);
     if frame_width == 0 || frame_height == 0 {
         return Err(MenuError::Invalid(
             "frame dimensions must be non-zero".to_string(),
         ));
     }
 
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let text = strip_tags_text(text);
+    let text = drawn_text(text);
 
     if text.is_empty() {
         return Err(MenuError::Invalid("cue text is empty".to_string()));
     }
 
-    let family = choose_family();
-    let style = text_style(&family, font_size(frame_height));
-    let para = ParagraphStyle {
-        align: match cue_style.horizontal {
-            disccraft_project::SubtitleJustify::Left => Align::Left,
-            disccraft_project::SubtitleJustify::Center => Align::Center,
-            disccraft_project::SubtitleJustify::Right => Align::Right,
-        },
-        width: Some(f32::from(frame_width)),
-        ..ParagraphStyle::default()
+    let align = match cue_style.horizontal {
+        disccraft_project::SubtitleJustify::Left => Align::Left,
+        disccraft_project::SubtitleJustify::Center => Align::Center,
+        disccraft_project::SubtitleJustify::Right => Align::Right,
     };
-
-    let layout = layout(&text, &style, &para);
+    let layout = lay_out(&text, align, frame_width, frame_height);
     if layout.glyphs.is_empty() {
         return Err(MenuError::Invalid(
             "cue text produced no glyphs".to_string(),
@@ -253,8 +288,9 @@ pub fn render_cue_styled(
         return Err(MenuError::Invalid("cue produced no pixels".to_string()));
     }
 
+    let radius = outline.radius();
     let bbox = bounding_box(&mask, mask_x, mask_y, (frame_width, frame_height), radius)?;
-    let pixels = rasterize_pixels(&mask, mask_x, mask_y, &bbox, radius)?;
+    let pixels = rasterize_pixels(&mask, mask_x, mask_y, &bbox, &outline)?;
 
     Ok(CueBitmap {
         x: bbox.x,
@@ -291,7 +327,177 @@ pub fn render_any_cue(
 /// not typed yet has none).
 #[must_use]
 pub fn cue_shows(cue: &Cue) -> bool {
-    cue.image.is_some() || !cue.text.trim().is_empty()
+    cue.image.is_some() || text_shows(&cue.text)
+}
+
+/// Whether a subtitle's text has a character to draw: not only spaces, formatting tags and characters without a
+/// picture of their own (subtitle files from the web have cues of a lone zero-width space, for one).
+#[must_use]
+pub fn text_shows(text: &str) -> bool {
+    drawn_text(text).chars().any(has_ink)
+}
+
+/// A subtitle's text as it is drawn: without its formatting tags, and without the variation selectors that ask for
+/// a colour or a plain pictograph (a disc has the one kind, and most fonts have no glyph for them).
+fn drawn_text(text: &str) -> String {
+    strip_tags_text(text.strip_prefix('\u{feff}').unwrap_or(text))
+        .chars()
+        .filter(|c| !matches!(c, '\u{fe00}'..='\u{fe0f}'))
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+/// Whether the character is drawn: not a space, a control or formatting character, or a blank that Unicode counts
+/// as a letter or a symbol (the Hangul fillers, the empty Braille pattern).
+pub(crate) fn has_ink(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && !matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// The width a subtitle's lines are broken to: the title-safe area, as the text frame of Encore's subtitles.
+fn title_safe_width(frame_width: u16) -> f32 {
+    f32::from(frame_width) * (1.0 - 2.0 * SIDE_MARGIN)
+}
+
+/// A subtitle's text in lines no wider than the title-safe area, each character in a family that has it.
+fn lay_out(text: &str, align: Align, frame_width: u16, frame_height: u16) -> Arc<Layout> {
+    let size = font_size(frame_height);
+    let (family, others) = fonts_for(text);
+    let runs: Vec<StyleRun> = others
+        .into_iter()
+        .map(|(range, family)| StyleRun {
+            range,
+            style: text_style(family, size),
+        })
+        .collect();
+    let para = ParagraphStyle {
+        align,
+        width: Some(title_safe_width(frame_width)),
+        ..ParagraphStyle::default()
+    };
+    layout_rich(text, &text_style(&family, size), &runs, &para)
+}
+
+/// The family a subtitle's text is drawn in, and the parts of it (byte ranges) drawn in another.
+///
+/// M6.807: [`choose_family`]'s is a Japanese family; what it lacks (Arabic, Korean, Thai, the simplified characters
+/// of Chinese, pictographs) came out as boxes. Text with letters it lacks is drawn whole in the first of
+/// [`OTHER_FAMILIES`] that has all its letters, so that a word is not put together from two families; what is still
+/// missing (a pictograph, a second script) is drawn in the first that has it.
+fn fonts_for(text: &str) -> (String, Vec<(Range<usize>, &'static str)>) {
+    let mut family = choose_family();
+    let mut face = fonts::face(fonts::resolve(&family, "Regular").face);
+    let lacks = |face: &fonts::Face, c: char| has_ink(c) && !face.has_char(c);
+    if !text.chars().any(|c| lacks(&face, c)) {
+        return (family, Vec::new());
+    }
+    let others = other_faces();
+    let letters = || text.chars().filter(|c| c.is_alphabetic());
+    if letters().any(|c| lacks(&face, c))
+        && let Some((name, other)) = others
+            .iter()
+            .find(|(_, other)| !letters().any(|c| lacks(other, c)))
+    {
+        family = (*name).to_owned();
+        face = Arc::clone(other);
+    }
+    let mut runs: Vec<(Range<usize>, &'static str)> = Vec::new();
+    let mut last: Option<&(&'static str, Arc<fonts::Face>)> = None;
+    for (at, c) in text.char_indices() {
+        if !lacks(&face, c) {
+            continue;
+        }
+        // The family of the characters before it when it has this one too.
+        let found = last
+            .filter(|(_, other)| other.has_char(c))
+            .or_else(|| others.iter().find(|(_, other)| other.has_char(c)));
+        let Some(other) = found else { continue };
+        last = Some(other);
+        let end = at.saturating_add(c.len_utf8());
+        match runs.last_mut() {
+            Some((range, name)) if range.end == at && *name == other.0 => range.end = end,
+            _ => runs.push((at..end, other.0)),
+        }
+    }
+    (family, runs)
+}
+
+/// The characters of a subtitle's text that no font it is drawn in has, each once: they are boxes on the disc.
+#[must_use]
+pub fn characters_without_a_font(text: &str) -> Vec<char> {
+    let text = drawn_text(text);
+    let (family, others) = fonts_for(&text);
+    let face = fonts::face(fonts::resolve(&family, "Regular").face);
+    let mut found = Vec::new();
+    for (at, c) in text.char_indices() {
+        if has_ink(c)
+            && !face.has_char(c)
+            && !others.iter().any(|(range, _)| range.contains(&at))
+            && !bundled_font_has(c)
+            && !found.contains(&c)
+        {
+            found.push(c);
+        }
+    }
+    found
+}
+
+/// The faces of [`OTHER_FAMILIES`] this computer has.
+fn other_faces() -> &'static [(&'static str, Arc<fonts::Face>)] {
+    static FACES: OnceLock<Vec<(&'static str, Arc<fonts::Face>)>> = OnceLock::new();
+    FACES.get_or_init(|| {
+        ensure_system_fonts();
+        OTHER_FAMILIES
+            .into_iter()
+            .filter_map(|family| {
+                let found = fonts::resolve(family, "Regular");
+                (!found.missing).then(|| (family, fonts::face(found.face)))
+            })
+            .collect()
+    })
+}
+
+/// The families a menu's text takes the characters from that its own font lacks, in this order: the subtitles' own,
+/// then those of [`OTHER_FAMILIES`] this computer has (M6.835).
+pub(crate) fn fallback_faces() -> &'static [(String, Arc<fonts::Face>)] {
+    static FACES: OnceLock<Vec<(String, Arc<fonts::Face>)>> = OnceLock::new();
+    FACES.get_or_init(|| {
+        let own = choose_family();
+        let face = fonts::face(fonts::resolve(&own, "Regular").face);
+        let others = other_faces().iter();
+        std::iter::once((own, face))
+            .chain(others.map(|(family, face)| ((*family).to_owned(), Arc::clone(face))))
+            .collect()
+    })
+}
+
+/// Whether one of the fonts that come with the text engine has the character. It draws a character that the chosen
+/// font lacks in them by itself.
+pub(crate) fn bundled_font_has(c: char) -> bool {
+    static FACES: OnceLock<Vec<Arc<fonts::Face>>> = OnceLock::new();
+    let faces = FACES.get_or_init(|| {
+        let faces = fonts::all_faces().into_iter();
+        faces.filter(|face| face.info.origin == "bundled").collect()
+    });
+    faces.iter().any(|face| face.has_char(c))
 }
 
 /// Draws a picture subtitle (Encore's image script and FAB image script) as a 2-bit subpicture. The picture's
@@ -486,23 +692,45 @@ pub fn guess_image_colors(
     })
 }
 
+/// A text whose lines end with a lone carriage return (old Macintosh files) with line feeds; any other as it is.
+pub(crate) fn with_line_feeds(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') && !text.contains('\n') {
+        Cow::Owned(text.replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Reads a block of lines (between two empty lines) as a cue, or as several when no empty line parts them. `clean`
+/// takes the formatting out of a line of text.
 pub(crate) fn process_block(
     lines: &[&str],
     block_no: usize,
     cues: &mut Vec<Cue>,
+    clean: fn(&str) -> String,
 ) -> Result<(), MenuError> {
-    if lines.is_empty() {
-        return Ok(());
+    let mut rest = lines;
+    while !rest.is_empty() {
+        rest = process_cue(rest, block_no, cues, clean)?;
     }
+    Ok(())
+}
 
+/// Reads the first cue of a block's `lines` and returns the lines of the next one.
+fn process_cue<'a, 'b>(
+    lines: &'a [&'b str],
+    block_no: usize,
+    cues: &mut Vec<Cue>,
+    clean: fn(&str) -> String,
+) -> Result<&'a [&'b str], MenuError> {
     // M6.749: lines that are no cue's own are the text of the cue before them, as other players read them: a block
     // with no timing line (cut off from its cue by an empty line), and lines above a cue's number. The whole file
     // was refused. Before the first cue they still make the file no subtitle file.
     let Some(timing_index) = find_timing_index(lines) else {
         return match cues.last_mut() {
             Some(cue) => {
-                append_lines(cue, lines);
-                Ok(())
+                append_lines(cue, lines, clean);
+                Ok(&[])
             }
             None => Err(MenuError::Invalid(format!(
                 "block {block_no}: missing timing line"
@@ -511,41 +739,66 @@ pub(crate) fn process_block(
     };
     if let (Some(cue), Some(above)) = (cues.last_mut(), lines.get(..timing_index.saturating_sub(1)))
     {
-        append_lines(cue, above);
+        append_lines(cue, above, clean);
     }
 
     let timing_line = lines.get(timing_index).copied().unwrap_or_default();
     let (start, end) = parse_timing(timing_line, block_no)?;
-    let text = collect_text(lines, timing_index);
+    let below = lines
+        .get(timing_index.saturating_add(1)..)
+        .unwrap_or_default();
+    // M6.808: another cue's timing line with no empty line before it, and the number above that line.
+    let next = below
+        .iter()
+        .position(|line| parse_timing(line, block_no).is_ok())
+        .map_or(below.len(), |timing| {
+            timing
+                .checked_sub(1)
+                .filter(|number| {
+                    below.get(*number).is_some_and(|line| {
+                        line.trim().chars().all(|c| c.is_ascii_digit()) && !line.trim().is_empty()
+                    })
+                })
+                .unwrap_or(timing)
+        });
+    let (text, next) = below.split_at_checked(next).unwrap_or((below, &[]));
 
     // Kept even with no text or no length, so that the lines after an empty line find their cue; such cues are left
     // out once the file is read ([`keep_shown`]).
-    cues.push(Cue {
+    let mut look = override_look(text);
+    if look == disccraft_project::CueLook::default() {
+        look = settings_look(timing_line, text.len());
+    }
+    let mut cue = Cue {
         start,
         end,
-        text,
-        look: disccraft_project::CueLook::default(),
+        text: String::new(),
+        look,
         image: None,
-    });
+    };
+    append_lines(&mut cue, text, clean);
+    cues.push(cue);
 
     if cues.len() > MAX_CUES {
         return Err(MenuError::Invalid("too many srt cues".to_string()));
     }
 
-    Ok(())
+    Ok(next)
 }
 
-/// Adds `lines` to `cue`'s text, a line each, without their formatting tags and empty lines.
-fn append_lines(cue: &mut Cue, lines: &[&str]) {
+/// Adds `lines` to `cue`'s text, a line each, without their formatting (`clean`) and empty lines.
+fn append_lines(cue: &mut Cue, lines: &[&str], clean: fn(&str) -> String) {
     for line in lines {
-        let stripped = strip_tags_line(line).trim().to_string();
-        if stripped.is_empty() {
-            continue;
+        let cleaned = clean(line);
+        for part in cleaned.split('\n').map(str::trim) {
+            if part.is_empty() {
+                continue;
+            }
+            if !cue.text.is_empty() {
+                cue.text.push('\n');
+            }
+            cue.text.push_str(part);
         }
-        if !cue.text.is_empty() {
-            cue.text.push('\n');
-        }
-        cue.text.push_str(&stripped);
     }
 }
 
@@ -558,31 +811,23 @@ fn find_timing_index(lines: &[&str]) -> Option<usize> {
     lines.iter().position(|line| line.contains("-->"))
 }
 
-fn collect_text(lines: &[&str], timing_index: usize) -> String {
-    let mut out = String::new();
-
-    for line in lines.iter().skip(timing_index.saturating_add(1)) {
-        let stripped = strip_tags_line(line).trim().to_string();
-        if stripped.is_empty() {
-            continue;
-        }
-
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&stripped);
-    }
-
-    out
-}
-
 fn parse_timing(line: &str, block_no: usize) -> Result<(Tick, Tick), MenuError> {
     let malformed = || MenuError::Invalid(format!("block {block_no}: malformed timing line"));
 
     let (start_part, end_part) = line.split_once("-->").ok_or_else(malformed)?;
-    let start_ms = parse_time(start_part.trim()).ok_or_else(malformed)?;
-    let end_str = end_part.split_whitespace().next().unwrap_or_default();
-    let end_ms = parse_time(end_str).ok_or_else(malformed)?;
+    let start_ms = parse_cue_time(start_part).ok_or_else(malformed)?;
+    // Behind the end come a WebVTT cue's settings (`line:0`) or an SRT's box (`X1:100 ...`).
+    let end_part = end_part.trim_start();
+    let end_length = end_part
+        .char_indices()
+        .find(|&(at, c)| {
+            !(c.is_whitespace() || c.is_ascii_digit() || ":,.".contains(c) || (at == 0 && c == '-'))
+        })
+        .map_or(end_part.len(), |(at, _)| at);
+    let end_ms = end_part
+        .get(..end_length)
+        .and_then(parse_cue_time)
+        .ok_or_else(malformed)?;
 
     let start = tick_from_ms(start_ms)
         .ok_or_else(|| MenuError::Invalid(format!("block {block_no}: timing overflow")))?;
@@ -590,6 +835,22 @@ fn parse_timing(line: &str, block_no: usize) -> Result<(Tick, Tick), MenuError> 
         .ok_or_else(|| MenuError::Invalid(format!("block {block_no}: timing overflow")))?;
 
     Ok((start, end))
+}
+
+/// A cue's time in milliseconds, also as careless tools write it (M6.808; each of these refused the whole file):
+/// without a fraction (`00:00:05`), with spaces inside (`00: 00: 05, 000`), or before the start of the video
+/// (`-00:00:01,000`, from subtitles shifted too far), which counts as the start.
+fn parse_cue_time(text: &str) -> Option<u64> {
+    let mut time: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let negative = time.starts_with('-');
+    if negative {
+        time.remove(0);
+    }
+    if !time.contains([',', '.']) {
+        time.push_str(",000");
+    }
+    let milliseconds = parse_time(&time)?;
+    Some(if negative { 0 } else { milliseconds })
 }
 
 /// `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` / `MM:SS.mmm` (WebVTT) as a tick count.
@@ -701,9 +962,12 @@ pub(crate) fn strip_tags_text(text: &str) -> String {
     out
 }
 
-fn strip_tags_line(line: &str) -> String {
+/// A line of text without its formatting: SRT's tags (`<i>`, `<font ...>`), a `<br>` as a line break, and the
+/// override blocks of ASS that many SRT files carry (`{\an8}`). Other text in brackets stays (`<laughs>`, `{note}`).
+pub(crate) fn strip_tags_line(line: &str) -> String {
+    let line = without_overrides(line);
     let mut out = String::new();
-    let mut rest = line;
+    let mut rest = &*line;
 
     while let Some(pos) = rest.find('<') {
         if let Some(before) = rest.get(..pos) {
@@ -714,13 +978,16 @@ fn strip_tags_line(line: &str) -> String {
             break;
         };
 
+        // No tag (`I <3 you`; M6.808: the line came out twice).
         let Some(tag_end) = after.find('>') else {
-            out.push_str(after);
+            rest = after;
             break;
         };
 
         let tag = after.get(1..tag_end).unwrap_or_default();
-        if !is_known_tag(tag) {
+        if is_line_break(tag) {
+            out.push('\n');
+        } else if !is_known_tag(tag) {
             out.push('<');
             out.push_str(tag);
             out.push('>');
@@ -739,15 +1006,188 @@ fn strip_tags_line(line: &str) -> String {
 
 fn is_known_tag(tag: &str) -> bool {
     let name = tag.split_whitespace().next().unwrap_or_default();
+    let name = name.strip_prefix('/').unwrap_or(name);
 
-    name.eq_ignore_ascii_case("i")
-        || name.eq_ignore_ascii_case("/i")
-        || name.eq_ignore_ascii_case("b")
-        || name.eq_ignore_ascii_case("/b")
-        || name.eq_ignore_ascii_case("u")
-        || name.eq_ignore_ascii_case("/u")
-        || name.eq_ignore_ascii_case("font")
-        || name.eq_ignore_ascii_case("/font")
+    ["i", "b", "u", "s", "strike", "font"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn is_line_break(tag: &str) -> bool {
+    tag.trim_end_matches('/')
+        .trim_end()
+        .eq_ignore_ascii_case("br")
+}
+
+/// Where the next ASS override block (`{\...}`) of `text` begins and ends (byte offsets, the brackets included).
+fn next_override(text: &str) -> Option<Range<usize>> {
+    let start = text.find("{\\")?;
+    let length = text.get(start..)?.find('}')?;
+    Some(start..start.checked_add(length)?.checked_add(1)?)
+}
+
+/// `text` without its ASS override blocks.
+pub(crate) fn without_overrides(text: &str) -> Cow<'_, str> {
+    if next_override(text).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(block) = next_override(rest) {
+        out.push_str(rest.get(..block.start).unwrap_or_default());
+        rest = rest.get(block.end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// M6.834: the place that the settings behind a WebVTT cue's times give it (W3C WebVTT, "WebVTT cue settings"), as
+/// near as a subtitle's look has it: `line:` is where its first line stands from the top (a part of the picture's
+/// height, or a number of lines, from the bottom up when negative), and `position:` with `align:` which side. Nothing
+/// for the usual place, at the bottom in the middle, nor for vertical text.
+fn settings_look(timing: &str, lines: usize) -> disccraft_project::CueLook {
+    use disccraft_project::SubtitleJustify;
+    let mut look = disccraft_project::CueLook::default();
+    let behind = timing.split_once("-->").map_or("", |(_, end)| end);
+    let settings = behind
+        .split_whitespace()
+        .filter_map(|setting| setting.split_once(':'));
+    // A value, and the alignment that may follow it (`50%,center`).
+    let (mut line, mut position, mut align) = (None, None, "center");
+    for (name, value) in settings {
+        let (value, anchor) = value.split_once(',').unwrap_or((value, ""));
+        match name {
+            "line" => line = Some((value, anchor)),
+            "position" => position = percent(value),
+            "align" => align = value,
+            "vertical" => return look,
+            _ => {}
+        }
+    }
+    // `as` on a cue's lines, which MAX_SRT_BYTES bounds.
+    let height = lines.max(1) as f32 * DRAWN_LINE;
+    let top = line.and_then(|(value, anchor)| {
+        if let Some(at) = percent(value) {
+            return Some(match anchor {
+                "center" => at - height / 2.0,
+                "end" => at - height,
+                _ => at,
+            });
+        }
+        let number = value
+            .parse::<f32>()
+            .ok()
+            .filter(|number| number.is_finite())?;
+        Some(if number < 0.0 {
+            100.0 + (number + 1.0) * WEBVTT_LINE - height
+        } else {
+            number * WEBVTT_LINE
+        })
+    });
+    if let Some(top) = top {
+        // Between the margins that a subtitle keeps to (`render_cue_styled`).
+        let margin = BOTTOM_MARGIN * 100.0;
+        let room = (100.0 - 2.0 * margin - height).max(1.0);
+        let place = ((top - margin) / room * 100.0).round().clamp(0.0, 100.0);
+        // What is all but at the top or the bottom is meant to be there. `as` on 0 to 100.
+        look.align = match place as u8 {
+            0..=5 => Some(0),
+            95.. => None,
+            place => Some(place),
+        };
+    }
+    let (default, side) = match align {
+        "start" | "left" => (0.0, SubtitleJustify::Left),
+        "end" | "right" => (100.0, SubtitleJustify::Right),
+        _ => (50.0, SubtitleJustify::Center),
+    };
+    let position = position.unwrap_or(default);
+    look.justify = match side {
+        SubtitleJustify::Left | SubtitleJustify::Center if position <= 33.0 => {
+            Some(SubtitleJustify::Left)
+        }
+        SubtitleJustify::Right | SubtitleJustify::Center if position >= 67.0 => {
+            Some(SubtitleJustify::Right)
+        }
+        _ => None,
+    };
+    look
+}
+
+/// How much of the picture's height a line of a subtitle takes, in percent ([`FONT_DIVISOR`], with its leading), and
+/// how much a line of WebVTT's `line:` does (its letters are 5 % high).
+const DRAWN_LINE: f32 = 7.0;
+/// See [`DRAWN_LINE`].
+const WEBVTT_LINE: f32 = 6.0;
+
+/// `12.5%` as a number from 0 to 100.
+fn percent(text: &str) -> Option<f32> {
+    let number = text.strip_suffix('%')?.parse::<f32>().ok()?;
+    (0.0..=100.0).contains(&number).then_some(number)
+}
+
+/// M6.834: the ASS alignment that puts a subtitle where `look` does when it is written in front of its text, as
+/// [`override_look`] reads it: the nearest of top, middle and bottom. Nothing for the bottom in the middle.
+pub(crate) fn place_tag(look: &disccraft_project::CueLook) -> String {
+    use disccraft_project::SubtitleJustify;
+    let row = match look.align {
+        Some(0..=33) => 7,
+        Some(34..=66) => 4,
+        _ => 1,
+    };
+    let column = match look.justify {
+        Some(SubtitleJustify::Left) => 0,
+        None | Some(SubtitleJustify::Center) => 1,
+        Some(SubtitleJustify::Right) => 2,
+    };
+    match row + column {
+        2 => String::new(),
+        pad => format!("{{\\an{pad}}}"),
+    }
+}
+
+/// The place a subtitle's first ASS alignment gives it: `\an1` to `\an9` as on a number pad (7 to 9 at the top,
+/// 1, 4 and 7 from the left), or the older `\a` (1 to 3 at the bottom, 5 to 7 at the top, 9 to 11 in the middle).
+/// `{\an8}` is how SRT files keep a line off a sign or a name at the bottom of the picture.
+pub(crate) fn override_look(lines: &[&str]) -> disccraft_project::CueLook {
+    use disccraft_project::SubtitleJustify;
+    let mut look = disccraft_project::CueLook::default();
+    for line in lines {
+        let mut rest = *line;
+        while let Some(block) = next_override(rest) {
+            let tags = rest.get(block.clone()).unwrap_or_default();
+            rest = rest.get(block.end..).unwrap_or_default();
+            let place = tags.trim_end_matches('}').split('\\').find_map(|tag| {
+                // The column (0 left, 1 centre, 2 right) and the place from the top, in percent.
+                if let Some(pad) = tag.strip_prefix("an") {
+                    let pad = pad
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|n| (1..=9).contains(n))?;
+                    return Some(((pad - 1) % 3, [100, 50, 0].get(usize::from((pad - 1) / 3))?));
+                }
+                let old = tag.strip_prefix('a')?.trim().parse::<u8>().ok()?;
+                let place = match old {
+                    1..=3 => &100,
+                    5..=7 => &0,
+                    9..=11 => &50,
+                    _ => return None,
+                };
+                Some(((old - 1) % 4, place))
+            });
+            if let Some((column, align)) = place {
+                look.align = Some(*align).filter(|align| *align != 100);
+                look.justify = match column {
+                    0 => Some(SubtitleJustify::Left),
+                    2 => Some(SubtitleJustify::Right),
+                    _ => None,
+                };
+                return look;
+            }
+        }
+    }
+    look
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -948,12 +1388,85 @@ fn bounding_box(
     builder.finish(frame_height)
 }
 
+/// What an outline covers around a pixel of the letters: for each line up or down from it (the first: its own), how
+/// many pixels to the left and to the right.
+#[derive(Debug, PartialEq, Eq)]
+struct Outline(Vec<i64>);
+
+impl Outline {
+    /// The outline that is `pixels` wide in an SD frame, for a frame of `lines` lines.
+    ///
+    /// M6.831: it was as many pixels wide in every frame, so the outline of an HD disc's subtitles was less than half
+    /// as wide as an SD one's beside its letters, which are as large a part of the frame on both. At the widths of an
+    /// HD frame the square an SD one is drawn with would show at the letters' corners: a disc is taken.
+    fn new(pixels: u8, lines: u16) -> Self {
+        let pixels = pixels.min(MAX_OUTLINE);
+        let (given, most) = SD_LINES;
+        if pixels == 0 || lines <= most {
+            return Self(vec![i64::from(pixels); usize::from(pixels) + 1]);
+        }
+        // Half a pixel more: the middle of the pixel that the edge of the outline runs through.
+        let radius = f64::from(pixels) * f64::from(lines) / f64::from(given) + 0.5;
+        // `as` on what is below a few hundred, as a frame's height is a `u16`.
+        Self(
+            (0..=radius as u32)
+                .map(|up| (radius * radius - f64::from(up * up)).max(0.0).sqrt() as i64)
+                .collect(),
+        )
+    }
+
+    /// The widest that it stands out, the same on every side.
+    fn radius(&self) -> i64 {
+        self.0.first().copied().unwrap_or(0)
+    }
+}
+
+/// Where the letters of a mask are solid enough to have an outline, counted up along each line, so that a stretch of a
+/// line is looked through at once.
+struct Solid<'a> {
+    mask: &'a Mask,
+    /// For each line its `w + 1` counts: how many such pixels come before each.
+    before: Vec<u32>,
+}
+
+impl<'a> Solid<'a> {
+    fn new(mask: &'a Mask) -> Self {
+        let mut before = Vec::with_capacity((mask.w + 1) * mask.h);
+        for y in 0..mask.h {
+            let mut count = 0u32;
+            before.push(count);
+            for x in 0..mask.w {
+                count += u32::from(alpha_at(mask, x, y).is_some_and(|a| a > DILATE_THRESHOLD));
+                before.push(count);
+            }
+        }
+        Self { mask, before }
+    }
+
+    /// Whether `outline` reaches the pixel at `(x, y)` of the mask (either may be outside it) from one of the letters'.
+    fn reaches(&self, (x, y): (i64, i64), outline: &Outline) -> bool {
+        let inside = |at: i64, size: usize| usize::try_from(at.max(0)).unwrap_or(size).min(size);
+        (0i64..).zip(&outline.0).any(|(up, across)| {
+            let from = inside(x.saturating_sub(*across), self.mask.w);
+            let to = inside(x.saturating_add(*across).saturating_add(1), self.mask.w);
+            [y.saturating_sub(up), y.saturating_add(up)]
+                .into_iter()
+                .filter_map(|line| usize::try_from(line).ok())
+                .filter(|line| *line < self.mask.h)
+                .any(|line| {
+                    let count = |at: usize| self.before.get(line * (self.mask.w + 1) + at);
+                    count(from) < count(to)
+                })
+        })
+    }
+}
+
 fn rasterize_pixels(
     mask: &Mask,
     mask_x: i32,
     mask_y: i32,
     bbox: &BBox,
-    radius: i64,
+    outline: &Outline,
 ) -> Result<Vec<u8>, MenuError> {
     let width = usize::from(bbox.width);
     let height = usize::from(bbox.height);
@@ -963,6 +1476,7 @@ fn rasterize_pixels(
         .ok_or_else(|| MenuError::Invalid("cue bitmap is too large".to_string()))?;
 
     let mut pixels = vec![TRANSPARENT; len];
+    let solid = Solid::new(mask);
 
     for py in 0..height {
         for px in 0..width {
@@ -988,7 +1502,9 @@ fn rasterize_pixels(
                 FILL
             } else if partly_covered(mask, (mask_x, mask_y), dx, dy) {
                 ANTIALIAS
-            } else if radius > 0 && dilated_at_device(mask, (mask_x, mask_y), dx, dy, radius) {
+            } else if outline.radius() > 0
+                && solid.reaches((dx - i64::from(mask_x), dy - i64::from(mask_y)), outline)
+            {
                 OUTLINE
             } else {
                 TRANSPARENT
@@ -1038,65 +1554,6 @@ fn fill_at_device(mask: &Mask, mask_x: i32, mask_y: i32, dx: i64, dy: i64) -> bo
     };
 
     alpha_at(mask, mx, my).is_some_and(|a| a >= FILL_THRESHOLD)
-}
-
-fn dilated_at_device(
-    mask: &Mask,
-    (mask_x, mask_y): (i32, i32),
-    dx: i64,
-    dy: i64,
-    radius: i64,
-) -> bool {
-    let mask_x_i = i64::from(mask_x);
-    let mask_y_i = i64::from(mask_y);
-
-    for off_y in -radius..=radius {
-        let Some(oy) = dy.checked_add(off_y) else {
-            continue;
-        };
-        let Some(my) = oy.checked_sub(mask_y_i) else {
-            continue;
-        };
-
-        if my < 0 {
-            continue;
-        }
-
-        let Some(my) = usize::try_from(my).ok() else {
-            continue;
-        };
-
-        if my >= mask.h {
-            continue;
-        }
-
-        for off_x in -radius..=radius {
-            let Some(ox) = dx.checked_add(off_x) else {
-                continue;
-            };
-            let Some(mx) = ox.checked_sub(mask_x_i) else {
-                continue;
-            };
-
-            if mx < 0 {
-                continue;
-            }
-
-            let Some(mx) = usize::try_from(mx).ok() else {
-                continue;
-            };
-
-            if mx >= mask.w {
-                continue;
-            }
-
-            if alpha_at(mask, mx, my).is_some_and(|a| a > DILATE_THRESHOLD) {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 fn alpha_at(mask: &Mask, x: usize, y: usize) -> Option<f32> {
@@ -1202,8 +1659,415 @@ mod tests {
 }
 
 #[cfg(test)]
+mod reading_tests {
+    use super::{Cue, parse_srt};
+    use disccraft_project::{CueLook, SubtitleJustify, Tick};
+
+    /// The cues as their start and end in milliseconds and their text.
+    fn read(text: &str) -> Vec<(i64, i64, String)> {
+        parse_srt(text)
+            .unwrap()
+            .iter()
+            .map(|cue| {
+                (
+                    cue.start.0 / 254_016_000,
+                    cue.end.0 / 254_016_000,
+                    cue.text.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// M6.808: one time like these refused the whole file ("malformed timing line").
+    #[test]
+    fn careless_times_are_read() {
+        let file = "1\n00:00:01 --> 00:00:02\nno fraction\n\n\
+                    2\n00: 00: 03, 000 --> 00: 00: 04, 500\nspaces\n\n\
+                    3\n-00:00:01,500 --> 00:00:00,500\nbefore the start\n\n\
+                    4\n-00:00:05,000 --> -00:00:04,000\nnever seen\n\n\
+                    5\n00:00:05,000 --> 00:00:06,000 X1:100 X2:200 Y1:10 Y2:20\na box\n";
+        assert_eq!(
+            read(file),
+            [
+                (0, 500, "before the start".to_owned()),
+                (1000, 2000, "no fraction".to_owned()),
+                (3000, 4500, "spaces".to_owned()),
+                (5000, 6000, "a box".to_owned()),
+            ]
+        );
+        assert!(parse_srt("1\n00:00:01,000 --> later\ntext\n").is_err());
+        assert!(parse_srt("1\n- --> 00:00:01,000\ntext\n").is_err());
+    }
+
+    /// M6.808: the number and the times of a cue that follows without an empty line were shown as text.
+    #[test]
+    fn cues_without_an_empty_line_between_them_are_parted() {
+        let file = "1\n00:00:01,000 --> 00:00:02,000\nfirst\n2\n00:00:03,000 --> 00:00:04,000\nsecond\n10\n\
+                    00:00:05,000 --> 00:00:06,000\nthird --> arrow\n";
+        let cues = [
+            (1000, 2000, "first".to_owned()),
+            (3000, 4000, "second".to_owned()),
+            (5000, 6000, "third --> arrow".to_owned()),
+        ];
+        assert_eq!(read(file), cues);
+        // Old Macintosh line ends: the file was refused.
+        assert_eq!(read(&file.replace('\n', "\r")), cues);
+    }
+
+    /// M6.834: a WebVTT cue's `line:` and `position:` were not read, so a line kept off a name at the bottom of the
+    /// picture lay over it. Where nothing is set, and at the usual place, a cue has no look of its own.
+    #[test]
+    fn webvtt_settings_place_a_subtitle() {
+        let look = |settings: &str, text: &str| {
+            let file = format!("WEBVTT\n\n00:01.000 --> 00:02.000{settings}\n{text}\n");
+            let cue = crate::subtitle_file::parse_vtt(&file).unwrap().remove(0);
+            (cue.look.align, cue.look.justify)
+        };
+        let (left, right) = (Some(SubtitleJustify::Left), Some(SubtitleJustify::Right));
+        for (settings, align, justify) in [
+            ("", None, None),
+            (" line:0", Some(0), None),
+            (" line:10%", Some(0), None),
+            (" line:5% position:50% align:center size:80%", Some(0), None),
+            (" line:-1", None, None),
+            (" line:15", None, None),
+            (" line:90%", None, None),
+            (" line:84.66%,start", None, None),
+            (" line:50%,center", Some(50), None),
+            (" line:auto align:middle", None, None),
+            (" align:start position:0%", None, left),
+            (" align:left", None, left),
+            (" position:20%", None, left),
+            (" align:start position:50%", None, None),
+            (" align:end line:0%", Some(0), right),
+            (" vertical:rl line:0", None, None),
+            // Not settings, or not ones a cue can have.
+            (" line: line:x line:-200% position:NaN% align:", None, None),
+            (" line:1e9", None, None),
+            (" line:-1e9", Some(0), None),
+            (" X1:100 X2:200", None, None),
+        ] {
+            assert_eq!(look(settings, "x"), (align, justify), "{settings}");
+        }
+        // Two lines from the same place reach further down.
+        assert_eq!(look(" line:78%", "one").0, Some(91));
+        assert_eq!(look(" line:78%", "one\ntwo").0, None);
+        // An alignment in the text itself counts.
+        assert_eq!(look(" line:90%", "{\\an8}x").0, Some(0));
+    }
+
+    /// M6.834: an exported subtitle keeps its place, as near as an SRT can say it, and reads back with it.
+    #[test]
+    fn a_place_goes_out_and_comes_back_in_an_srt() {
+        let cue = |align: Option<u8>, justify| Cue {
+            start: Tick(0),
+            end: Tick(254_016_000_000),
+            text: "one\ntwo".to_owned(),
+            look: CueLook {
+                align,
+                justify,
+                ..CueLook::default()
+            },
+            image: None,
+        };
+        let rows = [(None, 1), (Some(50), 4), (Some(0), 7)];
+        let columns = [
+            (Some(SubtitleJustify::Left), 0),
+            (None, 1),
+            (Some(SubtitleJustify::Right), 2),
+        ];
+        for (align, row) in rows {
+            for (justify, column) in columns {
+                let cue = cue(align, justify);
+                let written = crate::subtitle_file::write_srt(std::slice::from_ref(&cue));
+                let tag = format!("{{\\an{}}}one\r\ntwo", row + column);
+                let plain = written.contains("\r\none\r\ntwo");
+                assert!(
+                    written.contains(&tag) || (row + column == 2 && plain),
+                    "{written}"
+                );
+                assert_eq!(parse_srt(&written).unwrap(), [cue]);
+            }
+        }
+        // What lies between takes the nearest of the three.
+        for (align, tag) in [(20, "{\\an8}one"), (40, "{\\an5}one"), (90, "\r\none")] {
+            let written = crate::subtitle_file::write_srt(&[cue(Some(align), None)]);
+            assert!(written.contains(tag), "{written}");
+        }
+        let centred = cue(Some(100), Some(SubtitleJustify::Center));
+        assert!(!crate::subtitle_file::write_srt(&[centred]).contains('{'));
+    }
+
+    /// M6.808: the override blocks of ASS came out as text; `{\an8}` puts the subtitle at the top.
+    #[test]
+    fn ass_overrides_in_an_srt_are_not_text() {
+        let cue = |text: &str| -> Cue {
+            let file = format!("1\n00:00:01,000 --> 00:00:02,000\n{text}\n");
+            parse_srt(&file).unwrap().remove(0)
+        };
+        let top = cue("{\\an8}At the <i>top</i>\n{\\i1}second{\\i0} <s>line</s>");
+        assert_eq!(top.text, "At the top\nsecond line");
+        assert_eq!((top.look.align, top.look.justify), (Some(0), None));
+        let left = cue("{\\fs20\\an4}x");
+        assert_eq!(
+            (left.look.align, left.look.justify),
+            (Some(50), Some(SubtitleJustify::Left))
+        );
+        assert_eq!(cue("{\\a7}x").look.align, Some(0));
+        assert_eq!(cue("{\\an2}x").look, CueLook::default());
+        assert_eq!(cue("{\\alpha&H80&}x").look, CueLook::default());
+        // What is no formatting stays, and a `<br>` is a line break.
+        assert_eq!(
+            cue("{note} <laughs> 1 < 2 {\\oops").text,
+            "{note} <laughs> 1 < 2 {\\oops"
+        );
+        assert_eq!(cue("I <3 you").text, "I <3 you");
+        assert_eq!(cue("one<br>two<br />three").text, "one\ntwo\nthree");
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::{
+        Cue, CueStyle, characters_without_a_font, cue_shows, drawn_text, fonts_for, has_ink,
+        lay_out, other_faces, render_cue, render_cue_styled, text_shows,
+    };
+    use disccraft_project::{CueLook, SubtitleJustify, Tick};
+    use filmcraft_text::Align;
+
+    /// M6.807: a long line is broken at the title-safe width (it ran from edge to edge of the frame, and out of it
+    /// when it was set to the left or the right).
+    #[test]
+    fn long_lines_stay_in_the_title_safe_area() {
+        let english = "This is a fairly long subtitle line that somebody wrote on one line without a break in it";
+        let japanese = "これは一行に書かれた、とても長い日本語の字幕で、どこにも改行が入っていないのでテレビの画面からはみ出す";
+        for (width, height) in [(720, 480), (720, 576), (1920, 1080)] {
+            for text in [english, japanese] {
+                for horizontal in SubtitleJustify::ALL {
+                    let bitmap = render_cue_styled(
+                        text,
+                        width,
+                        height,
+                        CueStyle {
+                            horizontal,
+                            ..CueStyle::default()
+                        },
+                    )
+                    .unwrap();
+                    // The outline may stand out by its width: two pixels, five in 1080 lines.
+                    let out = 1 + height / 216;
+                    let (left, right) = (bitmap.x, bitmap.x + bitmap.width);
+                    assert!(
+                        left + out >= width / 10 && right <= width - width / 10 + out,
+                        "{horizontal:?} {left}..{right} of {width}"
+                    );
+                }
+            }
+        }
+        // A short line is where it was: in the middle.
+        let short = render_cue("Short", 720, 480).unwrap();
+        let middle = short.x + short.width / 2;
+        assert!((355..=365).contains(&middle), "{middle}");
+    }
+
+    /// M6.835: a character that only a font of the text engine has (an old Slavic letter) is drawn in it, and is not
+    /// named as missing. One that no font has is.
+    #[test]
+    fn characters_the_engine_draws_by_itself_are_not_named() {
+        let drawn = |text: &str| {
+            let laid = lay_out(text, Align::Center, 720, 480);
+            !laid.glyphs.iter().any(|glyph| glyph.id == 0)
+        };
+        assert!(drawn("a\u{1c80}") && !drawn("a\u{f0000}"));
+        assert!(super::characters_without_a_font("a\u{1c80}").is_empty());
+        assert_eq!(
+            super::characters_without_a_font("a\u{f0000}"),
+            ['\u{f0000}']
+        );
+    }
+
+    /// M6.807: characters the Japanese family lacks are drawn in a family of the computer that has them.
+    #[test]
+    fn other_scripts_are_not_drawn_as_boxes() {
+        let mut tried = 0;
+        for text in [
+            "مرحبا بالعالم",
+            "שלום עולם",
+            "สวัสดีชาวโลก",
+            "नमस्ते दुनिया",
+            "안녕하세요 세계",
+            "简体中文这样写",
+            "Tiếng Việt",
+            "日本語と한국어と😀",
+            "I ❤\u{fe0f} you 😀",
+        ] {
+            let text = drawn_text(text);
+            // Only with the fonts for it: a build server may have none.
+            if !text
+                .chars()
+                .filter(|c| has_ink(*c))
+                .all(|c| other_faces().iter().any(|(_, face)| face.has_char(c)))
+            {
+                continue;
+            }
+            tried += 1;
+            let layout = lay_out(&text, Align::Center, 720, 480);
+            assert!(!layout.glyphs.is_empty());
+            // Glyph 0 of a font is the box it draws for a character it does not have.
+            assert!(
+                layout.glyphs.iter().all(|glyph| glyph.id != 0),
+                "{text}: {:?}",
+                fonts_for(&text)
+            );
+        }
+        if cfg!(windows) {
+            assert!(tried > 0, "no font for any of the texts");
+        }
+        // Characters that no font has (private use ones here) are found, each once.
+        if cfg!(windows) {
+            assert!(
+                characters_without_a_font("日本語 English 한국어 <i>¿</i> \u{200b}").is_empty()
+            );
+            assert_eq!(
+                characters_without_a_font("a\u{f0000}b\u{f0000}\u{e0fff}\u{10fffd}"),
+                ['\u{f0000}', '\u{10fffd}']
+            );
+        }
+        // Japanese and English text keeps its family.
+        assert!(fonts_for("日本語の字幕 English ABC 123").1.is_empty());
+    }
+
+    /// M6.807: a subtitle of nothing but invisible characters stopped the build ("cue is outside the frame").
+    #[test]
+    fn text_without_a_visible_character_is_not_shown() {
+        let cue = |text: &str| Cue {
+            start: Tick(0),
+            end: Tick(1),
+            text: text.to_owned(),
+            look: CueLook::default(),
+            image: None,
+        };
+        for text in [
+            "",
+            " \u{3000}\n",
+            "\u{200b}",
+            "\u{200e}\u{feff}",
+            "<i></i>",
+            "\u{2800}",
+        ] {
+            assert!(!text_shows(text) && !cue_shows(&cue(text)), "{text:?}");
+        }
+        for text in ["a", "<i>.</i>", "\u{200e}-", "♪", "<laughs>"] {
+            assert!(text_shows(text) && cue_shows(&cue(text)), "{text:?}");
+            assert!(render_cue(text, 720, 480).is_ok(), "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod style_tests {
-    use super::{ANTIALIAS, CueStyle, OUTLINE, cue_overflows, render_cue, render_cue_styled};
+    use super::{
+        ANTIALIAS, CueStyle, OUTLINE, Outline, cue_overflows, render_cue, render_cue_styled,
+    };
+
+    fn outlined(text: &str, (width, height): (u16, u16), outline: u8) -> super::CueBitmap {
+        let style = CueStyle {
+            outline,
+            ..CueStyle::default()
+        };
+        render_cue_styled(text, width, height, style).unwrap()
+    }
+
+    /// M6.831: an HD disc's outlines are as wide beside their letters as an SD one's (they had the same two pixels
+    /// beside letters 2.25 times as large).
+    #[test]
+    fn an_outline_is_as_wide_beside_its_letters_in_every_frame() {
+        for text in ["Hello, world", "字幕の見本です"] {
+            for outline in 1..=4 {
+                // How much of the letters and their outlines is outline.
+                let part = |frame| {
+                    let drawn = outlined(text, frame, outline);
+                    let shown = drawn.pixels.iter().filter(|pixel| **pixel != 0).count();
+                    let black = drawn
+                        .pixels
+                        .iter()
+                        .filter(|pixel| **pixel == OUTLINE)
+                        .count();
+                    black as f64 / shown as f64
+                };
+                let sd = (part((720, 480)) + part((720, 576))) / 2.0;
+                for frame in [(1280, 720), (1440, 1080), (1920, 1080)] {
+                    let wider = part(frame) / sd;
+                    // A whole number of pixels: half a pixel either way of the width that is asked.
+                    assert!(
+                        (0.9..1.25).contains(&wider),
+                        "{text} {outline} {frame:?}: {wider}"
+                    );
+                }
+            }
+        }
+        // How far it stands out of "Hello" on each side, in pixels.
+        let out = |frame, outline| {
+            (outlined("Hello", frame, outline).width - outlined("Hello", frame, 0).width) / 2
+        };
+        assert_eq!(
+            [1, 2, 3, 4].map(|outline| out((720, 480), outline)),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            [1, 2, 3, 4].map(|outline| out((720, 576), outline)),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(
+            [1, 2, 3, 4].map(|outline| out((1280, 720), outline)),
+            [2, 3, 5, 6]
+        );
+        assert_eq!(
+            [1, 2, 3, 4].map(|outline| out((1920, 1080), outline)),
+            [2, 5, 7, 9]
+        );
+    }
+
+    /// An SD frame's outline is what it was: every pixel in the square around one of the letters'.
+    #[test]
+    fn an_sd_outline_is_the_square_around_each_pixel() {
+        for (text, outline) in [("Hj%", 1), ("字幕", 2), ("Wo", 3), ("i.", 4)] {
+            let outline_of = Outline::new(outline, 576);
+            assert_eq!(
+                outline_of.0,
+                vec![i64::from(outline); usize::from(outline) + 1]
+            );
+            for frame in [(720, 480), (720, 576)] {
+                let drawn = outlined(text, frame, outline);
+                let bare = outlined(text, frame, 0);
+                let reach = usize::from(outline);
+                let width = usize::from(drawn.width);
+                // Where the letters alone stand in the picture with their outline.
+                let left = usize::from(bare.x - drawn.x);
+                let top = usize::from(bare.y - drawn.y);
+                let letters = |x: usize, y: usize| {
+                    let (x, y) = (x.checked_sub(left)?, y.checked_sub(top)?);
+                    (x < usize::from(bare.width) && y < usize::from(bare.height)).then(|| {
+                        let at = y * usize::from(bare.width) + x;
+                        bare.pixels.get(at).copied().unwrap_or(0)
+                    })
+                };
+                for (at, pixel) in drawn.pixels.iter().enumerate() {
+                    let (x, y) = (at % width, at / width);
+                    let near = (y.saturating_sub(reach)..=y + reach).any(|line| {
+                        (x.saturating_sub(reach)..=x + reach)
+                            .any(|column| letters(column, line) == Some(1))
+                    });
+                    match letters(x, y) {
+                        Some(letter @ 1..) => assert_eq!(*pixel, letter),
+                        // The soft edge of a letter, which the letters' own picture ends before.
+                        None if *pixel == ANTIALIAS => {}
+                        _ => assert_eq!(*pixel == OUTLINE, near, "{text} {x} {y}"),
+                    }
+                }
+            }
+        }
+    }
 
     /// Encore's Stroke and Alignment: the outline's width, and the place from the top (100 % is the bottom).
     /// A line or two fits; a text of many lines is taller than the subtitle area.

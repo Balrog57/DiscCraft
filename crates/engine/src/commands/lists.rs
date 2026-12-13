@@ -228,6 +228,36 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: true,
     },
     CommandSpec {
+        id: "slideshow.setOverride",
+        label: "Set Override",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "target"?: Link} (where to go when the title the end action plays is over)"#,
+        enabled: always_enabled,
+        run: run_set_slideshow_override,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.setMenuRemote",
+        label: "Set Remote Menu",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "target": Link} (DVD; "lastMenu" unless it is set)"#,
+        enabled: always_enabled,
+        run: run_set_slideshow_menu_remote,
+        journal: true,
+    },
+    CommandSpec {
+        id: "slideshow.setUserOps",
+        label: "Set User Operations",
+        menu: &["Slideshow"],
+        shortcut: None,
+        params: r#"{"slideshow": id, "prohibited": [op]}"#,
+        enabled: always_enabled,
+        run: run_set_slideshow_user_ops,
+        journal: true,
+    },
+    CommandSpec {
         id: "slideshow.list",
         label: "List Slideshows",
         menu: &["Slideshow"],
@@ -818,6 +848,48 @@ fn run_set_slideshow_end_action(session: &mut Session, params: &Value) -> Comman
     };
 
     slideshow.end_action = target;
+    Ok(empty_object())
+}
+
+/// Where to go when the title that the slideshow's end action plays is over (Encore's Override). `null` or a link
+/// that is not set removes it.
+fn run_set_slideshow_override(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let target = match params.get("target") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(req_link(params, "target")?).filter(|link| !link.is_not_set()),
+    };
+    if let Some(link) = &target
+        && !session.project.link_resolves(link)
+    {
+        return Err("the override target does not exist".to_string());
+    }
+    let Some(slideshow) = session.project.slideshow_mut(id) else {
+        return Err(format!("slideshow {id} does not exist"));
+    };
+    slideshow.override_link = target;
+    Ok(empty_object())
+}
+
+/// Where the remote's MENU key goes while the slideshow plays (DVD: its title set's root menu).
+fn run_set_slideshow_menu_remote(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let target = req_link(params, "target")?;
+    let Some(slideshow) = session.project.slideshow_mut(id) else {
+        return Err(format!("slideshow {id} does not exist"));
+    };
+    slideshow.menu_remote = target;
+    Ok(empty_object())
+}
+
+/// The remote operations the slideshow prohibits (an empty list allows everything the disc allows).
+fn run_set_slideshow_user_ops(session: &mut Session, params: &Value) -> CommandResult {
+    let id = req_u64(params, "slideshow")?;
+    let ops = super::user_ops_param(params)?;
+    let Some(slideshow) = session.project.slideshow_mut(id) else {
+        return Err(format!("slideshow {id} does not exist"));
+    };
+    slideshow.prohibited_ops = ops;
     Ok(empty_object())
 }
 

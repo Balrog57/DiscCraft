@@ -309,11 +309,7 @@ mod tests {
     fn the_build_tabs_break_takes_a_typed_time_and_goes_back_to_automatic() {
         use crate::i18n::tl;
         let mut window = crate::ui_test::Window::new();
-        let made = window.run("timeline.create", serde_json::json!({ "name": "Main" }));
-        let timeline = made
-            .get("timeline")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap();
+        let timeline = window.timeline_with_video();
         let _ = window.run(
             "disc.setCapacity",
             serde_json::json!({ "capacity": "dvd9" }),
