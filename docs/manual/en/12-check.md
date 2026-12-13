@@ -30,7 +30,7 @@ indicates a good location), use the same icons.
 | **Menu Total Size** | Menus without buttons, Duration, mixed 4:3 and 16:9 aspect ratios |
 | **Disc capacity** | Whether capacity is exceeded, whether bitrate is too low |
 | **Chapters and Trims** | More than 99 chapters, first chapter not at the beginning, incorrect order, chapters past the end of the video, chapters and trims that do not fit the GOPs of a video used as it is, an empty timeline without video (an error: drag a video onto it) |
-| **Timeline Bitrate Too High** | Timelines on DVD where the total of video and Audio tracks used as-is exceeds 9.8 Mbps |
+| **Timeline Bitrate Too High** | Timelines on DVD where the total of video and Audio tracks used as-is exceeds 9.8 Mbps. On Blu-ray, timelines with a clip whose own bit rate (**Transcode Settings**) is more than the title's sound leaves it: the disc carries about 45 Mbps of video and sound together |
 | **Subtitle Text Overflow** | Subtitles where text does not fit within title safe margins (11 or more lines at standard NTSC size, or long lines that cannot wrap). Shows Subtitle Track and in/out times. Also subtitles with characters that no font of the computer has |
 | **Subtitle Spacing** | On Blu-ray (HD or PAL), subtitles with a gap of less than 5 frames from the previous subtitle on the same track. Not checked for DVD |
 | **Playback Type** | On DVD, Chapter Playlist entries set to **Random** or **Shuffle** with 65 or more items: DVD selects only from the first 64. (Encore plays random and shuffle Chapter Playlists in order on DVD. DiscCraft writes them as configured) |
@@ -55,6 +55,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 |---|---|
 | **The link is not set.** | Give the button a link in the Properties panel, or drag its pick whip onto where it goes |
 | **A link goes to an item that no longer exists.** | Link it again to an item that is there |
+| **The link chooses a button the menu does not have: the menu opens on its default button.** (with **First Play** or **Title Button** in front where it is the disc's) | Set the link again: to the menu, or to one of the buttons it has |
 | **The button lies outside the frame.** | Move or shrink the button into the picture |
 | **The default button does not exist.** | Choose one of the menu's buttons as its default button |
 | **The arrow keys cannot reach this button from the button the menu opens on.** | Draw a route to it from another button (**View ▸ Show Button Routing**, Ctrl+7), turn **Automatically Route Buttons** back on, or remove the button. A DVD remote's number keys can still pick it, so this is a warning ([17.3](17-advanced.md#173-setting-routing-and-numbers-manually)) |
@@ -87,7 +88,8 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **Chapter ‹n› is past the end of the video.** | Delete the chapter point, or move it onto the video |
 | **Chapters ‹n› and ‹n› fall in the same GOP of the video, which goes on the disc as it is.** | Delete one of them or move it further away, or give the video a transcode preset: converted video gets a GOP at each chapter |
 | **Clip ‹n› is trimmed inside a GOP of its video, which goes on the disc as it is.** | Trim the clip again (its In and Out points snap to the GOPs), or give the video a transcode preset |
-| **The timeline's bit rate is too high.** | Lower the video's bit rate (**Transcode Settings**), or use fewer audio tracks or compressed ones. As an error: the video goes on the DVD as it is, and cannot be read from the disc in time with its sound |
+| **The timeline's bit rate is too high.** | Lower the video's bit rate (**Transcode Settings**), or use fewer audio tracks or compressed ones. As an error: the video goes on the DVD as it is, and cannot be read from the disc in time with its sound. |
+| **A clip's bit rate is too high for a Blu-ray beside the timeline's sound: ‹rate› Mbps at most.** | Choose no more than that rate for the clip (**Transcode Settings**), or use fewer audio tracks or compressed ones. DiscCraft does not lower the rate you chose: the disc may stutter, and the build of a long title can stop |
 | **Subtitle overflow: subtitle track ‹n›, ‹time› to ‹time›**, **Subtitle overflow: slide ‹n›** (or **Subtitle text does not fit.**) | Shorten the subtitle or make its text smaller |
 | **Subtitles are less than 5 frames apart: subtitle track ‹n›, ‹time› to ‹time›** (or **Subtitles are less than 5 frames apart.**) | Leave 5 frames between the subtitles (a Blu-ray needs them) |
 | **No font was found on this computer for some characters of subtitle track ‹n› (the first at ‹time›): ‹characters›**, **No font was found on this computer for some characters of the subtitle of slide ‹n›: ‹characters›** (or **No font was found on this computer for some characters of the subtitles.**) | They would be boxes on the disc ([11.3](11-subtitles.md#113-appearance)): change or delete the characters |

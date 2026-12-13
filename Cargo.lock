@@ -4053,6 +4053,7 @@ dependencies = [
  "disccraft-menu",
  "disccraft-nav",
  "disccraft-project",
+ "disccraft-test-support",
 ]
 
 [[package]]

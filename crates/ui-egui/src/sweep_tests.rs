@@ -1684,6 +1684,8 @@ struct Sweep {
     name: String,
     /// The window's gestures since it was made: the selection, the action, each gesture's name (a problem's file).
     history: Vec<String>,
+    /// The settings the window started with: the runs of a process share them (the language one of them chose).
+    settings: Option<Vec<u8>>,
     depth: Depth,
     dir: PathBuf,
     clicked: HashSet<String>,
@@ -1797,10 +1799,16 @@ fn start_watchdog() {
     });
 }
 
+/// The file the settings of this process's windows are kept in.
+fn settings_file() -> Option<PathBuf> {
+    crate::workspace::settings_dir().map(|dir| dir.join("config.toml"))
+}
+
 impl Sweep {
     /// One run: a new window with `pick` selected and `action` run, then clicks on what it shows; `base` is what
     /// the window shows with nothing run (its controls are clicked once per selection).
     fn run(&mut self, pick: Pick, action: Option<Action>, base: &HashSet<String>) -> Option<Seen> {
+        self.settings = settings_file().and_then(|file| std::fs::read(file).ok());
         let mut world = World::new(&self.dir, self.depth, pick);
         self.report.runs += 1;
         world.select(pick);
@@ -2086,7 +2094,8 @@ impl Sweep {
 
 impl Sweep {
     /// Notes a problem (once for each kind) with how it was reached, and writes the window's whole history to a file
-    /// in the temporary folder that `DISCCRAFT_SWEEP_REPLAY` replays ([`ui_sweep_replay`]).
+    /// in the temporary folder that `DISCCRAFT_SWEEP_REPLAY` replays ([`ui_sweep_replay`]), and the settings it started
+    /// with (`.toml`) and the problem (`.problem`) beside it.
     fn note(&mut self, what: &str, path: &[String]) {
         if self.report.problems.contains_key(what) {
             return;
@@ -2102,6 +2111,14 @@ impl Sweep {
         let written = std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(&file, self.history.join("\n")))
             .is_ok();
+        if let Some(settings) = &self.settings {
+            let _ = std::fs::write(file.with_extension("toml"), settings);
+        }
+        // What it is, to read before the other windows of a long run are done.
+        let _ = std::fs::write(
+            file.with_extension("problem"),
+            format!("{what}\n{}\n", path.join(" ▸ ")),
+        );
         let mut text = path.join(" ▸ ");
         if written {
             let _ = write!(
@@ -2192,6 +2209,7 @@ fn sweep(pick: Pick, share: Share) {
     let mut sweep = Sweep {
         name: name.clone(),
         history: Vec::new(),
+        settings: None,
         depth,
         dir: dir.clone(),
         clicked: HashSet::new(),
@@ -2536,12 +2554,19 @@ fn ui_sweep_replay() {
     let mut sweep = Sweep {
         name: "replay".to_owned(),
         history: Vec::new(),
+        settings: None,
         depth,
         dir: dir.clone(),
         clicked: HashSet::new(),
         report: Report::default(),
         deadline: Instant::now() + Duration::from_secs(3600),
     };
+    if let Some(to) = settings_file()
+        && let Ok(settings) = std::fs::read(Path::new(&file).with_extension("toml"))
+    {
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&to, settings).unwrap();
+    }
     let mut world = World::new(&dir, depth, pick);
     world.select(pick);
     let mut path = vec![pick_name.to_owned(), action_name.to_owned()];
@@ -2568,7 +2593,10 @@ fn ui_sweep_replay() {
             control = find(&shown);
         }
         let Some(control) = control else {
-            println!("step {step}: {label:?} is not in the window");
+            println!("step {step}: {label:?} is not in the window, which shows:");
+            for control in &shown.controls {
+                println!("    {}", control.label);
+            }
             break;
         };
         path.push(label.to_owned());

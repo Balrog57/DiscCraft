@@ -31,6 +31,26 @@ pub struct CellAddress {
     pub last_sector: u32,
 }
 
+/// The sectors of a VOBS up to the end of its last cell, from its cells' last sectors.
+pub(crate) fn cells_end(last_sectors: impl Iterator<Item = u32>) -> u32 {
+    last_sectors
+        .map(|last| last.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The sectors of a VOBS whose set has `with_gap` sectors between its start and the BUP, its last cell ending at
+/// `cells_end` (M6.900). The IFO gives only the two together, and the gap is the tool's choice: DiscCraft and Encore
+/// leave [`crate::BUP_GAP_SECTORS`]; another tool may leave fewer or none, which shows as cells that go on into them.
+pub(crate) fn vobs_before_gap(with_gap: u32, cells_end: u32) -> u32 {
+    let usual = with_gap.saturating_sub(crate::BUP_GAP_SECTORS);
+    if (usual..=with_gap).contains(&cells_end) {
+        cells_end
+    } else {
+        usual
+    }
+}
+
 /// The language unit of a PGCI_UT as read: the first one.
 pub(crate) struct LanguageUnit {
     /// Its ISO 639 language code.

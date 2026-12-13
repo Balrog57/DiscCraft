@@ -624,28 +624,9 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId) {
 /// The most subtitle tracks a timeline has (a DVD's subpicture streams; a Blu-ray takes as many PGS streams).
 pub(crate) const MAX_SUBTITLE_TRACKS: usize = 32;
 
-/// Where subtitles taken out of video files are kept (M6.422): `<project>.subtitles` beside the project, or a
-/// temporary folder before the project is saved.
+/// Where subtitles taken out of video files are kept ([`crate::subtitle_folder_of`]).
 pub(crate) fn subtitle_folder(session: &Session) -> std::path::PathBuf {
-    subtitle_folder_of(session.path.as_deref())
-}
-
-/// [`subtitle_folder`] of a session whose project file is `project` (M9.79: `disccraft-cli mcp` checks it against
-/// its write roots before a command that may write there).
-pub fn subtitle_folder_of(project: Option<&std::path::Path>) -> std::path::PathBuf {
-    match project {
-        Some(project) => {
-            let stem = project
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("project");
-            project
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .join(format!("{stem}.subtitles"))
-        }
-        None => std::env::temp_dir().join("DiscCraft").join("subtitles"),
-    }
+    crate::subtitle_folder_of(session.path.as_deref())
 }
 
 /// M6.422: the subtitle tracks inside the video file `path` (an MKV's, M6.542: an MP4 / MOV's text tracks), each
@@ -1601,7 +1582,8 @@ fn run_clips(session: &mut Session, params: &Value) -> CommandResult {
 /// Where a chapter asked for at `time` goes, as in Encore CS6: when the timeline's video is an MPEG-2 elementary
 /// stream (used as it is, so its GOPs stay), the first frame of the last GOP at or before `time`, or of the next
 /// GOP when another chapter (not `moving`) is already there. Other videos are transcoded with a GOP starting at
-/// every chapter, so their chapters stay where they are put.
+/// every chapter, so their chapters stay where they are put, and so do the ones in the empty stretch in front of a clip,
+/// whose black is made with a GOP at each of them too (M6.837).
 fn gop_chapter_time(
     session: &mut Session,
     timeline: TimelineId,
@@ -1611,6 +1593,8 @@ fn gop_chapter_time(
     let Some(found) = session.project.timeline(timeline) else {
         return Ok(time);
     };
+    let rate = session.project.settings.frame_rate();
+    let frame = rate.frame_at(rate.snap_nearest(time));
     // The GOP starts of every clip, each after the frames of the clips before it.
     let mut starts = Vec::new();
     let mut offset = 0_i64;
@@ -1626,8 +1610,11 @@ fn gop_chapter_time(
         let Some(gops) = gops_of(&mut session.gops, &session.project, video, &path) else {
             return Ok(time);
         };
-        // The empty stretch in front of the clip has no GOP to put a chapter on.
+        let empty = offset;
         offset = offset.saturating_add(i64::from(found.video_gap(clip)));
+        if (empty..offset).contains(&frame) {
+            return Ok(time);
+        }
         // Only the GOPs inside the clip's trim, counted from its in point.
         let trim = found.video_trim(clip);
         let first = i64::from(trim.start);
@@ -1644,7 +1631,6 @@ fn gop_chapter_time(
         );
         offset = offset.saturating_add(end.saturating_sub(first).max(0));
     }
-    let rate = session.project.settings.frame_rate();
     let taken = |frame: i64| {
         let at = rate.tick_of(frame);
         found
@@ -1653,7 +1639,6 @@ fn gop_chapter_time(
             .enumerate()
             .any(|(index, chapter)| Some(index) != moving && chapter.time == at)
     };
-    let frame = rate.frame_at(rate.snap_nearest(time));
     crate::gop::chapter_frame(&starts, frame, taken)
         .map(|frame| rate.tick_of(frame))
         .ok_or_else(|| "there is already a chapter at this GOP".to_string())
@@ -3748,6 +3733,63 @@ mod tests {
         Ok(())
     }
 
+    /// M6.881: the last clip moved up leaves no chapter behind the end of the timeline: the ones of the empty stretch that
+    /// was in front of it go with the stretch, with a poster frame there. (In the stretch a chapter stays on the frame it
+    /// is put on, beside video that goes on the disc as it is too; it went to a GOP of a clip.)
+    #[test]
+    fn a_clip_moved_up_takes_the_stretch_before_it_away() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("moved_up")?;
+        let path = dir.path().join("talk.vob");
+        fs::write(&path, video_with_sound(60, 63)?)?;
+        let mut session = Session::new();
+        let video = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
+            "asset",
+        )?;
+        let timeline = value_u64(
+            &session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?,
+            "timeline",
+        )?;
+        let id = disccraft_project::TimelineId(timeline);
+        let frame = |frame: i64| disccraft_project::FrameRate::FPS_29_97.tick_of(frame);
+        let run = |session: &mut Session, id: &str, params: Value| {
+            let mut params = params.as_object().cloned().unwrap_or_default();
+            let _ = params.insert("timeline".to_owned(), Value::from(timeline));
+            session.execute(id, &Value::Object(params))
+        };
+        let chapters = |session: &Session| -> Vec<disccraft_project::Tick> {
+            let found = session.project.timeline(id);
+            found.map_or_else(Vec::new, |found| {
+                found.chapters.iter().map(|chapter| chapter.time).collect()
+            })
+        };
+        let mv = "timeline.moveVideo";
+        run(&mut session, mv, json!({"clip": 0, "time": frame(300).0}))?;
+        for at in [40, 200, 312] {
+            run(
+                &mut session,
+                "timeline.addChapter",
+                json!({"time": frame(at).0}),
+            )?;
+        }
+        let poster = json!({"chapter": 1, "time": frame(250).0});
+        run(&mut session, "timeline.setPosterFrame", poster)?;
+        assert_eq!(chapters(&session), [0, 40, 200, 312].map(frame));
+        // The clip plays from 100 to 160 now: the chapter at 200 is gone, the clip's own is at 112.
+        run(&mut session, mv, json!({"clip": 0, "time": frame(100).0}))?;
+        assert_eq!(chapters(&session), [0, 40, 112].map(frame));
+        let found = session.project.timeline(id).ok_or("no timeline")?;
+        assert_eq!(
+            found.chapters.get(1).and_then(|chapter| chapter.poster),
+            None
+        );
+        // Moved on, it takes nothing away.
+        run(&mut session, mv, json!({"clip": 0, "time": frame(200).0}))?;
+        assert_eq!(chapters(&session), [0, 40, 212].map(frame));
+        Ok(())
+    }
+
     /// M6.361: an appended clip's sound goes on the timeline at the clip's place, as Encore lays it beside the
     /// picture: on the track of the clips' sounds (the one before cut at the join), or a new track of all the
     /// clips' sounds when there was none; a clip without sound adds none.
@@ -3932,19 +3974,20 @@ mod tests {
         // It cannot go in front of the clip before it.
         mv(&mut session, 1, 10)?;
         assert_eq!(frames(starts(&mut session)?), [0, 130, 300]);
-        // A chapter is not put into a gap's black: it goes to a GOP of a clip.
+        // A chapter put into a gap stays there (M6.881): its black gets a GOP for it.
         let added = session.execute(
             "timeline.addChapter",
             &serde_json::json!({ "timeline": timeline.0, "time": rate_tick(280) }),
         )?;
         let at = added.get("time").and_then(Value::as_i64).ok_or("no time")?;
-        assert!(frames(vec![at]) != [280], "a chapter in the gap");
-        // Removing the last clip takes its gap along.
+        assert_eq!(frames(vec![at]), [280]);
+        // Removing the last clip takes its gap along, with that chapter.
         session.execute(
             "timeline.removeVideo",
             &serde_json::json!({ "timeline": timeline.0, "clip": 2 }),
         )?;
         assert_eq!(frames(starts(&mut session)?), [0, 130]);
+        assert_eq!(frames(chapters(&session)), [0, 130]);
         assert!(
             session
                 .project
@@ -5165,6 +5208,84 @@ mod tests {
         // The second clip goes, and the pictures in it.
         let _ = run(&mut session, "timeline.removeVideo", json!({ "clip": 1 }))?;
         assert_eq!(chapters(&session), [(0, None), (20, None)]);
+        Ok(())
+    }
+
+    /// M6.893: the frame a pop-up menu is shown over in the editor follows its picture when the video is edited, and is
+    /// a frame of the timeline.
+    #[test]
+    fn a_popup_menus_background_keeps_to_its_picture() -> Result<(), Box<dyn Error>> {
+        use serde_json::json;
+        let dir = disccraft_test_support::TempDir::new("popup-background")?;
+        let path = dir.path().join("talk.vob");
+        fs::write(&path, video_with_sound(60, 62)?)?;
+        let mut session = Session::new();
+        // Encoded for the disc, so that it is cut on any frame.
+        session.project.settings.kind = disccraft_project::DiscKind::BluRay;
+        session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let video = value_u64(
+            &session.execute("asset.import", &obj(&[("path", string_value(&path))]))?,
+            "asset",
+        )?;
+        let made = session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?;
+        let timeline = value_u64(&made, "timeline")?;
+        let _ = session.execute(
+            "timeline.appendVideo",
+            &json!({ "timeline": timeline, "asset": video }),
+        )?;
+        let short = session.execute("timeline.create", &obj(&[("asset", Value::from(video))]))?;
+        let short = value_u64(&short, "timeline")?;
+        let menu = value_u64(
+            &session.execute("menu.create", &json!({ "name": "Pop" }))?,
+            "menu",
+        )?;
+        let set = |session: &mut Session, timeline: u64, timecode: &str| {
+            let mut params = json!({ "menu": menu, "timeline": timeline });
+            if !timecode.is_empty() {
+                params["timecode"] = json!(timecode);
+            }
+            session.execute("menu.setPopupBackground", &params)
+        };
+        let shown = |session: &Session| {
+            let menu = session.project.menu(disccraft_project::MenuId(menu))?;
+            let background = menu.popup_background?;
+            let rate = session.project.settings.frame_rate();
+            Some((background.timeline.0, rate.frame_at(background.time)))
+        };
+        // Past the end of the 120 frames, at the end, and in the second clip.
+        assert!(set(&mut session, timeline, "00:00:04:01").is_err());
+        let _ = set(&mut session, timeline, "00:00:04:00")?;
+        assert_eq!(shown(&session), Some((timeline, 119)));
+        let _ = set(&mut session, timeline, "00:00:02:10")?;
+        assert_eq!(shown(&session), Some((timeline, 70)));
+        let edits = [
+            (
+                "timeline.moveVideo",
+                json!({ "clip": 1, "time": rate_tick(70) }),
+                80,
+            ),
+            (
+                "timeline.trimVideo",
+                json!({ "clip": 0, "edge": "out", "time": rate_tick(30) }),
+                50,
+            ),
+            ("timeline.removeVideo", json!({ "clip": 1 }), 0),
+        ];
+        for (command, mut params, frame) in edits {
+            params["timeline"] = json!(timeline);
+            let _ = session.execute(command, &params)?;
+            assert_eq!(shown(&session), Some((timeline, frame)), "{command}");
+        }
+        // Another timeline: the same frame, if it has one there.
+        let _ = session.execute(
+            "timeline.appendVideo",
+            &json!({ "timeline": timeline, "asset": video }),
+        )?;
+        for (at, kept) in [("00:00:01:18", 48), ("00:00:02:22", 0)] {
+            let _ = set(&mut session, timeline, at)?;
+            let _ = set(&mut session, short, "")?;
+            assert_eq!(shown(&session), Some((short, kept)));
+        }
         Ok(())
     }
 

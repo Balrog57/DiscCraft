@@ -53,8 +53,9 @@ pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, DvdError> {
 /// When the file cannot be read or is not PGS.
 pub(crate) fn read_sup(path: &Path) -> Result<Vec<PgSegment>, DvdError> {
     let bytes = read_file(path)?;
-    parse_sup(&bytes)
-        .ok_or_else(|| DvdError::Invalid(format!("{}: not a PGS (.sup) file", path.display())))
+    parse_sup(&bytes).ok_or_else(|| {
+        DvdError::Invalid(format!("{}: not a whole PGS (.sup) file", path.display()))
+    })
 }
 
 fn parse_sup(bytes: &[u8]) -> Option<Vec<PgSegment>> {

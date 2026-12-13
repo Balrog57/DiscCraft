@@ -40,6 +40,8 @@ The **New Project** dialog has two tabs: **Basic** and **Advanced**.
 
 - If you leave Location empty, you will be asked for a location when saving.
 - If Location is a relative path such as "discs" (one that does not start with a drive or /), that folder is made inside your Documents folder.
+- You can change the TV standard later in the disc's properties. Where the clips are cut, where the sounds are, and the
+  chapters move to the nearest frame at the same time.
 - The default TV standard can be changed in [Preferences](18-preferences.md#18-preferences).
 - New Blu-ray projects are HD (NTSC is 1920 x 1080 at 23.976 fps, PAL is H.264 1080i at 25 fps. Both match the New
   Project dialog in Encore). Files that match the format are placed on the disc as is; files that do not match are
@@ -60,8 +62,9 @@ format)**, and **MPEG-2 (every format)**) via the **Disc** panel.
 - If you try to close, reopen, or exit the application with unsaved changes, a confirmation dialog appears.
 
 The project (`.dcproj`) is a JSON text file. Assets are not copied; they are referenced by path. If you move assets to
-another location, they become "Offline," so use **Replace Asset…** to specify the new location. A `<Project>.menus`
-folder may appear next to the project (this is where PSD files go when editing menus in PhotoCraft or similar tools).
+another location, they become "Offline," so use **Replace Asset…** to specify the new location. Show it one file, and it
+finds the others that moved with it. A `<Project>.menus` folder may appear next to the project (this is where PSD files
+go when editing menus in PhotoCraft or similar tools).
 
 ## 2.4 Where Settings Are Stored
 

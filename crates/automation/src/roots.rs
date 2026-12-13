@@ -11,6 +11,7 @@
 //! - `file.save` without a path writes the open project's own file, which must lie inside the write roots;
 //! - the commands that may take subtitles out of a video into `<project>.subtitles` ([`SUBTITLE_WRITERS`]) need
 //!   that folder inside the write roots once the project is saved (before that they go to the temporary folder);
+//! - `asset.setPath` is refused with `others`: the files it finds by itself are named by no parameter;
 //! - `flowchart.link` runs another command with that command's parameters, which are checked the same way.
 //!
 //! What lies outside: the program's own files (settings, caches, the temporary folder), and the files a Craft
@@ -229,6 +230,10 @@ impl PathGuard {
             && let Some(path) = params.get("path").and_then(Value::as_str)
         {
             self.check_references(Path::new(path))?;
+        }
+        if command == "asset.setPath" && params.get("others").and_then(Value::as_bool) == Some(true)
+        {
+            return Err("asset.setPath looks for no other files here (\"others\"): they may lie outside the read roots. Set each asset's path".to_owned());
         }
         if command == "file.save"
             && params.get("path").is_none_or(Value::is_null)
@@ -616,6 +621,20 @@ mod tests {
             checked["path"],
             json!(folders.read.join("x.png").to_string_lossy())
         );
+    }
+
+    /// M6.885: the files found beside the one given are not checked one by one, so they are not looked for.
+    #[test]
+    fn a_replaced_file_brings_no_others() {
+        let folders = Folders::new("others");
+        let guard = folders.guard();
+        let path = folders.read.join("x.png");
+        let check = |others: bool| {
+            let params = json!({ "asset": 1, "path": path, "others": others });
+            guard.check("asset.setPath", &params, &mut no_project)
+        };
+        assert!(check(false).is_ok());
+        assert!(check(true).unwrap_err().contains("others"));
     }
 
     #[test]

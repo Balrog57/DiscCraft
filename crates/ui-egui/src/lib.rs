@@ -153,6 +153,68 @@ mod tests {
         Ok(())
     }
 
+    /// M6.885: a project whose files are gone says so when it opens, and showing it one of them brings back the
+    /// others that moved with it.
+    #[test]
+    fn one_file_found_again_brings_the_others() -> Result<(), String> {
+        use crate::i18n::tlf;
+        let dir = disccraft_test_support::TempDir::new("ui-relink").map_err(|e| e.to_string())?;
+        let old = dir.join("media");
+        std::fs::create_dir_all(&old).map_err(|e| e.to_string())?;
+        let mut window = crate::ui_test::Window::new();
+        for file in ["a.png", "b.png", "c.png"] {
+            std::fs::write(old.join(file), b"\x89PNG\r\n\x1a\n").map_err(|e| e.to_string())?;
+            window.run(
+                "asset.import",
+                serde_json::json!({ "path": old.join(file) }),
+            );
+        }
+        let project = dir.join("p").join("disc.dcproj");
+        std::fs::create_dir_all(dir.join("p")).map_err(|e| e.to_string())?;
+        window.run("file.saveAs", serde_json::json!({ "path": project }));
+        let new = dir.join("clips");
+        std::fs::rename(&old, &new).map_err(|e| e.to_string())?;
+
+        window.app.open_path(&project)?;
+        let shown = project.display();
+        assert_eq!(
+            window.app.status,
+            tlf!(
+                "Opened: {path}. Files not found: {count} ({name} first). Choose Replace Asset… for one, and the others that moved with it are found too.",
+                path = shown,
+                count = 3,
+                name = "a"
+            )
+        );
+        let first = *window
+            .app
+            .session
+            .project
+            .assets
+            .keys()
+            .next()
+            .ok_or("no asset")?;
+        window.app.relink_asset_to(first, &new.join("a.png"));
+        assert_eq!(
+            window.app.status,
+            tlf!(
+                "Other files found that had moved with it: {count}",
+                count = 2
+            )
+        );
+        for asset in window.app.session.project.assets.values() {
+            assert!(
+                !asset.offline && asset.path.contains("clips"),
+                "{}",
+                asset.path
+            );
+        }
+        window.run("file.save", serde_json::json!({}));
+        window.app.open_path(&project)?;
+        assert_eq!(window.app.status, tlf!("Opened: {path}", path = shown));
+        Ok(())
+    }
+
     #[test]
     fn hex_colors_round_trip() {
         assert_eq!(rgb_to_hex([255, 0, 128]), "#ff0080");

@@ -21,6 +21,7 @@ mod gop;
 pub mod metadata;
 pub mod metadata_edit;
 mod old_lengths;
+mod own_files;
 mod params;
 mod player;
 mod session;
@@ -78,6 +79,5 @@ pub struct CommandSpec {
     pub journal: bool,
 }
 
-pub use commands::{
-    NO_DOLBY_DIGITAL, commands, find_command, subtitle_folder_of, take_bluray_subtitle,
-};
+pub use commands::{NO_DOLBY_DIGITAL, NOT_IN_CLIP, commands, find_command, take_bluray_subtitle};
+pub use own_files::{menu_folder_of, subtitle_folder_of};

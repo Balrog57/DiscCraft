@@ -15,11 +15,12 @@ use disccraft_pgs::ig::{
     CompositionState, IgButton, IgObject, IgPage, InteractiveComposition, display_set_as,
     display_set_paletted,
 };
-use disccraft_pgs::{PaletteEntry, TimedSegment, rgba_to_entry};
+use disccraft_pgs::{PaletteEntry, TimedSegment, entry_to_rgba, rgba_to_entry};
 use disccraft_project::{Link, Menu, MenuLoops, Project, VideoStandard, opacity_to_alpha};
 use disccraft_psmux::es::{PictureType, VideoStream, parse_video};
 
 use crate::clip;
+use crate::pieces::{Drawn, Rect, lay_out};
 use crate::{BdError, frame_rate, invalid, io_error};
 
 /// Where a menu clip's video starts (27 MHz): 600 s, as Encore's clips do (M6.627; 0.3 s before).
@@ -530,6 +531,16 @@ fn menu_video_coding(project: &Project) -> StreamCoding {
         .unwrap_or_else(|| clip::video_coding(&project.settings, project.menus_wide()))
 }
 
+/// The frame rate code of the menus' video, which their interactive graphics name too and are timed by (M6.895: they
+/// named 29.97 or 25, the disc's standard, over 23.976, 24, 50 and 59.94 HD video as well).
+fn menu_frame_rate(project: &Project) -> u8 {
+    match menu_video_coding(project) {
+        StreamCoding::Mpeg2Video { frame_rate, .. }
+        | StreamCoding::H264Video { frame_rate, .. } => frame_rate,
+        _ => frame_rate(project.settings.standard),
+    }
+}
+
 fn mux_inputs(
     (choice, video): (disccraft_project::BdCodec, disccraft_project::BdVideo),
     (video_data, pts, dts): (Vec<u8>, u64, u64),
@@ -688,7 +699,7 @@ fn build_ig_units_as(
     let composition = InteractiveComposition {
         width: rendered.width,
         height: rendered.height,
-        frame_rate_id: frame_rate(project.settings.standard),
+        frame_rate_id: menu_frame_rate(project),
         number: 0,
         popup: false,
         out_of_mux: false,
@@ -878,30 +889,57 @@ fn pages_composition(
             .max()
             .map_or(1, |id| id + 1);
         let mut pictures: Vec<(IgObject, u16, u16)> = Vec::new();
-        if let Some(picture) = page_picture(project, menu, &rendered, first_free)? {
-            palette.extend(picture.entries.iter().cloned());
+        // (Palette ids up to 254, M10.28: Encore leaves 255 unused.)
+        let room = 255_usize.saturating_sub(usize::from(first_free));
+        let drawing = match room {
+            0 => None,
+            _ => page_drawing(project, menu, &rendered)?,
+        };
+        if let Some(drawing) = drawing {
             let count = commands.len();
+            let mut blends = Vec::new();
+            for index in 0..count {
+                let geometry = rendered
+                    .buttons
+                    .get(index)
+                    .ok_or_else(|| invalid("missing button geometry"))?;
+                let ids = object_ids(index)?;
+                let states = [ids.selected, ids.activated, normal_object_id(index, count)?];
+                for object in page_objects
+                    .iter()
+                    .filter(|object| states.contains(&object.id))
+                {
+                    blends.extend(drawing.blend(object, (geometry.x1, geometry.y1), &palette));
+                }
+            }
+            let picture = drawing.picture(&blends, (first_free, room), rendered.height);
+            palette.extend(picture.entries.iter().cloned());
             let mut rects = Vec::with_capacity(count);
             for index in 0..count {
                 let geometry = rendered
                     .buttons
                     .get(index)
                     .ok_or_else(|| invalid("missing button geometry"))?;
-                let (width, height) = (
+                rects.push((
+                    geometry.x1,
+                    geometry.y1,
                     rect_width(geometry.x1, geometry.x2)?,
                     rect_height(geometry.y1, geometry.y2)?,
-                );
-                rects.push((geometry.x1, geometry.y1, width, height));
-                let under = picture.crop(geometry.x1, geometry.y1, width, height);
+                ));
+            }
+            let layout = lay_out(&rects, picture.drawn());
+            for (index, (at, whole)) in rects.iter().zip(&layout.buttons).enumerate() {
+                let &(x, y, width, height) = whole;
+                let under = picture.crop(x, y, width, height);
                 let ids = object_ids(index)?;
                 for id in [ids.selected, ids.activated] {
                     if let Some(object) = page_objects.iter_mut().find(|object| object.id == id) {
-                        overlay_on(&mut object.pixels, &under);
+                        lay_over(object, (*at, *whole), &under, &picture.blends);
                     }
                 }
                 let normal = normal_object_id(index, count)?;
                 if let Some(object) = page_objects.iter_mut().find(|object| object.id == normal) {
-                    overlay_on(&mut object.pixels, &under);
+                    lay_over(object, (*at, *whole), &under, &picture.blends);
                 } else if under.iter().any(|id| *id != 0) {
                     page_objects.push(IgObject {
                         id: normal,
@@ -913,13 +951,16 @@ fn pages_composition(
                         button.normal_object = normal;
                     }
                 }
+                if let Some(button) = page.buttons.get_mut(index) {
+                    (button.x, button.y) = (x, y);
+                }
             }
             let mut local = page_objects
                 .iter()
                 .map(|object| object.id)
                 .max()
                 .map_or(0, |id| id + 1);
-            for (x, y, width, height) in picture.beside(&rects) {
+            for (x, y, width, height) in layout.pieces {
                 pictures.push((
                     IgObject {
                         id: local,
@@ -1013,7 +1054,7 @@ fn pages_composition(
     let composition = InteractiveComposition {
         width,
         height,
-        frame_rate_id: frame_rate(project.settings.standard),
+        frame_rate_id: menu_frame_rate(project),
         number: 0,
         popup: dispatcher.is_none(),
         out_of_mux: false,
@@ -1022,16 +1063,163 @@ fn pages_composition(
     Ok((composition, palettes, objects))
 }
 
-/// What a page draws over its background, as palette ids over the frame ([`page_picture`]).
+/// What a page draws over its background, as straight RGBA over the frame ([`page_drawing`]).
+struct PageDrawing {
+    /// The frame's width.
+    width: usize,
+    /// Each pixel's colour and opacity (all 0 where nothing is drawn), row by row.
+    rgba: Vec<u8>,
+}
+
+/// A button state's pixels that let the page's picture through (M6.896).
+struct Blend<T> {
+    /// The state's object.
+    object: u16,
+    /// Its width.
+    width: usize,
+    /// Each pixel of the object, row by row: what is seen there, or nothing where the state or the page's picture
+    /// alone is.
+    pixels: Vec<T>,
+}
+
+impl PageDrawing {
+    /// M6.896: `object` (a button's state at `at`, its ids in `entries`) over the page's picture, where a highlight
+    /// that is not opaque is on it: the state is shown in place of the picture, so it has the colour of the two
+    /// together. (It had the highlight's alone, and the video showed through it.) `None`: there is no such pixel.
+    fn blend(
+        &self,
+        object: &IgObject,
+        at: (u16, u16),
+        entries: &[PaletteEntry],
+    ) -> Option<Blend<[u8; 4]>> {
+        let mut colours = vec![None; 256];
+        for entry in entries {
+            if let Some(colour) = colours.get_mut(usize::from(entry.id)) {
+                *colour = Some(entry_to_rgba(entry, self.lines()));
+            }
+        }
+        let (left, top) = (usize::from(at.0), usize::from(at.1));
+        let width = usize::from(object.width).max(1);
+        let mut found = false;
+        let pixels = object
+            .pixels
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let (x, y) = (left + index % width, top + index / width);
+                let over = colours.get(usize::from(*id)).copied().flatten();
+                let under = (x < self.width)
+                    .then(|| self.rgba.as_chunks::<4>().0.get(y * self.width + x))
+                    .flatten();
+                match (over, under) {
+                    (Some(over), Some(under)) if *id != 0 && over[3] < 255 && under[3] > 0 => {
+                        found = true;
+                        laid_over(over, *under)
+                    }
+                    _ => [0; 4],
+                }
+            })
+            .collect();
+        found.then_some(Blend {
+            object: object.id,
+            width,
+            pixels,
+        })
+    }
+
+    /// The frame's height.
+    fn lines(&self) -> u16 {
+        let lines = self.rgba.len() / 4 / self.width.max(1);
+        u16::try_from(lines).unwrap_or(u16::MAX)
+    }
+
+    /// The drawing and `blends` in palette ids: at most `room` colours, from the id `first` on, for a frame of `lines`.
+    fn picture(
+        &self,
+        blends: &[Blend<[u8; 4]>],
+        (first, room): (u16, usize),
+        lines: u16,
+    ) -> PagePicture {
+        let mut counts: std::collections::HashMap<[u8; 4], u64> = std::collections::HashMap::new();
+        let drawn = self.rgba.as_chunks::<4>().0.iter();
+        for colour in drawn.chain(blends.iter().flat_map(|blend| &blend.pixels)) {
+            if colour[3] > 0 {
+                *counts.entry(*colour).or_default() += 1;
+            }
+        }
+        let mut found: Vec<([u8; 4], u64)> = counts.into_iter().collect();
+        found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let (palette, mapping) = disccraft_project::reduce_colors(&found, room);
+        let id_of = |index: usize| u8::try_from(usize::from(first).checked_add(index)?).ok();
+        let entries = palette
+            .iter()
+            .enumerate()
+            .filter_map(|(index, colour)| Some(rgba_to_entry(id_of(index)?, *colour, lines)))
+            .collect();
+        let ids: std::collections::HashMap<[u8; 4], u8> = found
+            .iter()
+            .zip(&mapping)
+            .filter_map(|((colour, _), index)| Some((*colour, id_of(*index)?)))
+            .collect();
+        let in_ids = |rgba: &[[u8; 4]], width: usize| -> Vec<u8> {
+            if found.len() > palette.len() {
+                // M6.818: more colours than ids (photographs, video thumbnails): what each pixel's is off goes to its
+                // neighbours, so that they keep their shades.
+                disccraft_project::diffuse_colors(rgba.as_flattened(), width, &palette)
+                    .into_iter()
+                    .map(|index| index.and_then(id_of).unwrap_or(0))
+                    .collect()
+            } else {
+                rgba.iter()
+                    .map(|colour| ids.get(colour).copied().unwrap_or(0))
+                    .collect()
+            }
+        };
+        PagePicture {
+            width: self.width,
+            ids: in_ids(self.rgba.as_chunks::<4>().0, self.width),
+            entries,
+            blends: blends
+                .iter()
+                .map(|blend| Blend {
+                    object: blend.object,
+                    width: blend.width,
+                    pixels: in_ids(&blend.pixels, blend.width),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The straight RGBA colour `over` laid over `under`.
+fn laid_over(over: [u8; 4], under: [u8; 4]) -> [u8; 4] {
+    let (a, b) = (u32::from(over[3]), u32::from(under[3]));
+    // In 255ths of 255: what each gives of the two together.
+    let (top, bottom) = (a * 255, b * (255 - a));
+    let all = top + bottom;
+    if all == 0 {
+        return [0; 4];
+    }
+    let part = |value: u32, whole: u32| u8::try_from((value + whole / 2) / whole).unwrap_or(255);
+    let colour = |channel: usize| {
+        part(
+            u32::from(over[channel]) * top + u32::from(under[channel]) * bottom,
+            all,
+        )
+    };
+    [colour(0), colour(1), colour(2), part(all, 255)]
+}
+
+/// What a page draws over its background, as palette ids over the frame ([`PageDrawing::picture`]).
 struct PagePicture {
     /// The frame's width.
     width: usize,
     /// Each pixel's palette id (0 where nothing is drawn), row by row.
     ids: Vec<u8>,
-    /// Where something is drawn: left, top, right, bottom (inclusive).
-    bounds: (usize, usize, usize, usize),
     /// The palette entries of its colours.
     entries: Vec<PaletteEntry>,
+    /// The button states' pixels that let it through, as palette ids (0: none of those).
+    blends: Vec<Blend<u8>>,
 }
 
 impl PagePicture {
@@ -1051,128 +1239,49 @@ impl PagePicture {
         out
     }
 
-    /// The picture outside the rectangles `buttons` (x, y, width, height), as rectangles that overlap neither them
-    /// nor each other, each shrunk to what it shows: the bands between the buttons' tops and bottoms, cut where the
-    /// buttons are. A piece is at least [`MIN_OBJECT_SIDE`] each way (grown within its band; one whose band is
-    /// narrower is left out).
-    fn beside(&self, buttons: &[(u16, u16, u16, u16)]) -> Vec<(u16, u16, u16, u16)> {
-        let (left, top, right, bottom) = self.bounds;
-        let (right, bottom) = (right + 1, bottom + 1);
-        let mut cuts = vec![top, bottom];
-        for &(_, y, _, height) in buttons {
-            let (y, end) = (usize::from(y), usize::from(y) + usize::from(height));
-            cuts.extend(
-                [y, end]
-                    .into_iter()
-                    .filter(|cut| (top..bottom).contains(cut)),
-            );
-        }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut rects: Vec<(usize, usize, usize, usize)> = Vec::new();
-        for band in cuts.windows(2) {
-            let (y0, y1) = (band[0], band[1]);
-            let mut free = vec![(left, right)];
-            for &(x, y, width, height) in buttons {
-                let (bx0, bx1) = (usize::from(x), usize::from(x) + usize::from(width));
-                let (by0, by1) = (usize::from(y), usize::from(y) + usize::from(height));
-                if by0 >= y1 || by1 <= y0 {
-                    continue;
-                }
-                free = free
-                    .into_iter()
-                    .flat_map(|(a, b)| {
-                        [(a, b.min(bx0)), (a.max(bx1), b)]
-                            .into_iter()
-                            .filter(|(a, b)| a < b)
-                    })
-                    .collect();
-            }
-            for (x0, x1) in free {
-                // Joined to the piece above when it is the same columns.
-                match rects
-                    .iter_mut()
-                    .find(|(a, _, b, end)| *a == x0 && *b == x1 && *end == y0)
-                {
-                    Some(above) => above.3 = y1,
-                    None => rects.push((x0, y0, x1, y1)),
-                }
-            }
-        }
-        rects
-            .into_iter()
-            .filter_map(|(x0, y0, x1, y1)| {
-                let (x, y, width, height) = self.shrink(x0, y0, x1, y1)?;
-                let (x, width) = at_least(x0, x1, x, width)?;
-                let (y, height) = at_least(y0, y1, y, height)?;
-                Some((x, y, width, height))
-            })
-            .collect()
-    }
-
-    /// The rectangle `x0..x1` by `y0..y1` shrunk to what it shows; `None` when it shows nothing.
-    fn shrink(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> Option<(u16, u16, u16, u16)> {
-        let mut found: Option<(usize, usize, usize, usize)> = None;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                if self.ids.get(y * self.width + x).copied().unwrap_or(0) == 0 {
-                    continue;
-                }
-                found = Some(match found {
-                    None => (x, y, x, y),
-                    Some((a, b, c, d)) => (a.min(x), b.min(y), c.max(x), d.max(y)),
-                });
-            }
-        }
-        let (a, b, c, d) = found?;
-        Some((
-            u16::try_from(a).ok()?,
-            u16::try_from(b).ok()?,
-            u16::try_from(c - a + 1).ok()?,
-            u16::try_from(d - b + 1).ok()?,
-        ))
-    }
-}
-
-/// The smallest an interactive graphics object is each way (BD-ROM: 8 to 4096 pixels; Encore refuses a build with a
-/// smaller one, "Spec 9.14.4.2.2.2.1.1.1").
-const MIN_OBJECT_SIDE: u16 = 8;
-
-/// The span `at`, `length` grown to [`MIN_OBJECT_SIDE`] inside `lo..hi`; `None` when that is narrower.
-fn at_least(lo: usize, hi: usize, at: u16, length: u16) -> Option<(u16, u16)> {
-    if length >= MIN_OBJECT_SIDE {
-        return Some((at, length));
-    }
-    let side = usize::from(MIN_OBJECT_SIDE);
-    let last = hi.checked_sub(side).filter(|last| *last >= lo)?;
-    let start = usize::from(at).min(last).max(lo);
-    Some((u16::try_from(start).ok()?, MIN_OBJECT_SIDE))
-}
-
-/// Lays `pixels` (a button state's palette ids) over `under` (the page's picture there): the state where it draws,
-/// the picture elsewhere.
-fn overlay_on(pixels: &mut [u8], under: &[u8]) {
-    for (pixel, below) in pixels.iter_mut().zip(under) {
-        if *pixel == 0 {
-            *pixel = *below;
+    /// The picture to lay out ([`lay_out`]).
+    fn drawn(&self) -> Drawn<'_> {
+        Drawn {
+            width: self.width,
+            ids: &self.ids,
         }
     }
 }
 
-/// What `menu` draws over its background (its pictures and shapes, texts, the buttons' thumbnails and texts) as
-/// palette ids from `first` on over the frame: the menu drawn over black and over white gives each pixel's colour
-/// and opacity. `None` where it draws nothing, or no id is left.
-fn page_picture(
+/// Lays `object` (a button's state, the size of the button's rectangle) over `under` (the page's picture in the
+/// rectangle the button is shown in, in palette ids), and makes it as large: the state where it draws, what is seen of
+/// the two where it lets the picture through (its entry in `blends`), the picture elsewhere. The rectangles are the
+/// button's own and that one, which has it inside.
+fn lay_over(object: &mut IgObject, (own, whole): (Rect, Rect), under: &[u8], blends: &[Blend<u8>]) {
+    let blend = blends
+        .iter()
+        .find(|blend| blend.object == object.id)
+        .map_or(&[][..], |blend| &blend.pixels);
+    let (left, top) = (own.0.saturating_sub(whole.0), own.1.saturating_sub(whole.1));
+    let (old, new) = (usize::from(object.width).max(1), usize::from(whole.2));
+    let mut pixels = under.to_vec();
+    for (index, state) in object.pixels.iter().enumerate() {
+        let both = blend.get(index).copied().filter(|both| *both != 0);
+        let Some(id) = both.or(Some(*state).filter(|state| *state != 0)) else {
+            continue;
+        };
+        let (x, y) = (index % old, index / old);
+        let at = (usize::from(top) + y) * new + usize::from(left) + x;
+        if let Some(pixel) = pixels.get_mut(at) {
+            *pixel = id;
+        }
+    }
+    (object.width, object.height) = (whole.2, whole.3);
+    object.pixels = pixels;
+}
+
+/// What `menu` draws over its background (its pictures and shapes, texts, the buttons' thumbnails and texts): the menu
+/// drawn over black and over white gives each pixel's colour and opacity. `None` where it draws nothing.
+fn page_drawing(
     project: &Project,
     menu: &Menu,
     rendered: &RenderedMenu,
-    first: u16,
-) -> Result<Option<PagePicture>, BdError> {
-    // Palette ids up to 254 (M10.28: Encore leaves 255 unused).
-    let room = 255_usize.saturating_sub(usize::from(first));
-    if room == 0 {
-        return Ok(None);
-    }
+) -> Result<Option<PageDrawing>, BdError> {
     let (width, height) = (usize::from(rendered.width), usize::from(rendered.height));
     let size = width
         .checked_mul(height)
@@ -1202,7 +1311,7 @@ fn page_picture(
     }
     // Each pixel's colour and opacity: over black a·c, over white a·c + (1 - a)·255.
     let mut rgba = vec![0_u8; width * height * 4];
-    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    let mut drawn = false;
     for (pixel, (dark, light)) in black
         .as_chunks::<3>()
         .0
@@ -1230,69 +1339,9 @@ fn page_picture(
                 u8::try_from(alpha).unwrap_or(255),
             ]);
         }
-        let (x, y) = (pixel % width, pixel / width);
-        bounds = Some(match bounds {
-            None => (x, y, x, y),
-            Some((x1, y1, x2, y2)) => (x1.min(x), y1.min(y), x2.max(x), y2.max(y)),
-        });
+        drawn = true;
     }
-    let Some((x1, y1, x2, y2)) = bounds else {
-        return Ok(None);
-    };
-    let mut counts: std::collections::HashMap<[u8; 4], u64> = std::collections::HashMap::new();
-    for y in y1..=y2 {
-        for x in x1..=x2 {
-            let at = (y * width + x) * 4;
-            if let Some(&[r, g, b, a]) = rgba
-                .get(at..at + 4)
-                .and_then(|bytes| <&[u8; 4]>::try_from(bytes).ok())
-                && a > 0
-            {
-                *counts.entry([r, g, b, a]).or_default() += 1;
-            }
-        }
-    }
-    let mut found: Vec<([u8; 4], u64)> = counts.into_iter().collect();
-    found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    let lines = rendered.height;
-    let (palette, mapping) = disccraft_project::reduce_colors(&found, room);
-    let id_of = |index: usize| u8::try_from(usize::from(first).checked_add(index)?).ok();
-    let entries = palette
-        .iter()
-        .enumerate()
-        .filter_map(|(index, [red, green, blue, alpha])| {
-            Some(rgba_to_entry(
-                id_of(index)?,
-                [*red, *green, *blue, *alpha],
-                lines,
-            ))
-        })
-        .collect();
-    let pixels = if found.len() > palette.len() {
-        // M6.818: more colours than ids (photographs, video thumbnails): what each pixel's is off goes to its
-        // neighbours, so that they keep their shades.
-        disccraft_project::diffuse_colors(&rgba, width, &palette)
-            .into_iter()
-            .map(|index| index.and_then(id_of).unwrap_or(0))
-            .collect()
-    } else {
-        let ids: std::collections::HashMap<[u8; 4], u8> = found
-            .iter()
-            .zip(&mapping)
-            .filter_map(|((colour, _), index)| Some((*colour, id_of(*index)?)))
-            .collect();
-        rgba.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|colour| ids.get(colour).copied().unwrap_or(0))
-            .collect()
-    };
-    Ok(Some(PagePicture {
-        width,
-        ids: pixels,
-        bounds: (x1, y1, x2, y2),
-        entries,
-    }))
+    Ok(drawn.then_some(PageDrawing { width, rgba }))
 }
 
 /// The menu's picture with its video thumbnails' still pictures (Encore's `(%)` layers).
@@ -1945,7 +1994,7 @@ fn build_composition(
     Ok(InteractiveComposition {
         width: rendered.width,
         height: rendered.height,
-        frame_rate_id: frame_rate(project.settings.standard),
+        frame_rate_id: menu_frame_rate(project),
         number: 0,
         popup: false,
         out_of_mux: false,
@@ -2073,44 +2122,9 @@ fn bdmv_error(error: impl std::fmt::Display) -> BdError {
 
 #[cfg(test)]
 mod tests {
-    use super::{IgColours, PagePicture, State, build_objects, normal_shown};
+    use super::{IgColours, State, build_objects, normal_shown};
     use disccraft_menu::HighlightLayer;
     use disccraft_project::{ColorSet, GroupColor, HighlightGroup, Link, NormalColor, Project};
-
-    /// A page's picture beside its buttons comes in pieces of at least 8 x 8 pixels (BD-ROM, Encore's check): a
-    /// 1-pixel line grows into its band; a line in a gap narrower than 8 between two buttons is left out.
-    #[test]
-    fn the_pieces_beside_the_buttons_are_at_least_8_pixels() {
-        let width = 64;
-        let mut ids = vec![0_u8; width * 40];
-        // A line one pixel high across the top, and one between the buttons at x 20..23.
-        for x in 0..width {
-            ids[2 * width + x] = 1;
-        }
-        for y in 10..30 {
-            ids[y * width + 21] = 1;
-        }
-        let picture = PagePicture {
-            width,
-            ids,
-            bounds: (0, 2, 63, 29),
-            entries: Vec::new(),
-        };
-        let buttons = [(0, 10, 20, 20), (23, 10, 20, 20)];
-        let pieces = picture.beside(&buttons);
-        assert!(!pieces.is_empty());
-        for (x, y, w, h) in &pieces {
-            assert!(*w >= 8 && *h >= 8, "{pieces:?}");
-            // None overlaps a button.
-            for (bx, by, bw, bh) in buttons {
-                let apart = x + w <= bx || bx + bw <= *x || y + h <= by || by + bh <= *y;
-                assert!(apart, "{pieces:?}");
-            }
-        }
-        // The top line is shown (its piece starts at row 2); the 3-pixel gap's line is not.
-        assert!(pieces.iter().any(|(_, y, w, _)| *y == 2 && *w == 64));
-        assert!(!pieces.iter().any(|(x, y, _, _)| *x == 21 && *y >= 10));
-    }
 
     #[test]
     fn a_rich_highlight_keeps_the_smooth_edges_of_its_text()
@@ -2363,6 +2377,207 @@ mod tests {
             })
             .unwrap_or_default();
         assert_eq!(normals, vec![4, 5]);
+        Ok(())
+    }
+
+    /// A rectangle of one colour.
+    fn panel(rect: disccraft_project::Rect, color: [u8; 3]) -> disccraft_project::MenuGraphic {
+        disccraft_project::MenuGraphic {
+            rect,
+            kind: disccraft_project::GraphicKind::Shape {
+                shape: disccraft_project::ShapeKind::Rectangle,
+                color,
+            },
+            opacity: 100,
+            shadow: None,
+            orientation: disccraft_project::Orientation::default(),
+            hidden: false,
+            locked: false,
+            replacement: false,
+            effects: disccraft_project::LayerEffects::default(),
+        }
+    }
+
+    /// M6.896: a highlight that is not opaque on a picture of the page (a pop-up's panel): the button's state has the
+    /// colour of the two together, where it had the highlight's alone and the video showed through.
+    #[test]
+    fn a_translucent_highlight_lets_the_pages_picture_through()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let id = project.add_menu(None)?;
+        let _ = project.add_button(id, "A".to_owned(), None, Link::Stop)?;
+        let rect = |x, y, w, h| disccraft_project::Rect { x, y, w, h };
+        // The panel covers the left half of the button.
+        let graphic = panel(rect(0, 0, 140, 480), [0, 0, 200]);
+        let mut group = HighlightGroup::new([200, 100, 0], [0, 200, 0]);
+        group.selected_opacity = 40;
+        group.activated_opacity = 0;
+        let menu = project.menu_mut(id).ok_or("menu")?;
+        menu.graphics.push(graphic);
+        menu.color_set = Some(ColorSet {
+            groups: [group; 3],
+            normal: NormalColor::default(),
+            normal_more: None,
+        });
+        let button = menu.buttons.get_mut(0).ok_or("button")?;
+        button.label = String::new();
+        button.rect = rect(100, 100, 80, 40);
+        let menu = menu.clone();
+        let commands = vec![Vec::new()];
+        let (composition, palettes, objects) =
+            super::pages_composition(&project, &[(&menu, commands.as_slice())], None)?;
+        let button = composition
+            .pages
+            .first()
+            .and_then(|page| page.buttons.iter().find(|button| button.id == 0))
+            .ok_or("button")?;
+        let colour = |object: u16, x: usize| -> Option<[u8; 4]> {
+            let object = objects.iter().find(|found| found.id == object)?;
+            // In the frame that is the highlight of a button without a text.
+            let id = *object.pixels.get(usize::from(object.width) + x)?;
+            let entry = palettes.first()?.1.iter().find(|entry| entry.id == id)?;
+            Some(disccraft_pgs::entry_to_rgba(entry, 480))
+        };
+        let near = |found: Option<[u8; 4]>, wanted: [u8; 4]| {
+            let close = |found: [u8; 4]| {
+                let mut pairs = found.iter().zip(wanted);
+                pairs.all(|(a, b)| a.abs_diff(b) <= 3)
+            };
+            assert!(found.is_some_and(close), "{found:?}, not {wanted:?}");
+        };
+        // On the panel: 40 % of the highlight and 60 % of the panel, opaque. Beside it: the highlight alone.
+        near(colour(button.selected_object, 20), [80, 40, 120, 255]);
+        near(colour(button.selected_object, 60), [200, 100, 0, 102]);
+        // Activated, the highlight is not seen: the panel is.
+        near(colour(button.activated_object, 20), [0, 0, 200, 255]);
+        Ok(())
+    }
+
+    /// M6.897: a panel under buttons that are a few pixels apart and a few pixels off is seen everywhere, with no
+    /// button selected and beside a selected one: it was left out of the gaps narrower than 8 pixels, and the video
+    /// showed there.
+    #[test]
+    fn a_panel_is_seen_between_buttons_close_together() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let id = project.add_menu(None)?;
+        let rects = [(100, 100, 80, 40), (100, 144, 80, 40), (183, 103, 80, 40)];
+        for _ in rects {
+            let _ = project.add_button(id, "A".to_owned(), None, Link::Stop)?;
+        }
+        let rect = |(x, y, w, h)| disccraft_project::Rect { x, y, w, h };
+        let panel = panel(rect((60, 60, 300, 200)), [0, 0, 200]);
+        let menu = project.menu_mut(id).ok_or("menu")?;
+        menu.graphics.push(panel);
+        for (button, at) in menu.buttons.iter_mut().zip(rects) {
+            button.label = String::new();
+            button.rect = rect(at);
+        }
+        let menu = menu.clone();
+        let commands = vec![Vec::new(); rects.len()];
+        let (composition, _, objects) =
+            super::pages_composition(&project, &[(&menu, commands.as_slice())], None)?;
+        let page = composition.pages.first().ok_or("page")?;
+        let mut seen = vec![0_usize; 720 * 480];
+        for button in &page.buttons {
+            let object = |id: u16| objects.iter().find(|object| object.id == id);
+            let normal = object(button.normal_object).ok_or("normal")?;
+            for other in [button.selected_object, button.activated_object] {
+                let other = object(other).ok_or("state")?;
+                assert_eq!((other.width, other.height), (normal.width, normal.height));
+            }
+            for (index, id) in normal.pixels.iter().enumerate() {
+                let (x, y) = (
+                    index % usize::from(normal.width),
+                    index / usize::from(normal.width),
+                );
+                let at = (usize::from(button.y) + y) * 720 + usize::from(button.x) + x;
+                *seen.get_mut(at).ok_or("outside")? += usize::from(*id != 0);
+            }
+        }
+        for (at, count) in seen.iter().enumerate() {
+            let (x, y) = (at % 720, at / 720);
+            let inside = (60..360).contains(&x) && (60..260).contains(&y);
+            assert_eq!(*count, usize::from(inside), "at {x}, {y}");
+        }
+        // The highlight is where the button is, as before.
+        let mut buttons = page.buttons.iter().filter(|button| button.id < 3);
+        let first = buttons.next().ok_or("button")?;
+        let selected = objects
+            .iter()
+            .find(|object| object.id == first.selected_object);
+        let selected = selected.ok_or("selected")?;
+        let normal = objects
+            .iter()
+            .find(|object| object.id == first.normal_object);
+        let normal = normal.ok_or("normal")?;
+        let changed = selected.pixels.iter().zip(&normal.pixels).enumerate();
+        let changed = changed.filter(|(_, (a, b))| a != b).map(|(index, _)| {
+            let (x, y) = (
+                index % usize::from(selected.width),
+                index / usize::from(selected.width),
+            );
+            (usize::from(first.x) + x, usize::from(first.y) + y)
+        });
+        let changed: Vec<(usize, usize)> = changed.collect();
+        assert_eq!(
+            changed.iter().min_by_key(|at| at.1).map(|at| at.1),
+            Some(100)
+        );
+        assert_eq!(changed.iter().map(|at| at.0).min(), Some(100));
+        assert_eq!(changed.iter().map(|at| at.1).max(), Some(139));
+        assert_eq!(changed.iter().map(|at| at.0).max(), Some(179));
+        Ok(())
+    }
+
+    /// M6.895: the compositions of a menu, of a menu with pages and of a pop-up name the frame rate of the disc's
+    /// video, and a set starts whole frames of it before it is shown.
+    #[test]
+    fn the_graphics_have_the_frame_rate_of_the_video() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{BdVideo, VideoStandard};
+        let mut project = disccraft_project::Project::default();
+        project.settings.kind = disccraft_project::DiscKind::BluRay;
+        let id = project.add_menu(None)?;
+        let _ = project.add_button(id, "A".to_owned(), None, disccraft_project::Link::Stop)?;
+        for (video, code, frame) in [
+            (BdVideo::Sd, 4, 3003),
+            (BdVideo::Hd1080i59, 4, 3003),
+            (BdVideo::Hd1080i50, 3, 3600),
+            (BdVideo::Hd1080p23, 1, 3754),
+            (BdVideo::Hd1080p24, 2, 3750),
+            (BdVideo::Hd720p59, 7, 1501),
+            (BdVideo::Hd720p50, 6, 1800),
+        ] {
+            project.settings.bd_video = video;
+            project.settings.standard = if matches!(code, 3 | 6) {
+                VideoStandard::Pal
+            } else {
+                VideoStandard::Ntsc
+            };
+            let menu = project.menu(id).cloned().ok_or("menu")?;
+            let rendered = disccraft_menu::render_menu(&project, &menu)?;
+            let commands = vec![Vec::new()];
+            let clip = super::MenuClip {
+                menu: &menu,
+                number: 0,
+                commands: &commands,
+                pages: None,
+            };
+            let pages = [(&menu, commands.as_slice())];
+            for units in [
+                super::build_ig_units(&project, &rendered, &clip, 900_000)?,
+                super::popup_ig_units(&project, &pages, 900_000)?.0,
+                // As early as its objects let it.
+                super::popup_ig_units(&project, &pages, 0)?.0,
+            ] {
+                let stream: Vec<u8> = units.iter().flat_map(|unit| unit.data.clone()).collect();
+                let compositions = disccraft_pgs::read::interactive_compositions(&stream)?;
+                assert_eq!(compositions.first().map(|c| c.frame_rate_id), Some(code));
+                let shown = units.first().ok_or("no units")?;
+                assert_eq!((shown.pts - shown.dts) % frame, 0, "{video:?}");
+            }
+        }
         Ok(())
     }
 }

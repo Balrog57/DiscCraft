@@ -283,17 +283,25 @@ fn build_motion_menu_vob(
         .min()
         .ok_or_else(|| invalid_menu(menu, "motion menu has no pictures"))?;
     let letterbox = has_letterbox(context.project, &first);
+    // M6.890: the highlight's subpicture at the menu's first picture, and again at the loop point: the later plays jump
+    // there, and a player shows no subpicture it has not read since the jump (the selected button lost its highlight).
+    let shown_from: Vec<i64> = std::iter::once(first_pts)
+        .chain(loop_start.and_then(|start| first_pts.checked_add(start)))
+        .collect();
+    let units = |data: Vec<u8>| -> Vec<SubpictureUnit> {
+        shown_from
+            .iter()
+            .map(|&pts| SubpictureUnit {
+                pts,
+                data: data.clone(),
+            })
+            .collect()
+    };
     let spu = encode_menu_spu(&first).map_err(|err| invalid_menu(menu, err))?;
-    let mut subpictures = vec![vec![SubpictureUnit {
-        pts: first_pts,
-        data: spu,
-    }]];
+    let mut subpictures = vec![units(spu)];
     if letterbox {
         let data = encode_letterbox_spu(&first).map_err(|err| invalid_menu(menu, err))?;
-        subpictures.push(vec![SubpictureUnit {
-            pts: first_pts,
-            data,
-        }]);
+        subpictures.push(units(data));
     }
     let hli =
         build_hli(menu, nav_menu, &first, letterbox).map_err(|err| invalid_menu(menu, err))?;
@@ -553,6 +561,13 @@ fn motion_cache_key(
             "in srgb".hash(&mut hasher);
         }
     }
+    // M6.899: a still menu with audio was as long as the audio whatever its duration.
+    if menu.audio.is_some()
+        && menu.duration_seconds.is_some()
+        && !matches!(menu.background, MenuBackground::Video { .. })
+    {
+        "its duration".hash(&mut hasher);
+    }
     // M6.804: the later plays started up to half a second away from the loop point.
     if menu.effective_loop_point().is_some() {
         "from its picture".hash(&mut hasher);
@@ -768,8 +783,8 @@ fn render_motion_menus_with(
 enum MotionSource<'a> {
     /// The first `seconds` of a video file.
     Video { path: &'a Path, seconds: f64 },
-    /// The menu's still picture (with its motion buttons playing), held for the audio's length or the menu's
-    /// motion length.
+    /// The menu's still picture (with its motion buttons playing), held for the menu's duration or the audio's
+    /// length.
     Still { seconds: f64 },
 }
 
@@ -778,10 +793,11 @@ fn motion_source<'a>(project: &'a Project, menu: &'a Menu) -> Result<MotionSourc
         let (path, seconds) = video_source(project, menu)?;
         return Ok(MotionSource::Video { path, seconds });
     }
-    if menu.audio.is_none() {
-        // Motion buttons over a still background: the menu's duration (15 s by default, as in Encore).
+    // The menu's duration: motion buttons have one (15 s by default, as in Encore), and it goes before the audio's
+    // length (M6.899).
+    if let Some(seconds) = menu.motion_seconds() {
         return Ok(MotionSource::Still {
-            seconds: f64::from(menu.motion_buttons_seconds().clamp(1, MAX_MENU_SECONDS)),
+            seconds: f64::from(seconds.clamp(1, MAX_MENU_SECONDS)),
         });
     }
     let asset = menu_audio_path(project, menu)?;

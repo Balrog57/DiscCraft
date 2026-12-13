@@ -401,7 +401,6 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
     }
 
     let (menu_vobs, title_start) = read_vobs_starts(&r, ifo_sectors)?;
-    let title_vobs_sectors = derive_title_vobs(r.u32(0x00C)?, ifo_sectors, title_start)?;
 
     let video = read_video(&r)?;
     let audio = read_audio(&r)?;
@@ -415,6 +414,12 @@ pub fn read_vtsi(data: &[u8]) -> Result<Vtsi, IfoError> {
 
     let (pgcs, categories) = read_pgciti(&r, pgciti_ptr, ifo_sectors)?;
     let menus = read_menus(&r, ifo_sectors, menu_vobs)?;
+    let title_vobs_sectors = derive_title_vobs(
+        r.u32(0x00C)?,
+        ifo_sectors,
+        title_start,
+        menu::cells_end(address_cells(&pgcs).iter().map(|cell| cell.last_sector)),
+    )?;
     for pgc in &pgcs {
         if pgc.cells.is_empty() {
             return Err(IfoError("no cells".to_string()));
@@ -831,24 +836,27 @@ fn write_vobu_admap(w: &mut Writer, v: &Vtsi) -> Result<(), IfoError> {
 }
 
 /// The title VOBS's sectors from the title set's last sector (VTSI_MAT 0x00C): the set is the IFO, the menu VOBS
-/// (when there is one) and the title VOBS (from `title_start`), the gap of [`crate::BUP_GAP_SECTORS`] and the BUP.
+/// (when there is one) and the title VOBS (from `title_start`), a gap and the BUP. The gap is
+/// [`crate::BUP_GAP_SECTORS`], or what another tool left (M6.900, [`menu::vobs_before_gap`]).
 fn derive_title_vobs(
     last_title_set: u32,
     ifo_sectors: usize,
     title_start: u32,
+    cells_end: u32,
 ) -> Result<u32, IfoError> {
     let after_vobs = u64::try_from(ifo_sectors)
         .map_err(|_| IfoError("IFO too large".to_string()))?
         .checked_add(u64::from(title_start))
-        .and_then(|x| x.checked_add(u64::from(crate::BUP_GAP_SECTORS)))
         .ok_or_else(|| IfoError("VTS size overflow".to_string()))?;
     let total = u64::from(last_title_set)
         .checked_add(1)
         .ok_or_else(|| IfoError("VTS size overflow".to_string()))?;
-    let vobs = total
+    let with_gap = total
         .checked_sub(after_vobs)
         .ok_or_else(|| IfoError("bad title set last sector".to_string()))?;
-    u32::try_from(vobs).map_err(|_| IfoError("title VOBS too large".to_string()))
+    let with_gap =
+        u32::try_from(with_gap).map_err(|_| IfoError("title VOBS too large".to_string()))?;
+    Ok(menu::vobs_before_gap(with_gap, cells_end))
 }
 
 /// The title's video attributes (VTSI_MAT 0x200). The menus' (0x100) must be valid too, but they are the menus' own:
@@ -1382,6 +1390,30 @@ mod tests {
             subpictures: Vec::new(),
             menus: None,
         }
+    }
+
+    /// M6.900: another tool leaves another gap before the BUP than DiscCraft's 16 sectors, or none.
+    #[test]
+    fn another_gap_before_the_bup_reads() -> Result<(), IfoError> {
+        let v = sample_vtsi();
+        let data = write_vtsi(&v)?;
+        let last = Reader::new(&data).u32(0x00C)?;
+        let ifo = u32::try_from(data.len() / SECTOR)
+            .map_err(|_| IfoError("test overflow".to_string()))?;
+        for gap in [0, 3, 16] {
+            let mut other = data.clone();
+            if let Some(bytes) = other.get_mut(0x00C..0x010) {
+                bytes.copy_from_slice(&(last - crate::BUP_GAP_SECTORS + gap).to_be_bytes());
+            }
+            assert_eq!(read_vtsi(&other)?, v, "gap {gap}");
+            let places = crate::read_title_set_places(&other)?;
+            assert_eq!(places.ifo_sectors, ifo);
+            assert_eq!((places.menu_vobs, places.menu_sectors), (None, 0));
+            assert_eq!((places.title_vobs, places.title_sectors), (Some(ifo), 20));
+            assert_eq!(places.bup, ifo + 20 + gap);
+            assert!(crate::read_manager_places(&other).is_err());
+        }
+        Ok(())
     }
 
     #[test]

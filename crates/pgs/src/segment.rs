@@ -5,10 +5,10 @@ use std::cmp::min;
 use crate::PgsError;
 
 const PDS_TYPE: u8 = 0x14;
-const ODS_TYPE: u8 = 0x15;
-const PCS_TYPE: u8 = 0x16;
-const WDS_TYPE: u8 = 0x17;
-const END_TYPE: u8 = 0x80;
+pub(crate) const ODS_TYPE: u8 = 0x15;
+pub(crate) const PCS_TYPE: u8 = 0x16;
+pub(crate) const WDS_TYPE: u8 = 0x17;
+pub(crate) const END_TYPE: u8 = 0x80;
 
 /// The longest segment body made: a segment goes in a PES packet of its own with PTS and DTS, so its body is at most
 /// 65535 (PES_packet_length) - 3 (PES header flags) - 10 (PTS and DTS) - 3 (segment header) bytes. Encore CS6 splits
@@ -71,11 +71,7 @@ const SD_LINES: u16 = 576;
 /// which a player showed with the colours moved (a full red as 255, 24, 0).
 pub fn rgba_to_entry(id: u8, [r, g, b, alpha]: [u8; 4], frame_height: u16) -> PaletteEntry {
     let (r, g, b) = (f64::from(r), f64::from(g), f64::from(b));
-    let (kr, kb) = if frame_height > SD_LINES {
-        (0.2126, 0.0722)
-    } else {
-        (0.299, 0.114)
-    };
+    let (kr, kb) = luma_weights(frame_height);
     let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
     // `as` after clamping to the range.
     let byte = |value: f64, most: f64| value.round().clamp(16.0, most) as u8;
@@ -91,6 +87,30 @@ pub fn rgba_to_entry(id: u8, [r, g, b, alpha]: [u8; 4], frame_height: u16) -> Pa
             240.0,
         ),
         alpha,
+    }
+}
+
+/// The straight RGBA colour of the palette entry `entry` of a frame of `frame_height` lines (the way back from
+/// [`rgba_to_entry`], to a step of each channel or two).
+#[must_use]
+pub fn entry_to_rgba(entry: &PaletteEntry, frame_height: u16) -> [u8; 4] {
+    let (kr, kb) = luma_weights(frame_height);
+    let luma = (f64::from(entry.y) - 16.0) * 255.0 / 219.0;
+    let chroma = |value: u8| (f64::from(value) - 128.0) * 255.0 / 224.0;
+    let r = luma + 2.0 * (1.0 - kr) * chroma(entry.cr);
+    let b = luma + 2.0 * (1.0 - kb) * chroma(entry.cb);
+    let g = (luma - kr * r - kb * b) / (1.0 - kr - kb);
+    // `as` after clamping to the range.
+    let byte = |value: f64| value.round().clamp(0.0, 255.0) as u8;
+    [byte(r), byte(g), byte(b), entry.alpha]
+}
+
+/// What red and blue weigh in the brightness of a frame of `frame_height` lines: BT.709's for HD, else BT.601's.
+fn luma_weights(frame_height: u16) -> (f64, f64) {
+    if frame_height > SD_LINES {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
     }
 }
 
@@ -291,6 +311,16 @@ pub struct Composition {
     pub objects: Vec<CompositionObject>,
 }
 
+/// M6.884: has the segment `data`, when it is a composition, name the frame rate code `code` (4 bits) of the video it lies
+/// on ([`pcs`] names 23.976 pictures a second).
+pub fn name_frame_rate(data: &mut [u8], code: u8) {
+    if data.first() == Some(&PCS_TYPE)
+        && let Some(rate) = data.get_mut(7)
+    {
+        *rate = (code & 0x0F) << 4;
+    }
+}
+
 /// Build a presentation composition segment (PCS).
 pub fn pcs(c: &Composition) -> Result<Vec<u8>, PgsError> {
     let count = u8::try_from(c.objects.len()).map_err(|_| err("too many composition objects"))?;
@@ -319,8 +349,8 @@ pub fn pcs(c: &Composition) -> Result<Vec<u8>, PgsError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Composition, CompositionObject, MAX_SEGMENT_BODY, PaletteEntry, Window, end, ods, pcs, pds,
-        rgba_to_entry, wds,
+        Composition, CompositionObject, MAX_SEGMENT_BODY, PaletteEntry, Window, end, entry_to_rgba,
+        ods, pcs, pds, rgba_to_entry, wds,
     };
 
     #[test]
@@ -481,6 +511,20 @@ mod tests {
             assert_eq!(entry([255, 0, 0, 255], lines), [63, 102, 240, 255]);
             assert_eq!(entry([0, 255, 0, 128], lines), [173, 42, 26, 128]);
             assert_eq!(entry([0, 0, 255, 255], lines), [32, 240, 118, 255]);
+        }
+    }
+
+    #[test]
+    fn an_entry_goes_back_to_its_colour() {
+        for lines in [480, 1080] {
+            for step in 0..512_u32 {
+                let level = |by: u32| u8::try_from((step * by) % 256).unwrap_or(0);
+                let colour = [level(37), level(91), level(13), level(5)];
+                let back = entry_to_rgba(&rgba_to_entry(1, colour, lines), lines);
+                for (a, b) in colour.iter().zip(back) {
+                    assert!(a.abs_diff(b) <= 2, "{colour:?} {back:?}");
+                }
+            }
         }
     }
 

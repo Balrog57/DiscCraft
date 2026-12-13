@@ -35,14 +35,20 @@ struct PesItem {
 }
 
 /// The most of the mux rate video is planned at when it is sent ahead of a burst (the rest is left to audio, graphics
-/// and PSI). At 48 Mbit/s, 36: above a Blu-ray's video rate, so the decoder's buffer holds no more than the encoder's
-/// VBV model let it. With much sound it is what that leaves (M6.857, [`video_packet_time`]).
+/// and PSI). At 48 Mbit/s, 36: above what a Blu-ray's video mostly takes, so the decoder's buffer holds no more than
+/// the encoder's VBV model let it. With much sound it is what that leaves (M6.857, [`video_packet_times`]), and so it is
+/// for video that takes more than this for long ([`LONGEST_LEAD`]).
 const VIDEO_SHARE_NUMERATOR: u64 = 3;
 const VIDEO_SHARE_DENOMINATOR: u64 = 4;
 /// The part of the mux rate that the tables and the clock take at most: one in this many.
 const CONTROL_SHARE: u64 = 200;
 /// The least of the mux rate video is planned at: one part in this many.
 const LEAST_VIDEO_SHARE: u64 = 8;
+
+/// The longest (27 MHz; 1.5 s) that video planned at the usual share is sent before its time (M6.908). An encoder's
+/// buffer (48 Mbit) takes 1.3 s at 36 Mbit/s; what is longer is video that goes on above that rate, each second of which
+/// made it earlier still: 20 s before its time in two minutes of 40 Mbit/s, which no player has room for.
+const LONGEST_LEAD: u64 = 40_500_000;
 
 /// Transport stream payload bytes per packet.
 const TS_PAYLOAD: u64 = 184;
@@ -478,10 +484,14 @@ fn build_queues(
         queues.push(queue);
     }
 
-    let video_packet_time = video_packet_time(streams, &queues, packet_time);
+    let (usual, fastest) = video_packet_times(streams, &queues, packet_time);
     for (stream, queue) in streams.iter().zip(&mut queues) {
         if stream.kind.is_video() {
-            plan_video_ahead(queue, video_packet_time);
+            plan_video_ahead(queue, usual);
+            let lead = |item: &PesItem| item.deadline.saturating_sub(item.send_by);
+            if queue.iter().map(lead).max() > Some(LONGEST_LEAD) {
+                plan_video_ahead(queue, fastest);
+            }
         }
         for item in queue.iter_mut() {
             item.earliest = item.send_by.saturating_sub(window_ticks(stream.kind));
@@ -497,8 +507,12 @@ fn build_queues(
 
 /// How long a video packet takes when video is planned ahead (27 MHz; `packet_time`: one at the mux rate): at
 /// [`VIDEO_SHARE_NUMERATOR`] of the mux rate, or at what the sound of `streams` leaves when that is less (M6.857: six
-/// channels of 24-bit 96 kHz LPCM leave 32 Mbit/s of 48).
-fn video_packet_time(streams: &[EsInput], queues: &[VecDeque<PesItem>], packet_time: u64) -> u64 {
+/// channels of 24-bit 96 kHz LPCM leave 32 Mbit/s of 48); and at what the sound leaves, whatever it is (M6.908).
+fn video_packet_times(
+    streams: &[EsInput],
+    queues: &[VecDeque<PesItem>],
+    packet_time: u64,
+) -> (u64, u64) {
     let usual = packet_time.saturating_mul(VIDEO_SHARE_DENOMINATOR) / VIDEO_SHARE_NUMERATOR.max(1);
     let is_sound =
         |kind: StreamKind| matches!(kind, StreamKind::Lpcm | StreamKind::Ac3 | StreamKind::Dts);
@@ -530,7 +544,8 @@ fn video_packet_time(streams: &[EsInput], queues: &[VecDeque<PesItem>], packet_t
         .saturating_sub(1_000 / CONTROL_SHARE)
         .saturating_sub(sound)
         .max(1_000 / LEAST_VIDEO_SHARE);
-    usual.max(packet_time.saturating_mul(1_000) / left)
+    let fastest = packet_time.saturating_mul(1_000) / left;
+    (usual.max(fastest), fastest)
 }
 
 /// The transport packets a PES packet of `length` bytes takes.
@@ -940,6 +955,64 @@ mod tests {
         let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut out)?;
         assert_eq!(layout.late_packets, 0);
         assert_eq!(layout.ep_map.len(), 2);
+        Ok(())
+    }
+
+    /// M6.908: two minutes at 40 Mbit/s, a Blu-ray's highest, beside stereo LPCM and a subtitle a second: video was
+    /// planned at 36 Mbit/s whatever it took, so it began 19 seconds before its time, and earlier the longer the title
+    /// was (a long film could not be multiplexed at all).
+    #[test]
+    fn video_at_the_highest_rate_is_not_sent_long_ahead() -> Result<(), M2tsError> {
+        let unit = |pts: u64, size: usize, random_access: bool| EsUnit {
+            pts,
+            dts: pts,
+            data: vec![0_u8; size],
+            random_access,
+        };
+        let first = 54_000_000_u64;
+        let streams = [
+            EsInput {
+                pid: VIDEO_PID,
+                kind: StreamKind::H264Video,
+                // 40 Mbit/s at 24 pictures a second, every 24th three times as large as the others.
+                units: (0..2_880_u64)
+                    .map(|index| {
+                        let size = if index % 24 == 0 { 576_923 } else { 192_308 };
+                        unit(first + 3_750 * index, size, index % 24 == 0)
+                    })
+                    .collect(),
+            },
+            EsInput {
+                pid: AUDIO_PID,
+                kind: StreamKind::Lpcm,
+                units: (0..24_000_u64)
+                    .map(|index| unit(first + 450 * index, 1_444, true))
+                    .collect(),
+            },
+            EsInput {
+                pid: crate::PG_PID,
+                kind: StreamKind::Pgs,
+                units: (0..120_u64)
+                    .map(|index| unit(first + 90_000 * index, 20_000, true))
+                    .collect(),
+            },
+        ];
+        let mut out = Vec::new();
+        let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut out)?;
+        assert_eq!(layout.late_packets, 0);
+        // The first clock reference: how long before the first picture's time the clip begins.
+        let packet = out
+            .as_chunks::<SOURCE_PACKET_SIZE>()
+            .0
+            .iter()
+            .find(|packet| u16::from_be_bytes([packet[5] & 0x1F, packet[6]]) == PCR_PID)
+            .ok_or_else(|| M2tsError("no clock".to_string()))?;
+        let clock = (u64::from(u32::from_be_bytes([
+            packet[10], packet[11], packet[12], packet[13],
+        ])) << 1)
+            | u64::from(packet[14] >> 7);
+        let lead = first - clock;
+        assert!(lead < 2 * 90_000, "{} seconds", lead / 90_000);
         Ok(())
     }
 

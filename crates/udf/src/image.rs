@@ -82,7 +82,7 @@ struct FileMeta {
     data_lbn: u32,
     data_sectors: u32,
     iso_extent: u32,
-    /// Unused sectors left before the file's data (a gap that moves it and the files after it).
+    /// Unused sectors left before the file's data (a BUP's gap, or one that moves it and the files after it).
     gap_before: u32,
 }
 
@@ -218,14 +218,48 @@ pub fn write_dvd_iso_with_gaps(
     out: &Path,
     unix_time: i64,
 ) -> Result<IsoReport, UdfError> {
+    let before = unused_before(video_ts, gaps);
+    write_dvd_iso_spaced(video_ts, &before, rom, label, out, unix_time)
+}
+
+/// The unused sectors before each file of `video_ts` as DiscCraft lays a disc out: [`BUP_GAP_SECTORS`] before each BUP,
+/// and `gaps` more before the named files.
+#[must_use]
+pub fn unused_before(video_ts: &[ImageFile], gaps: &[(String, u32)]) -> Vec<u32> {
+    video_ts
+        .iter()
+        .map(|file| {
+            let own = if is_backup(&file.name) {
+                BUP_GAP_SECTORS
+            } else {
+                0
+            };
+            gaps.iter()
+                .filter(|(name, _)| *name == file.name)
+                .fold(own, |sum, (_, sectors)| sum.saturating_add(*sectors))
+        })
+        .collect()
+}
+
+/// [`write_dvd_iso_with_rom`] with exactly `before[n]` unused sectors left before file `n` of `video_ts`, the BUPs'
+/// gap of [`BUP_GAP_SECTORS`] included (M6.900: an image of another tool's `VIDEO_TS` folder, whose IFOs say where the
+/// files are).
+///
+/// # Errors
+///
+/// As [`write_dvd_iso_with_rom`].
+pub fn write_dvd_iso_spaced(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+    label: &str,
+    out: &Path,
+    unix_time: i64,
+) -> Result<IsoReport, UdfError> {
     let out_path = out.to_string_lossy().into_owned();
     let mut metas = prepare_files(video_ts)?;
-    for meta in &mut metas {
-        meta.gap_before = gaps
-            .iter()
-            .filter(|(name, _)| *name == meta.name)
-            .map(|(_, sectors)| *sectors)
-            .sum();
+    for (meta, sectors) in metas.iter_mut().zip(before) {
+        meta.gap_before = *sectors;
     }
     let mut rom = RomTree::build(rom, &DVD_ROOT_NAMES)?;
     let date = iso9660::ecma_date(unix_time);
@@ -336,6 +370,7 @@ fn compute_iso_sizes(
             extent: 0,
             size: m.size,
             is_dir: false,
+            date: None,
         })
         .collect();
 
@@ -354,6 +389,7 @@ fn compute_iso_sizes(
         extent: iso9660::VIDEO_DIR_SECTOR,
         size: video_size,
         is_dir: true,
+        date: None,
     }];
     root_entries.extend(rom.root_iso_entries(0));
 
@@ -473,10 +509,6 @@ fn allocate_plan(
         let sectors = u32_from_u64(sectors, "file data sectors")?;
         data_lbn = checked_add_u32(data_lbn, meta.gap_before, "file data LBN")?;
         data_sectors = checked_add_u32(data_sectors, meta.gap_before, "file data sectors")?;
-        if is_backup(&meta.name) {
-            data_lbn = checked_add_u32(data_lbn, BUP_GAP_SECTORS, "file data LBN")?;
-            data_sectors = checked_add_u32(data_sectors, BUP_GAP_SECTORS, "file data sectors")?;
-        }
         meta.data_lbn = data_lbn;
         meta.data_sectors = sectors;
         meta.iso_extent = checked_add_u32(partition_start, data_lbn, "ISO file extent")?;
@@ -569,6 +601,7 @@ fn build_iso_bytes(
         extent: iso9660::VIDEO_DIR_SECTOR,
         size: sizes.video_size,
         is_dir: true,
+        date: None,
     }];
     root_entries.extend(rom.root_iso_entries(plan.partition_start));
 
@@ -975,6 +1008,7 @@ fn final_video_entries(items: &[VideoItem]) -> Vec<DirEntry> {
             extent: item.iso_extent,
             size: item.size,
             is_dir: false,
+            date: None,
         })
         .collect()
 }

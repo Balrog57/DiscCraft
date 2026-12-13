@@ -1,7 +1,7 @@
 //! DVD-ROM content of a DVD-Video image: the folders and files a computer sees beside `VIDEO_TS` (Encore's
 //! "DVD-ROM content"). They are laid out after the video files, so the video part of the image is where it is
 //! without them: for every folder a UDF file entry, its file identifiers and its ISO 9660 directory, then the
-//! files' entries, then their data.
+//! files' entries, then their data. A file keeps its date (M6.902).
 //!
 //! Sources: ECMA-167 3rd edition (4/14.4 file identifier descriptor, 4/14.9 file entry, 4/14.14.1 short
 //! allocation descriptor), OSTA UDF 1.02 (2.1.1 the compressed Unicode of identifiers), ECMA-119 (6.8 directory
@@ -56,6 +56,8 @@ pub(crate) struct RomFile {
     pub(crate) parent: Option<usize>,
     pub(crate) source: PathBuf,
     pub(crate) size: u64,
+    /// When it was last changed (M6.902), which its entries say; the image's time when the system does not.
+    modified: Option<i64>,
     pub(crate) fe_lbn: u32,
     pub(crate) data_lbn: u32,
     pub(crate) sectors: u32,
@@ -182,12 +184,11 @@ impl RomTree {
                     file.path
                 )));
             }
-            let size = std::fs::metadata(&file.source)
-                .map_err(|error| UdfError::Io {
-                    path: file.source.to_string_lossy().into_owned(),
-                    message: error.to_string(),
-                })?
-                .len();
+            let metadata = std::fs::metadata(&file.source).map_err(|error| UdfError::Io {
+                path: file.source.to_string_lossy().into_owned(),
+                message: error.to_string(),
+            })?;
+            let size = metadata.len();
             if !fits_iso9660(size) {
                 return Err(invalid(format!(
                     "DVD-ROM content: \"{}\" is 4 GB or more, too large for a DVD's file system",
@@ -200,6 +201,7 @@ impl RomTree {
                 parent,
                 source: file.source.clone(),
                 size,
+                modified: desc::modified(&metadata),
                 fe_lbn: 0,
                 data_lbn: 0,
                 sectors: sectors_of(size)?.max(1),
@@ -464,6 +466,7 @@ impl RomTree {
                 extent: partition_start.saturating_add(dir.iso_lbn),
                 size: dir.iso_size,
                 is_dir: true,
+                date: None,
             });
         let files = files
             .iter()
@@ -473,6 +476,7 @@ impl RomTree {
                 extent: partition_start.saturating_add(file.data_lbn),
                 size: file.size,
                 is_dir: false,
+                date: file.modified.map(iso9660::ecma_date),
             });
         dirs.chain(files).collect()
     }
@@ -609,7 +613,7 @@ impl RomTree {
                     file.size,
                     &file_extents(file.data_lbn, file.size)?,
                     file.unique_id,
-                    root.unix_time,
+                    file.modified.unwrap_or(root.unix_time),
                     1,
                 ),
             ));

@@ -42,8 +42,8 @@
   >
   > - Text subtitles (SRT, ASS / SSA, MP4 / MOV text (tx3g)) are extracted as `.srt`, WebVTT as `.vtt`, Blu-ray PGS as `.sup`,
   >   and DVD subtitles (VobSub) as `.idx` and `.sub`. They are placed in the `<Project Name>.subtitles` folder next to
-  >   the project (or a temporary folder if the project is not yet saved), becoming regular subtitle assets that can be
-  >   edited.
+  >   the project (or a temporary folder if the project is not yet saved; saving moves them next to it), becoming regular
+  >   subtitle assets that can be edited.
   > - ASS decorations (color specifications, shapes) are removed, leaving the text and its nearest place.
   > - The language is taken from what is written in the file.
   > - A VobSub without a palette (such as an MKV made from a VOB alone) is extracted with a default palette that

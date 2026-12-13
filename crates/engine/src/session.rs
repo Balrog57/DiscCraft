@@ -45,6 +45,8 @@ pub struct Session {
     /// The language of the words DiscCraft makes up for the project (M6.433), kept on every project the session
     /// holds (an undo brings back a snapshot taken before the language changed).
     words: disccraft_project::Words,
+    /// The files that came beside the project file when it was saved (M6.886): where each was, and where it is now.
+    brought: Vec<(PathBuf, PathBuf)>,
     /// An undo group open ([`Session::begin_undo_group`], M6.697): what changes while it is open is one step.
     group: Option<UndoGroup>,
 }
@@ -99,6 +101,7 @@ impl Session {
             redo_labels: Vec::new(),
             undo_details: Vec::new(),
             redo_details: Vec::new(),
+            brought: Vec::new(),
             words: disccraft_project::Words::default(),
             group: None,
         };
@@ -122,6 +125,13 @@ impl Session {
                 .ok_or_else(|| "no path known".to_string())?,
         };
 
+        // M6.886: what was made for the project before it had a file (in the temporary folder) is kept beside it now.
+        let brought = crate::own_files::bring(&self.project, &target);
+        let states = self.undo.iter_mut().chain(&mut self.redo);
+        for project in states.chain(std::iter::once(&mut self.project)) {
+            crate::own_files::point(project, &brought);
+        }
+        self.brought.extend(brought);
         project_save(&self.project, &target).map_err(|error| error.to_string())?;
         // M6.636: saved elsewhere, the project takes its transcodes along.
         if let Some(old) = self.path.as_deref().filter(|old| *old != target) {
@@ -130,6 +140,12 @@ impl Session {
         self.path = Some(target.clone());
         self.dirty = false;
         Ok(target)
+    }
+
+    /// The file to take in when the one at `path` was saved in another app: the project's own, when the app still has
+    /// the one open that was made before the project had a file (M6.886), with what was saved in it.
+    pub fn edited_outside(&self, path: &Path) -> PathBuf {
+        crate::own_files::edited_outside(&self.brought, path)
     }
 
     /// Tells the media reader which composition each EffectCraft project asset shows, so that every use of the
@@ -386,6 +402,24 @@ impl Session {
         Ok(())
     }
 
+    /// Notes the DVD image just built from the project and its layer break ([`Project::note_built_image`]), in the
+    /// project and in every state undo and redo go to (M6.906): the image is a file on the disk, not a step of the
+    /// work, so taking a step back does not take it away. Until then undo after a build brought back the record of the
+    /// image before it, or none.
+    pub fn note_built_image(
+        &mut self,
+        image: &std::path::Path,
+        bytes: u64,
+        found: Option<&disccraft_project::LayerBreak>,
+    ) {
+        for state in self.undo.iter_mut().chain(&mut self.redo) {
+            state.note_built_image(image, bytes, found.cloned());
+        }
+        if self.project.note_built_image(image, bytes, found.cloned()) {
+            self.changed();
+        }
+    }
+
     /// Replaces the project and clears undo/redo history.
     pub(crate) fn reset(&mut self, project: Project) {
         self.project = project;
@@ -436,6 +470,50 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::path::Path;
+
+    /// M6.906: the record of the image built last is no step of the work: undo and redo keep it. (Undo after a build
+    /// brought back the record of the image before, or none, so the Build panel forgot the disc's layer break and a
+    /// dual-layer disc was written without it when the note beside the image was gone.)
+    #[test]
+    fn the_image_built_last_stays_through_undo_and_redo() -> Result<(), String> {
+        let found = |sector: u32| disccraft_project::LayerBreak {
+            sector,
+            total_sectors: 2 * sector,
+            manual: false,
+            place: None,
+            requested_90k: None,
+        };
+        let sector = |session: &Session| {
+            let kept = session.project.settings.image_layer_break.as_ref();
+            kept.map(|kept| kept.found.sector)
+        };
+        let mut session = Session::new();
+        let first = Path::new("first.iso");
+        session.note_built_image(first, 4096, Some(&found(16)));
+        for name in ["Main", "Extras"] {
+            session.execute("menu.create", &serde_json::json!({ "name": name }))?;
+        }
+        session.undo()?;
+        session.dirty = false;
+        let steps = (session.undo_depth(), session.redo_depth());
+        session.note_built_image(first, 8192, Some(&found(32)));
+        assert!(session.dirty);
+        assert_eq!((session.undo_depth(), session.redo_depth()), steps);
+        session.undo()?;
+        assert_eq!(sector(&session), Some(32));
+        assert!(session.project.menus.is_empty());
+        session.redo()?;
+        session.redo()?;
+        assert_eq!(
+            (sector(&session), session.project.menus.len()),
+            (Some(32), 2)
+        );
+        // A single-layer image built in its place takes the record away everywhere, too.
+        session.note_built_image(first, 2048, None);
+        session.undo()?;
+        assert_eq!(sector(&session), None);
+        Ok(())
+    }
 
     /// A folder of the test's own, removed with the value (M6.629).
     fn temp_dir(name: &str) -> Result<disccraft_test_support::TempDir, Box<dyn Error>> {

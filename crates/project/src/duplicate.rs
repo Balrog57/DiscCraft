@@ -162,6 +162,34 @@ impl Project {
         Ok(twin)
     }
 
+    /// Copies the one menu `menu` as a menu of its own that follows it: with the next number in its name when that ends
+    /// in one ("Scenes 2" to "Scenes 3"; M6.891).
+    ///
+    /// # Errors
+    ///
+    /// When the menu does not exist or no id is left.
+    pub(crate) fn copy_menu_as_next(&mut self, menu: MenuId) -> Result<MenuId, ProjectError> {
+        let twin = MenuId(self.alloc_id()?);
+        let mut copy = self
+            .menu_twin(menu, twin, &|id| (id == menu).then_some(twin))
+            .ok_or_else(|| ProjectError::Invalid(format!("menu {menu} does not exist")))?;
+        let names: Vec<&str> = self.menus.values().map(|menu| menu.name.as_str()).collect();
+        let stem = copy
+            .name
+            .trim_end_matches(|digit: char| digit.is_ascii_digit());
+        let free = (1..=names.len().saturating_add(1))
+            .filter_map(|step| {
+                let number = copy.name.get(stem.len()..)?.parse::<usize>().ok()?;
+                Some(format!("{stem}{}", number.checked_add(step)?))
+            })
+            .find(|name| !names.contains(&name.as_str()));
+        copy.name = free.unwrap_or_else(|| copy_name(&copy.name, &names));
+        copy.page_of = None;
+        let _ = self.menus.insert(twin, copy);
+        self.place_like(menu.0, twin.0);
+        Ok(twin)
+    }
+
     fn duplicate_timeline(&mut self, id: TimelineId) -> Result<TimelineId, ProjectError> {
         let Some(mut copy) = self.timelines.get(&id).cloned() else {
             return Err(ProjectError::Invalid(format!(

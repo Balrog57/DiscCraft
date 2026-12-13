@@ -61,6 +61,14 @@ impl NavCommand {
         Self::new(op, playlist, mark)
     }
 
+    /// The playlist the command plays, when it gives its number itself (not in a register): PlayPL, PlayPLatPlayItem
+    /// or PlayPLatMark (group 0, sub-group 2, branch options 0 to 2).
+    pub fn playlist(&self) -> Option<u32> {
+        let op = self.opcode();
+        let plays = (op >> 27) & 0b11 == 0 && (op >> 24) & 0b111 == 2 && (op >> 16) & 0xF <= 2;
+        (plays && op & (1 << 23) != 0).then_some(self.dst())
+    }
+
     /// Branch_JumpTitle: group 0, sub-group 1, branch option 1, immediate destination.
     pub fn jump_title(title: u32) -> Self {
         let op = opcode(1, 0, 1, true, false, 1, OptionKind::Branch);
@@ -452,6 +460,14 @@ mod tests {
         let data = write_movie_objects(&sample())?;
         assert!(data.starts_with(b"MOBJ0200"));
         Ok(())
+    }
+
+    #[test]
+    fn the_playlist_a_command_plays() {
+        assert_eq!(NavCommand::play_pl(7).playlist(), Some(7));
+        assert_eq!(NavCommand::play_pl_mark(8, 2).playlist(), Some(8));
+        assert_eq!(NavCommand::jump_title(2).playlist(), None);
+        assert_eq!(NavCommand::set_reg(1, 5).playlist(), None);
     }
 
     #[test]

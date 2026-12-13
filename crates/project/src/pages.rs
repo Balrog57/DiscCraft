@@ -55,6 +55,27 @@ impl Project {
             .collect()
     }
 
+    /// Sets a setting of the menu `menu` (`of` is where it is) to `value`, and that of its other pages that had the
+    /// same: Encore's pages are one menu with one set of properties (docs/encore-behavior.md 9.34), and pages that
+    /// differ in their sound or their play are no longer one menu on a Blu-ray disc (M6.898). `false`: no such menu.
+    pub fn set_on_pages<T: Clone + PartialEq>(
+        &mut self,
+        menu: MenuId,
+        value: &T,
+        of: impl Fn(&mut Menu) -> &mut T,
+    ) -> bool {
+        let Some(before) = self.menu_mut(menu).map(|found| of(found).clone()) else {
+            return false;
+        };
+        for page in self.menu_pages(menu) {
+            let setting = self.menu_mut(page).map(&of);
+            if let Some(setting) = setting.filter(|setting| **setting == before) {
+                setting.clone_from(value);
+            }
+        }
+        true
+    }
+
     /// The page number of `menu`, counted from 0 as Encore does (0 for the first page).
     pub fn menu_page_number(&self, menu: MenuId) -> usize {
         self.menu_pages(menu)
@@ -92,7 +113,32 @@ impl Project {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Link, MenuBackground, Project};
+    use crate::{Link, MenuBackground, MenuLoops, Project};
+
+    /// M6.898: a setting goes to the pages that have it as the page it is set on, whichever page that is; a page that
+    /// was given its own keeps it.
+    #[test]
+    fn a_setting_goes_to_the_pages_that_had_the_same() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        let main = project.add_menu(None)?;
+        let second = project.add_menu_page(main)?;
+        let third = project.add_menu_page(main)?;
+        let other = project.add_menu(None)?;
+        let loops = |project: &Project| -> Vec<Option<MenuLoops>> {
+            [main, second, third, other]
+                .iter()
+                .filter_map(|id| Some(project.menu(*id)?.loops))
+                .collect()
+        };
+        let (once, forever) = (Some(MenuLoops::Once), Some(MenuLoops::Forever));
+        assert!(project.set_on_pages(second, &once, |menu| &mut menu.loops));
+        assert_eq!(loops(&project), [once, once, once, None]);
+        project.menu_mut(third).ok_or("page")?.loops = None;
+        assert!(project.set_on_pages(main, &forever, |menu| &mut menu.loops));
+        assert_eq!(loops(&project), [forever, forever, None, None]);
+        assert!(!project.set_on_pages(crate::MenuId(99), &once, |menu| &mut menu.loops));
+        Ok(())
+    }
 
     #[test]
     fn a_page_is_an_empty_menu_with_the_first_pages_look() -> Result<(), Box<dyn std::error::Error>>

@@ -60,7 +60,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `asset.import` — アセットを読み込み（アセット）  
   `{"path": string}`
 - `asset.setPath` — アセットのファイルを置換（アセット）  
-  `{"asset": id, "path": "file"}`
+  `{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}`
 - `asset.list` — アセットの一覧（アセット）。取り消せない  
   `{}`
 - `asset.getMetadata` — アセットのメタデータ（アセット）。取り消せない  

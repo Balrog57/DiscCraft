@@ -53,6 +53,8 @@ struct Node {
     source: PathBuf,
     /// Source size for files.
     size: u64,
+    /// When the file was last changed (M6.902), for the ROM content's; the others have the image's time.
+    modified: Option<i64>,
     /// Metadata partition block of this node's file entry.
     fe_block: u32,
     /// First metadata partition block of directory FIDs.
@@ -78,6 +80,7 @@ impl Node {
             unique_id: 0,
             source: PathBuf::new(),
             size: 0,
+            modified: None,
             fe_block: 0,
             fid_first_block: 0,
             fid_len: 0,
@@ -88,7 +91,7 @@ impl Node {
         }
     }
 
-    fn new_file(parent: usize, source: PathBuf, size: u64) -> Self {
+    fn new_file(parent: usize, source: PathBuf, size: u64, modified: Option<i64>) -> Self {
         Self {
             is_dir: false,
             parent,
@@ -96,6 +99,7 @@ impl Node {
             unique_id: 0,
             source,
             size,
+            modified,
             fe_block: 0,
             fid_first_block: 0,
             fid_len: 0,
@@ -259,9 +263,17 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
         }
 
         let source_path = file.source.display().to_string();
-        let size = fs::metadata(&file.source)
-            .map_err(|err| io_error(&source_path, err))?
-            .len();
+        let metadata = fs::metadata(&file.source).map_err(|err| io_error(&source_path, err))?;
+        let size = metadata.len();
+        // The disc's own files are made with the image: they have its time.
+        let own = components
+            .first()
+            .is_some_and(|top| matches!(*top, "BDMV" | "CERTIFICATE"));
+        let modified = if own {
+            None
+        } else {
+            crate::desc::modified(&metadata)
+        };
 
         let mut parent = 0usize;
         for (depth, component) in components.iter().enumerate() {
@@ -281,7 +293,7 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
             } else {
                 let child = tree.nodes.len();
                 let node = if is_last {
-                    Node::new_file(parent, file.source.clone(), size)
+                    Node::new_file(parent, file.source.clone(), size, modified)
                 } else {
                     Node::new_dir(parent)
                 };
@@ -852,7 +864,7 @@ fn file_entry_params(node: &Node, unix_time: i64) -> udf250::EntryParams<'_> {
         logical_blocks: u64::from(node.data_blocks),
         unique_id: node.unique_id,
         link_count: 1,
-        unix_time,
+        unix_time: node.modified.unwrap_or(unix_time),
         extents: &node.extents,
     }
 }

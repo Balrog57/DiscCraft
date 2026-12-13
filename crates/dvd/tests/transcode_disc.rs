@@ -205,7 +205,8 @@ fn mp4_becomes_a_clean_menu_dvd() {
     }
     pictures += dec.flush().len();
     assert_eq!(dec.errors(), 0, "{:?}", dec.last_error());
-    assert!((178..=182).contains(&pictures), "{pictures} pictures");
+    // M6.883: six seconds of 24 pictures a second go on as film (they were made into 180).
+    assert!((143..=145).contains(&pictures), "{pictures} pictures");
     let started = std::time::Instant::now();
     build_video_ts_with(&project, &dir.join("out2"), &cache, &mut |_, _| {}).unwrap();
     assert!(

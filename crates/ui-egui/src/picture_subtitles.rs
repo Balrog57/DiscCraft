@@ -324,7 +324,7 @@ mod tests {
         window.run("timeline.list", json!({}));
         assert!(window.app.monitor_subtitle(timeline, 2.5).is_none());
         assert!(
-            window.app.status.contains("not a PGS"),
+            window.app.status.contains("not a whole PGS"),
             "{}",
             window.app.status
         );

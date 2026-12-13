@@ -7,7 +7,7 @@ use crate::ids::{MenuId, TimelineId};
 use crate::io::ProjectError;
 use crate::library::library_item;
 use crate::link::Link;
-use crate::menu::{MenuBackground, Rect, frame_size};
+use crate::menu::{Button, ButtonKind, MenuBackground, Rect, frame_size};
 use crate::model::Project;
 
 /// Most chapter buttons on one page of a multi-page index.
@@ -187,7 +187,7 @@ impl Project {
             .buttons
             .iter()
             .enumerate()
-            .filter(|(_, button)| button.kind == crate::menu::ButtonKind::Chapter)
+            .filter(|(_, button)| button.kind == ButtonKind::Chapter)
             .map(|(index, _)| index)
             .collect();
         if chapter_buttons.is_empty() {
@@ -253,6 +253,10 @@ impl Project {
     /// of the first (Encore hides them and they stop being buttons; one of these that already links somewhere
     /// outside the pages is kept). Returns the pages, the menu itself first.
     ///
+    /// M6.891: the pages an earlier fill made ([`Self::index_pages_after`]) are used again, so the index follows the
+    /// chapters the timeline has now: the last one gets back the buttons it had lost when there is more to show, pages
+    /// are added for what is left, and pages without a chapter go.
+    ///
     /// # Errors
     ///
     /// As [`Self::fill_chapter_index`]; also `NoMenu` when a copy cannot be made.
@@ -260,16 +264,20 @@ impl Project {
         &mut self,
         menu: MenuId,
     ) -> Result<Vec<MenuId>, FillChapterIndexError> {
-        use crate::menu::ButtonKind;
+        // The menu and the pages it has already; and the page before it, which can have a button they lost.
+        let mut old = vec![menu];
+        old.extend(self.index_pages_after(menu));
+        let mut patterns = old.clone();
+        patterns.extend(
+            self.menus
+                .keys()
+                .copied()
+                .find(|page| !old.contains(page) && self.index_page_after(*page) == Some(menu)),
+        );
+
         let _ = self.fill_chapter_index(menu)?;
+        let chapter_buttons = self.buttons_of_kind(menu, ButtonKind::Chapter);
         let found = self.menu(menu).ok_or(FillChapterIndexError::NoMenu)?;
-        let chapter_buttons: Vec<usize> = found
-            .buttons
-            .iter()
-            .enumerate()
-            .filter(|(_, button)| button.kind == ButtonKind::Chapter)
-            .map(|(index, _)| index)
-            .collect();
         // The timeline, and the chapter each page's first chapter button stands for (the first page's may be
         // before the timeline's first chapter, when a later button was the one linked).
         let (timeline, first) = chapter_buttons
@@ -288,33 +296,44 @@ impl Project {
             .get(&timeline)
             .map_or(1, |timeline| timeline.chapters.len().max(1));
         let chapters = i64::try_from(chapters).unwrap_or(i64::MAX);
-        let per_page = i64::try_from(chapter_buttons.len())
-            .unwrap_or(i64::MAX)
-            .max(1);
-        // Pages until the last chapter has a button (at most as many as chapters).
-        let count = chapters
-            .saturating_sub(first)
-            .saturating_add(per_page - 1)
-            .checked_div(per_page)
-            .unwrap_or(1)
-            .clamp(1, chapters);
-        let mut pages = vec![menu];
-        // The copies are pages of the menu's first page, with its name, in no folder of their own.
-        for _ in 1..count {
-            let copy = self
-                .copy_menu_as_page(menu)
-                .map_err(|_| FillChapterIndexError::NoMenu)?;
-            pages.push(copy);
+
+        // The pages with the chapter each starts at, until the last chapter has a button (at most as many as
+        // chapters).
+        let mut pages: Vec<(MenuId, i64)> = Vec::new();
+        let mut old = old.into_iter().peekable();
+        let mut next = first;
+        while pages.is_empty()
+            || (next < chapters && i64::try_from(pages.len()).is_ok_and(|count| count < chapters))
+        {
+            let left = usize::try_from(chapters.saturating_sub(next)).unwrap_or(usize::MAX);
+            let page = match old.next() {
+                Some(page) => {
+                    if old.peek().is_none() {
+                        self.extend_index_page(page, left, &patterns);
+                    }
+                    page
+                }
+                None => self.add_index_page(menu, &pages, &patterns)?,
+            };
+            pages.push((page, next));
+            let count = self.buttons_of_kind(page, ButtonKind::Chapter).len();
+            next = next.saturating_add(i64::try_from(count).unwrap_or(i64::MAX).max(1));
+        }
+        for page in old {
+            // (A menu of its own with pages of its own is more than a page of this index.)
+            if self.is_menu_page(page) || self.menu_pages(page).len() == 1 {
+                self.remove_menu(page)
+                    .map_err(|_| FillChapterIndexError::NoMenu)?;
+            }
         }
 
-        for (number, &page) in pages.iter().enumerate() {
-            let page_first = i64::try_from(number)
-                .ok()
-                .and_then(|number| number.checked_mul(per_page))
-                .and_then(|offset| first.checked_add(offset))
-                .unwrap_or(i64::MAX);
+        for (number, &(page, page_first)) in pages.iter().enumerate() {
             let mut unused = Vec::new();
-            for (offset, &index) in chapter_buttons.iter().enumerate() {
+            for (offset, index) in self
+                .buttons_of_kind(page, ButtonKind::Chapter)
+                .into_iter()
+                .enumerate()
+            {
                 let chapter = i64::try_from(offset)
                     .ok()
                     .and_then(|offset| page_first.checked_add(offset));
@@ -350,8 +369,8 @@ impl Project {
                 }
             }
             // The page buttons: to the page after and the page before, or off the page that has neither.
-            let before = number.checked_sub(1).and_then(|at| pages.get(at)).copied();
-            let after = pages.get(number.saturating_add(1)).copied();
+            let before = number.checked_sub(1).and_then(|at| pages.get(at));
+            let after = pages.get(number.saturating_add(1));
             let turns: Vec<(usize, ButtonKind, Link)> = self
                 .menu(page)
                 .map(|menu| {
@@ -372,7 +391,7 @@ impl Project {
                     before
                 };
                 match to {
-                    Some(to) => {
+                    Some(&(to, _)) => {
                         if let Some(button) = self
                             .menu_mut(page)
                             .and_then(|menu| menu.buttons.get_mut(index))
@@ -387,7 +406,7 @@ impl Project {
                         // Kept when it leads somewhere of its own (a Previous that goes back to the main menu).
                         let own = match link {
                             Link::NotSet => false,
-                            Link::Menu { id, .. } => !pages.contains(&id),
+                            Link::Menu { id, .. } => !pages.iter().any(|(page, _)| *page == id),
                             _ => true,
                         };
                         if !own {
@@ -401,7 +420,242 @@ impl Project {
                     .map_err(|_| FillChapterIndexError::NoMenu)?;
             }
         }
-        Ok(pages)
+        Ok(pages.into_iter().map(|(page, _)| page).collect())
+    }
+
+    /// The indexes of the buttons of `menu` that are of `kind`, in button order.
+    fn buttons_of_kind(&self, menu: MenuId, kind: ButtonKind) -> Vec<usize> {
+        self.menu(menu).map_or_else(Vec::new, |menu| {
+            menu.buttons
+                .iter()
+                .enumerate()
+                .filter(|(_, button)| button.kind == kind)
+                .map(|(index, _)| index)
+                .collect()
+        })
+    }
+
+    /// The menu that the Next or Previous button of `menu` leads to.
+    fn page_turned_to(&self, menu: MenuId, kind: ButtonKind) -> Option<MenuId> {
+        let mut turns = self
+            .menu(menu)?
+            .buttons
+            .iter()
+            .filter(|button| button.kind == kind);
+        turns.find_map(|button| match button.link {
+            Link::Menu { id, .. } if self.menus.contains_key(&id) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// The timeline chapters the chapter buttons of `menu` lead to, in button order.
+    fn index_chapters(&self, menu: MenuId) -> Vec<(TimelineId, u32)> {
+        let buttons = self.menu(menu).map_or(&[][..], |menu| &menu.buttons);
+        buttons
+            .iter()
+            .filter(|button| button.kind == ButtonKind::Chapter)
+            .filter_map(|button| match button.link {
+                Link::Timeline { id, chapter } if self.timelines.contains_key(&id) => {
+                    Some((id, chapter))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The page of the same chapter index after `page`: the one its Next button leads to, when that is a page of the
+    /// same menu or leads back with its Previous button; on a page without a Next button, the next page of the menu
+    /// that goes on with the very next chapter.
+    fn index_page_after(&self, page: MenuId) -> Option<MenuId> {
+        if self.buttons_of_kind(page, ButtonKind::Next).is_empty() {
+            let &(timeline, last) = self.index_chapters(page).last()?;
+            let following = (timeline, last.checked_add(1)?);
+            return self
+                .menu_pages(page)
+                .into_iter()
+                .skip_while(|other| *other != page)
+                .skip(1)
+                .find(|other| self.index_chapters(*other).first() == Some(&following));
+        }
+        self.page_turned_to(page, ButtonKind::Next).filter(|next| {
+            !self.buttons_of_kind(*next, ButtonKind::Chapter).is_empty()
+                && ((self.is_menu_page(*next) && self.menu_root(*next) == self.menu_root(page))
+                    || self.page_turned_to(*next, ButtonKind::Previous) == Some(page))
+        })
+    }
+
+    /// The pages of the chapter index that `menu` is a page of, after `menu`, in order (M6.891): those
+    /// [`Self::fill_chapter_index_pages`] or [`Self::create_chapter_index`] made. Pages of another timeline's
+    /// chapters are not, nor is one that goes back to earlier chapters (the last page's Next leading to the first).
+    fn index_pages_after(&self, menu: MenuId) -> Vec<MenuId> {
+        let mut chapters = self.index_chapters(menu);
+        let timelines: Vec<TimelineId> = chapters.iter().map(|(timeline, _)| *timeline).collect();
+        let mut pages = vec![menu];
+        while let Some(next) = pages
+            .last()
+            .and_then(|page| self.index_page_after(*page))
+            .filter(|next| !pages.contains(next))
+        {
+            let there = self.index_chapters(next);
+            // (A page whose chapters were all deleted has no links left.)
+            if let Some((timeline, first)) = there.first() {
+                let goes_back = chapters
+                    .last()
+                    .is_some_and(|(before, last)| before == timeline && first < last);
+                if goes_back || !timelines.contains(timeline) {
+                    break;
+                }
+                chapters = there;
+            }
+            pages.push(next);
+        }
+        pages.split_off(1)
+    }
+
+    /// Gives `page`, the last page of an index until now, what it needs to show or to lead to `left` chapters: the
+    /// chapter buttons and the Next button it lost when it was the last, as `patterns` (the pages of the index) have
+    /// them. A page that has all that stays as it is.
+    fn extend_index_page(&mut self, page: MenuId, left: usize, patterns: &[MenuId]) {
+        let count = self.buttons_of_kind(page, ButtonKind::Chapter).len();
+        if left <= count {
+            return;
+        }
+        let mut whole: Vec<Button> = Vec::new();
+        for pattern in patterns {
+            let chapters = self.menu(*pattern).map_or_else(Vec::new, |menu| {
+                let of_kind = |button: &&Button| button.kind == ButtonKind::Chapter;
+                menu.buttons.iter().filter(of_kind).cloned().collect()
+            });
+            if chapters.len() > whole.len() {
+                whole = chapters;
+            }
+        }
+        if whole.len() > count {
+            // The buttons there are take the whole page's places too (fewer buttons can be laid out otherwise).
+            let places = self.buttons_of_kind(page, ButtonKind::Chapter);
+            if let Some(menu) = self.menu_mut(page) {
+                for (index, pattern) in places.iter().zip(&whole) {
+                    if let Some(button) = menu.buttons.get_mut(*index) {
+                        button.set_rect(pattern.rect);
+                    }
+                }
+            }
+            let mut at = places.last().map_or(0, |last| last.saturating_add(1));
+            for button in whole.into_iter().take(left).skip(count) {
+                self.insert_index_button(page, at, button);
+                at = at.saturating_add(1);
+            }
+        }
+        if self.buttons_of_kind(page, ButtonKind::Chapter).len() < left {
+            self.restore_turn(page, ButtonKind::Next, patterns);
+        }
+    }
+
+    /// A new page of the chapter index `pages` (with `menu` its first): a copy of a page in its middle, which has
+    /// all the buttons, or else of `menu`.
+    fn add_index_page(
+        &mut self,
+        menu: MenuId,
+        pages: &[(MenuId, i64)],
+        patterns: &[MenuId],
+    ) -> Result<MenuId, FillChapterIndexError> {
+        let count = |page: MenuId| self.buttons_of_kind(page, ButtonKind::Chapter).len();
+        let pattern = pages
+            .iter()
+            .skip(1)
+            .map(|(page, _)| *page)
+            .find(|page| count(*page) >= count(menu))
+            .unwrap_or(menu);
+        // A page of the same menu; in an index of menus of their own, a menu of its own.
+        let alone = pages.len() > 1
+            && pages
+                .last()
+                .is_some_and(|(page, _)| !self.is_menu_page(*page));
+        let copy = if alone {
+            self.copy_menu_as_next(pattern)
+        } else {
+            self.copy_menu_as_page(pattern)
+        }
+        .map_err(|_| FillChapterIndexError::NoMenu)?;
+        for kind in [ButtonKind::Previous, ButtonKind::Next] {
+            self.restore_turn(copy, kind, patterns);
+        }
+        Ok(copy)
+    }
+
+    /// Gives `page` the Next or Previous button that a page of `patterns` has, when it has none, at the place in the
+    /// button order it has there.
+    fn restore_turn(&mut self, page: MenuId, kind: ButtonKind, patterns: &[MenuId]) {
+        if !self.buttons_of_kind(page, kind).is_empty() {
+            return;
+        }
+        let first = |menu: MenuId, kind| self.buttons_of_kind(menu, kind).first().copied();
+        let has_both = |menu: MenuId| {
+            first(menu, ButtonKind::Previous).is_some() && first(menu, ButtonKind::Next).is_some()
+        };
+        // (A page in the middle shows which of the two comes first.)
+        let Some(pattern) = patterns
+            .iter()
+            .copied()
+            .find(|menu| has_both(*menu))
+            .or_else(|| {
+                let mut patterns = patterns.iter().copied();
+                patterns.find(|menu| first(*menu, kind).is_some())
+            })
+        else {
+            return;
+        };
+        let last = |menu: MenuId| {
+            let chapters = self.buttons_of_kind(menu, ButtonKind::Chapter);
+            chapters.last().copied()
+        };
+        let Some(there) = first(pattern, kind) else {
+            return;
+        };
+        // As far after the last chapter button as there, if it comes after that.
+        let mut at = match (
+            last(pattern).and_then(|last| there.checked_sub(last)),
+            last(page),
+        ) {
+            (Some(after), Some(last)) => last.saturating_add(after),
+            _ => there,
+        };
+        // (Previous before Next where no page has both.)
+        if kind == ButtonKind::Next
+            && !has_both(pattern)
+            && first(page, ButtonKind::Previous) == Some(at)
+        {
+            at = at.saturating_add(1);
+        }
+        let button = self
+            .menu(pattern)
+            .and_then(|menu| menu.buttons.get(there))
+            .cloned();
+        if let Some(button) = button {
+            self.insert_index_button(page, at, button);
+        }
+    }
+
+    /// Puts a copy of `button` at `at` in the button order of `page`. (A menu that is full stays as it is.)
+    fn insert_index_button(&mut self, page: MenuId, at: usize, button: Button) {
+        let name = button.name.clone();
+        let Some(index) = self
+            .paste_buttons(page, vec![button])
+            .ok()
+            .and_then(|added| added.first().copied())
+        else {
+            return;
+        };
+        if let Some(button) = self
+            .menu_mut(page)
+            .and_then(|menu| menu.buttons.get_mut(index))
+        {
+            button.name = name;
+        }
+        let mut order: Vec<usize> = (0..index).collect();
+        order.insert(at.min(index), index);
+        // (The order names every button once.)
+        let _ = self.reorder_buttons(page, &order);
     }
 
     /// Creates a chapter index for `timeline`. `per_page`: `None` = one page holding every chapter (error when the
@@ -480,18 +734,13 @@ impl Project {
             };
             let label = chapter_text(labels, names, chapter, self.words);
             let index = self.add_button(menu, label, Some(placed(rect, &self.settings)), link)?;
-            self.set_button_kind_quietly(menu, index, crate::menu::ButtonKind::Chapter);
+            self.set_button_kind_quietly(menu, index, ButtonKind::Chapter);
         }
         Ok(())
     }
 
     /// Marks button `index` of `menu` as `kind` (a button just added, so it exists).
-    fn set_button_kind_quietly(
-        &mut self,
-        menu: MenuId,
-        index: usize,
-        kind: crate::menu::ButtonKind,
-    ) {
+    fn set_button_kind_quietly(&mut self, menu: MenuId, index: usize, kind: ButtonKind) {
         if let Some(button) = self
             .menu_mut(menu)
             .and_then(|menu| menu.buttons.get_mut(index))
@@ -516,7 +765,7 @@ impl Project {
             let label = or_default(&labels.previous, self.words.previous());
             let index =
                 self.add_button(menu, label, Some(placed(PREVIOUS, &self.settings)), link)?;
-            self.set_button_kind_quietly(menu, index, crate::menu::ButtonKind::Previous);
+            self.set_button_kind_quietly(menu, index, ButtonKind::Previous);
         }
         if let Some(target) = next {
             let link = Link::Menu {
@@ -525,7 +774,7 @@ impl Project {
             };
             let label = or_default(&labels.next, self.words.next());
             let index = self.add_button(menu, label, Some(placed(NEXT, &self.settings)), link)?;
-            self.set_button_kind_quietly(menu, index, crate::menu::ButtonKind::Next);
+            self.set_button_kind_quietly(menu, index, ButtonKind::Next);
         }
         Ok(())
     }
@@ -802,6 +1051,191 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// What the buttons of a page are for and where they lead: "c3" a chapter, "p0" / "n2" the Previous / Next button
+    /// to that page of `pages`, "-" anything else.
+    fn page_shape(project: &Project, pages: &[MenuId], page: MenuId) -> String {
+        use crate::menu::ButtonKind;
+        let Some(menu) = project.menu(page) else {
+            return "gone".to_owned();
+        };
+        let words: Vec<String> = menu
+            .buttons
+            .iter()
+            .map(|button| match (button.kind, &button.link) {
+                (ButtonKind::Chapter, Link::Timeline { chapter, .. }) => format!("c{chapter}"),
+                (kind @ (ButtonKind::Next | ButtonKind::Previous), Link::Menu { id, .. }) => {
+                    let to = pages.iter().position(|page| page == id);
+                    let turn = if kind == ButtonKind::Next { "n" } else { "p" };
+                    to.map_or_else(|| format!("{turn}?"), |to| format!("{turn}{to}"))
+                }
+                _ => "-".to_owned(),
+            })
+            .collect();
+        words.join(" ")
+    }
+
+    /// M6.891: a filled chapter index filled again keeps its pages and follows the timeline's chapters: the same
+    /// pages for the same chapters (they were added once more each time), the last page whole again and more pages for
+    /// more, fewer for fewer.
+    #[test]
+    fn filling_an_index_again_uses_its_pages_again() -> Result<(), Box<dyn Error>> {
+        use crate::menu::ButtonKind;
+        let (mut project, timeline) = project_with_chapters(8)?;
+        let main = project.add_menu(Some("Main".to_owned()))?;
+        let menu = project.add_menu(Some("Scenes".to_owned()))?;
+        let first = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        for (kind, link) in [
+            (ButtonKind::Chapter, first),
+            (ButtonKind::Chapter, Link::NotSet),
+            (ButtonKind::Chapter, Link::NotSet),
+            (ButtonKind::Previous, Link::NotSet),
+            (ButtonKind::Next, Link::NotSet),
+            (
+                ButtonKind::Main,
+                Link::Menu {
+                    id: main,
+                    button: None,
+                },
+            ),
+        ] {
+            let index = project.add_button(menu, format!("{kind:?}"), None, link)?;
+            project.set_button_kind_quietly(menu, index, kind);
+        }
+        let shapes = |project: &Project, pages: &[MenuId]| -> Vec<String> {
+            let shape = |page: &MenuId| page_shape(project, pages, *page);
+            pages.iter().map(shape).collect()
+        };
+        let fill = |project: &mut Project, from: MenuId| {
+            let filled = project.fill_chapter_index_pages(from);
+            filled.map_err(|error| format!("{error:?}"))
+        };
+        let eight = ["c0 c1 c2 n1 -", "c3 c4 c5 p0 n2 -", "c6 c7 p1 -"];
+        let pages = fill(&mut project, menu)?;
+        assert_eq!(shapes(&project, &pages), eight);
+        // What the user did to a page stays.
+        let own = crate::menu::Rect {
+            x: 10,
+            y: 20,
+            w: 90,
+            h: 40,
+        };
+        project.menu_mut(pages[1]).ok_or("no page")?.buttons[0].rect = own;
+        assert_eq!(fill(&mut project, menu)?, pages);
+        assert_eq!(shapes(&project, &pages), eight);
+        assert_eq!(project.menus.len(), 4);
+        assert_eq!(
+            project.menu(pages[1]).ok_or("no page")?.buttons[0].rect,
+            own
+        );
+
+        // Three chapters more: the last page is whole again, and a page comes after it.
+        for n in 8..11 {
+            let _ = project.add_chapter(timeline, Tick(n * 1000), None)?;
+        }
+        let more = fill(&mut project, menu)?;
+        assert_eq!(more[..3], pages[..]);
+        assert_eq!(
+            shapes(&project, &more),
+            [
+                "c0 c1 c2 n1 -",
+                "c3 c4 c5 p0 n2 -",
+                "c6 c7 c8 p1 n3 -",
+                "c9 c10 p2 -"
+            ]
+        );
+        assert_eq!(project.menus.len(), 5);
+        // From a later page on, the pages before it stay as they are.
+        assert_eq!(fill(&mut project, more[2])?, more[2..]);
+        assert_eq!(page_shape(&project, &more, more[1]), "c3 c4 c5 p0 n2 -");
+        assert_eq!(page_shape(&project, &more, more[2]), "c6 c7 c8 p1 n3 -");
+        assert_eq!(project.menus.len(), 5);
+
+        // Down to five chapters: two pages.
+        for n in (5..11).rev() {
+            project.remove_chapter(timeline, n)?;
+        }
+        let fewer = fill(&mut project, menu)?;
+        assert_eq!(fewer, pages[..2]);
+        assert_eq!(shapes(&project, &fewer), ["c0 c1 c2 n1 -", "c3 c4 p0 -"]);
+        assert_eq!(project.menus.len(), 3);
+        // And from the last page, which had lost its Next button, up again.
+        for n in 5..8 {
+            let _ = project.add_chapter(timeline, Tick(n * 1000), None)?;
+        }
+        let again = fill(&mut project, fewer[1])?;
+        let all = [&[menu], &again[..]].concat();
+        assert_eq!(shapes(&project, &all), eight);
+        Ok(())
+    }
+
+    /// M6.891: the same with the menus Create Multi-Page Chapter Index makes without a template, which are menus of
+    /// their own; another timeline's index that the last page leads to stays as it is.
+    #[test]
+    fn an_index_of_menus_of_their_own_goes_on_in_the_same_menus() -> Result<(), Box<dyn Error>> {
+        use crate::menu::ButtonKind;
+        let (mut project, timeline) = project_with_chapters(8)?;
+        let labels = ChapterIndexLabels::default();
+        let made = project.create_chapter_index(timeline, "Index", Some(6), &labels)?;
+        assert_eq!(made.len(), 2);
+        for n in 8..14 {
+            let _ = project.add_chapter(timeline, Tick(n * 1000), None)?;
+        }
+        let pages = project
+            .fill_chapter_index_pages(made[0])
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(pages[..2], made[..]);
+        let shape = |page: usize| page_shape(&project, &pages, pages[page]);
+        assert_eq!(
+            [shape(0), shape(1), shape(2)],
+            [
+                "c0 c1 c2 c3 c4 c5 n1",
+                "c6 c7 c8 c9 c10 c11 p0 n2",
+                "c12 c13 p1"
+            ]
+        );
+        let names: Vec<&str> = project.menus.values().map(|menu| &*menu.name).collect();
+        assert_eq!(names, ["Index 1", "Index 2", "Index 3"]);
+        assert!(project.menus.values().all(|menu| menu.page_of.is_none()));
+        // The second page, laid out for two chapters, has the places of six.
+        for page in &pages[..2] {
+            let rects: Vec<_> = project.menu(*page).ok_or("no page")?.buttons[..6]
+                .iter()
+                .map(|button| button.rect)
+                .collect();
+            assert_eq!(rects, chapter_grid(6));
+        }
+
+        // Another timeline's index after this one is not a page of it.
+        let movie = project.timeline(timeline).ok_or("no timeline")?.video;
+        let other = project.add_timeline(movie, None)?;
+        let extra = project.create_chapter_index(other, "Extras", None, &labels)?;
+        let (last, extra) = (pages[2], extra[0]);
+        for (from, to, kind) in [
+            (last, extra, ButtonKind::Next),
+            (extra, last, ButtonKind::Previous),
+        ] {
+            let link = Link::Menu {
+                id: to,
+                button: None,
+            };
+            let index = project.add_button(from, "Turn".to_owned(), None, link)?;
+            project.set_button_kind_quietly(from, index, kind);
+        }
+        let before = project.menu(extra).cloned();
+        assert_eq!(
+            project
+                .fill_chapter_index_pages(made[0])
+                .map_err(|error| format!("{error:?}"))?,
+            pages
+        );
+        assert_eq!(project.menu(extra).cloned(), before);
+        assert_eq!(page_shape(&project, &pages, last), "c12 c13 p1 n?");
         Ok(())
     }
 

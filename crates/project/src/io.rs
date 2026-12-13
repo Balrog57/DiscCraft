@@ -279,7 +279,8 @@ fn find_moved(object: &mut Map<String, Value>, key: &str, relative_key: &str, fo
 
 /// An asset whose recorded path is gone but whose relative path from `folder` names a file takes that file (and is
 /// no longer offline): the project was moved together with its media. The pictures of its picture subtitles (an
-/// image script's) that are gone too are looked for in the same place relative to the moved file.
+/// image script's) that are gone too are looked for in the same place relative to the moved file. An asset is offline
+/// when its file is gone now, whatever it was when the project was saved (M6.885).
 fn find_moved_assets(value: &mut Value, folder: &Path) {
     // The disc label (M6.509), likewise.
     if let Some(settings) = settings_mut(value) {
@@ -302,6 +303,7 @@ fn find_moved_assets(value: &mut Value, folder: &Path) {
         }
         let old = asset.get("path").and_then(Value::as_str).map(PathBuf::from);
         let gone = old.as_ref().is_none_or(|path| !path.exists());
+        let _ = asset.insert("offline".to_string(), Value::Bool(gone));
         if !gone {
             continue;
         }
@@ -545,6 +547,18 @@ mod tests {
             moved.join("media").join("clip.png")
         );
         assert!(!found.offline);
+
+        // M6.885: a file that went away since the project was saved is offline, and is not once it is back.
+        let clip = moved.join("media").join("clip.png");
+        let away = moved.join("clip.png");
+        save(&loaded, &moved.join("sample.dcproj"))?;
+        fs::rename(&clip, &away)?;
+        let gone = load(&moved.join("sample.dcproj"))?;
+        assert!(gone.assets.get(&asset).ok_or("asset")?.offline);
+        save(&gone, &moved.join("sample.dcproj"))?;
+        fs::rename(&away, &clip)?;
+        let back = load(&moved.join("sample.dcproj"))?;
+        assert!(!back.assets.get(&asset).ok_or("asset")?.offline);
 
         // A copy whose original is still there keeps the recorded path (as Premiere and Encore do).
         let copy = root.join("copy");

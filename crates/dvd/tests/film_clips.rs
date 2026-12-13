@@ -35,6 +35,7 @@ fn lumas(title: &TitleStreams) -> Vec<u8> {
         .collect()
 }
 
+/// M6.883: and so do clips of film whose transcode settings are automatic, which go on as film too.
 #[test]
 fn film_clips_play_as_long_as_the_timeline_has_them() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -52,11 +53,7 @@ fn film_clips_play_as_long_as_the_timeline_has_them() {
             .arg(&video)
             .status();
         assert!(made.is_ok_and(|status| status.success()));
-        let asset = project.add_asset(&video).unwrap();
-        let found = project.assets.get_mut(&asset).unwrap();
-        found.transcode_kbps = Some(4000);
-        found.transcode_film = true;
-        asset
+        project.add_asset(&video).unwrap()
     });
     // Frames of 29.97 a second: clips of no whole number of film pictures, one of a frame and one of two, and the last
     // whole (three seconds are 72 pictures, 90 frames).
@@ -75,7 +72,33 @@ fn film_clips_play_as_long_as_the_timeline_has_them() {
         starts.push(starts.last().unwrap() + end.unwrap_or(90) - start);
     }
     let timeline = timeline_of(&mut project, colors, &trims, &starts);
-    assert_clips_start(&mut project, timeline, &dir.join("cache"), &starts);
+    let cache = dir.join("cache");
+    assert_clips_start(&mut project, timeline, &cache, &starts);
+    for asset in colors {
+        let found = project.assets.get_mut(&asset).unwrap();
+        found.transcode_kbps = Some(4000);
+        found.transcode_film = true;
+    }
+    assert_clips_start(&mut project, timeline, &cache, &starts);
+
+    // Another preset makes 29.97 pictures a second, and so do frames that are to be blended.
+    let film = |project: &Project| {
+        let title = load_title_streams(project, &cache, &mut |_, _| {})
+            .unwrap()
+            .remove(0);
+        let mut pictures = title.video.pictures.iter();
+        pictures.any(|picture| picture.repeat_first_field)
+    };
+    assert!(film(&project));
+    for asset in colors {
+        project.assets.get_mut(&asset).unwrap().transcode_film = false;
+    }
+    assert!(!film(&project));
+    for asset in colors {
+        let found = project.assets.get_mut(&asset).unwrap();
+        (found.transcode_kbps, found.frame_blend) = (None, true);
+    }
+    assert!(!film(&project));
 }
 
 /// A timeline of clips that take turns with the two assets, cut to `trims` and starting on the frames `starts`.

@@ -13,5 +13,8 @@ disccraft-nav.workspace = true
 disccraft-menu.workspace = true
 disccraft-dvd.workspace = true
 
+[dev-dependencies]
+disccraft-test-support.workspace = true
+
 [lints]
 workspace = true
