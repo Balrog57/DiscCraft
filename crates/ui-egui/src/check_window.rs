@@ -291,9 +291,12 @@ impl DiscCraftApp {
 
     /// Draw the results grid: the item's name and its problem; several problems fold under "n errors" (Encore).
     fn draw_results_grid(ui: &mut egui::Ui, rows: &[CheckRow]) {
+        let column_width = (ui.available_width() - 12.0) * 0.5;
         let _ = crate::theme::table("check_results")
+            .max_col_width(column_width)
             .num_columns(2)
             .show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 let _ = ui.strong(tl!("Name"));
                 let _ = ui.strong(tl!("Problem"));
                 ui.end_row();
@@ -1058,6 +1061,25 @@ mod tests {
         assert_eq!(texts, ["The menu has no buttons.", "something else"]);
         set_current(Language::Ja);
         Ok(())
+    }
+
+    #[test]
+    fn long_problem_fits_the_results_grid() {
+        let message = "Require LPCM for FLAC stopped Dolby Digital fallback. ".repeat(5);
+        let rows = [super::CheckRow {
+            name: "Timeline 1".to_owned(),
+            problems: vec![("error".to_owned(), message)],
+        }];
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(680.0);
+                crate::DiscCraftApp::draw_results_grid(ui, &rows);
+                assert!(ui.min_rect().width() <= 681.0);
+            });
+            output.textures_delta.clear();
+        }
     }
 
     /// M6.601 (a tester's crash): clicking "n errors" in the results opens the item's problems under it. It panicked:
