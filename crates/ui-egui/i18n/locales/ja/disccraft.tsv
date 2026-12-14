@@ -1357,6 +1357,8 @@
 	Set the size, color, font and style of the whole text instead	代わりにテキスト全体のサイズ、色、フォント、スタイルを設定します
 	Blu-ray codec:	Blu-ray コーデック:
 	Keep source video	元の映像を維持
+	Require LPCM for FLAC	FLAC は LPCM のみ許可
+	Stop if a FLAC file on a timeline audio track would be converted to Dolby Digital. Use a whole compatible file or clear this option to allow conversion.	タイムラインの音声トラックの FLAC ファイルが Dolby Digital に変換される場合は停止します。対応するファイルを丸ごと使うか、この設定をオフにして変換を許可してください。
 	Reject audio truncation	音声を途中で切らない
 	Stop if a title clip cannot be copied at its exact source frame rate. A clip's own transcode preset still applies.	タイトルのクリップを元のフレームレートのままコピーできない場合は停止します。クリップごとに指定したトランスコード設定は適用されます。
 	Stop if the build would drop audio units at or beyond the end of the video.	映像の終了時刻以降に始まる音声データが出力から除かれる場合は停止します。

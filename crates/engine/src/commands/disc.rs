@@ -172,6 +172,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         journal: true,
     },
     CommandSpec {
+        id: "disc.setBlurayRequireFlacLpcm",
+        label: "Require LPCM for FLAC",
+        menu: &["Disc"],
+        shortcut: None,
+        params: r#"{"on": bool}"#,
+        enabled: always_enabled,
+        run: run_set_bluray_require_flac_lpcm,
+        journal: true,
+    },
+    CommandSpec {
         id: "disc.setBluraySourceVideoOnly",
         label: "Keep Blu-ray Source Video Unless Transcode Is Selected",
         menu: &["Disc"],
@@ -513,6 +523,17 @@ fn run_set_bluray_reject_audio_tail(session: &mut Session, params: &Value) -> Co
     Ok(empty_object())
 }
 
+fn run_set_bluray_require_flac_lpcm(session: &mut Session, params: &Value) -> CommandResult {
+    let on = req_value(params, "on")?
+        .as_bool()
+        .ok_or_else(|| "parameter \"on\" must be a boolean".to_string())?;
+    if on && session.project.settings.kind != DiscKind::BluRay {
+        return Err("Select a Blu-ray project first".to_string());
+    }
+    session.project.settings.bd_require_flac_lpcm = on;
+    Ok(empty_object())
+}
+
 fn run_set_bluray_source_video_only(session: &mut Session, params: &Value) -> CommandResult {
     let on = req_value(params, "on")?
         .as_bool()
@@ -839,6 +860,25 @@ mod tests {
             let read: disccraft_project::BdVideo = serde_json::from_value(json!(old))?;
             assert_eq!(read.id(), now);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn flac_lpcm_is_a_separate_blu_ray_option() -> Result<(), Box<dyn Error>> {
+        let mut session = Session::new();
+        let command = "disc.setBlurayRequireFlacLpcm";
+        let initial = serde_json::to_string(&session.project.settings)?;
+        assert!(!initial.contains("bdRequireFlacLpcm"));
+        assert!(session.execute(command, &json!({"on": true})).is_err());
+        session.execute("file.new", &json!({"kind": "bluRay"}))?;
+        assert!(session.execute(command, &json!({"on": "yes"})).is_err());
+        session.execute(command, &json!({"on": true}))?;
+        let saved = serde_json::to_string(&session.project.settings)?;
+        let read: disccraft_project::DiscSettings = serde_json::from_str(&saved)?;
+        assert!(read.bd_require_flac_lpcm);
+        assert!(!read.bd_reject_audio_tail && !read.bd_source_video_only);
+        session.execute(command, &json!({"on": false}))?;
+        assert!(!session.project.settings.bd_require_flac_lpcm);
         Ok(())
     }
 

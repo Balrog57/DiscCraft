@@ -67,6 +67,15 @@ for an HD Blu-ray.
 A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
 its check box before building (in SD neither can be turned on).
 
+### Require LPCM for FLAC
+
+On SD and HD Blu-ray, select **Require LPCM for FLAC** in the **Disc** panel to stop the build if a timeline
+audio track uses a standalone FLAC file that would be converted to Dolby Digital. Project Check flags incompatible
+files and edits, including a FLAC joined to another clip. A decode failure during the build also stops the export.
+Use a whole compatible file at 48, 96 or 192 kHz. To allow the ordinary conversion, clear the box (off by default).
+This option checks the choice of codec. It does not check the number of samples or cover audio embedded in video,
+menu sound or DVD. **Reject audio truncation** remains independent.
+
 For format references and source-to-disc checks, see [Blu-ray format qualification](../../bluray-format-qualification.md).
 
 ## 16.1 Pop-up Menus

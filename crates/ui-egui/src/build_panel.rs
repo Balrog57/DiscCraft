@@ -691,6 +691,7 @@ impl DiscCraftApp {
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     crate::theme::status_label(ui, crate::theme::Status::Error, error.as_str());
                 });
         });

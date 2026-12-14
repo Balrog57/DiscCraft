@@ -171,6 +171,9 @@ pub struct DiscSettings {
     /// This does not disable transcoding or override an explicit timeline edit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bd_reject_audio_tail: bool,
+    /// Refuse the Dolby Digital fallback for FLAC files on Blu-ray timeline audio tracks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_require_flac_lpcm: bool,
     /// For an HD Blu-ray, keep a title clip's video or require an explicit transcode preset.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bd_source_video_only: bool,
