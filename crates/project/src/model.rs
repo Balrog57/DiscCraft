@@ -167,6 +167,9 @@ pub struct DiscSettings {
     /// M10.39).
     #[serde(default, skip_serializing_if = "BdCodec::is_auto")]
     pub bd_codec: BdCodec,
+    /// Encode four cycles per playlist for short, endlessly repeating HD motion backgrounds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bd_group_menu_loops: bool,
     /// Fail if the Blu-ray HD multiplexer would discard audio units at the end of a title.
     /// This does not disable transcoding or override an explicit timeline edit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

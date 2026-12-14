@@ -316,6 +316,17 @@ impl DiscCraftApp {
                     serde_json::json!({ "codec": codec.id() }),
                 );
             }
+            let mut group = settings.bd_group_menu_loops;
+            if ui.add_enabled_ui(settings.bd_video.hd().is_some() || group, |ui| {
+                ui.check(&mut group, tl!("Group menu loops")).tip(tl!(
+                    "Play four cycles before restarting short HD video menus (up to 8 seconds, looping forever from the start). Uses more disc space. A pause can still occur at restart."
+                ))
+            }).inner.changed() {
+                let _ = self.run_command(
+                    "disc.setBlurayGroupMenuLoops",
+                    serde_json::json!({ "on": group }),
+                );
+            }
             self.bluray_guard_rows(ui, &settings);
         }
 
@@ -4180,6 +4191,28 @@ pub(crate) fn fps_text(fps: f64) -> String {
 mod tests {
     use super::{frame_rate_text, frame_size};
     use disccraft_project::VideoStandard;
+
+    #[test]
+    fn grouping_menu_loops_is_opt_in_and_undoable() {
+        use crate::i18n::tl;
+        use crate::workspace::{DockLayout, Panel};
+        use craft_behavior::dock::Node;
+        use serde_json::json;
+
+        let mut window = crate::ui_test::Window::new();
+        window.run("file.new", json!({ "kind": "bluRay" }));
+        window.run("disc.setBlurayVideo", json!({ "video": "1080p23.976" }));
+        window.app.dock.reset(&DockLayout::new(
+            Some(Node::tabs(vec![Panel::Disc], 0)),
+            Vec::new(),
+        ));
+        let _ = window.settle();
+        assert!(!window.app.session.project.settings.bd_group_menu_loops);
+        let _ = window.click(tl!("Group menu loops"));
+        assert!(window.app.session.project.settings.bd_group_menu_loops);
+        window.app.undo();
+        assert!(!window.app.session.project.settings.bd_group_menu_loops);
+    }
 
     #[test]
     fn bluray_guards_can_be_saved_undone_and_cleared_on_sd() {

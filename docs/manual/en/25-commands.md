@@ -556,6 +556,8 @@ prints, made from DiscCraft's commands.
   `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Set Blu-ray Codec (Disc)  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayGroupMenuLoops` — Group Blu-ray Menu Loops (Disc)  
+  `{"on": bool}`
 - `disc.setBlurayRejectAudioTail` — Reject Blu-ray Audio Truncation (Disc)  
   `{"on": bool}`
 - `disc.setBluraySourceVideoOnly` — Keep Blu-ray Source Video Unless Transcode Is Selected (Disc)  

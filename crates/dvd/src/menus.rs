@@ -385,6 +385,39 @@ pub struct HdMotionMenu {
     pub loop_start: Option<i64>,
 }
 
+/// Keep button handling in one playlist for several cycles. Bound both the extra
+/// space and the render work. Never change a timed action or replay an intro.
+fn hd_cycles(enabled: bool, menu: &Menu) -> usize {
+    if enabled
+        && matches!(
+            menu.background,
+            MenuBackground::Video { seconds: 1..=8, .. }
+        )
+        && menu.effective_loops() == disccraft_project::MenuLoops::Forever
+        && menu.effective_loop_point().is_none()
+        && menu.end_action == disccraft_project::Link::NotSet
+        && !menu.popup
+    {
+        4
+    } else {
+        1
+    }
+}
+
+/// Round cumulative boundaries so fractional frame rates do not drift from the
+/// repeated PCM. Each cycle starts again at source picture zero.
+fn hd_cycle_frames(seconds: f64, rate: (u32, u32), cycles: usize) -> Result<Vec<u64>, DvdError> {
+    let mut previous = 0;
+    (1..=cycles)
+        .map(|i| {
+            let boundary = hd_frame_count(seconds * i as f64, rate)?;
+            let frames = boundary - previous;
+            previous = boundary;
+            Ok(frames)
+        })
+        .collect()
+}
+
 /// Encodes one play of a motion menu (see [`Menu::is_motion`]) as H.264 of `options`' size and rate (an HD
 /// Blu-ray disc's menus): its video background (each frame read at that size), or its still picture with the motion
 /// buttons playing, and its audio. A play made before with the same options (File ▸ Render ▸ Motion Menu, or an
@@ -409,7 +442,9 @@ pub fn encode_hd_motion_menu(
         MotionSource::Video { seconds, .. } | MotionSource::Still { seconds } => seconds,
     };
     let rate = (options.fps_num, options.fps_den);
-    let frames = hd_frame_count(seconds, rate).map_err(|err| invalid_menu(menu, err))?;
+    let cycles = hd_cycles(project.settings.bd_group_menu_loops, menu);
+    let lengths = hd_cycle_frames(seconds, rate, cycles).map_err(|err| invalid_menu(menu, err))?;
+    let frames = lengths.iter().sum();
     let play = Play::open(project, menu, source, PlayFormat::Hd(options));
     // Also with a play kept in the cache: the buttons' geometry and highlight.
     let first = play.first().map_err(|err| unsupported_menu(menu, err))?;
@@ -419,7 +454,7 @@ pub fn encode_hd_motion_menu(
         Some(kept) => kept,
         None => {
             let (data, units) = play
-                .hd_video(options, frames, loop_frame)
+                .hd_video(options, &lengths, loop_frame)
                 .map_err(|err| unsupported_menu(menu, err))?;
             if let Some(cache) = &cache {
                 cache.store(options.codec, &data, &units);
@@ -427,7 +462,13 @@ pub fn encode_hd_motion_menu(
             (data, units)
         }
     };
-    let audio = menu_audio(&context, menu, seconds)?;
+    let mut audio = menu_audio(&context, menu, seconds)?;
+    if cycles > 1
+        && let Some(track) = &mut audio
+    {
+        // Repeat PCM before the muxer pads its last 5 ms packet.
+        track.data = track.data.repeat(cycles);
+    }
     Ok(HdMotionMenu {
         first,
         data,
@@ -1236,6 +1277,49 @@ mod tests {
     use super::{encode_letterbox_spu, encode_menu_spu, frame_count, letterbox_line};
     use crate::DvdError;
     use disccraft_ifo::Standard;
+
+    #[test]
+    fn only_short_unbounded_hd_backgrounds_are_grouped() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{AssetId, Link, MenuBackground, MenuLoops, Project, Tick};
+        let mut project = Project::default();
+        let id = project.add_menu(None)?;
+        let menu = project.menu_mut(id).ok_or("missing menu")?;
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        let background = |seconds| MenuBackground::Video {
+            asset: AssetId(1),
+            seconds,
+            layers: None,
+        };
+        menu.background = background(8);
+        assert_eq!(super::hd_cycles(false, menu), 1);
+        assert_eq!(super::hd_cycles(true, menu), 4);
+        menu.loop_point = Some(Tick(254_016_000_000));
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        menu.loop_point = None;
+        menu.loops = Some(MenuLoops::Times(2));
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        menu.loops = Some(MenuLoops::Forever);
+        menu.end_action = Link::Stop;
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        menu.end_action = Link::NotSet;
+        menu.popup = true;
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        menu.popup = false;
+        menu.background = background(9);
+        assert_eq!(super::hd_cycles(true, menu), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_hd_cycles_round_the_whole_duration() -> Result<(), DvdError> {
+        assert_eq!(
+            super::hd_cycle_frames(8.0, (24000, 1001), 4)?,
+            [192, 192, 191, 192]
+        );
+        assert_eq!(super::hd_cycle_frames(8.0, (25, 1), 4)?, [200; 4]);
+        assert_eq!(super::hd_cycle_frames(8.0, (24000, 1001), 1)?, [192]);
+        Ok(())
+    }
 
     #[test]
     fn frame_count_for_standards() -> Result<(), DvdError> {

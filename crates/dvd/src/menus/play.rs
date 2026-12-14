@@ -148,18 +148,20 @@ impl<'a> Play<'a> {
     pub(super) fn hd_video(
         &self,
         options: &HdOptions,
-        frames: u64,
+        lengths: &[u64],
         loop_frame: Option<u64>,
     ) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
         let mut encoder = H264Frames::of_fields(options, self.top_first()?)?;
         if let Some(frame) = loop_frame {
             encoder.set_gop_starts(&[frame])?;
         }
-        self.each(
-            0..frames,
-            &|drawn| Ok(drawn.rgb),
-            &mut |_, rgb: &Vec<u8>| encoder.push_rgb(rgb),
-        )?;
+        for &frames in lengths {
+            self.each(
+                0..frames,
+                &|drawn| Ok(drawn.rgb),
+                &mut |_, rgb: &Vec<u8>| encoder.push_rgb(rgb),
+            )?;
+        }
         encoder.finish()
     }
 

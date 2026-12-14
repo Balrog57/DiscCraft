@@ -1880,6 +1880,9 @@ xmp:tiff	Copyright	著作権
 	Set Audio Track Stream	オーディオトラックのストリームを設定
 	Set Auto Activate	自動で決定を設定
 	Set Blu-ray Codec	Blu-ray のコーデックを設定
+	Group Blu-ray Menu Loops	Blu-ray メニューのループをまとめる
+	Group menu loops	メニューのループをまとめる
+	Play four cycles before restarting short HD video menus (up to 8 seconds, looping forever from the start). Uses more disc space. A pause can still occur at restart.	先頭から無限に繰り返す 8 秒以内の HD 動画メニューを 4 回分まとめて再生します。ディスクの使用量が増え、再開時には一時停止することがあります。
 	Reject Blu-ray Audio Truncation	Blu-ray の音声を途中で切らない
 	Keep Blu-ray Source Video Unless Transcode Is Selected	トランスコードを選ばない限り Blu-ray の元の映像を維持
 	Set Blu-ray Video	Blu-ray のビデオを設定

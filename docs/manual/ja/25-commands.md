@@ -552,6 +552,8 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
   `{"asset": id (a video asset)}`
 - `disc.setBlurayCodec` — Blu-ray のコーデックを設定（ディスク）  
   `{"codec": "auto"|"h264"|"mpeg2"}`
+- `disc.setBlurayGroupMenuLoops` — Blu-ray メニューのループをまとめる（ディスク）  
+  `{"on": bool}`
 - `disc.setBlurayRejectAudioTail` — Blu-ray の音声を途中で切らない（ディスク）  
   `{"on": bool}`
 - `disc.setBluraySourceVideoOnly` — トランスコードを選ばない限り Blu-ray の元の映像を維持（ディスク）  

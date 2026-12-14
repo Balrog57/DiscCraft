@@ -69,6 +69,19 @@ its check box before building (in SD neither can be turned on).
 
 For format references and source-to-disc checks, see [Blu-ray format qualification](../../bluray-format-qualification.md).
 
+### Group menu loops
+
+Some players pause video, music and button input when restarting a motion menu playlist.
+On an HD Blu-ray, **Disc → Group menu loops** encodes four cycles in one continuous clip.
+An eight-second background then restarts its playlist about every 32 seconds. A pause can
+still occur at that restart. This option is off by default and increases rendering time
+and disc usage for affected menus.
+
+It applies to non-popup video backgrounds of one to eight seconds that loop forever from
+the beginning without an end action. The menu soundtrack repeats with the picture. At
+fractional frame rates, each boundary is rounded to the nearest frame of the whole clip.
+Menus with an intro, finite loops, still backgrounds, DVD and SD Blu-ray keep their usual timing.
+
 ## 16.1 Pop-up Menus
 
 A pop-up menu is a menu that a Blu-ray shows over the playing video without stopping it. The remote's pop-up menu
