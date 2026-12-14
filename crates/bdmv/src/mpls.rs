@@ -7,9 +7,29 @@
 
 use crate::{BdmvError, Reader, Stream, StreamCoding, VERSION, len_u32, patch_u32};
 
+/// Four-bit ConnectionCondition of a main-path play item.
+/// Preserve other values when reading discs, without interpreting their timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionCondition(u8);
+
+impl ConnectionCondition {
+    /// Ordinary start, including the first item in a playlist.
+    pub const NON_SEAMLESS: Self = Self(1);
+    /// Seamless connection with a new time base. The caller must qualify the streams.
+    pub const SEAMLESS: Self = Self(5);
+}
+
+impl Default for ConnectionCondition {
+    fn default() -> Self {
+        Self::NON_SEAMLESS
+    }
+}
+
 /// One play item: a span of one clip.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayItem {
+    /// How this item follows the preceding one.
+    pub connection: ConnectionCondition,
     /// Clip_Information_file_name, e.g. `*b"00001"`.
     pub clip: [u8; 5],
     /// Start time in 45 kHz units.
@@ -275,7 +295,7 @@ fn write_play_item(buf: &mut Vec<u8>, item: &PlayItem) -> Result<(), BdmvError> 
     body.extend_from_slice(b"M2TS");
 
     // 11 reserved bits, 1 IsMultiAngle bit, 4 ConnectionCondition bits.
-    body.extend_from_slice(&0x0001u16.to_be_bytes());
+    body.extend_from_slice(&u16::from(item.connection.0).to_be_bytes());
     body.push(0);
     body.extend_from_slice(&item.in_time.to_be_bytes());
     body.extend_from_slice(&item.out_time.to_be_bytes());
@@ -506,6 +526,7 @@ fn read_play_item(r: &mut Reader<'_>) -> Result<PlayItem, BdmvError> {
 
     let streams = read_stn_table(r)?;
     Ok(PlayItem {
+        connection: ConnectionCondition((flags & 15) as u8),
         clip,
         in_time,
         out_time,
@@ -764,6 +785,7 @@ mod tests {
         PlayList {
             sub_paths: Vec::new(),
             items: vec![PlayItem {
+                connection: ConnectionCondition::default(),
                 clip: *b"00001",
                 in_time: 0,
                 out_time: 45_000,
@@ -844,6 +866,22 @@ mod tests {
         // (The video's aspect is not in a playlist: the audio streams are compared.)
         let read = read_mpls(&bytes).unwrap();
         assert_eq!(read.items[0].streams.audio, playlist.items[0].streams.audio);
+    }
+
+    #[test]
+    fn play_item_connections_round_trip() {
+        let mut list = sample_playlist();
+        let mut next = list.items[0].clone();
+        next.connection = ConnectionCondition::SEAMLESS;
+        list.items.push(next);
+        let mut bytes = write_mpls(&list).unwrap();
+        let first = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize + 10;
+        let second = first + 2 + usize::from(u16::from_be_bytes([bytes[first], bytes[first + 1]]));
+        assert_eq!(bytes[first + 12], 1);
+        assert_eq!(bytes[second + 12], 5);
+        assert_eq!(write_mpls(&read_mpls(&bytes).unwrap()).unwrap(), bytes);
+        bytes[second + 12] = 6;
+        assert_eq!(write_mpls(&read_mpls(&bytes).unwrap()).unwrap(), bytes);
     }
 
     #[test]
