@@ -567,6 +567,11 @@ fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec
     out.copy(&whole, bits.at, end);
     out.bit(true);
     out.align(false);
+    // (After the NAL unit's header, the profile and the constraints.)
+    let sps = h264_sps::parse(set.get(1..)?)?;
+    if let Some(level) = keeps.and_then(|keeps| level_for(&sps, keeps.frames)) {
+        *out.bytes.get_mut(3)? = level;
+    }
     let mut made = Vec::with_capacity(out.bytes.len() + 8);
     escape(&mut made, &out.bytes, &mut 0);
     Some((made, id))
@@ -639,6 +644,17 @@ fn keeps(set: &[u8], units: &[AccessUnit]) -> Option<Keeps> {
         late: u32::from(!sps.frame_mbs_only),
         frames: allowed(&sps).filter(|_| in_turn)?,
     })
+}
+
+/// The least level of a Blu-ray's at which a decoder keeps `frames` pictures of the size of `sps`, when its own level has
+/// room for fewer (M6.1087: 720p at level 3.1 in a title with a clip that keeps more than five).
+fn level_for(sps: &Sps, frames: u32) -> Option<u8> {
+    let has_room = |level| allowed(&Sps { level, ..*sps }).map(|most| most >= frames);
+    if has_room(sps.level)? {
+        return None;
+    }
+    let mut higher = [31, 32, 40].into_iter().filter(|level| *level > sps.level);
+    higher.find(|level| has_room(*level) == Some(true))
 }
 
 /// The most frames a decoder keeps at the level of `sps` (`MaxDpbFrames`, A.3.1 and Table A-1), those of a Blu-ray and
@@ -1554,6 +1570,30 @@ mod tests {
             };
             assert_eq!(allowed(&sps), Some(frames), "{level}: {height}");
         }
+    }
+
+    /// M6.1087: a parameter set that is told to keep more frames than its level allows says a level that does.
+    #[test]
+    fn a_level_has_room_for_the_frames_kept() {
+        let said = |level: u8, frames: u32| {
+            let mut set = CARD_FRAMES;
+            set[3] = level;
+            let keeps = Some(Keeps { late: 1, frames });
+            let (made, _) = with_hrd(&set, Some(true), keeps).unwrap();
+            assert_eq!(kept(&made).unwrap(), keeps);
+            h264_sps::parse(&made[1..]).unwrap().level
+        };
+        // Of 1080 lines: two at levels 3.1 and 3.2, four at 4 and 4.1.
+        assert_eq!(
+            [31, 32, 40, 41].map(|level| said(level, 2)),
+            [31, 32, 40, 41]
+        );
+        assert_eq!(
+            [31, 32, 40, 41].map(|level| said(level, 4)),
+            [40, 40, 40, 41]
+        );
+        // More than any allows, and a level that is not known: as it was.
+        assert_eq!([31, 41, 51].map(|level| said(level, 9)), [31, 41, 51]);
     }
 
     /// What is not a stream of DiscCraft's encoders stays as it is.

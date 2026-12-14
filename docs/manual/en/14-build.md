@@ -120,8 +120,8 @@ until the build finishes (including key operations and file drops).
 >   is minimized too
 > - Before it starts, a build that needs more room than the drive has free asks whether to go on
 > - The computer does not go to sleep until the build is finished (a closed lid still puts it to sleep, and so does
->   **Sleep** chosen by hand on Windows and macOS). On Linux this needs systemd or elogind, and you at the computer itself
->   (not over SSH, nor with the Flatpak)
+>   **Sleep** chosen by hand on Windows and macOS). On Linux this needs systemd or elogind (the Flatpak asks the desktop
+>   instead), and you at the computer itself, not over SSH
 > - If the build fails, the dialog explains why (use **Copy** to copy errors to the clipboard)
 > - Errors also remain in "Result"
 

@@ -56,15 +56,17 @@ impl SameTimes {
         if time >= until {
             return None;
         }
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, picture)) = last.as_ref().filter(|last| last.0 == from) {
-            return Some(Ok(picture.clone()));
+        let last = || self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = last().as_ref().filter(|last| last.0 == from).cloned();
+        if let Some((_, picture)) = known {
+            return Some(Ok(picture));
         }
         // (Not at its edge, and not years after it where it is the last of the file.)
         let into = (until.0.saturating_sub(from.0) / 2).min(TICKS_PER_SECOND / 50);
+        // (Nothing is held meanwhile: the thread may take up another conversion's that asks for it, too. M6.1106)
         let picture = ask(Tick(from.0.saturating_add(into)));
         if let Ok(picture) = &picture {
-            *last = Some((from, picture.clone()));
+            *last() = Some((from, picture.clone()));
         }
         Some(picture)
     }
@@ -170,6 +172,27 @@ mod tests {
         times.extend((0..20).map(|at| at * 10));
         assert_eq!(places(times), []);
         assert_eq!(places(Vec::new()), []);
+    }
+
+    /// M6.1106: while the picture is read, the thread may take up another conversion's that asks for one of them, too.
+    #[test]
+    fn one_is_asked_for_while_another_is_read() {
+        let (sender, done) = std::sync::mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let same = SameTimes {
+                places: vec![(Tick(70), Tick(80))],
+                last: Mutex::new(None),
+            };
+            let read = same.picture(Tick(75), |_| {
+                let inside = same.picture(Tick(75), |_| Err(1));
+                Err(inside.and_then(Result::err).unwrap_or(0))
+            });
+            let _ = sender.send(read.map(|read| read.map(drop)));
+        });
+        assert_eq!(
+            done.recv_timeout(disccraft_test_support::LONGEST_WAIT),
+            Ok(Some(Err(1)))
+        );
     }
 
     /// Clips that ffmpeg joins by copying have such pictures. (That the media reader takes turns with them shows only when it

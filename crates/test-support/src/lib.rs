@@ -1,7 +1,8 @@
 //! What DiscCraft's tests that compare with ffmpeg share (AGENTS.md rule 9, M9.67): where ffmpeg and ffprobe are, and
 //! where the fixtures they make are kept; and a folder of the temporary folder that goes when the test ends
 //! ([`TempDir`], M6.629); and a Blu-ray clip's transport stream written by hand ([`m2ts`], M6.736); and the
-//! files of a small `VIDEO_TS` folder ([`dvd_files`], M6.900). A dev-dependency only; nothing in the product uses it.
+//! files of a small `VIDEO_TS` folder ([`dvd_files`], M6.900); and what a reader costs of the processor ([`Effort`],
+//! M6.1101). A dev-dependency only; nothing in the product uses it.
 //!
 //! A tool is looked for as the tests always have, `DISCCRAFT_FFMPEG` / `DISCCRAFT_FFPROBE` first; without one, through
 //! craft-libs' oracle-test search ([`craft_media_testkit::tool`]: `CRAFT_MEDIA_FFMPEG` / `CRAFT_MEDIA_FFPROBE`, the
@@ -143,7 +144,9 @@ pub fn into_place(part: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 mod dvd;
+mod effort;
 pub use dvd::dvd_files;
+pub use effort::{Effort, LONGEST_WAIT};
 pub mod hostile;
 pub mod m2ts;
 

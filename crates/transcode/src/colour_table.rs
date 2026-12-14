@@ -184,11 +184,14 @@ fn table(color: ColorInfo, bits: u32, target: Matrix) -> Option<Arc<Table>> {
     type Made = ((ColorInfo, u32, Matrix), Arc<Table>);
     static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
     let key = (color, bits, target);
-    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, table)) = made.iter().find(|(of, _)| *of == key) {
+    let made = || MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, table)) = made().iter().find(|(of, _)| *of == key) {
         return Some(Arc::clone(table));
     }
+    // Made outside the lock: a pictures' thread that waits for its own part of it may take up another picture, which wants
+    // the table too (M6.1095).
     let table = Arc::new(Table::new(color, bits, target)?);
+    let mut made = made();
     made.insert(0, (key, Arc::clone(&table)));
     made.truncate(4);
     Some(table)
@@ -646,5 +649,39 @@ mod tests {
         assert_eq!(code(0, 65, 10), 0);
         assert_eq!(code(64, 65, 10), 1023);
         assert_eq!(code(64, 65, 8), 255);
+    }
+
+    /// M6.1095: films of other colours that are converted at the same time, on the same few threads, all get their tables.
+    /// (A thread that made one held the lock over them, and while it waited for a part of its work it took up another film's
+    /// picture, which waited for that lock.)
+    #[test]
+    fn tables_are_made_at_the_same_time() {
+        const FILMS: usize = 2;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2);
+        let pool = Arc::new(pool.build().unwrap());
+        // (More than are kept.)
+        let wanted: Vec<(ColorInfo, u32)> = colours()
+            .into_iter()
+            .flat_map(|color| [8, 10].map(|bits| (color, bits)))
+            .collect();
+        assert!(wanted.len() > 4);
+        let (done, ended) = std::sync::mpsc::channel();
+        for film in 0..FILMS {
+            let (pool, wanted, done) = (Arc::clone(&pool), wanted.clone(), done.clone());
+            let _ = std::thread::spawn(move || {
+                let target = [Matrix::Bt601, Matrix::Bt709][film];
+                for picture in 0..100 {
+                    let (color, bits) = wanted[picture % wanted.len()];
+                    assert!(pool.install(|| table(color, bits, target)).is_some());
+                    let pause = (film * 5 + picture * 7) % 11;
+                    std::thread::sleep(std::time::Duration::from_micros(pause as u64 * 300));
+                }
+                let _ = done.send(());
+            });
+        }
+        for film in 0..FILMS {
+            let limit = std::time::Duration::from_secs(60);
+            assert_eq!(ended.recv_timeout(limit), Ok(()), "{film} of {FILMS}");
+        }
     }
 }

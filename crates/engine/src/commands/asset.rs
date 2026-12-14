@@ -2,6 +2,7 @@ use crate::params::{opt_bool, opt_str, opt_u64, req_str, req_u64};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{AssetId, AssetKind};
 use serde_json::{Map, Number, Value};
+use std::io::Read as _;
 use std::path::Path;
 
 use super::{always_enabled, empty_object, object};
@@ -1158,6 +1159,15 @@ fn run_locate_transcoded(session: &mut Session, params: &Value) -> CommandResult
     Ok(result)
 }
 
+/// Whether the sound file at `path` is a container that may have several sounds (M6.1076): a Matroska file, an MP4, ….
+fn may_have_several(path: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut head));
+    // (By what is in it alone: a name does not say how many there are.)
+    let kind = AssetKind::from_contents(&head, Path::new(""), AssetKind::Other);
+    read.is_ok() && (kind == AssetKind::Video || head.get(4..8) == Some(b"ftyp"))
+}
+
 /// Probes the duration of a video or audio asset.
 fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "asset")?;
@@ -1177,7 +1187,13 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
             !disccraft_transcode::media_open(path)
                 && disccraft_transcode::ts_stream_types(path).is_some()
         };
-        if !disccraft_transcode::probe_ready(path) || unindexed_stream() {
+        // (M6.1076: so is a sound file whose streams are counted.)
+        let uncounted = || {
+            asset.kind == AssetKind::Audio
+                && !disccraft_transcode::media_open(path)
+                && may_have_several(path)
+        };
+        if !disccraft_transcode::probe_ready(path) || unindexed_stream() || uncounted() {
             disccraft_transcode::warm(path);
             return Ok(pending(id));
         }
@@ -1247,8 +1263,15 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
             }
         }
         AssetKind::Audio => {
-            // (DTS is not decoded but put on the disc as it is.)
+            // M6.1076: how many sounds it has, as of a video: a sound file is one, but a container may have several.
             let media = asset.media_file();
+            let count = if may_have_several(&media) {
+                disccraft_transcode::audio_stream_count(&media)
+            } else {
+                1
+            };
+            let _ = fields.insert("audioStreams".to_string(), Value::from(count.max(1)));
+            // (DTS is not decoded but put on the disc as it is.)
             seconds = disccraft_transcode::dts_seconds(&media)
                 .or_else(|| disccraft_transcode::probe_audio_seconds(&media).ok());
         }

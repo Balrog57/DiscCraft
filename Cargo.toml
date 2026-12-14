@@ -188,6 +188,8 @@ craft-gpu-yuv = { git = "https://github.com/storytold/craft-libs", rev = "799d5c
 wgpu = "30"
 # Waits for wgpu's adapter and device requests (M12.52).
 pollster = "0.4"
+# D-Bus (MIT): a Linux desktop asked to keep the display on (M6.1092), the version the file dialogs already bring.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # craft-libs' updater (MIT OR Apache-2.0), the same revision: Help ▸ Check for Updates… asks GitHub for the newest
 # release and installs it (MSI, portable ZIP, AppImage…), with the update dialogs the other Craft apps show (M9.65).
 # craft-libs' platform services (MIT OR Apache-2.0), the same revision: the autosave timer and the recovery folder
@@ -199,6 +201,8 @@ craft-update = { git = "https://github.com/storytold/craft-libs", rev = "799d5cf
 craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
 # craft-libs' oracle-test support (MIT OR Apache-2.0), the same revision: where ffmpeg and ffprobe are for the tests
 # that compare with them, through disccraft-test-support (M9.67). Tests only.
+# What a test costs of the processor (MIT OR Apache-2.0), whatever else the machine does (M6.1101). Tests only.
+cpu-time = "1.0"
 craft-media-testkit = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
 # EffectCraft's engine and its headless session: a project's composition is rendered to a movie through its own
 # render queue (disccraft-motion).

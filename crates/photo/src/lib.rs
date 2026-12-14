@@ -28,6 +28,7 @@ pub struct Image8 {
     pub rgba: Vec<u8>,
 }
 
+mod apart;
 mod doc_cache;
 mod jpeg;
 mod reduced;
@@ -228,10 +229,13 @@ pub fn is_document(path: &Path) -> bool {
 /// Read a PSD / PSB file and composite every visible layer (PhotoCraft's compositor: blend modes, opacity, masks, groups).
 pub fn load_image(path: &Path) -> Result<Image8, PhotoError> {
     let loaded = load_shared(path)?;
-    let (doc, canvas) = (&loaded.doc, loaded.canvas);
-    let image = image_from_rgba8(flatten(doc).to_rgba8())?;
-    validate_image_size(&image, canvas)?;
-    Ok(still::DocumentColours::of(doc).shown(image))
+    // (Others may wait for the picture as for the document: a source of a photo with a colour profile makes it once. M6.1106)
+    apart::apart(|| {
+        let (doc, canvas) = (&loaded.doc, loaded.canvas);
+        let image = image_from_rgba8(flatten(doc).to_rgba8())?;
+        validate_image_size(&image, canvas)?;
+        Ok(still::DocumentColours::of(doc).shown(image))
+    })
 }
 
 /// Read a PSD / PSB as a menu background: every visible layer except the highlight layers (`(=1)`, `(=2)`, `(=3)`),
@@ -2055,23 +2059,18 @@ mod tests {
         )
         .unwrap();
         super::slow_reads_for_tests("photo-no-wait", std::time::Duration::from_millis(400));
-        let asked = std::time::Instant::now();
         let misses = super::misses();
         let missed = {
             let _no_wait = super::NoWait::begin(true);
             let first = load_image(&path);
             (first.is_err(), super::misses() == misses + 1)
         };
-        let took = asked.elapsed();
         super::slow_reads_for_tests("photo-no-wait", std::time::Duration::ZERO);
+        // (One that had waited would have the picture.)
         assert_eq!(
             missed,
             (true, true),
             "the first ask is told it is being read"
-        );
-        assert!(
-            took.as_millis() < 300,
-            "the first ask did not wait: {took:?}"
         );
         assert!(super::is_reading(&path) || super::is_read(&path));
         let started = std::time::Instant::now();

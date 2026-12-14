@@ -1,9 +1,11 @@
 //! Hostile variants of a valid sample (AGENTS.md rule 1, M6.678): what a reader of bytes DiscCraft did not write must
 //! survive. Deterministic (a fixed seed), so a failure names the same variant every run.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// The longest one read of one variant may take before the test calls it a hang.
+use crate::effort::Effort;
+
+/// The most of the processor one read of one variant may take before the test calls it a hang ([`Effort`]).
 pub const MOST_PER_VARIANT: Duration = Duration::from_secs(2);
 
 /// Calls `read` on hostile variants of `data`: its prefixes, each byte set to 0x00 and 0xFF and its top bit flipped,
@@ -376,13 +378,9 @@ const MARKS: [&str; 22] = [
 
 /// Calls `read` and fails when it took longer than [`MOST_PER_VARIANT`].
 pub fn timed(what: &str, variant: &[u8], read: &mut impl FnMut(&str, &[u8])) {
-    let start = Instant::now();
+    let effort = Effort::start();
     read(what, variant);
-    let took = start.elapsed();
-    assert!(
-        took < MOST_PER_VARIANT,
-        "reading the variant ({what}) took {took:?}"
-    );
+    effort.assert_within(MOST_PER_VARIANT, &format!("reading the variant ({what})"));
 }
 
 /// xorshift64: the seeded corruptions' numbers.
@@ -397,6 +395,7 @@ fn next(state: &mut u64) -> u64 {
 mod tests {
     use super::{box_cuts, cuts_every, for_each_damage, for_each_text_damage, for_each_variant};
     use super::{riff_cuts, timed};
+    use crate::Effort;
     use std::collections::HashMap;
 
     #[test]
@@ -502,7 +501,10 @@ mod tests {
     #[should_panic(expected = "reading the variant (slow) took")]
     fn a_read_that_takes_too_long_fails() {
         timed("slow", b"", &mut |_, _| {
-            std::thread::sleep(super::MOST_PER_VARIANT);
+            let effort = Effort::start();
+            while effort.spent() < super::MOST_PER_VARIANT {
+                std::hint::spin_loop();
+            }
         });
     }
 }

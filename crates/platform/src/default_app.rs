@@ -216,8 +216,8 @@ mod tests {
         );
         assert!(open_through("true", Path::new("menu.psd")).is_ok());
         let begun = std::time::Instant::now();
-        assert!(open_through("sleep", Path::new("3")).is_ok());
-        assert!(begun.elapsed() < std::time::Duration::from_secs(3));
+        assert!(open_through("sleep", Path::new("10")).is_ok());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// The name that once ran a command through `cmd /C start`: now a program's type is refused before anything

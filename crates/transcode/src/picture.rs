@@ -1608,10 +1608,21 @@ mod scaler_tests {
 
 /// The threads the DVD's pictures are made on (M6.575): a quarter of the processor's, two to eight; `None` when they
 /// cannot be started (the shared pool is used then).
+///
+/// Nothing that runs on them waits for something else that is to run on them. There may be no more than two, so whoever
+/// hands pictures on (and waits for a channel) has a thread of its own and gives these only the work on one picture
+/// (M6.1095). And one that waits for a part of its work takes up any other work meanwhile, which may want the lock that it
+/// holds itself: no lock is held over work that is shared out (M6.869), except that of a picture that is being read, which
+/// `disccraft_photo` shares out among threads of its own.
 pub(crate) fn picture_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8));
+        let threads = if cfg!(test) {
+            // The fewest, with which the tests find what waits for itself.
+            2
+        } else {
+            std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8))
+        };
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|index| format!("disccraft-dvd-picture-{index}"))
@@ -1619,6 +1630,14 @@ pub(crate) fn picture_pool() -> Option<&'static rayon::ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+/// What `work` makes of one picture, on the pictures' threads ([`picture_pool`]).
+pub(crate) fn on_the_pictures_threads<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    match picture_pool() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
 }
 
 /// M6.575: the planes' route against the RGB route it stands in for.

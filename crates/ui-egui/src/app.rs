@@ -506,8 +506,8 @@ pub struct DiscCraftApp {
     /// Waits for [`Self::refresh_job`] in the pass that starts it (the headless test window: what it draws then is
     /// what a pass drew when the work was done on this thread).
     pub(crate) wait_refresh: bool,
-    /// How long a refresh job waits before it starts: zero (a test holds it, to see that the window goes on).
-    pub(crate) refresh_hold: std::time::Duration,
+    /// A refresh job starts once this is no longer set: nothing (a test holds it, to see that the window goes on).
+    pub(crate) refresh_hold: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// M6.694: the window's pass waits for the layered documents (PSDs) it draws, and a command reads its file when
     /// asked, as before (the headless test window); otherwise a document not read yet is read on a thread of its
     /// own and drawn when it is ([`disccraft_photo::NoWait`], [`Self::after_reading`]).
@@ -843,7 +843,7 @@ impl DiscCraftApp {
             refresh_job: None,
             // Unit tests drive the window pass by pass and look at what it shows: they wait (M6.671).
             wait_refresh: cfg!(test),
-            refresh_hold: std::time::Duration::ZERO,
+            refresh_hold: None,
             // The same for the documents a pass draws and the commands read (M6.694).
             wait_reads: cfg!(test),
             pending_reads: Vec::new(),
@@ -1886,7 +1886,7 @@ impl DiscCraftApp {
             usage: self.usage_dirty,
             check: self.check_dirty,
             transcode: transcode_due.then(|| self.transcode_params()),
-            hold: self.refresh_hold,
+            hold: self.refresh_hold.clone(),
         };
         if !want.any() {
             return;
@@ -3070,23 +3070,19 @@ mod refresh_tests {
         window.app.wait_refresh = false;
         let _ = window.pass(Vec::new());
         window.app.finish_refresh(true);
-        // The job takes long (held a second): the pass after the edit does not wait for it.
-        window.app.refresh_hold = std::time::Duration::from_millis(1000);
+        // The job does not end (it is held): the passes after the edit do not wait for it, and it is still there.
+        let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        window.app.refresh_hold = Some(std::sync::Arc::clone(&hold));
         let _ = window.run("menu.create", serde_json::json!({}));
-        let started = std::time::Instant::now();
         let _ = window.pass(Vec::new());
         let _ = window.pass(Vec::new());
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(800),
-            "the window waited {:?} for the check",
-            started.elapsed()
-        );
         assert!(
             window.app.refresh_job.is_some(),
-            "nothing is being worked out"
+            "nothing is being worked out, or the window waited for it"
         );
         assert!(!window.app.usage_dirty && !window.app.check_dirty);
-        window.app.refresh_hold = std::time::Duration::ZERO;
+        hold.store(false, std::sync::atomic::Ordering::Release);
+        window.app.refresh_hold = None;
         window.app.finish_refresh(true);
         assert!(window.app.refresh_job.is_none());
         let (usage, problems) = (
@@ -3109,11 +3105,13 @@ mod refresh_tests {
     fn a_check_asked_for_gives_up_the_job_running() {
         let mut window = crate::ui_test::Window::new();
         window.app.wait_refresh = false;
-        window.app.refresh_hold = std::time::Duration::from_millis(300);
+        let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        window.app.refresh_hold = Some(std::sync::Arc::clone(&hold));
         let _ = window.run("menu.create", serde_json::json!({}));
         let _ = window.pass(Vec::new());
         assert!(window.app.refresh_job.is_some());
         window.app.refresh_check();
+        hold.store(false, std::sync::atomic::Ordering::Release);
         assert!(window.app.refresh_job.is_none());
         assert!(
             window.app.usage_dirty,

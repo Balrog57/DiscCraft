@@ -105,7 +105,8 @@ MPEG-4 Part 2（DivX / Xvid）など、絵をデコードできない動画も�
 
 `.m2ts` / `.mts` / `.ts` のインターレースの H.264 も取り込める。長さ・寸法・フレームレートはファイルの時刻とヘッダーから
 読み、Dolby Digital の音はそのままディスクに入る。`copy /b` などで 1 つにつないだ録画は、つないだ順に再生される
-（プログラムストリームの `.mpg` / `.vob` も）。
+（プログラムストリームの `.mpg` / `.vob` も）。録画を一時停止した所やパケットの抜けた所では、10 秒までなら、続きが始まるまで
+最後の絵が音のないまま残る。それより長い間のあとは、つないだ録画と同じように、すぐに続く。タイムライン、モニター、ディスクのどれも同じ。
 
 > **詳しく**
 >
@@ -183,7 +184,7 @@ HDV のビデオカメラ（1440×1080i）や放送の録画（1920×1080i、144
 
 | 種類 | 拡張子 |
 |---|---|
-| 映像 | mp4、mov、qt、m4v、f4v、avi、mkv、webm、mxf、m2v、mpv、m1v、mpg、mpeg、mpe、m2p、vob、vro、mod、m2ts、mts、m2t、ts、tod、dv、dif、ogv、3gp、3g2 |
+| 映像 | mp4、mov、qt、m4v、f4v、flv、avi、mkv、webm、mxf、m2v、mpv、m1v、mpg、mpeg、mpe、m2p、vob、vro、mod、m2ts、mts、m2t、ts、tod、dv、dif、ogv、3gp、3g2 |
 | 音声 | wav、ac3、eac3、ec3、dts、dtshd、dtsma、mp3、aac、m4a、m4b、mka、mp2、mpa、ogg、oga、opus、flac、aif、aiff、aifc、caf、w64、au、snd |
 | 画像 | png、jpg、jpeg、jpe、bmp、tif、tiff、heic、heif、hif、avif、webp、gif、tga、psd、psb、pcraft、svg |
 | 字幕 | srt、vtt、txt、ass、ssa、scc、mcc、stl、ttml、dfxp、smi、sami、idx（VobSub）、sup（PGS） |
@@ -274,6 +275,9 @@ Photoshop で保存した画像などは、ディスクの映像で同じ色に�
 
 - AVI の中の MPEG-1 / MPEG-2 の映像（キャプチャーボードや変換ソフトが書いたもの）も、AVI の音と一緒に読み、ディスク用に変換する
 - 劣化のない古い形式の映像も読む: `.mov` の QuickTime Animation、`.avi`・`.mkv`・`.mov` の HuffYUV、UT Video（8 ビット）、FFV1
+- Flash ビデオ（`.flv`）は、映像が H.264 で、音が AAC か MP3 のもの（OBS などの録画ソフトが書くもの）を読む。この形式の
+  もっと古い映像（Sorenson H.263、On2 VP6、Screen Video）と、HEVC、VP9、AV1 のものは読めない。先にほかのアプリで変換する。
+  ほかの音（Nellymoser、Speex）のものは、絵だけを使い、外した音の名前をステータスバーに出す
 - SVG は表示する大きさで描くのでぼけない
 - 字幕のテキストは UTF-8 / UTF-16 / Shift_JIS と、ほかの言語の古い文字コード（Windows-1252、GBK など。中身から見分ける）を読む
 - EffectCraft のプロジェクト（`.ecproj`）にコンポジションがいくつもあるときは、アセットのプロパティの **コンポジション** で

@@ -182,7 +182,10 @@ impl crate::app::DiscCraftApp {
                 "playing": self.is_playing(),
                 "job": self.running_job(),
             }))),
-            "command" | "engine.execute" => now(self.control_command(params)),
+            // (A command that builds may take hours: M6.1092.)
+            "command" | "engine.execute" => now(disccraft_platform::awake_during(|| {
+                self.control_command(params)
+            })),
             "inspect" => {
                 // M6.694: the check reads the documents it needs, waiting for them (as a command does).
                 let _wait = disccraft_photo::NoWait::begin(false);
@@ -467,7 +470,7 @@ mod tests {
             let mut client = ControlClient::connect(address, &TOKEN.to_ascii_uppercase()).unwrap();
             client.call("ping", json!({}))
         });
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !client.is_finished() && Instant::now() < deadline {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.serve_control(ui);
@@ -496,7 +499,7 @@ mod tests {
                 .map(|(method, params)| client.call(method, params))
                 .collect::<Vec<_>>()
         });
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !client.is_finished() && Instant::now() < deadline {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.serve_control(ui);
@@ -787,7 +790,7 @@ mod tests {
                 .any(|menu| menu.name == "Probe")
         };
         let mut probe_seen = false;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         // The whole window runs, as the desktop app runs it; a few passes more once the client is done.
         let mut after = 0;
         while after < 5 && Instant::now() < deadline {

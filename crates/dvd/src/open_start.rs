@@ -132,6 +132,21 @@ pub(crate) struct MadePicture {
     pub(crate) dts: i64,
     /// Whether it is the I picture that starts a group of pictures.
     pub(crate) key: bool,
+    /// Its number in the order those of its group are shown in, for one that is held ([`crate::on_time`]).
+    pub(crate) number: Option<u16>,
+}
+
+impl MadePicture {
+    /// The bytes it has, or may have: what is only worked out for a held picture has a black one ([`crate::on_time`]).
+    pub(crate) fn most_bytes(&self) -> u64 {
+        let is_still = self.key && self.number.is_some();
+        let least = if is_still {
+            crate::on_time::MOST_OF_A_STILL
+        } else {
+            0
+        };
+        u64::try_from(self.bytes.len().max(least)).unwrap_or(u64::MAX)
+    }
 }
 
 /// One of the recordings joined end to end in an MPEG-2 stream (M6.776), or the only one, as it goes on the disc.
@@ -205,6 +220,7 @@ fn new_start(
                     // A B picture is decoded when it is shown; the others say when.
                     dts: unit.dts.unwrap_or(pts).min(pts),
                     key: unit.key,
+                    number: None,
                 })
             })
             .collect::<Option<_>>()?;
@@ -293,6 +309,7 @@ fn held_units(
                 pts,
                 dts,
                 key: picture.starts_gop,
+                number: None,
             })
         })
         .collect::<Option<_>>()?;

@@ -35,6 +35,10 @@ windows = { version = "0.62", features = [
 # M9.35: `windows::core::implement` (the image as an IStream for IMAPI2) names this crate directly.
 windows-core = "0.62"
 
+# M6.1092: the desktop asked to keep the display on while a film plays.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
 [dev-dependencies]
 # M12.52: ffmpeg for the GPU conversion's transcode test.
 disccraft-test-support.workspace = true

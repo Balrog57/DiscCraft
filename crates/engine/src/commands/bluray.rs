@@ -32,6 +32,7 @@ use disccraft_project::{
 };
 use serde_json::Value;
 
+use super::bluray_streams::{self, Came, Kind, Languages};
 use super::{always_enabled, object};
 
 /// The most playlist files read from one disc (a disc has at most 2000).
@@ -374,47 +375,29 @@ fn comes_in(stream: &OutlineStream) -> bool {
         || ((dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some())
 }
 
-/// The number (from 1) of `streams`' stream `number` (a player's, from 1) among those that `come`; `None` when it is
-/// none of them.
-fn track_number(
-    streams: &[OutlineStream],
-    number: u16,
-    come: impl Fn(&OutlineStream) -> bool,
-) -> Option<u8> {
-    let index = usize::from(number.checked_sub(1)?);
-    if !come(streams.get(index)?) {
-        return None;
-    }
-    u8::try_from(
-        streams
-            .iter()
-            .take(index + 1)
-            .filter(|one| come(one))
-            .count(),
+/// The languages of the streams that a playlist's timeline gets, for [`bluray_streams::find_again`], and which of them it
+/// gets.
+fn streams_of(outline: &Outline) -> (Languages, (Vec<bool>, Vec<bool>)) {
+    let sounds = item_of_streams(outline, audio_of).map_or(&[][..], audio_of);
+    let subtitles = item_of_streams(outline, subtitles_of).map_or(&[][..], subtitles_of);
+    let languages = |streams: &[OutlineStream]| streams.iter().map(language_of).collect();
+    let come = |streams: &[OutlineStream], comes: fn(&OutlineStream) -> bool| {
+        streams.iter().map(comes).collect()
+    };
+    (
+        Languages {
+            sounds: languages(sounds),
+            subtitles: languages(subtitles),
+        },
+        (come(sounds, comes_in), come(subtitles, is_pg)),
     )
-    .ok()
 }
 
-/// M6.1026: the audio track (from 1) that the timeline made of `outline` has for the playlist's audio stream `number`;
-/// `None` for one that is left out, and when the playlist has no other one to choose from.
-pub(crate) fn audio_track(outline: &Outline, number: u16) -> Option<u8> {
-    let streams = &item_of_streams(outline, audio_of)?.audio;
-    if streams.iter().filter(|stream| comes_in(stream)).count() < 2 {
-        return None;
-    }
-    track_number(streams, number, comes_in).filter(|track| usize::from(*track) <= MAX_AUDIO_TRACKS)
-}
-
-/// M6.1026: as [`audio_track`], the subtitle track for the subtitle stream `number`.
-pub(crate) fn subtitle_track(outline: &Outline, number: u16) -> Option<u8> {
-    let streams = &item_of_streams(outline, subtitles_of)?.subtitles;
-    track_number(streams, number, is_pg)
-        .filter(|track| usize::from(*track) <= super::timeline::MAX_SUBTITLE_TRACKS)
-}
-
-/// Whether the timeline made of `outline` has subtitles.
-pub(crate) fn has_subtitles(outline: &Outline) -> bool {
-    item_of_streams(outline, subtitles_of).is_some_and(|item| item.subtitles.iter().any(is_pg))
+/// A stream's language as a track has it (ISO 639-1; empty when the disc's code has none).
+fn language_of(stream: &OutlineStream) -> String {
+    disccraft_bdmv::iso639_1(&stream.language_code())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Whether a subtitle stream is one the import takes out of the clips.
@@ -730,9 +713,7 @@ fn sound_track(
             }
         }
     }
-    let language = disccraft_bdmv::iso639_1(&stream.language_code())
-        .unwrap_or_default()
-        .to_owned();
+    let language = language_of(stream);
     let has_it = clips
         .iter()
         .zip(&layout.starts)
@@ -771,6 +752,8 @@ pub(crate) fn import_playlist(
     let layout = layout(rate, disc, &outline, true)?;
     let mut assets: Vec<u64> = Vec::new();
     if let Some(timeline) = existing_timeline(session, &layout) {
+        let (languages, come) = streams_of(&outline);
+        bluray_streams::find_again(session, timeline, &languages, come);
         let found = session.project.timeline(timeline);
         return Ok(Imported {
             timeline,
@@ -827,7 +810,10 @@ pub(crate) fn import_playlist(
     // M6.591: DTS streams are taken out of the clips (each a job); M6.736: the Dolby Digital of TrueHD ones too.
     // Each with how many of the sounds read here come before it (M6.1022).
     let mut taken_out: Vec<(usize, OutlineStream)> = Vec::new();
+    // M6.1103: what becomes of each, for the buttons that choose one.
+    let mut sounds: Vec<Came> = Vec::new();
     for (place, stream) in listed.iter().enumerate() {
+        let before = tracks.len();
         if (dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some() {
             taken_out.push((tracks.len(), *stream));
         } else if readable(stream.coding) && tracks.len() < MAX_AUDIO_TRACKS {
@@ -838,6 +824,10 @@ pub(crate) fn import_playlist(
         } else {
             left_out.push(stream_name(stream));
         }
+        sounds.push(match u8::try_from(tracks.len()) {
+            Ok(number) if tracks.len() > before => Came::Track(number),
+            _ => Came::Left,
+        });
     }
     let first_file = layout
         .clips
@@ -898,6 +888,23 @@ pub(crate) fn import_playlist(
     );
     left_out.extend(sound_left_out);
     jobs.splice(0..0, sound_jobs);
+    let job_of = |stream: &OutlineStream| {
+        let mut jobs = jobs.iter();
+        let is_its =
+            |job: &&SubtitleJob| Some(job.pid) == stream.pid && (job.kind.streams())(stream.coding);
+        jobs.find(is_its).map(|job| Came::Later(job.file.clone()))
+    };
+    let mut streams = super::BlurayStreams::default();
+    let sounds = sounds.into_iter().zip(&listed);
+    streams.sounds = sounds
+        .map(|(came, stream)| job_of(stream).unwrap_or(came))
+        .collect();
+    let subtitles = item_of_streams(&outline, subtitles_of).map_or(&[][..], subtitles_of);
+    let subtitles = subtitles
+        .iter()
+        .map(|stream| job_of(stream).unwrap_or(Came::Left));
+    streams.subtitles = subtitles.collect();
+    bluray_streams::keep(session, timeline, streams);
     for job in &jobs {
         session.making_file(&job.file);
     }
@@ -1420,6 +1427,7 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
                 ..AudioTrack::of(asset)
             },
         );
+        bluray_streams::laid(session, job.timeline, Kind::Sound, (&job.file, place));
         return Ok((asset, place));
     }
     if found.subtitles.len() >= super::timeline::MAX_SUBTITLE_TRACKS {
@@ -1441,7 +1449,9 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
         group: 0,
         spans: Vec::new(),
     });
-    Ok((asset, found.subtitles.len().saturating_sub(1)))
+    let place = found.subtitles.len().saturating_sub(1);
+    bluray_streams::laid(session, job.timeline, Kind::Subtitles, (&job.file, place));
+    Ok((asset, place))
 }
 
 /// What taking an import's jobs out gave: the subtitle tracks and the (DTS, Dolby Digital) audio tracks laid, and the

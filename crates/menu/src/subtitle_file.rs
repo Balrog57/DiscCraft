@@ -1260,13 +1260,9 @@ STYLE
         });
         for mark in ["<", "<a", "</", "&", "&#", "{\\", "<a>", "&;"] {
             let long = mark.repeat(1_000_000 / mark.len());
-            let start = std::time::Instant::now();
+            let effort = disccraft_test_support::Effort::start();
             let cues = parse_vtt(&format!("WEBVTT\n\n00:01.000 --> 00:02.000\n{long} end\n"));
-            let took = start.elapsed();
-            assert!(
-                took < std::time::Duration::from_secs(2),
-                "{mark:?}: {took:?}"
-            );
+            effort.assert_within(std::time::Duration::from_secs(2), mark);
             assert!(
                 cues.is_ok_and(|cues| cues.len() == 1 && cues[0].text.ends_with("end")),
                 "{mark:?}"

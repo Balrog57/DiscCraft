@@ -116,7 +116,10 @@ so the video cannot be converted for this disc." (This is known before starting 
 
 Interlaced H.264 in `.m2ts` / `.mts` / `.ts` files can also be imported. Length, dimensions, and frame rate are read
 from file timestamps and headers, and Dolby Digital audio goes directly onto the disc. Recordings joined into one file,
-with `copy /b` for example, play in the order they were joined (those in program streams, `.mpg` / `.vob`, too).
+with `copy /b` for example, play in the order they were joined (those in program streams, `.mpg` / `.vob`, too). Where a
+recording was paused, or packets were lost, for up to ten seconds, the last picture stays, without sound, until the recording
+goes on. What comes after a longer gap follows at once, as a joined recording does. The timeline, the Monitor, and the
+disc are alike.
 
 > **Details**
 >
@@ -202,7 +205,7 @@ downloads, voice recordings, radio recorded from television) is an audio file.
 
 | Type | Extensions |
 |---|---|
-| Video | mp4, mov, qt, m4v, f4v, avi, mkv, webm, mxf, m2v, mpv, m1v, mpg, mpeg, mpe, m2p, vob, vro, mod, m2ts, mts, m2t, ts, tod, dv, dif, ogv, 3gp, 3g2 |
+| Video | mp4, mov, qt, m4v, f4v, flv, avi, mkv, webm, mxf, m2v, mpv, m1v, mpg, mpeg, mpe, m2p, vob, vro, mod, m2ts, mts, m2t, ts, tod, dv, dif, ogv, 3gp, 3g2 |
 | Audio | wav, ac3, eac3, ec3, dts, dtshd, dtsma, mp3, aac, m4a, m4b, mka, mp2, mpa, ogg, oga, opus, flac, aif, aiff, aifc, caf, w64, au, snd |
 | Image | png, jpg, jpeg, jpe, bmp, tif, tiff, heic, heif, hif, avif, webp, gif, tga, psd, psb, pcraft, svg |
 | Subtitle | srt, vtt, txt, ass, ssa, scc, mcc, stl, ttml, dfxp, smi, sami, idx (VobSub), sup (PGS) |
@@ -302,6 +305,10 @@ in slideshows and in menus.
   audio and converted for the disc.
 - Video stored without loss in an older format is read too: QuickTime Animation in a `.mov`, HuffYUV, UT Video (8-bit)
   and FFV1 in an `.avi`, `.mkv` or `.mov`.
+- Flash Video (`.flv`) is read when its video is H.264 and its sound is AAC or MP3, as OBS and other recorders write it.
+  A file with the older videos of the format (Sorenson H.263, On2 VP6, Screen Video) or with HEVC, VP9 or AV1 cannot be
+  read: convert it in another application first. Of one with other sound (Nellymoser, Speex), the picture alone is used,
+  and the status bar names the sound that is left out.
 - SVG is drawn at the display size, so it does not blur.
 - Subtitle text supports UTF-8 / UTF-16 / Shift_JIS, and the older encodings of other languages (Windows-1252, GBK and
   so on), which are recognized from the text.

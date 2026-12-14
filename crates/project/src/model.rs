@@ -591,6 +591,8 @@ impl AssetKind {
                 | Kind::Matroska
                 | Kind::WebM
                 | Kind::Avi
+                // (M6.1074.)
+                | Kind::Flv
                 | Kind::MpegPs
                 | Kind::MpegTs,
             ) => {
@@ -628,6 +630,8 @@ impl AssetKind {
             // The names of camcorders (`.mod`, `.tod`) and DVD recorders (`.vro`), and others of the same containers
             // (M6.1044).
             | Some("mod") | Some("tod") | Some("vro") | Some("mpe") | Some("m2p") | Some("qt") | Some("f4v")
+            // Flash Video (M6.1074).
+            | Some("flv")
             // EffectCraft compositions are rendered to video.
             | Some("ecproj") => {
                 AssetKind::Video
@@ -2965,7 +2969,7 @@ mod tests {
         }
         for name in [
             "v.mp4", "v.m4v", "v.mov", "v.MKV", "v.webm", "v.avi", "v.mpg", "v.vob", "v.m2ts",
-            "v.mts", "v.m2t", "v.ts",
+            "v.mts", "v.m2t", "v.ts", "v.f4v", "v.flv",
         ] {
             assert_eq!(
                 AssetKind::guess_from_path(Path::new(name)),
@@ -2974,7 +2978,7 @@ mod tests {
             );
         }
         // Files the decoders cannot read stay out.
-        for name in ["a.wma", "v.wmv", "v.flv", "notes.docx"] {
+        for name in ["a.wma", "v.wmv", "v.swf", "notes.docx"] {
             assert_eq!(
                 AssetKind::guess_from_path(Path::new(name)),
                 AssetKind::Other,

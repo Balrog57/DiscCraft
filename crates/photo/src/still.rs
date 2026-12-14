@@ -113,6 +113,11 @@ impl OwnStill {
         if self == Self::Layered {
             return crate::load_image(path);
         }
+        crate::apart::apart(|| self.read_whole(path))
+    }
+
+    /// [`OwnStill::read`] of any but a layered document.
+    fn read_whole(self, path: &Path) -> Result<Image8, PhotoError> {
         let error = |message: String| PhotoError::Io {
             path: path.display().to_string(),
             message,

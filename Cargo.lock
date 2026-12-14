@@ -1480,6 +1480,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpu-time"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3997,6 +4007,7 @@ dependencies = [
  "craft-mcp-server",
  "craft-ui",
  "disccraft-engine",
+ "disccraft-platform",
  "disccraft-project",
  "disccraft-test-support",
  "egui",
@@ -4261,6 +4272,7 @@ dependencies = [
  "photocraft-raster",
  "photocraft-text",
  "png 0.18.1",
+ "rayon",
  "resvg",
  "thiserror 2.0.21",
 ]
@@ -4277,6 +4289,7 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
+ "zbus",
 ]
 
 [[package]]
@@ -4320,6 +4333,7 @@ dependencies = [
 name = "disccraft-test-support"
 version = "0.1.0"
 dependencies = [
+ "cpu-time",
  "craft-media-testkit",
 ]
 

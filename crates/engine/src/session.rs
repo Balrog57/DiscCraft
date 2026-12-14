@@ -3,6 +3,7 @@ use crate::commands::find_command;
 use crate::{CommandResult, CommandSpec};
 use disccraft_project::{Project, ProjectError, Severity, has_errors, load, save as project_save};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Project check errors an edit may bring in, as Encore lets them be made in its editors: overlapping buttons (a
@@ -47,6 +48,9 @@ pub struct Session {
     words: disccraft_project::Words,
     /// The files made for the project before it had a file (M6.886, M6.968).
     own_files: crate::own_files::OwnFiles,
+    /// What became of the streams of the Blu-ray playlists brought in as timelines (M6.1103; not part of the document).
+    pub(crate) bluray_streams:
+        BTreeMap<disccraft_project::TimelineId, crate::commands::BlurayStreams>,
     /// An undo group open ([`Session::begin_undo_group`], M6.697): what changes while it is open is one step.
     group: Option<UndoGroup>,
 }
@@ -121,6 +125,7 @@ impl Session {
             redo_details: Vec::new(),
             own_files: crate::own_files::OwnFiles::default(),
             words: disccraft_project::Words::default(),
+            bluray_streams: BTreeMap::new(),
             group: None,
         };
         crate::old_lengths::end_with_pictures(&mut session);

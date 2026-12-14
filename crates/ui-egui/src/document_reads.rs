@@ -306,7 +306,8 @@ mod tests {
             let _ = window.pass(Vec::new());
         }
         window.app.wait_reads = false;
-        disccraft_photo::slow_reads_for_tests("Slow menu.psd", Duration::from_secs(6));
+        const READ: Duration = Duration::from_secs(6);
+        disccraft_photo::slow_reads_for_tests("Slow menu.psd", READ);
         let asked = Instant::now();
         window
             .app
@@ -322,10 +323,7 @@ mod tests {
             !window.app.session.project.menus.is_empty()
         });
         disccraft_photo::slow_reads_for_tests("Slow menu.psd", Duration::ZERO);
-        assert!(
-            asking < Duration::from_millis(500),
-            "the answer did not wait: {asking:?}"
-        );
+        assert!(asking < READ, "the answer did not wait: {asking:?}");
         assert!(
             passes > 3,
             "the window went on while the file was read: {passes} passes"

@@ -199,3 +199,95 @@ fn what_is_behind_an_avi_moves_up_to_its_picture_s_end() {
     let again = Session::open(&project).unwrap();
     assert_eq!(again.project.timelines, old.project.timelines);
 }
+
+/// M6.1082: a recording of 60 pictures three times, joined by copying as one that was paused for two seconds between them,
+/// whose MPEG-2 goes on a DVD as it is.
+#[test]
+fn what_is_behind_a_paused_recording_moves_along() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("old-lengths-paused").unwrap();
+    let run_ffmpeg = |args: &str, inputs: &[&str], out: &str| {
+        let made = Command::new(&ffmpeg)
+            .current_dir(dir.path())
+            .args(["-v", "fatal", "-y"])
+            .args(inputs)
+            .args(args.split_whitespace())
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    };
+    let picture = "testsrc2=size=720x480:rate=30000/1001:duration=2";
+    let sound = "sine=sample_rate=48000:duration=2.002";
+    let inputs = ["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", sound];
+    let coded = "-c:v mpeg2video -pix_fmt yuv420p -aspect 4:3 -b:v 4M -maxrate 8M -bufsize 1835k -g 15 -bf 2 -c:a ac3 -f dvd";
+    run_ffmpeg(coded, &inputs, "one.mpg");
+    std::fs::write(
+        dir.path().join("list.txt"),
+        "file 'one.mpg'\nduration 4.004\n".repeat(3),
+    )
+    .unwrap();
+    let inputs = ["-f", "concat", "-safe", "0", "-i", "list.txt"];
+    run_ffmpeg("-map 0:v -map 0:a -c copy -f dvd", &inputs, "paused.mpg");
+    let video = dir.path().join("paused.mpg");
+
+    // It is as long as the recording took, as the monitor has it: 180 pictures, and twice 60 without one.
+    let mut session = Session::new();
+    let path = json!({"path": video.to_string_lossy()});
+    let asset = run(&mut session, "asset.import", &path)["asset"].clone();
+    let timeline =
+        run(&mut session, "timeline.create", &json!({"asset": asset}))["timeline"].clone();
+    let frame = session.project.settings.frame_rate().tick_of(1).0;
+    let clips = run(
+        &mut session,
+        "timeline.clips",
+        &json!({"timeline": timeline}),
+    );
+    assert_eq!(clips["duration"].as_i64().unwrap() / frame, 300);
+    let seconds = disccraft_transcode::probe_seconds(&video).unwrap();
+    let apart = seconds * 30_000.0 / 1001.0 - 300.0;
+    assert!(apart.abs() < 1.0, "{seconds}");
+    // A chapter goes to the group it is in, where that is shown: 12 pictures into the third part, whose first is at 240.
+    let chapter = json!({"timeline": timeline, "time": 252 * frame});
+    let chapter = run(&mut session, "timeline.addChapter", &chapter);
+    let at = chapter["time"].as_i64().unwrap() / frame;
+    assert!((240..=252).contains(&at), "{at}");
+
+    // Twice on a timeline, in a project made when it was as long as its 180 pictures.
+    let append = json!({"timeline": timeline, "asset": asset});
+    let _ = run(&mut session, "timeline.appendVideo", &append);
+    let id = TimelineId(timeline.as_u64().unwrap());
+    let places = |project: &disccraft_project::Project| {
+        let found = project.timeline(id).unwrap();
+        let chapters: Vec<i64> = found.chapters.iter().map(|at| at.time.0 / frame).collect();
+        let sound: Vec<u32> = found.audio[0]
+            .clips()
+            .iter()
+            .map(|(_, clip)| clip.start)
+            .collect();
+        (chapters, sound)
+    };
+    let mut now = places(&session.project);
+    assert_eq!(now, (vec![0, at, 300], vec![0, 300]));
+    let mut before = session.project.clone();
+    {
+        let old = before.timeline_mut(id).unwrap();
+        let mut later = old.chapters[2].clone();
+        for (chapter, at) in old.chapters.iter_mut().zip([0, 100, 180]) {
+            chapter.time.0 = at * frame;
+        }
+        later.time.0 = 200 * frame;
+        old.chapters.push(later);
+        old.audio[0].more[0].start = 180;
+    }
+    before.ends_with_pictures = false;
+    let project = dir.path().join("old.dcproj");
+    disccraft_project::save(&before, &project).unwrap();
+    let old = Session::open(&project).unwrap();
+    // (What is on the first clip stays where the monitor showed it.)
+    now.0 = vec![0, 100, 300, 320];
+    assert_eq!(places(&old.project), now);
+}

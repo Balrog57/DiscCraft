@@ -1264,6 +1264,17 @@ impl DiscCraftApp {
                     .collect()
             })
             .collect();
+        // M6.1076: how many sound streams the files of each track have, its first clip's first.
+        let streams: Vec<Vec<Option<u32>>> = timeline
+            .audio
+            .iter()
+            .map(|track| {
+                let more = track.more.iter().map(|clip| clip.asset);
+                let assets = std::iter::once(track.asset).chain(more);
+                let counted = assets.map(|asset| self.asset_probe(asset).streams);
+                counted.collect()
+            })
+            .collect();
         let name = |asset: &disccraft_project::AssetId| {
             self.session
                 .project
@@ -1271,6 +1282,22 @@ impl DiscCraftApp {
                 .get(asset)
                 .map(|asset| crate::project_panel::name_with_extension(&asset.name, &asset.path))
                 .unwrap_or_default()
+        };
+        // M6.424: a clip playing another sound stream of its file than the first says which. (M6.1076: a file without the
+        // track's stream plays its first; and the further clips say it too.)
+        let heard = |asset: &disccraft_project::AssetId,
+                     stream: u32,
+                     streams: Option<&Option<u32>>| {
+            let has_it = streams.is_none_or(|streams| streams.is_none_or(|count| stream < count));
+            if stream > 0 && has_it {
+                tlf!(
+                    "{clip} (Stream {n})",
+                    clip = name(asset),
+                    n = stream.saturating_add(1)
+                )
+            } else {
+                name(asset)
+            }
         };
         let audio = timeline
             .audio
@@ -1280,16 +1307,11 @@ impl DiscCraftApp {
                 label: tlf!("Audio {n}:", n = index.saturating_add(1)),
                 index,
                 language: track.language.clone(),
-                // M6.424: a track playing another sound stream of its file than the first says which.
-                clip: if track.stream > 0 {
-                    tlf!(
-                        "{clip} (Stream {n})",
-                        clip = name(&track.asset),
-                        n = track.stream.saturating_add(1)
-                    )
-                } else {
-                    name(&track.asset)
-                },
+                clip: heard(
+                    &track.asset,
+                    track.stream,
+                    streams.get(index).and_then(|streams| streams.first()),
+                ),
                 subtitle: false,
                 cues: None,
                 asset: track.asset,
@@ -1307,7 +1329,13 @@ impl DiscCraftApp {
                     .enumerate()
                     .map(|(at, clip)| MoreClip {
                         number: at.saturating_add(1),
-                        name: name(&clip.asset),
+                        name: heard(
+                            &clip.asset,
+                            track.stream,
+                            streams
+                                .get(index)
+                                .and_then(|streams| streams.get(at.saturating_add(1))),
+                        ),
                         asset: clip.asset,
                         start: f64::from(clip.start) * frame,
                         length: audio_clip_length(
@@ -3691,6 +3719,60 @@ mod tests {
         chapter_label, clip_step, encore_ruler_steps, hit_marker, picture_starts, step_reach,
         tick_height, time_to_x, timecode, x_to_time,
     };
+
+    /// M6.1076: a clip is named with the sound stream it plays where its file has that one: a logo with one sound, in front
+    /// of a film in two languages, plays that one on both tracks.
+    #[test]
+    fn a_clip_names_the_sound_stream_it_plays() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tlf;
+        use crate::project_panel::ProbeInfo;
+        use disccraft_project::{AudioClip, AudioTrack};
+        let mut window = crate::ui_test::Window::new();
+        let project = &mut window.app.session.project;
+        let [logo, film] = ["logo.mp4", "film.mkv"]
+            .map(|name| project.add_asset(std::path::Path::new(name)).unwrap());
+        let timeline = project.add_timeline(logo, None).unwrap();
+        let tracks = [0, 1].map(|stream| AudioTrack {
+            asset: logo,
+            language: String::new(),
+            stream,
+            start: 0,
+            trim_start: 0,
+            trim_end: None,
+            more: vec![AudioClip {
+                asset: film,
+                start: 300,
+                trim_start: 0,
+                trim_end: None,
+            }],
+        });
+        let mut timeline = project.timeline(timeline).unwrap().clone();
+        timeline.audio = tracks.to_vec();
+        let mut names = |streams: [Option<u32>; 2]| {
+            for (asset, streams) in [logo, film].into_iter().zip(streams) {
+                let probe = ProbeInfo {
+                    seconds: Some(10.0),
+                    streams,
+                    ..ProbeInfo::default()
+                };
+                let _ = window.app.durations.insert(asset.0, probe);
+            }
+            let rows = window.app.track_rows(&timeline).into_iter();
+            let names = rows.flat_map(|row| {
+                let more = row.more.into_iter().map(|clip| clip.name);
+                std::iter::once(row.clip).chain(more)
+            });
+            names.collect::<Vec<_>>()
+        };
+        let [logo, film] = ["logo.mp4", "film.mkv"].map(str::to_owned);
+        let second = |name: &str| tlf!("{clip} (Stream {n})", clip = name, n = 2);
+        let both = [&logo, &film, &logo, &second(&film)].map(String::clone);
+        assert_eq!(names([Some(1), Some(2)]), both);
+        // Not counted yet: the track's stream is named.
+        let unknown = [&logo, &film, &second(&logo), &film].map(String::clone);
+        assert_eq!(names([None, Some(1)]), unknown);
+    }
 
     /// Encore's pictures along a video clip (M6.483): the clip's head and each chapter point inside it, once each.
     #[test]

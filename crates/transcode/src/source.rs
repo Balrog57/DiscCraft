@@ -53,7 +53,8 @@ struct Timing {
     lead: Tick,
     /// M6.814: the stream does not say the times of all of its film's pictures ([`pulldown::film_between_times`]).
     film_between: bool,
-    /// M6.1019: the timeline is that of clips joined by copying ([`Timeline::of_joined`]).
+    /// M6.1019: the timeline is that of clips joined by copying ([`Timeline::of_joined`]), or M6.1086 of pictures that are
+    /// out of order ([`crate::lost_pictures::in_order`]).
     joined_apart: bool,
 }
 
@@ -526,6 +527,7 @@ impl Source {
             let mut source = Self::open_as_read(path)?;
             source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
             source.media = crate::listed::listed(path, source.media);
+            source.media = crate::mono_pairs::joined(path, source.media);
             Ok(source)
         })
         .map(|opened| opened.map_err(|error| with_the_name(path, error)))
@@ -552,6 +554,17 @@ impl Source {
         let reader: SharedReader = Arc::new(reader);
         let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
             .map_err(|error| io_error(path, error))?;
+        // M6.1074: an FLV file is read as the MP4 file of its samples.
+        let (name, reader, head) = if head.starts_with(crate::flv::SIGNATURE) {
+            let refuse =
+                |problem| TranscodeError::Unsupported(format!("{}: {problem}", path.display()));
+            let reader = crate::flv::as_mp4(&reader).map_err(refuse)?;
+            let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
+                .map_err(|error| io_error(path, error))?;
+            ("input.mp4", reader, head)
+        } else {
+            (name, reader, head)
+        };
 
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
@@ -953,6 +966,10 @@ fn container_timing(
     let film = film.flatten();
     let film_between = film.is_some();
     let presented = film.as_deref().unwrap_or(presented);
+    // M6.1086: (in a file with a gap, each was put a frame after the one before it, so all the rest were late.)
+    let is_mpeg2 = video.codec.contains("MPEG");
+    let ordered = crate::lost_pictures::in_order(presented).filter(|_| is_mpeg2);
+    let presented = ordered.as_deref().unwrap_or(presented);
     // M6.777: the media reader counts the pictures over the time missing ones leave too. Those after a gap that is no
     // whole number of frames long are put at the nearest frame, as H.264's are.
     let mut rate = video.frame_rate;
@@ -980,7 +997,6 @@ fn container_timing(
     // a frame late, which is no picture missing ([`crate::lost_pictures`]); where it ends before it, that frame has the
     // time of the last one. FilmCraft spreads all frames of H.264 and HEVC evenly over the file, and those of MPEG-2 too
     // when two have one time: they were up to seconds beside their sound after many short clips.
-    let is_mpeg2 = video.codec.contains("MPEG");
     let timed = |origin: i64| {
         let apart = is_mpeg2.then(|| Timeline::from_pts_since(presented, origin));
         let joined = || Timeline::of_joined(presented, origin).filter(|_| !is_placed || is_mpeg2);
@@ -1009,7 +1025,7 @@ fn container_timing(
         info,
         lead,
         film_between,
-        joined_apart: joined_apart.unwrap_or_default(),
+        joined_apart: joined_apart.is_some_and(|apart| apart || ordered.is_some()),
     })
 }
 

@@ -10,10 +10,13 @@
 //! thread busy, is converted faster with more at a time.)
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use filmcraft_codecs::gop::{active_frame_budget, set_frame_budget};
+use filmcraft_frame::VideoFrame;
+use filmcraft_media::MediaKind;
+use filmcraft_time::Tick;
 
 use crate::TranscodeError;
 use crate::source::Source;
@@ -79,6 +82,9 @@ fn held() -> MutexGuard<'static, Held> {
 /// Room for the decoded pictures of one conversion, as long as it is held: while it goes over the pictures of its video.
 pub(crate) struct DecodedRoom {
     far_apart: bool,
+    /// M6.1105: the one picture of a photo, which a large one's source does not keep (M6.1079): it was read again for every
+    /// picture of the title.
+    _photo: Option<Arc<VideoFrame>>,
 }
 
 impl DecodedRoom {
@@ -88,6 +94,8 @@ impl DecodedRoom {
     ///
     /// When the conversions are asked to stop meanwhile.
     pub(crate) fn of(source: &Source) -> Result<Self, TranscodeError> {
+        let is_photo = source.info().kind == MediaKind::Still;
+        let photo = is_photo.then(|| source.video_frame(Tick(0)).ok()).flatten();
         let video = source.info().video.as_ref();
         let far_apart =
             video.is_some_and(|video| FAR_APART.iter().any(|name| video.codec.contains(name)));
@@ -105,7 +113,10 @@ impl DecodedRoom {
         held.conversions = held.conversions.saturating_add(1);
         held.far_apart = held.far_apart.saturating_add(usize::from(far_apart));
         held.set_room();
-        Ok(Self { far_apart })
+        Ok(Self {
+            far_apart,
+            _photo: photo,
+        })
     }
 }
 
@@ -121,7 +132,34 @@ impl Drop for DecodedRoom {
 
 #[cfg(test)]
 mod tests {
-    use super::{MOST, OF_ONE, room};
+    #![allow(clippy::unwrap_used)]
+
+    use std::sync::Arc;
+
+    use filmcraft_time::Tick;
+
+    use super::{DecodedRoom, MOST, OF_ONE, room};
+    use crate::source::Source;
+
+    /// M6.1105: a photo of 24 megapixels whose colours are its own (a PNG that notes its gamma) is read once for a title.
+    #[test]
+    fn a_large_photo_stays_while_it_is_converted() {
+        let dir = disccraft_test_support::TempDir::new("transcode-large-photo").unwrap();
+        let path = dir.path().join("photo.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), 6_000, 4_000);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_source_gamma(png::ScaledFloat::new(1.0 / 1.8));
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![99; 72_000_000]).unwrap();
+        writer.finish().unwrap();
+        assert!(crate::has_own_colours(&path));
+        let source = Source::open(&path).unwrap();
+        let room = DecodedRoom::of(&source).unwrap();
+        let picture = Arc::downgrade(&source.video_frame(Tick(0)).unwrap());
+        assert!(picture.upgrade().is_some(), "read again for the next one");
+        drop(room);
+        assert!(picture.upgrade().is_none(), "kept for good");
+    }
 
     #[test]
     fn the_room_is_for_every_conversion_and_an_eighth_of_the_memory_at_most() {

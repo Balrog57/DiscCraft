@@ -11,7 +11,9 @@ use filmcraft_time::Tick;
 
 use crate::audio;
 use crate::moving_slide::MovingSlide;
-use crate::picture::{PIPELINE_DEPTH, TakePicture, encode_pictures, picture_pool};
+use crate::picture::{
+    PIPELINE_DEPTH, TakePicture, encode_pictures, on_the_pictures_threads, picture_pool,
+};
 use crate::source::Source;
 use crate::{TranscodeError, TranscodeOptions, TranscodeOutput, io_error};
 
@@ -250,6 +252,7 @@ pub fn render_slideshow_hd(
         height: options.height,
         target: SIXTEEN_NINE,
         fps: rate,
+        beside: false,
     };
     let encode =
         |frames: Range<u64>, encoder: &mut crate::hd::H264Frames, written: &mut dyn FnMut(u64)| {
@@ -352,6 +355,8 @@ struct Canvas {
     height: u32,
     target: Target,
     fps: (u64, u64),
+    /// Whether they are drawn on the pictures' threads, away from the slices of an encoder that works at the same time.
+    beside: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,6 +380,7 @@ fn encode_slideshow_video(
             FOUR_THREE
         },
         fps: fps(standard),
+        beside: true,
     };
     // M6.802: a closed GOP on each slide's first frame, where its cell starts.
     let options = TranscodeOptions {
@@ -408,34 +414,33 @@ fn each_frame420(
         u16::try_from(canvas.height).map_err(|_| unsupported("output height too large"))?;
     let (sender, made) = std::sync::mpsc::sync_channel(PIPELINE_DEPTH);
     std::thread::scope(|scope| {
+        // M6.1095: not on the pictures' threads, as it was, but giving them its pictures one by one: it waits for the
+        // slides, which are opened there, and for the encoder. Two shows at a time on a PC with two such threads (up to
+        // eleven logical processors) had both of them, and their slides were never opened.
         let maker = scope.spawn(move || {
-            let make = || {
-                // A slide's own picture is converted once, not for every frame it is held.
-                let mut held: Option<(usize, Arc<Frame420>)> = None;
-                for_each_frame(
-                    slides,
-                    frame_counts,
-                    transition,
-                    canvas,
-                    0..u64::MAX,
-                    &mut |rgb, still| {
-                        let frame = match (still, &held) {
-                            (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
-                            _ => Arc::new(
-                                rgb_to_frame420(width, height, rgb)
-                                    .map_err(|error| TranscodeError::Encode(error.to_string()))?,
-                            ),
-                        };
-                        held = still.map(|index| (index, Arc::clone(&frame)));
-                        // A closed channel: `take` failed or was stopped, and its error is the one told.
-                        sender
-                            .send(frame)
-                            .map_err(|_| TranscodeError::Encode("the encoder stopped".to_string()))
-                    },
-                )
-            };
-            // Away from the encoder's slices, as a video's pictures.
-            picture_pool().map_or_else(make, |pool| pool.install(make))
+            // A slide's own picture is converted once, not for every frame it is held.
+            let mut held: Option<(usize, Arc<Frame420>)> = None;
+            for_each_frame(
+                slides,
+                frame_counts,
+                transition,
+                canvas,
+                0..u64::MAX,
+                &mut |rgb, still| {
+                    let frame = match (still, &held) {
+                        (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
+                        _ => Arc::new(
+                            on_the_pictures_threads(|| rgb_to_frame420(width, height, rgb))
+                                .map_err(|error| TranscodeError::Encode(error.to_string()))?,
+                        ),
+                    };
+                    held = still.map(|index| (index, Arc::clone(&frame)));
+                    // A closed channel: `take` failed or was stopped, and its error is the one told.
+                    sender
+                        .send(frame)
+                        .map_err(|_| TranscodeError::Encode("the encoder stopped".to_string()))
+                },
+            )
         });
         // Dropped before the maker is waited for, so that it sees the channel closed when `take` fails.
         let taken = (0_u64..)
@@ -562,20 +567,20 @@ fn show_slides(
             if !wanted.contains(&start.saturating_add(position)) {
                 continue;
             }
-            let now = current.at(show.moment(index, position))?;
+            let now = current.drawn(show.moment(index, position), canvas)?;
             // Position within the transition at the cut before this slide or after it.
             let blend = if position < into.after {
                 let before = index.saturating_sub(1);
                 let at = into.before.saturating_add(position);
                 previous.as_ref().map(|slide| {
                     let moment = show.moment(before, show.length(before).saturating_add(position));
-                    Ok::<_, TranscodeError>((slide.at(moment)?, true, at, into, index))
+                    Ok::<_, TranscodeError>((slide.drawn(moment, canvas)?, true, at, into, index))
                 })
             } else if frames.saturating_sub(position) <= out.before {
                 let at = position.saturating_sub(frames.saturating_sub(out.before));
                 next.as_ref().map(|slide| {
                     let moment = show.moment_of_lead(after, at);
-                    Ok((slide.at(moment)?, false, at, out, after))
+                    Ok((slide.drawn(moment, canvas)?, false, at, out, after))
                 })
             } else {
                 None
@@ -690,6 +695,14 @@ impl OpenSlide {
 
     fn moves(&self) -> bool {
         matches!(self, Self::Moving(..))
+    }
+
+    /// [`OpenSlide::at`], made where the pictures of `canvas` are.
+    fn drawn(&self, t: f32, canvas: Canvas) -> Result<std::borrow::Cow<'_, [u8]>, TranscodeError> {
+        if canvas.beside && self.moves() {
+            return on_the_pictures_threads(|| self.at(t));
+        }
+        self.at(t)
     }
 
     /// The frame that shows it at `t` ([`Show::moment`]).
@@ -1789,6 +1802,7 @@ mod tests {
             height: 180,
             target: SIXTEEN_NINE,
             fps: (10, 1),
+            beside: true,
         };
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,
@@ -1854,6 +1868,7 @@ mod tests {
             height: 18,
             target: SIXTEEN_NINE,
             fps: (10, 1),
+            beside: true,
         };
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,

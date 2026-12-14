@@ -633,3 +633,137 @@ fn a_button_keeps_the_sound_and_the_subtitles_it_chooses() {
     let auto = menu.buttons.iter().map(|button| button.auto_activate);
     assert_eq!(auto.collect::<Vec<_>>(), [false, false, true, false, false]);
 }
+
+/// M6.1103: the streams that a disc lists and that hold nothing become no tracks, and the buttons behind them keep to the
+/// streams they choose: each chose the next one. However the film comes in: with the menu, before it with its streams taken
+/// out afterwards (as the window does), and in a project opened since.
+#[test]
+fn a_button_keeps_its_stream_when_one_before_it_holds_nothing() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("bluray-menu-nothing").unwrap();
+    let dir = dir.path();
+    let (mut p, film, menu) = film(&ffmpeg, dir);
+    for (index, (language, codec)) in [("ja", "dts"), ("en", "ac3"), ("fr", "dts"), ("de", "ac3")]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.join(format!("{language}.{codec}"));
+        let coding: &[&str] = match codec {
+            "dts" => &["-c:a", "dca", "-strict", "-2", "-b:a", "768k"],
+            _ => &["-c:a", "ac3", "-b:a", "192k"],
+        };
+        let ok = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency={}:r=48000", 300 + 200 * index))
+            .args(["-t", "6", "-ac", "2"])
+            .args(coding)
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let asset = p.add_asset(&path).unwrap();
+        p.timeline_mut(film).unwrap().audio.push(AudioTrack {
+            language: language.to_string(),
+            ..AudioTrack::of(asset)
+        });
+    }
+    for language in ["ja", "en", "fr"] {
+        let path = dir.join(format!("{language}.srt"));
+        std::fs::write(&path, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").unwrap();
+        let asset = p.add_asset(&path).unwrap();
+        p.timeline_mut(film).unwrap().subtitles.push(SubtitleTrack {
+            asset,
+            stream: 0,
+            language: language.to_string(),
+            group: 0,
+            spans: Vec::new(),
+        });
+    }
+    let chosen = [
+        (Some(1), SubtitleDefault::Stream(1)),
+        (Some(2), SubtitleDefault::Stream(2)),
+        (Some(3), SubtitleDefault::Stream(3)),
+        (Some(4), SubtitleDefault::Off),
+    ];
+    for (audio, subtitle) in chosen {
+        let link = Link::Timeline {
+            id: film,
+            chapter: 0,
+        };
+        let index = p.add_button(menu, String::new(), None, link).unwrap();
+        let button = &mut p.menu_mut(menu).unwrap().buttons[index];
+        (button.audio, button.subtitle) = (audio, subtitle);
+    }
+    let disc = build_disc(&p, dir);
+    // The disc's Japanese sound and subtitles: their packets are filling now (PID 0x1FFF).
+    let mut emptied = 0;
+    for clip in std::fs::read_dir(disc.join("BDMV/STREAM")).unwrap() {
+        let clip = clip.unwrap().path();
+        let mut bytes = std::fs::read(&clip).unwrap();
+        for packet in bytes.as_chunks_mut::<192>().0 {
+            let pid = u16::from_be_bytes([packet[5] & 0x1F, packet[6]]);
+            if matches!(pid, 0x1100 | 0x1200) {
+                packet[5] |= 0x1F;
+                packet[6] = 0xFF;
+                emptied += 1;
+            }
+        }
+        std::fs::write(&clip, bytes).unwrap();
+    }
+    assert!(emptied > 100, "{emptied}");
+
+    let wanted = [
+        (None, SubtitleDefault::NoChange),
+        (Some(1), SubtitleDefault::Stream(1)),
+        (Some(2), SubtitleDefault::Stream(2)),
+        (Some(3), SubtitleDefault::Off),
+    ];
+    let path = json!({ "path": disc.to_string_lossy() });
+    let later = json!({ "path": disc.to_string_lossy(), "subtitlesLater": true });
+    let menu_of = |made: serde_json::Value| MenuId(made["menu"].as_u64().unwrap());
+    let found = |session: &Session, menu: MenuId| -> Vec<(Option<u8>, SubtitleDefault)> {
+        let buttons = &session.project.menu(menu).unwrap().buttons;
+        let chosen = buttons.iter().map(|button| (button.audio, button.subtitle));
+        chosen.collect()
+    };
+    let tracks = |session: &Session| -> (Vec<String>, Vec<String>) {
+        let film = session.project.timelines.values().next().unwrap();
+        let sounds = film.audio.iter().map(|track| track.language.clone());
+        let subtitles = film.subtitles.iter().map(|track| track.language.clone());
+        (sounds.collect(), subtitles.collect())
+    };
+
+    // All at once.
+    let mut session = Session::new();
+    let menu = menu_of(session.execute("menu.importBluray", &path).unwrap());
+    let (sounds, subtitles) = tracks(&session);
+    assert_eq!(sounds, ["en", "fr", "de"]);
+    assert_eq!(subtitles, ["en", "fr"]);
+    assert_eq!(found(&session, menu), wanted);
+
+    // The film, its menu, and then the streams taken out of the disc.
+    let mut session = Session::new();
+    let made = session.execute("timeline.importBluray", &later).unwrap();
+    let menu = menu_of(session.execute("menu.importBluray", &later).unwrap());
+    let jobs = made["subtitleJobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 5);
+    let mut laid = 0;
+    for job in jobs {
+        if disccraft_engine::take_bluray_subtitle(job, &|| true).is_ok() {
+            let job = json!({ "job": job });
+            let _ = session.execute("timeline.addBluraySubtitle", &job).unwrap();
+            laid += 1;
+        }
+    }
+    assert_eq!((laid, tracks(&session).0.len()), (3, 3));
+    assert_eq!(found(&session, menu), wanted);
+
+    // In a project that was saved, and opened again.
+    let mut session = Session::of(session.project.clone(), None);
+    let menu = menu_of(session.execute("menu.importBluray", &path).unwrap());
+    assert_eq!(found(&session, menu), wanted);
+}

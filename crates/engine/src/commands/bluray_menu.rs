@@ -20,10 +20,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::bluray::{
-    Disc, Layout, answer_subtitles, audio_track, clip_file, disc_title, file_stem, frames_of,
-    has_subtitles, import_playlist, job_file, layout, mark_frame, open_disc, outline_of,
-    subtitle_track,
+    Disc, Layout, answer_subtitles, clip_file, disc_title, file_stem, frames_of, import_playlist,
+    job_file, layout, mark_frame, open_disc, outline_of,
 };
+use super::bluray_streams::{self, Kind};
 use super::{always_enabled, object};
 use crate::params::{opt_bool, req_str};
 use crate::{CommandResult, CommandSpec, Session};
@@ -31,7 +31,7 @@ use disccraft_bdmv::outline::{Outline, OutlineStill};
 use disccraft_pgs::ig::{IgButton, IgObject};
 use disccraft_project::{
     AssetId, GraphicKind, Link, Menu, MenuBackground, MenuGraphic, MenuId, MenuLoops, Rect,
-    Subpicture, SubtitleDefault, TimelineId,
+    Subpicture, TimelineId,
 };
 use disccraft_vm::{BdDisc, BdLocation, BdMenu, BdState, BdVm, Key};
 use serde_json::Value;
@@ -174,24 +174,18 @@ struct Pressed<'a> {
 }
 
 impl Pressed<'_> {
-    /// M6.1026: the audio track the button chooses, as its title's timeline counts the tracks brought in from the
-    /// disc. The choice was dropped, so a film's Japanese and English buttons both played the first sound.
-    fn audio_track(&self, titles: &[&Outline]) -> Option<u8> {
-        let stream = self.audio?;
-        titles.iter().find_map(|title| audio_track(title, stream))
-    }
-
-    /// The subtitles the button chooses, as [`Self::audio_track`].
-    fn subtitle_track(&self, titles: &[&Outline]) -> SubtitleDefault {
+    /// M6.1026: gives the button `button` (its menu, its place there) the sound and the subtitles it chooses, of the
+    /// `titles` it plays. The choice was dropped, so a film's Japanese and English buttons both played the first sound.
+    fn choose(&self, session: &mut Session, button: (MenuId, usize), titles: &[TimelineId]) {
+        if let Some(stream) = self.audio {
+            bluray_streams::choose(session, button, titles, (Kind::Sound, stream));
+        }
         match self.subtitle {
-            Some((true, stream)) => titles
-                .iter()
-                .find_map(|title| subtitle_track(title, stream))
-                .map_or(SubtitleDefault::NoChange, SubtitleDefault::Stream),
-            Some((false, _)) if titles.iter().any(|title| has_subtitles(title)) => {
-                SubtitleDefault::Off
+            Some((true, stream)) => {
+                bluray_streams::choose(session, button, titles, (Kind::Subtitles, stream));
             }
-            _ => SubtitleDefault::NoChange,
+            Some((false, _)) => bluray_streams::hide_subtitles(session, button, titles),
+            None => {}
         }
     }
 }
@@ -726,15 +720,7 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
             continue;
         };
         let link = link.clone();
-        let titles: Vec<&Outline> = plays
-            .iter()
-            .filter_map(|(playlist, _)| targets.get(playlist))
-            .map(|target| &target.outline)
-            .collect();
-        let (audio, subtitle) = (
-            pressed.audio_track(&titles),
-            pressed.subtitle_track(&titles),
-        );
+        let titles: Vec<TimelineId> = way.iter().map(|(title, _)| *title).collect();
         let picture = menu
             .objects
             .iter()
@@ -774,9 +760,8 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
             found.subpicture = subpicture;
             found.auto_activate = button.auto_action;
             found.override_link = ends.override_of(way);
-            found.audio = audio;
-            found.subtitle = subtitle;
         }
+        pressed.choose(session, (menu_id, index), &titles);
         let _ = kept.insert(button.id, index);
     }
     if kept.is_empty() {

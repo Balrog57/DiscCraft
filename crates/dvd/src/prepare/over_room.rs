@@ -9,9 +9,8 @@ use disccraft_project::{
 };
 
 use super::hd_budget::{Title, frame_seconds, goes_as_it_is, sound_in_stream, video_room_kbps};
-use super::{
-    AudioKind, asset_path, audio_kind, probe_seconds, title_sound, track_end, track_sound,
-};
+use super::{asset_path, probe_seconds, title_sound, track_end, track_sound};
+use crate::dts_track::{DtsTrack, of_track};
 
 /// How a clip is over the room there is for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,8 +332,8 @@ fn sounds(project: &Project, timeline: &Timeline, surely: bool) -> Vec<Sound> {
     }
     let tracks = timeline.audio.iter().filter_map(|track| {
         let sound = track_sound(project, track, f64::INFINITY).ok()?;
-        let dts = asset_path(project, track.asset)
-            .is_ok_and(|path| audio_kind(&path, project.settings.kind) == AudioKind::Dts);
+        // (M6.1073, M6.1085: DTS of a video, of a WAV and of several clips too.)
+        let dts = matches!(of_track(project, track), DtsTrack::All(_));
         Some(steady(
             sound.playing,
             dts,
@@ -447,8 +446,70 @@ mod tests {
         Ok((project, title))
     }
 
+    /// M6.1085: DTS leaves the video the same room out of a video's file as out of a file of its own.
+    #[test]
+    fn dts_of_a_video_takes_what_a_dts_file_does() -> Result<(), Box<dyn Error>> {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("skipped: no ffmpeg");
+            return Ok(());
+        };
+        let dir = disccraft_test_support::TempDir::new("over-room-dts")?;
+        let mut rooms = Vec::new();
+        for name in ["sound.dts", "film.mkv"] {
+            let path = dir.join(name);
+            let mut command = std::process::Command::new(&ffmpeg);
+            command.args(["-v", "error", "-nostdin", "-y"]);
+            command.args(["-f", "lavfi", "-i", "sine=440:r=48000:d=2"]);
+            if name == "film.mkv" {
+                command.args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2"]);
+                command.args(["-map", "0", "-map", "1", "-c:v", "mpeg4"]);
+            }
+            command.args(["-c:a", "dca", "-strict", "-2", "-ac", "2", "-b:a", "1509k"]);
+            assert!(command.arg(&path).status()?.success(), "{name}");
+            let (project, title) = project(&[&path], &path)?;
+            let timeline = project.timelines.get(&title).ok_or("no timeline")?;
+            let sounds = super::sounds(&project, timeline, false);
+            assert_eq!(sounds.len(), 1, "{name}");
+            rooms.push(super::Room::beside(&sounds, &super::MuxConfig::default()).kbps(0));
+        }
+        assert_eq!(rooms.first(), rooms.last());
+        Ok(())
+    }
+
     fn kinds(found: &[ClipOverRoom]) -> Vec<OverRoom> {
         found.iter().map(|clip| clip.over).collect()
+    }
+
+    /// M6.1073: DTS is counted in its own frames when it is in a WAV too, as that of a `.dts` file.
+    #[test]
+    fn dts_counts_alike_whatever_it_is_in() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("over-room-dts")?;
+        // 48 kHz, 512 samples a frame, 2.0, 768 kbit/s.
+        let mut frame = vec![
+            0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3E, 0xD0, 0xB5, 0xE0, 0x00,
+        ];
+        frame.resize(1006, 0);
+        let frames = frame.repeat(60);
+        let length = u32::try_from(frames.len())?;
+        let mut wave = [b"RIFF", &(length + 36).to_le_bytes()[..], b"WAVEfmt "].concat();
+        wave.extend(b"\x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data");
+        wave.extend(length.to_le_bytes());
+        let swapped = frames.as_chunks::<2>().0.iter();
+        wave.extend(swapped.flat_map(|[high, low]| [*low, *high]));
+        let (plain, waved) = (dir.join("a.dts"), dir.join("a.wav"));
+        std::fs::write(&plain, &frames)?;
+        std::fs::write(&waved, &wave)?;
+        let mut found = Vec::new();
+        for sound in [&plain, &waved] {
+            let (project, title) = project(&[&dir.join("a.m2v")], sound)?;
+            let timeline = project.timeline(title).ok_or("no timeline")?;
+            found.push(super::sounds(&project, timeline, true));
+        }
+        assert_eq!(found[0].len(), 1);
+        assert_eq!(found[0], found[1]);
+        // The last of 60 frames, each 512 samples after the one before.
+        assert_eq!(found[0][0].last, 59 * 960);
+        Ok(())
     }
 
     /// M6.932, M6.1031: video that goes on the disc as it is and has more than the sound leaves it, for longer than a

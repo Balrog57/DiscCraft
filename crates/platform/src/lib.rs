@@ -11,6 +11,8 @@
 )]
 
 pub mod awake;
+#[cfg(target_os = "linux")]
+mod awake_desktop;
 pub mod burn;
 mod cuda;
 pub mod default_app;
@@ -28,7 +30,7 @@ pub mod taskbar;
 #[cfg(target_os = "linux")]
 pub mod window_libraries;
 
-pub use awake::{Awake, stay_awake};
+pub use awake::{Awake, awake_during, stay_awake};
 pub use burn::{BurnError, BurnRequest, BurnStep, LayerBoundary, Media, MediaKind, Recorder};
 #[cfg(not(windows))]
 pub use default_app::open_address;

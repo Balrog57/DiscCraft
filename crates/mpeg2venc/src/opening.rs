@@ -20,7 +20,7 @@ use crate::vlc;
 const MAX_LEADING: usize = 16;
 /// `picture_coding_type`s.
 pub(crate) const TYPE_I: u8 = 1;
-const TYPE_B: u8 = 3;
+pub(crate) const TYPE_B: u8 = 3;
 /// `picture_structure` of a frame picture.
 pub(crate) const FRAME_PICTURE: u8 = 3;
 /// The flags of a picture coding extension's fourth byte after its start code.
@@ -139,7 +139,7 @@ fn units(head: &[u8], most: usize) -> Vec<&[u8]> {
 }
 
 /// Where the next start code of `data` from `at` on starts, and the byte that says what it is.
-fn next_start_code(data: &[u8], at: usize) -> Option<(usize, u8)> {
+pub(crate) fn next_start_code(data: &[u8], at: usize) -> Option<(usize, u8)> {
     let found = data
         .get(at..)?
         .windows(3)

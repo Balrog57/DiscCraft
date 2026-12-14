@@ -15,14 +15,14 @@ const DROP_RADIUS: f32 = 8.0;
 const DROP_TEXT: f32 = 22.0;
 
 /// The file types DiscCraft imports as assets (the File ▸ Import ▸ Asset dialog's list).
-pub(crate) const MEDIA_EXTENSIONS: [&str; 87] = [
-    "mp4", "mov", "qt", "m4v", "f4v", "avi", "mkv", "webm", "mxf", "m2v", "mpv", "m1v", "mpg",
-    "mpeg", "mpe", "m2p", "vob", "vro", "mod", "m2ts", "mts", "m2t", "ts", "tod", "dv", "dif",
-    "ogv", "3gp", "3g2", "wav", "ac3", "eac3", "ec3", "dts", "dtshd", "dtsma", "mp3", "aac", "m4a",
-    "m4b", "mka", "mp2", "mpa", "ogg", "oga", "opus", "flac", "aif", "aiff", "aifc", "caf", "w64",
-    "au", "snd", "png", "jpg", "jpeg", "jpe", "bmp", "tif", "tiff", "psd", "psb", "pcraft", "svg",
-    "heic", "heif", "hif", "avif", "webp", "gif", "tga", "srt", "vtt", "ass", "ssa", "scc", "mcc",
-    "stl", "ttml", "dfxp", "smi", "sami", "idx", "sup", "ecproj", "scraft",
+pub(crate) const MEDIA_EXTENSIONS: [&str; 88] = [
+    "mp4", "mov", "qt", "m4v", "f4v", "flv", "avi", "mkv", "webm", "mxf", "m2v", "mpv", "m1v",
+    "mpg", "mpeg", "mpe", "m2p", "vob", "vro", "mod", "m2ts", "mts", "m2t", "ts", "tod", "dv",
+    "dif", "ogv", "3gp", "3g2", "wav", "ac3", "eac3", "ec3", "dts", "dtshd", "dtsma", "mp3", "aac",
+    "m4a", "m4b", "mka", "mp2", "mpa", "ogg", "oga", "opus", "flac", "aif", "aiff", "aifc", "caf",
+    "w64", "au", "snd", "png", "jpg", "jpeg", "jpe", "bmp", "tif", "tiff", "psd", "psb", "pcraft",
+    "svg", "heic", "heif", "hif", "avif", "webp", "gif", "tga", "srt", "vtt", "ass", "ssa", "scc",
+    "mcc", "stl", "ttml", "dfxp", "smi", "sami", "idx", "sup", "ecproj", "scraft",
 ];
 
 /// The video files among [`MEDIA_EXTENSIONS`]: what File ▸ Import ▸ Timeline… lists (M6.1044: it had a list of its own,

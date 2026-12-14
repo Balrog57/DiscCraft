@@ -107,6 +107,77 @@ fn each_sound_stream_of_a_file_becomes_a_track() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M6.1075: of a MOV whose stereo sound is two mono tracks, a timeline has one track, not one for each side; the file's
+/// streams keep their numbers.
+#[test]
+fn two_mono_tracks_of_a_mov_become_one_audio_track() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("mono-tracks").unwrap();
+    for (coding, streams) in [("pcm_s16le", vec![0]), ("aac", vec![0, 1])] {
+        let path = dir.join(format!("{coding}.mov"));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x240:rate=30000/1001:duration=1")
+            .args(["-f", "lavfi", "-i", "sine=440:r=48000:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=880:r=48000:d=1"])
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:a"])
+            .args(["-c:v", "mpeg4", "-c:a", coding])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{coding}");
+        let mut session = Session::new();
+        let import = json!({"path": path.to_string_lossy()});
+        let asset = session.execute("asset.import", &import).unwrap()["asset"].clone();
+        let asset = json!({"asset": asset});
+        let probe = session.execute("asset.probe", &asset).unwrap();
+        assert_eq!(probe["audioStreams"], 2, "{coding}");
+        let made = session.execute("timeline.create", &asset).unwrap();
+        let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+        let tracks = &session.project.timeline(timeline).unwrap().audio;
+        let found: Vec<u32> = tracks.iter().map(|track| track.stream).collect();
+        assert_eq!(found, streams, "{coding}");
+    }
+}
+
+/// M6.1076: `asset.probe` counts the sounds of a sound file too: those of a container, and one of any other.
+#[test]
+fn the_streams_of_a_sound_file_are_counted() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("sound-file-streams").unwrap();
+    let mut session = Session::new();
+    for (name, coding, count) in [
+        (
+            "two.mka",
+            &["-map", "0:a", "-map", "1:a", "-c:a", "flac"][..],
+            2,
+        ),
+        ("one.mka", &["-map", "0:a", "-c:a", "flac"], 1),
+        ("one.wav", &["-map", "0:a"], 1),
+    ] {
+        let path = dir.join(name);
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["sine=440:r=48000:d=1", "-f", "lavfi", "-i"])
+            .arg("sine=880:r=48000:d=1")
+            .args(coding)
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{name}");
+        let import = json!({"path": path.to_string_lossy()});
+        let asset = session.execute("asset.import", &import).unwrap()["asset"].clone();
+        let probe = session.execute("asset.probe", &json!({"asset": asset}));
+        assert_eq!(probe.unwrap()["audioStreams"], count, "{name}");
+    }
+}
+
 /// M6.421: an MP4's sound tracks name their languages (`mdhd`) too; a file that names none (a Matroska file's default
 /// English on every stream) gives the tracks none, so they take the disc's own.
 #[test]

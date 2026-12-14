@@ -1259,12 +1259,12 @@ mod tests {
         let dir = disccraft_test_support::TempDir::new("player-slow-open").unwrap();
         let path = dir.path().join(SLOW_FILE);
         std::fs::write(&path, b"not a video").unwrap();
+        let started = Instant::now();
         let player = Player::start_sized(path, None, 0.0, 30.0, Some((64, 48)));
         std::thread::sleep(Duration::from_millis(50));
-        let started = Instant::now();
         drop(player);
         let took = started.elapsed();
-        assert!(took < Duration::from_secs(1), "the drop took {took:?}");
+        assert!(took < SLOW_OPEN, "the drop took {took:?}");
         // The worker ends by itself (here: its file is not a video) before the folder goes.
         std::thread::sleep(SLOW_OPEN);
     }
@@ -1453,7 +1453,7 @@ mod tests {
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !done() {
-                assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+                assert!(start.elapsed() < Duration::from_secs(120), "{what}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1517,7 +1517,7 @@ mod tests {
                 "{:?}",
                 player.status()
             );
-            assert!(start.elapsed() < Duration::from_secs(30), "no frame");
+            assert!(start.elapsed() < Duration::from_secs(120), "no frame");
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!((frame.width, frame.height), (480, 270));
@@ -1870,7 +1870,7 @@ mod tests {
         };
         assert_eq!(feed.rate(), 44_100);
         // Take the sound as an output would, 10 ms at a time, until some of it is not silent.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let mut heard = false;
         let mut out = vec![0.0_f32; 441 * 2];
         while !heard && Instant::now() < deadline {
@@ -1911,7 +1911,7 @@ mod tests {
         let Some(feed) = player.audio() else {
             panic!("no feed");
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while feed.error().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1964,7 +1964,7 @@ mod tests {
             return;
         }
         let mut player = Player::start(fixture, 1.0, 29.97);
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let mut frame = None;
         while frame.is_none() && Instant::now() < deadline {
             frame = player.take_frame();

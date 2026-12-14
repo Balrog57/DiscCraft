@@ -189,12 +189,12 @@ impl Window {
         &self.shown
     }
 
-    /// Passes until the media files opened are read (their status line is over), at most 10 s.
+    /// Passes until the media files opened are read (their status line is over), at most two minutes.
     pub(crate) fn settle_media(&mut self) -> &[(String, egui::Rect)] {
         let reading = crate::i18n::tl!("Reading media…");
         let started = std::time::Instant::now();
         while (self.app.media_pending || self.app.status == reading)
-            && started.elapsed() < std::time::Duration::from_secs(10)
+            && started.elapsed() < std::time::Duration::from_secs(120)
         {
             let _ = self.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));

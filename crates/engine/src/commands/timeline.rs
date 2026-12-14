@@ -535,6 +535,8 @@ impl SourceTracks {
         (0..streams.max(undecoded.len()))
             .filter(usable)
             .filter(|stream| *stream < streams)
+            // (M6.1075: the second of two mono tracks is heard with the first.)
+            .filter(|stream| !disccraft_transcode::is_second_of_pair(path, *stream))
             .collect()
     }
 }
@@ -1385,7 +1387,8 @@ fn linked_sound_room(
 }
 
 /// M6.859: moves up what is behind the video clips of `timeline` that were `held` frames longer (one number for each
-/// clip) when it was made: the chapters and the subtitles, and the sound linked to the clips, which ends with them.
+/// clip) when it was made: the chapters and the subtitles, and the sound linked to the clips, which ends with them. M6.1082:
+/// what is behind one that was shorter (fewer than none) moves along.
 pub(crate) fn close_up(
     session: &mut Session,
     timeline: TimelineId,
@@ -1398,11 +1401,11 @@ pub(crate) fn close_up(
     let mut late = 0_i64;
     for (clip, (place, held)) in before.iter_mut().zip(held).enumerate() {
         place.start = place.start.saturating_add(late);
-        if *held > 0 {
+        if *held != 0 {
             let end = place.start.saturating_add(place.frames);
-            cuts.push((clip, end, *held));
-            place.frames = place.frames.saturating_add(*held);
+            place.frames = place.frames.saturating_add(*held).max(0);
             late = late.saturating_add(*held);
+            cuts.push((clip, end, *held));
         }
     }
     // From the last one on: what is in front of a cut stays where it is.
@@ -1414,6 +1417,15 @@ pub(crate) fn close_up(
         else {
             continue;
         };
+        if held < 0 {
+            let from = rate.tick_of(end.saturating_add(held));
+            let by = Tick(rate.tick_of(end).0.saturating_sub(from.0));
+            session
+                .project
+                .grow_timeline_video(timeline, clip, (from, by), false)
+                .map_err(|error| error.to_string())?;
+            continue;
+        }
         let (from, to) = (rate.tick_of(end), rate.tick_of(end.saturating_add(held)));
         let cut = ((from, Tick(to.0.saturating_sub(from.0))), false);
         session
@@ -1810,8 +1822,13 @@ fn gops_of(
     if !disccraft_dvd::asset_goes_as_is(project, asset) {
         return None;
     }
-    if let Some(gops) = gops {
+    // (M6.1082: what was counted says nothing of how long the recording was paused.)
+    let on_time = gops.is_some() && disccraft_dvd::is_put_on_time(path);
+    if let Some(gops) = gops.filter(|_| !on_time) {
         return Some(gops.counted_in(frame));
+    }
+    if on_time && hd {
+        return None;
     }
     let (starts, frames) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
     Some(std::sync::Arc::new(crate::gop::Gops {
@@ -1823,7 +1840,7 @@ fn gops_of(
 
 /// How many frames the video of `asset` at `path` plays: what the pictures of an MPEG-2 stream that goes on the disc as
 /// it is are shown for, else its length at the disc's rate.
-pub(super) fn file_frames(
+pub(crate) fn file_frames(
     session: &mut Session,
     asset: AssetId,
     path: &std::path::Path,

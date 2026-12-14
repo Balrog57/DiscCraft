@@ -1754,14 +1754,10 @@ id: en, index: {index}
     #[test]
     fn timestamps_do_not_each_read_the_whole_sub() {
         let (text, sub) = files("0", 3_000, 4 * 1024 * 1024);
-        let start = std::time::Instant::now();
+        let effort = disccraft_test_support::Effort::start();
         let read = super::parse_vobsub(&text, &sub, (std::path::Path::new("long.idx"), 0));
         assert!(read.is_err());
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
+        effort.assert_within(std::time::Duration::from_secs(2), "looking for the units");
     }
 
     /// A 2,048-byte pack: an MPEG-2 pack header, a private stream 1 PES packet for each (substream, PTS_DTS_flags,

@@ -104,7 +104,13 @@ header to select the track to hear.
 When a track's file contains multiple audio streams (e.g., different languages in MKV, second stereo pair from a
 camcorder), select the stream used by the track via right-click on the track ▸ **Sound Stream** ▸ **Stream 1**, **Stream
 2**, etc. The disc and Monitor use this stream. Timelines created from such files initially have separate tracks for
-each stream. Tracks using streams other than the first display **(Stream 2)** after the clip name.
+each stream. A clip that plays a stream other than its file's first displays **(Stream 2)** after its name. A clip whose
+file does not have the track's stream plays the first one.
+
+The sound of a MOV from a professional camera or an editing program is often one mono track for each channel. Two such
+tracks of plain samples (PCM) that are alike in rate, length and language are the left and the right side of one stereo
+track: the timeline gets one audio track for both. Its stream is the first of the two. The second one can still be
+chosen, and is heard alone.
 
 Audio clips on a track can be moved left or right to adjust their start position (in frames). The beginning of the track
 becomes silent by the amount moved. For Dolby Digital (AC-3) files, silence is prepended in the same format without

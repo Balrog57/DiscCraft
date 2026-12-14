@@ -250,7 +250,8 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     // M6.1064: a build or a disc being written does not stand still because nobody touches the computer. (The MCP server
-    // waits for its agent most of the time, and what only tells something is done at once.)
+    // waits for its agent most of the time, and asks while a command runs, M6.1092; what only tells something is done at
+    // once.)
     if matches!(
         cli.command,
         Sub::Exec { .. }

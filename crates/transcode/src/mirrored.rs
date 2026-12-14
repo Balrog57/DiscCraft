@@ -52,12 +52,19 @@ impl MediaSource for Mirrored {
 
     fn video_frame(&self, request: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
         let frame = self.media.video_frame(request)?;
-        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut known = made.iter().flatten();
-        if let Some((_, mirrored)) = known.find(|(coded, _)| Arc::ptr_eq(coded, &frame)) {
-            return Ok(Arc::clone(mirrored));
+        let made = || self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = |made: &[Option<Made>; 2]| {
+            let mut made = made.iter().flatten();
+            let known = made.find(|(coded, _)| Arc::ptr_eq(coded, &frame));
+            known.map(|(_, mirrored)| Arc::clone(mirrored))
+        };
+        if let Some(mirrored) = known(&made()) {
+            return Ok(mirrored);
         }
+        // Nothing is held meanwhile: the rows are shared out on the pool of threads, and one that waits for the others' may
+        // take up another conversion's picture of this video. It waited for itself (M6.1106).
         let mirrored = Arc::new(mirrored(&frame, self.mirror));
+        let mut made = made();
         made.swap(0, 1);
         if let Some(slot) = made.first_mut() {
             *slot = Some((frame, Arc::clone(&mirrored)));
@@ -237,6 +244,80 @@ mod tests {
             [5, 0, 0, 0, 1, 2, 3, 4]
         );
         assert!(mirrored_plane::<u8, 1>(&PLANE, (0, 2), Mirror::Diagonal, (0, 0)).is_empty());
+    }
+
+    /// A video of 1080p whose pictures are made in no time.
+    struct Plain(MediaInfo);
+
+    impl MediaSource for Plain {
+        fn info(&self) -> &MediaInfo {
+            &self.0
+        }
+
+        fn video_frame(&self, request: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+            Ok(Arc::new(VideoFrame {
+                width: 1920,
+                height: 1080,
+                data: PixelData::Rgba8(Arc::new(vec![7; 1920 * 1080 * 4])),
+                color: ColorInfo::SRGB_FULL,
+                par: (1, 1),
+                pts: request.time,
+            }))
+        }
+
+        fn audio(&self, _: i64, _: usize, _: u32) -> Result<AudioBuffer, MediaError> {
+            Err(MediaError::NoStream("audio"))
+        }
+
+        fn audio_stream(
+            &self,
+            _: usize,
+            _: i64,
+            _: usize,
+            _: u32,
+        ) -> Result<AudioBuffer, MediaError> {
+            Err(MediaError::NoStream("audio"))
+        }
+    }
+
+    /// M6.1106: two conversions of one mirrored video (a clip cut in two on a DVD's timeline) read it on the threads of one
+    /// pool, where the rows of a picture are mirrored, too: a thread that waited for the others' rows took up the other
+    /// conversion's picture, and waited for itself.
+    #[test]
+    fn many_threads_of_a_pool_read_a_mirrored_video() {
+        let info = MediaInfo {
+            name: "front.mp4".to_owned(),
+            kind: filmcraft_media::MediaKind::Movie,
+            duration: Tick(1),
+            video: None,
+            audio_streams: Vec::new(),
+            container: "MP4".to_owned(),
+            start_timecode: None,
+            file_size: None,
+        };
+        let source = Arc::new(Mirrored {
+            info: info.clone(),
+            media: Arc::new(Plain(info)),
+            mirror: Mirror::Across,
+            made: Mutex::default(),
+        });
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build();
+        let pool = Arc::new(pool.unwrap());
+        let (sender, done) = std::sync::mpsc::channel();
+        for conversion in 0..6 {
+            let (source, pool, sender) = (source.clone(), pool.clone(), sender.clone());
+            let _ = std::thread::spawn(move || {
+                for picture in 0..60 {
+                    let request = FrameRequest::full(Tick(conversion * 100 + picture));
+                    let _ = pool.install(|| source.video_frame(request)).unwrap();
+                }
+                let _ = sender.send(conversion);
+            });
+        }
+        for _ in 0..6 {
+            let ended = done.recv_timeout(disccraft_test_support::LONGEST_WAIT);
+            assert!(ended.is_ok(), "a conversion waits for itself");
+        }
     }
 
     /// 4:2:2 chroma, half as wide as the luma, is as large as the luma once the picture is on its side.

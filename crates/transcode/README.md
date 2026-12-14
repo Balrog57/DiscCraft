@@ -17,6 +17,12 @@
   IEC 61937 は有料なので見ていない。DTS の区切りも同じ見出しで始まり、そのあとの同期語（ETSI TS 102 114 の 5.3）で見分ける。
   14 ビットの並びは、公開されている 16 ビットの並びを、1 語の下の 14 ビットに順に入れたもの（同期語 0x1FFF 0xE800）。
   ffmpeg は、素材（`-f spdif`、`dca_core`）を作ることと、取り出したフレームがデコードできるかを確かめることだけに使う。
+- Flash ビデオ（M6.1074、`flv` と `flv_mp4`）: 「Adobe Flash Video File Format Specification」Version 10.1（2010-08）の付属書 E
+  （E.2 の見出し、E.4.1 のタグ、E.4.2 の音、E.4.3 の映像、AVCPacketType と CompositionTime）。Adobe が公開したもので、文書の表示は
+  Creative Commons の表示・非営利 3.0（文書を写すときの条件。形式を読むプログラムへの条件はない）。文と図は写していない。2023 年からの拡張
+  （4 文字の名前の映像）は、Veovera Software Organization の「Enhanced RTMP」v2（Apache-2.0）で、断るときに名前を言うためだけに使う。
+  作る MP4 の表は ISO/IEC 14496-12（ISO のサイトで無料）の箱で、`esds` と `avcC` の中は 14496-1 と 14496-15 の形。
+  他の実装のソースは読んでいない。ffmpeg は、同じストリームの FLV と MP4 を作って比べることだけに使う。
 - ビデオの中の、取り出せない字幕の名前（M6.1041、`unusable_subtitles`）: ARIB STD-B10 V4.6-E1 の Table 6-32（データ符号化方式記述子 0xFD）、
   ARIB STD-B24 V6.2-E1 の第 1 編第 3 部 9.2（データグループの Table 9-1 と 9-2: 字幕管理データと字幕文データ）と 9.6.1（データ符号化方式 0x0008）、
   第 3 編 5.1（Table 5-1: パケットの中で前に付く見出し）。どちらも ARIB のサイトで無料で公開されている。ETSI EN 300 468 V1.16.1（2019-08。

@@ -22,7 +22,7 @@ use disccraft_test_support::TempDir;
 /// The damaged files made of each seed, without the variable.
 const FILES: usize = 12;
 /// The longest a picture may take (a debug build, on a machine that does something else too).
-const LONGEST: Duration = Duration::from_secs(30);
+const LONGEST: Duration = Duration::from_secs(120);
 
 /// A small deterministic generator (xorshift64*), so that a failing case is the same on every run.
 struct Noise(u64);

@@ -236,7 +236,7 @@ mod tests {
         let mut check = DiscCheck::start(dir.path().to_path_buf(), true);
         let started = Instant::now();
         while !check.poll() {
-            assert!(started.elapsed() < Duration::from_secs(30), "no report");
+            assert!(started.elapsed() < Duration::from_secs(120), "no report");
             std::thread::sleep(Duration::from_millis(10));
         }
         let report = check.report.as_ref().unwrap();

@@ -6,7 +6,8 @@
 //! it is. What the user asks for (Update, Check Project) is still worked out at once.
 
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 
 use disccraft_project::Project;
 use serde_json::{Value, json};
@@ -17,8 +18,8 @@ pub(crate) struct Want {
     pub(crate) usage: bool,
     pub(crate) check: bool,
     pub(crate) transcode: Option<Value>,
-    /// How long the job waits before it starts (zero; a test makes it wait, to see that the window does not).
-    pub(crate) hold: std::time::Duration,
+    /// The job starts once this is no longer set, or after a minute (a test holds it, to see that the window goes on).
+    pub(crate) hold: Option<Arc<AtomicBool>>,
 }
 
 impl Want {
@@ -70,7 +71,11 @@ pub(crate) fn start(
     let spawned = std::thread::Builder::new()
         .name("disccraft-refresh".to_string())
         .spawn(move || {
-            std::thread::sleep(asked.hold);
+            let started = std::time::Instant::now();
+            let is_held = || (asked.hold.as_ref()).is_some_and(|hold| hold.load(Ordering::Acquire));
+            while is_held() && started.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = send.send(work(project, path, &asked));
             ctx.request_repaint();
         });

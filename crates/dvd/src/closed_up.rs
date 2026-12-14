@@ -10,10 +10,12 @@
 //! [`ClosedUp`] says by how much the pictures from each of a file's are moved, and the sound beside them is moved with
 //! them.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use disccraft_project::VideoStandard;
 
 /// The pictures from a time on that are moved by the same.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Stretch {
     /// When the first of them is shown (90 kHz, on the file's clock).
     pub(crate) from: i64,
@@ -35,7 +37,7 @@ pub(crate) struct Shown {
 }
 
 /// How the pictures of a file are moved when they go on the disc one after the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ClosedUp {
     /// When the first one is shown (90 kHz, on the file's clock).
     pub(crate) start: i64,
@@ -58,20 +60,34 @@ fn middle(of: &[(i64, i64)]) -> i64 {
     off.get(off.len() / 2).copied().unwrap_or(0)
 }
 
-impl ClosedUp {
-    /// How `pictures` (in decoding order), the first of which is shown at `start`, are moved on a disc of `standard`; `None`
-    /// when none is, or the file does not say enough of when they are shown.
-    pub(crate) fn of(pictures: &[Shown], start: i64, standard: VideoStandard) -> Option<Self> {
-        // A field is 1501.5 or 1800 units long.
-        let twice_a_field = match standard {
-            VideoStandard::Ntsc => 3003,
-            VideoStandard::Pal => 3600,
-        };
-        // How much later each is shown by the file than when one follows the other, those of a group after those of the one
-        // before it.
+/// How long a frame is (90 kHz): a field is 1501.5 or 1800 units long.
+pub(crate) fn frame_90k(standard: VideoStandard) -> i64 {
+    match standard {
+        VideoStandard::Ntsc => 3003,
+        VideoStandard::Pal => 3600,
+    }
+}
+
+/// The pictures of a file that say when they are shown, in the order they are.
+struct Later {
+    /// When each is shown, and how much later that is than when one follows the other, those of a group after those of the
+    /// one before it (90 kHz).
+    pictures: Vec<(i64, i64)>,
+    /// How many of them are shown before each group.
+    groups: Vec<usize>,
+}
+
+impl Later {
+    /// Of `pictures` (in decoding order), the first of which is shown at `start`; `None` when it is not known in which order
+    /// those of a group are shown.
+    fn of(pictures: &[Shown], start: i64, standard: VideoStandard) -> Option<Self> {
         let mut fields_before = 0_i64;
-        let mut later = Vec::with_capacity(pictures.len());
+        let mut later = Self {
+            pictures: Vec::with_capacity(pictures.len()),
+            groups: Vec::new(),
+        };
         for group in pictures.chunk_by(|_, next| !next.starts_a_group) {
+            later.groups.push(later.pictures.len());
             let mut group = group.to_vec();
             if group.iter().all(|picture| picture.number.is_some()) {
                 group.sort_by_key(|picture| picture.number);
@@ -81,13 +97,57 @@ impl ClosedUp {
                 return None;
             }
             for Shown { time, fields, .. } in group {
-                let counted = fields_before.saturating_mul(twice_a_field) / 2;
+                let counted = fields_before.saturating_mul(frame_90k(standard)) / 2;
                 if let Some(time) = time {
-                    later.push((time, time.saturating_sub(start).saturating_sub(counted)));
+                    let off = time.saturating_sub(start).saturating_sub(counted);
+                    later.pictures.push((time, off));
                 }
                 fields_before = fields_before.saturating_add(fields);
             }
         }
+        Some(later)
+    }
+}
+
+/// M6.1082: lets the pictures before each group of `pictures` (in decoding order; the first is shown at `start`) be shown
+/// for longer, or for less, where the group would come a frame or more before its time, or after it, on a disc of
+/// `standard`. `even` is given the group's number and how many frames that is (negative: it would be late), does what it can,
+/// and says how many it was.
+pub(crate) fn even(
+    pictures: &[Shown],
+    start: i64,
+    standard: VideoStandard,
+    even: &mut dyn FnMut(usize, i64) -> i64,
+) -> Option<()> {
+    let later = Later::of(pictures, start, standard)?;
+    let first = middle(later.pictures.get(..AGREEING)?);
+    let frame = frame_90k(standard);
+    let mut evened = 0_i64;
+    for (group, before) in later.groups.iter().enumerate().skip(1) {
+        let Some(ahead) = later.pictures.get(*before..before.saturating_add(AGREEING)) else {
+            break;
+        };
+        let off = |(_, off): &(i64, i64)| {
+            let expected = first.saturating_add(evened.saturating_mul(frame));
+            off.saturating_sub(expected)
+        };
+        let way = ahead.first().map_or(0, |one| off(one).signum());
+        // (As far as all of them agree, as for the sound: `in_time` in `demux.rs`.)
+        let agreed = ahead.iter().map(|one| off(one).saturating_mul(way)).min();
+        let Some(agreed) = agreed.filter(|agreed| *agreed >= frame.saturating_sub(NEAR)) else {
+            continue;
+        };
+        let frames = agreed.saturating_add(frame / 2) / frame;
+        evened = evened.saturating_add(even(group, frames.saturating_mul(way)));
+    }
+    Some(())
+}
+
+impl ClosedUp {
+    /// How `pictures` (in decoding order), the first of which is shown at `start`, are moved on a disc of `standard`; `None`
+    /// when none is, or the file does not say enough of when they are shown.
+    pub(crate) fn of(pictures: &[Shown], start: i64, standard: VideoStandard) -> Option<Self> {
+        let later = Later::of(pictures, start, standard)?.pictures;
         let first = middle(later.get(..AGREEING)?);
         let mut usual = first;
         let mut stretches = Vec::new();
@@ -106,6 +166,13 @@ impl ClosedUp {
             }
         }
         (!stretches.is_empty()).then_some(Self { start, stretches })
+    }
+
+    /// For the names of what is made of the sound that is moved so: moved otherwise, it is another file.
+    pub(crate) fn mark(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        format!("{:08x}", hasher.finish() >> 32)
     }
 
     /// When a frame of sound that the file plays at `time` (90 kHz) is played on the disc; `None` for one that sounds
@@ -230,6 +297,38 @@ mod tests {
         }
         assert_eq!(ClosedUp::of(&one[..4], 9_000, Pal), None);
         assert_eq!(ClosedUp::of(&[], 0, Pal), None);
+    }
+
+    /// M6.1082: where the pictures after a joint would come a frame or more before their times, or after them, as many more
+    /// or fewer are asked for there; again at the next group for what could not be done, and once for joints that are each
+    /// less than a frame off, when they add up to one.
+    #[test]
+    fn whole_frames_are_made_up_for_between_the_groups() {
+        let asked = |parts: &[(i64, i64)], can: &dyn Fn(usize) -> bool| {
+            let mut asked = Vec::new();
+            let pictures = recordings(parts, 3600);
+            let found = super::even(&pictures, 0, Pal, &mut |group, frames| {
+                asked.push((group, frames));
+                if can(group) { frames } else { 0 }
+            });
+            assert_eq!(found, Some(()));
+            asked
+        };
+        assert_eq!(asked(&[(0, 300)], &|_| true), []);
+        // Two seconds without pictures, and a recording that starts on the last picture of the one before.
+        let parts = [(0, 60), (110 * 3600, 60), (169 * 3600, 60)];
+        assert_eq!(asked(&parts, &|_| true), [(5, 50), (10, -1)]);
+        let late = |group: usize| !matches!(group, 5 | 6 | 10);
+        assert_eq!(
+            asked(&parts, &late),
+            [(5, 50), (6, 50), (7, 50), (10, -1), (11, -1)]
+        );
+        // Ten milliseconds at each of nine joints.
+        let parts = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|at| (at * (60 * 3600 + 900), 60));
+        assert_eq!(asked(&parts, &|_| true), [(20, 1), (40, 1)]);
+        // Nothing is asked for pictures of which too few say when they are shown.
+        let few = recordings(&[(0, 5)], 3600);
+        assert_eq!(super::even(&few, 0, Pal, &mut |_, _| 1), None);
     }
 
     #[test]

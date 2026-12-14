@@ -27,6 +27,7 @@ mod h264_cut;
 mod h264_open;
 mod join_pictures;
 pub use join_pictures::{PicturePart, join_pictures};
+mod on_time;
 mod open_start;
 mod output;
 mod parental;
@@ -52,9 +53,9 @@ pub use prepare::{
     BdLongGop, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate,
     LongGop, OverRoom, TimelineRate, TranscodeStatus, asset_goes_as_is, bd_long_gops,
     clips_over_room, container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, hd_budget,
-    hd_default_kbps, hd_menu_kbps, long_gop_cuts, long_gops, mux_bytes, plays_other_kinds,
-    rooms_too_small, timeline_rates, title_room_kbps, transcode_status, transcoded_video,
-    video_fits_as_is, video_fits_bluray_as, video_fits_disc,
+    hd_default_kbps, hd_menu_kbps, is_put_on_time, long_gop_cuts, long_gops, mux_bytes,
+    plays_other_kinds, rooms_too_small, timeline_rates, title_room_kbps, transcode_status,
+    transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
 };
 pub use sup::PgSegment;
 

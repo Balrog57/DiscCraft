@@ -48,12 +48,12 @@ fn media_is_opened_once_remembered_and_warmed() {
     wait_until("the file was never ready", &|| probe_ready(&video));
     wait_until("the opening never ended", &|| !warming(&video));
     assert!(media_open(&video));
-    let start = Instant::now();
+    let effort = disccraft_test_support::Effort::start();
     let first = probe_video(&video).unwrap();
     let again = probe_video(&video).unwrap();
     assert_eq!(first, again);
     assert!((first.width, first.height) == (720, 480) && first.seconds > 1.0);
-    assert!(start.elapsed() < Duration::from_secs(2));
+    effort.assert_within(Duration::from_secs(2), "asking twice about an open file");
 
     // With a cache folder, what the file is goes to disk, keyed by its path, size and time...
     let cache = dir.join("cache");

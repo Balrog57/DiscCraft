@@ -2713,6 +2713,12 @@ impl Encoder {
         }
     }
 
+    /// M6.1082: the encoder takes pictures of `size` (whole macroblocks), another of a DVD's than 720 x 480 or 576.
+    pub(crate) fn set_size(&mut self, size: (u16, u16)) {
+        self.params.coded = size;
+        self.params.display = size;
+    }
+
     /// Encodes `frame` as a sequence of one I picture, ended by a sequence end code: a menu's still. It is coded at
     /// [`STILL_SCALE`], or the finest quantiser after it that fits `max_bytes` and the VBV buffer (M6.816). The
     /// encoder's rate control is not used and does not change.

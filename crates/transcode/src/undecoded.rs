@@ -249,9 +249,13 @@ fn in_mp4(path: &Path, stream: usize) -> Option<&'static str> {
 }
 
 /// What sound the transport stream at `path` has that is not even listed, so that its video plays without it: Dolby
-/// TrueHD without Dolby Digital beside it, or DTS no disc carries. `None` for any other file.
+/// TrueHD without Dolby Digital beside it, or DTS no disc carries; and (M6.1074) what the FLV file there has that is neither
+/// AAC nor MP3. `None` for any other file.
 #[must_use]
 pub fn unlisted_sound(path: &Path) -> Option<&'static str> {
+    if let Some(sound) = crate::flv::unread_sound(path) {
+        return Some(sound);
+    }
     let unlisted = private_sound(path)
         .into_iter()
         .find(|sound| !sound.is_listed());

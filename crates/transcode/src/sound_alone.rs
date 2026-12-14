@@ -11,8 +11,8 @@ use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 use filmcraft_media::reader::{FileReader, SharedReader};
 
-/// Whether the file at `path` is in a container made for video (Matroska, WebM, MP4, QuickTime, 3GP, AVI, an MPEG
-/// transport stream) and has sound and no video: no disc title can be made of it, and its sound is as good as any sound
+/// Whether the file at `path` is in a container made for video (Matroska, WebM, MP4, QuickTime, 3GP, AVI, FLV, an
+/// MPEG transport stream) and has sound and no video: no disc title can be made of it, and its sound is as good as any sound
 /// file's. `false` for every other file (a sound file's own formats too), and for one that cannot be read. Only its
 /// headers are read. (A cover picture is not a video: these containers hold it beside their tracks.)
 #[must_use]
@@ -33,6 +33,8 @@ pub fn holds_sound_alone(path: &Path) -> bool {
         mp4(path)
     } else if head.starts_with(b"RIFF") && head.ends_with(b"AVI ") {
         avi(path)
+    } else if head.starts_with(crate::flv::SIGNATURE) {
+        crate::flv::has(path).map(|(sound, video)| Tracks { sound, video })
     } else {
         crate::ts_stream_types(path).map(|types| Tracks {
             sound: types.iter().any(|kind| is_sound(*kind)),

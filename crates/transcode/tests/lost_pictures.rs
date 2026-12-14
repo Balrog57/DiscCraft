@@ -280,3 +280,51 @@ fn interlaced_clips_joined_a_little_apart_show_each_field_at_its_time() {
         }
     }
 }
+
+/// M6.1086: a program stream (not all of whose pictures say their times) whose middle was lost: what is left of a group is
+/// shown in an order its times do not have. Each picture after that was a frame later for each such one, up to a quarter of a
+/// second beside its sound.
+#[test]
+fn pictures_after_those_out_of_order_keep_their_times() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("out-of-order").unwrap();
+    let coded = "-c:v mpeg2video -b:v 5M -maxrate 8M -bufsize 1835k -bf 2 -g 15 -c:a ac3 -f dvd";
+    let whole = dir.join("whole.mpg");
+    let made = Command::new(&ffmpeg)
+        .args(["-v", "fatal", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=size=720x576:rate={RATE},format=yuv420p"))
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000"])
+        .args(["-t", "16"])
+        .args(coded.split(' '))
+        .arg(&whole)
+        .status();
+    assert!(made.unwrap().success());
+    let bytes = std::fs::read(&whole).unwrap();
+    let pack = 2048;
+    let from = bytes.len() / pack / 2 * pack;
+    let mut was_wrong = disccraft_transcode::is_joined_apart(&whole);
+    assert!(!was_wrong);
+    for packs in [30, 100, 150, 200] {
+        let lost = dir.join(format!("lost-{packs}.mpg"));
+        std::fs::write(
+            &lost,
+            [&bytes[..from], &bytes[from + packs * pack..]].concat(),
+        )
+        .unwrap();
+        let (seconds, fps) = length_and_rate(&lost);
+        assert!((seconds - 16.0).abs() < 0.02, "{packs}: {seconds}");
+        assert!((fps - 25.0).abs() < 1e-6, "{packs}: {fps}");
+        // (What an earlier DiscCraft made of it is made again.)
+        was_wrong |= disccraft_transcode::is_joined_apart(&lost);
+        for frame in [0, 100, 180, 300, 350, 399] {
+            assert!(
+                picture(&lost, frame) == picture(&whole, frame),
+                "{packs}: frame {frame}"
+            );
+        }
+    }
+    assert!(was_wrong);
+}

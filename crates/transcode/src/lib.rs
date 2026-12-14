@@ -20,6 +20,8 @@ mod coded_words;
 pub use coded_words::is_coded_wave;
 mod cut_ends;
 mod field_type;
+mod flv;
+mod flv_mp4;
 mod gpu_yuv;
 mod leading;
 mod listed;
@@ -92,6 +94,8 @@ mod media_cache;
 mod menu_video;
 pub use menu_video::{MenuVideo, MenuVideoFrame};
 mod mirrored;
+mod mono_pairs;
+pub use mono_pairs::{has_mono_pairs, is_second_of_pair};
 mod mkv_probe;
 mod mpeg2_groups;
 pub use mpeg2_groups::{Gops, Groups, groups, read_groups_ahead};
@@ -148,6 +152,8 @@ pub use source::{seconds_with_the_sound_after, seconds_without_the_last_pictures
 mod still;
 pub use disccraft_photo::is_turned_png;
 pub use still::has_own_colours;
+#[cfg(test)]
+mod pool_tests;
 mod stream_fields;
 #[cfg(test)]
 mod test_mkv;
@@ -497,7 +503,12 @@ pub fn converted_channels(input: &Path, stream: usize) -> u16 {
     let is_stream = raw_ac3::is_raw_ac3(input)
         || ts_probe::looks_like_ts(input)
         || ts_probe::looks_like_ps(input);
-    let kind = format!("{}channels{stream}", if is_stream { "own " } else { "" });
+    let kind = match is_stream {
+        true => format!("own channels{stream}"),
+        // (M6.1075: one was remembered of the first of two mono tracks.)
+        false if mono_pairs::pairs(input).contains(&stream) => return 2,
+        false => format!("channels{stream}"),
+    };
     let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
         Some(channels) => channels,
         None => {
@@ -734,6 +745,20 @@ pub fn tell_audio_seconds(input: &Path, seconds: f64) {
         return;
     }
     tell("audio", input, &seconds.to_string());
+}
+
+/// Whether the file `path` is what `look` finds out. The answer is remembered as `kind` with what else is known of the file
+/// as it is now; `None`, for a file that cannot be read now, is no, and is not.
+#[must_use]
+pub fn remembered(kind: &str, path: &Path, look: impl FnOnce() -> Option<bool>) -> bool {
+    if let Some(known) = media_cache::fact(kind, path) {
+        return known == "1";
+    }
+    let Some(found) = look() else {
+        return false;
+    };
+    media_cache::remember(kind, path, if found { "1" } else { "0" });
+    found
 }
 
 /// Keeps fact `kind` of `input` for this run (whether or not the media cache keeps facts between runs) and in the
@@ -1172,6 +1197,29 @@ impl FrameReader {
             );
         }
         out
+    }
+
+    /// M6.1082: the picture at `seconds` (clamped to the file) as it is decoded, an interlaced one the moment of one field:
+    /// for a video of a DVD's kind of pictures (8 bits, 4:2:0).
+    #[must_use]
+    pub fn planes(&self, seconds: f64) -> Option<disccraft_mpeg2venc::Frame420> {
+        use filmcraft_frame::{Chroma, PixelData};
+        let frame = self.moments(&[seconds]).pop()?.ok()?.frame();
+        let PixelData::Yuv8 {
+            planes: [y, cb, cr],
+            chroma: Chroma::C420,
+            ..
+        } = &frame.data
+        else {
+            return None;
+        };
+        Some(disccraft_mpeg2venc::Frame420 {
+            width: u16::try_from(frame.width).ok()?,
+            height: u16::try_from(frame.height).ok()?,
+            y: y.to_vec(),
+            cb: cb.to_vec(),
+            cr: cr.to_vec(),
+        })
     }
 
     /// What the pictures at `times` (seconds) are made of.

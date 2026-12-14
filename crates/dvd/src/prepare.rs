@@ -269,6 +269,7 @@ fn program_stream_fits(path: &Path, standard: VideoStandard) -> bool {
         && crate::open_start::starts_a_title(path, &head)
         // M6.783: what follows such a start is taken by the index, which knows where a recording ends.
         && !disccraft_transcode::ts_index::is_in_pieces(path)
+        && !crate::demux::is_evened(path)
 }
 
 /// The video elementary stream and the AC-3 sound (when it has any) of the program stream at `path`, taken out
@@ -491,6 +492,14 @@ pub fn container_gop_starts(path: &Path, standard: VideoStandard) -> Option<(Vec
     container_video(path, standard).map(|plan| (plan.starts, plan.frames))
 }
 
+/// M6.1082: whether the MPEG-2 pictures of the program or transport stream `path` are put at the file's times where they go on
+/// a disc as they are (the recording was paused, or packets were lost): it plays for longer, or for less, than its pictures
+/// make, and [`container_gop_starts`] tells where its GOPs are. It is remembered of the file.
+#[must_use]
+pub fn is_put_on_time(path: &Path) -> bool {
+    crate::demux::is_evened(path)
+}
+
 /// A program or transport stream's AC-3 that goes on `project`'s disc as it is (M6.1072: also that beside Dolby TrueHD).
 fn container_ac3(project: &Project, path: &Path) -> Option<crate::demux::Ac3Plan> {
     let kind = project.settings.kind;
@@ -547,7 +556,7 @@ fn beside_the_pictures(
     let Some(closed_up) = closed_up(project, path) else {
         return Ok((wav, key));
     };
-    let key = format!("{key}.beside");
+    let key = format!("{key}.beside-{}", closed_up.mark());
     let wav = reshaped_wav(&wav, cache_dir, &key, WavShape::Moved(&closed_up))?;
     Ok((wav, key))
 }
@@ -2219,7 +2228,9 @@ fn sound_seconds(project: &Project, asset: AssetId) -> Option<f64> {
     let seconds = if kind == disccraft_project::AssetKind::Video {
         probe_seconds(&path)
     } else {
-        disccraft_transcode::probe_audio_seconds(&path)
+        // (M6.1073: DTS has no decoder to tell its length.)
+        disccraft_transcode::dts_seconds(&path)
+            .map_or_else(|| disccraft_transcode::probe_audio_seconds(&path), Ok)
     };
     seconds
         .ok()
@@ -4607,8 +4618,8 @@ fn dvd_picture_size_in(
         let mut head = Vec::new();
         let limit = u64::try_from(HEAD_BYTES).unwrap_or(u64::MAX);
         disccraft_psmux::demux::demux(&mut file, Some(&mut head), None, Some(limit)).ok()?;
-        // M6.783: what its index would have to put together ([`container_video`]).
-        if disccraft_transcode::ts_index::is_in_pieces(path) {
+        // M6.783: what its index would have to put together ([`container_video`]), M6.1082: or keep at its times.
+        if disccraft_transcode::ts_index::is_in_pieces(path) || crate::demux::is_evened(path) {
             return None;
         }
         data = head;
@@ -5192,6 +5203,10 @@ fn misread_sound_seed(input: &Path, seed: u64) -> u64 {
     // M6.964: that of a CAF file with AAC or MP3 started with the encoder's priming, and lost as much at its end.
     if disccraft_transcode::priming_was_heard(input) {
         seed = fnv1a64(b"primed", seed);
+    }
+    // M6.1075: that of a MOV with mono tracks had one side of each pair.
+    if disccraft_transcode::has_mono_pairs(input) {
+        seed = fnv1a64(b"mono pairs", seed);
     }
     seed
 }

@@ -583,8 +583,8 @@ mod tests {
             })
         };
         assert_eq!(items(&with(400)), items(PACKET) + 400);
-        let start = std::time::Instant::now();
+        let effort = disccraft_test_support::Effort::start();
         assert_eq!(items(&with(60_000)), 0);
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        effort.assert_within(std::time::Duration::from_secs(2), "60,000 attributes");
     }
 }

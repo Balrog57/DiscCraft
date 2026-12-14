@@ -23,6 +23,7 @@ craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "av
 miniz_oxide.workspace = true
 # Reads a large PNG a row at a time (M6.1045).
 png.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

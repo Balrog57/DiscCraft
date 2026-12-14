@@ -112,7 +112,12 @@ pub(crate) fn prepared(
     let moved: Vec<_> = files
         .iter()
         .map(|path| crate::prepare::closed_up(project, path))
-        .map(|closed_up| closed_up.map(|closed_up| move |time| closed_up.since_the_start(time)))
+        .map(|closed_up| {
+            closed_up.map(|closed_up| {
+                closed_up.mark().hash(&mut hasher);
+                move |time| closed_up.since_the_start(time)
+            })
+        })
         .collect();
     let mut clips = Vec::with_capacity(files.len());
     for (((_, clip), path), moved) in track.clips().iter().zip(&files).zip(&moved) {
@@ -126,9 +131,6 @@ pub(crate) fn prepared(
         };
         let key = audio_cache_key(path)?;
         (key, part.stream, part.at, part.from, part.to).hash(&mut hasher);
-        if part.moved.is_some() {
-            "beside its pictures".hash(&mut hasher);
-        }
         clips.push(part);
     }
     let key = format!("dtsseq{:016x}", hasher.finish());

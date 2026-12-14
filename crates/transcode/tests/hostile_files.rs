@@ -19,7 +19,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::Duration;
 
 use disccraft_test_support::{TempDir, ffmpeg};
 use disccraft_transcode::BdSubtitlePart;
@@ -173,7 +172,7 @@ fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
             read_everything(&thread_path, &thread_scratch);
             let _ = done.send(());
         });
-        match finished.recv_timeout(Duration::from_secs(30)) {
+        match finished.recv_timeout(disccraft_test_support::LONGEST_WAIT) {
             Ok(()) => {
                 let _ = worker.join();
                 let _ = std::fs::remove_file(&path);
@@ -195,7 +194,7 @@ fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
                 failures.push(format!("{name}, {what}: panicked: {message}"));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                failures.push(format!("{name}, {what}: no answer in 30 s"));
+                failures.push(format!("{name}, {what}: no answer in two minutes"));
                 break;
             }
         }

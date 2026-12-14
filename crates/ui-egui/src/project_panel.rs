@@ -47,6 +47,8 @@ pub(crate) struct ProbeInfo {
     pub(crate) modified: Option<i64>,
     /// 映像に音声があるか（映像のアセットだけ。読めなければ `false`）。
     pub(crate) audio: bool,
+    /// How many sound streams its file has, when it has any and they were counted (M6.1076).
+    pub(crate) streams: Option<u32>,
     /// How the video's frames are scanned (Encore's フィールドタイプ), when its headers say.
     pub(crate) field: Option<FieldScan>,
 }
@@ -1634,6 +1636,7 @@ impl DiscCraftApp {
                     .get("audio")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
+                streams: get_u32(value, "audioStreams"),
                 field: value
                     .get("fieldType")
                     .and_then(serde_json::Value::as_str)

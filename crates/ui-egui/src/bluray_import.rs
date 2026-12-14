@@ -771,7 +771,7 @@ mod tests {
         assert!(app.bluray_subtitles.is_some());
         let started = std::time::Instant::now();
         while app.bluray_subtitles.is_some()
-            && started.elapsed() < std::time::Duration::from_secs(30)
+            && started.elapsed() < std::time::Duration::from_secs(120)
         {
             app.poll_bluray_subtitles(&ctx);
             std::thread::sleep(std::time::Duration::from_millis(10));

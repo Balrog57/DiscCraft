@@ -213,12 +213,11 @@ fn mp4_becomes_a_clean_menu_dvd() {
     assert_eq!(dec.errors(), 0, "{:?}", dec.last_error());
     // M6.883: six seconds of 24 pictures a second go on as film (they were made into 180).
     assert!((143..=145).contains(&pictures), "{pictures} pictures");
-    let started = std::time::Instant::now();
+    // (M6.1101: told by the files, which stay as they are, not by the time it takes.)
+    let written = || std::fs::metadata(&m2v).unwrap().modified().unwrap();
+    let first = written();
     build_video_ts_with(&project, &dir.join("out2"), &cache, &mut |_, _| {}).unwrap();
-    assert!(
-        started.elapsed().as_secs_f64() < 2.0,
-        "second build should reuse the cache"
-    );
+    assert_eq!(written(), first, "second build should reuse the cache");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -943,8 +943,10 @@ fn build_bd_iso(
     let (report, clips) = catch_unwind(AssertUnwindSafe(|| {
         build_bdmv_for_image(project, &folder, (cache, LEAST_APART), &mut *progress)
     }))
-    .map_err(|_| "internal error during build".to_string())?
-    .map_err(|error| error.to_string())?;
+    .map_err(|_| "internal error during build".to_string())
+    .and_then(|built| built.map_err(|error| error.to_string()))
+    // M6.1102: what there is of the disc folder is no use to anyone (the transcode cache stays).
+    .inspect_err(|_| remove_disc_folder(&folder, &BD_ROOT_NAMES))?;
     let mut report = report_from_bd(report, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&folder, &BD_ROOT_NAMES))?;
@@ -1135,7 +1137,9 @@ fn build_dvd_iso(
 ) -> Result<BuildReport, String> {
     let stem = image_stem(iso);
     let folder = image_folder(iso);
-    let dvd = build_video_ts_checked(project, &folder, cache, progress)?;
+    // M6.1102: one that fails halfway leaves none of it.
+    let dvd = build_video_ts_checked(project, &folder, cache, progress)
+        .inspect_err(|_| remove_disc_folder(&folder, &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&folder, &DVD_ROOT_NAMES))?;
@@ -1265,7 +1269,8 @@ fn build_dvd_ddp(
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BuildReport, String> {
     let name = ddp_name(dir);
-    let dvd = build_video_ts_checked(project, &work_folder(dir), cache, progress)?;
+    let dvd = build_video_ts_checked(project, &work_folder(dir), cache, progress)
+        .inspect_err(|_| remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES))?;
     let mut report = report_from_dvd(&dvd, started);
     progress(STEP_IMAGE, 0.0);
     stop_before_step().inspect_err(|_| remove_disc_folder(&work_folder(dir), &DVD_ROOT_NAMES))?;
@@ -1521,6 +1526,56 @@ mod tests {
             assert!(files > 5);
             assert_eq!(streams, if kind == DiscKind::BluRay { 2 } else { 0 });
         }
+        Ok(())
+    }
+
+    /// M6.1102: an image whose disc folder cannot be written to its end leaves none of it beside the image, as one that
+    /// cannot be written itself does (a stopped DVD image left gigabytes); the image of an earlier build stays.
+    #[test]
+    fn an_image_that_fails_leaves_no_disc_folder() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("fails-halfway")?;
+        let (video, sound) = (dir.join("film.m2v"), dir.join("sound.wav"));
+        std::fs::write(&video, small_film(60)?)?;
+        // Six channels of 24 bits at 192 kHz (27.6 Mbit/s): two of them are more than a Blu-ray's stream carries.
+        let bytes = 6 * 3 * 192_000_u32;
+        let fmt: Vec<u8> = [1_u16, 6]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .chain([192_000_u32, bytes].into_iter().flat_map(u32::to_le_bytes))
+            .chain([18_u16, 24].into_iter().flat_map(u16::to_le_bytes))
+            .collect();
+        let head = [
+            &b"RIFF"[..],
+            &(36 + bytes).to_le_bytes(),
+            b"WAVEfmt \x10\0\0\0",
+            &fmt,
+            b"data",
+            &bytes.to_le_bytes(),
+        ];
+        std::fs::write(&sound, [head.concat(), vec![0; bytes as usize]].concat())?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::BluRay;
+        let (video, sound) = (project.add_asset(&video)?, project.add_asset(&sound)?);
+        let title = project.add_timeline(video, None)?;
+        let timeline = project.timeline_mut(title).ok_or("no title")?;
+        timeline.audio = vec![disccraft_project::AudioTrack::of(sound); 2];
+        let image = dir.join("disc.iso");
+        std::fs::write(&image, b"an earlier build's")?;
+        let options = BuildOptions {
+            output: OutputKind::Iso,
+            path: image.clone(),
+            cache: Some(dir.join("cache")),
+            audio_language: None,
+            project_cache: None,
+        };
+        let failed = build(&project, &options).err().ok_or("it was built")?;
+        assert!(
+            failed.contains("more than a Blu-ray's stream carries"),
+            "{failed}"
+        );
+        assert!(!dir.join("disc.files").exists());
+        assert!(!dir.join("disc.iso.part").exists());
+        assert_eq!(std::fs::read(&image)?, b"an earlier build's");
         Ok(())
     }
 

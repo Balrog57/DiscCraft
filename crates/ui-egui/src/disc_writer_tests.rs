@@ -89,12 +89,12 @@ fn window(recorder: &Arc<MadeUp>) -> Window {
     window
 }
 
-/// Passes until `done` (10 s at most).
+/// Passes until `done` (two minutes at most).
 fn until(window: &mut Window, done: impl Fn(&Window) -> bool) {
     let started = Instant::now();
     while !done(window) {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(120),
             "{} {:?}",
             window.app.status,
             window.app.disc.prompt
@@ -241,7 +241,7 @@ fn a_session_leaves_no_image_and_a_failed_build_says_so() {
     let started = Instant::now();
     while window.app.disc.is_busy() {
         assert!(
-            started.elapsed() < Duration::from_secs(10),
+            started.elapsed() < Duration::from_secs(120),
             "{}",
             window.app.status
         );

@@ -854,7 +854,7 @@ mod tests {
         let rate = FrameRate { num: 25, den: 1 };
         let mut opened = 0_usize;
         for case in crate::test_mkv::corruptions(&bytes, 1_000, 0x6f77_6e73) {
-            let started = std::time::Instant::now();
+            let effort = disccraft_test_support::Effort::start();
             let reader: SharedReader = Arc::new(Bytes(case.clone()));
             let head = case.get(..4).unwrap_or_default();
             if let Ok(source) = with_own_video(&reader, head, matroska_general(case.len())) {
@@ -863,11 +863,9 @@ mod tests {
                     let _ = source.video_frame(FrameRequest::full(rate.tick_of(frame)));
                 }
             }
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "a corrupted file of {} bytes took {:?}",
-                case.len(),
-                started.elapsed()
+            effort.assert_within(
+                std::time::Duration::from_secs(5),
+                &format!("a corrupted file of {} bytes", case.len()),
             );
         }
         assert!(opened > 0);
