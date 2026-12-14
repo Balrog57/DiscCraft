@@ -708,6 +708,33 @@ mod tests {
         .concat()
     }
 
+    /// M6.999: what DiscCraft reads itself of a QuickTime file, of one damaged in its boxes: an answer, and at once.
+    #[test]
+    fn damaged_movies_are_answered() {
+        use disccraft_test_support::hostile::{box_cuts, for_each_damage};
+        let dir = TempDir::new("damaged-movie").unwrap();
+        let file = dir.join("movie.mov");
+        let media = frame(1080, 1);
+        let whole = movie(b"apch", 1080, Some([2, 9]), &media, (0, media.len() as u32));
+        // Each fifteenth of some 3,000 cases.
+        let mut seen = 0usize;
+        for_each_damage(&whole, &box_cuts(&whole), 90, |_, damaged| {
+            seen += 1;
+            if !seen.is_multiple_of(15) {
+                return;
+            }
+            std::fs::write(&file, damaged).unwrap();
+            let _ = scan(&file);
+            let _ = crate::cut_short::held(&file);
+            let _ = crate::cut_short::is_cut_short(&file);
+            let _ = crate::file_chapters(&file);
+            let _ = crate::audio_stream_languages(&file);
+            let _ = crate::first_picture_seconds(&file);
+            let _ = crate::sample_fields::are_in(&file);
+        });
+        assert!(seen > 1_000, "{seen} cases");
+    }
+
     /// A movie's fields: a ProRes frame's header before `fiel`, `fiel` where there is no header that is read, and where
     /// the frame lies past the end of the file, or says that it is longer than the file.
     #[test]

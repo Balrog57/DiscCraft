@@ -872,14 +872,29 @@ impl Action {
         }
     }
 
-    /// Whether the shortcut may fire while a text field has keyboard focus. True only for `Trigger::Key` with
-    /// COMMAND or ALT held, or a function key (F1–F12) — except the editing keys text fields have their own
-    /// meaning for (Undo, Redo, Cut, Copy, Paste, Duplicate, Select All, Deselect All).
-    pub(crate) fn while_typing(self) -> bool {
-        match self.trigger() {
-            Some(Trigger::Key(shortcut)) => while_typing_key(self, shortcut),
-            Some(Trigger::Text(_) | Trigger::KeypadShifted(_)) | None => false,
+    /// The further keys Encore's help gives an action beside the one its menu shows (M6.1002): Ctrl+. and Ctrl+, zoom,
+    /// Shift+Backspace is a ripple delete, Shift+Ctrl+8 sets the poster frame, Shift+Space opens the preview.
+    pub(crate) fn other_trigger(self) -> Option<Trigger> {
+        match self {
+            Self::ZoomIn => key_shortcut(Modifiers::COMMAND, Key::Period),
+            // On a Mac ⌘, is every app's Preferences.
+            Self::ZoomOut if !cfg!(target_os = "macos") => {
+                key_shortcut(Modifiers::COMMAND, Key::Comma)
+            }
+            Self::RippleDelete => key_shortcut(Modifiers::SHIFT, Key::Backspace),
+            Self::SetPosterFrame => {
+                key_shortcut(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Num8)
+            }
+            Self::Preview => key_shortcut(Modifiers::SHIFT, Key::Space),
+            _ => None,
         }
+    }
+
+    /// Whether the shortcut may fire while a text field has keyboard focus ([`typing_trigger`]).
+    #[cfg(test)]
+    pub(crate) fn while_typing(self) -> bool {
+        self.trigger()
+            .is_some_and(|trigger| typing_trigger(self, trigger))
     }
 
     /// Shortcut text for the menu (`ctx.format_shortcut` for keys, the character itself for `Text`), "" when none.
@@ -904,6 +919,16 @@ impl Action {
 /// Builds a key trigger from modifiers and a logical key.
 fn key_shortcut(modifiers: Modifiers, key: Key) -> Option<Trigger> {
     Some(Trigger::Key(KeyboardShortcut::new(modifiers, key)))
+}
+
+/// Whether `trigger` may run `action` while a text field has keyboard focus. True only for `Trigger::Key` with
+/// COMMAND or ALT held, or a function key (F1–F12) — except the editing keys text fields have their own meaning for
+/// (Undo, Redo, Cut, Copy, Paste, Duplicate, Select All, Deselect All).
+fn typing_trigger(action: Action, trigger: Trigger) -> bool {
+    match trigger {
+        Trigger::Key(shortcut) => while_typing_key(action, shortcut),
+        Trigger::Text(_) | Trigger::KeypadShifted(_) => false,
+    }
 }
 
 /// Whether a key trigger may fire while typing, except for the text editing keys.
@@ -960,35 +985,32 @@ fn modifier_count(trigger: Trigger) -> usize {
     }
 }
 
-/// Actions with a trigger, most specific first: more modifiers before fewer (so Shift+Ctrl+S is tested before
+/// Every trigger and its action, most specific first: more modifiers before fewer (so Shift+Ctrl+S is tested before
 /// Ctrl+S), `Text` triggers last. Stable for equal counts (keeps `ALL` order). Pure; unit-tested.
-pub(crate) fn match_order() -> Vec<Action> {
-    let mut actions: Vec<Action> = Action::ALL
+pub(crate) fn match_order() -> Vec<(Action, Trigger)> {
+    let mut order: Vec<(Action, Trigger)> = Action::ALL
         .iter()
-        .copied()
-        .filter(|action| action.trigger().is_some())
+        .flat_map(|action| {
+            [action.trigger(), action.other_trigger()]
+                .into_iter()
+                .flatten()
+                .map(|trigger| (*action, trigger))
+        })
         .collect();
 
-    actions.sort_by(|left, right| match (left.trigger(), right.trigger()) {
+    order.sort_by(|(_, left), (_, right)| match (left, right) {
         // Keys first, then the keypad's shifted characters (before the plain characters they also are), then
         // the plain characters.
-        (Some(Trigger::Key(_)), Some(Trigger::Text(_) | Trigger::KeypadShifted(_))) => {
-            Ordering::Less
-        }
-        (Some(Trigger::Text(_) | Trigger::KeypadShifted(_)), Some(Trigger::Key(_))) => {
-            Ordering::Greater
-        }
-        (Some(left_trigger), Some(right_trigger)) => {
-            modifier_count(right_trigger).cmp(&modifier_count(left_trigger))
-        }
-        (None, None) | (Some(_), None) | (None, Some(_)) => Ordering::Equal,
+        (Trigger::Key(_), Trigger::Text(_) | Trigger::KeypadShifted(_)) => Ordering::Less,
+        (Trigger::Text(_) | Trigger::KeypadShifted(_), Trigger::Key(_)) => Ordering::Greater,
+        _ => modifier_count(*right).cmp(&modifier_count(*left)),
     });
 
-    actions
+    order
 }
 
 /// The actions pressed this frame, in `match_order`. Consumes the matching key events so widgets do not also see
-/// them. When `ctx.egui_wants_keyboard_input()`, only actions with `while_typing()` are considered (and `Text`
+/// them. When `ctx.egui_wants_keyboard_input()`, only [`typing_trigger`]s are considered (and `Text`
 /// events are left alone). A `Text` trigger matches an `Event::Text(t)` with `t == trigger` (remove that event).
 pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
     let wants_keyboard = ctx.egui_wants_keyboard_input();
@@ -996,13 +1018,9 @@ pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
     let clean_field = wants_keyboard && crate::widgets::clean_field_has_keys(ctx);
     let mut pressed = Vec::new();
 
-    for action in match_order() {
-        let Some(trigger) = action.trigger() else {
-            continue;
-        };
-
+    for (action, trigger) in match_order() {
         let undo = matches!(action, Action::Undo | Action::Redo);
-        if wants_keyboard && !action.while_typing() && !(clean_field && undo) {
+        if wants_keyboard && !typing_trigger(action, trigger) && !(clean_field && undo) {
             continue;
         }
 
@@ -1196,8 +1214,10 @@ mod tests {
     use egui::{Key, KeyboardShortcut, Modifiers};
 
     /// Position of an action in an order, if present.
-    fn position(order: &[Action], action: Action) -> Option<usize> {
-        order.iter().position(|candidate| *candidate == action)
+    fn position(order: &[(Action, Trigger)], action: Action) -> Option<usize> {
+        order.iter().position(|(candidate, trigger)| {
+            *candidate == action && Some(*trigger) == action.trigger()
+        })
     }
 
     /// Whether an action has a COMMAND-only key trigger.
@@ -1287,14 +1307,48 @@ mod tests {
 
     #[test]
     fn triggers_are_unique() {
-        for (i, left) in Action::ALL.iter().enumerate() {
-            for right in Action::ALL.iter().skip(i + 1) {
-                let (left, right) = (left.trigger(), right.trigger());
-                if left.is_some() && right.is_some() {
-                    assert_ne!(left, right);
-                }
+        let order = match_order();
+        for (i, (_, left)) in order.iter().enumerate() {
+            for (_, right) in order.iter().skip(i + 1) {
+                assert_ne!(left, right);
             }
         }
+    }
+
+    /// M6.1002: the further keys of Encore's help run their actions, and no other that the same key has without the
+    /// modifier (Shift+Space did not open the preview, it played the timeline; Shift+Ctrl+8 showed the chapter names).
+    #[test]
+    fn the_other_keys_of_encores_help_run_their_actions() {
+        let key = |key: Key, modifiers: Modifiers| {
+            pressed_by(
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers.shift,
+            )
+        };
+        let shifted = Modifiers::COMMAND.plus(Modifiers::SHIFT);
+        assert_eq!(key(Key::Period, Modifiers::COMMAND), [Action::ZoomIn]);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(key(Key::Comma, Modifiers::COMMAND), [Action::ZoomOut]);
+        }
+        assert_eq!(
+            key(Key::Backspace, Modifiers::SHIFT),
+            [Action::RippleDelete]
+        );
+        assert_eq!(key(Key::Num8, shifted), [Action::SetPosterFrame]);
+        assert_eq!(key(Key::Space, Modifiers::SHIFT), [Action::Preview]);
+        // The keys alone keep theirs.
+        assert_eq!(key(Key::Space, Modifiers::NONE), [Action::Play]);
+        assert_eq!(
+            key(Key::Num8, Modifiers::COMMAND),
+            [Action::ShowChapterNames]
+        );
+        assert!(key(Key::Backspace, Modifiers::NONE).is_empty());
     }
 
     /// Match order is most specific first and contains exactly triggered actions.
@@ -1315,7 +1369,7 @@ mod tests {
         let check = position(&order, Action::CheckProject);
         assert!(check.is_some());
 
-        for action in &order {
+        for (action, _) in &order {
             if *action == Action::CheckProject {
                 continue;
             }
@@ -1327,14 +1381,17 @@ mod tests {
             }
         }
 
-        assert_eq!(order.last(), Some(&Action::AddChapterPoint));
+        assert_eq!(
+            order.last(),
+            Some(&(Action::AddChapterPoint, Trigger::Text("*")))
+        );
 
-        let triggered_count = Action::ALL
+        let triggers = Action::ALL
             .iter()
-            .filter(|action| action.trigger().is_some())
+            .flat_map(|action| [action.trigger(), action.other_trigger()])
+            .flatten()
             .count();
-        assert_eq!(order.len(), triggered_count);
-        assert!(order.iter().all(|action| action.trigger().is_some()));
+        assert_eq!(order.len(), triggers);
     }
 
     /// While-typing behavior matches the documented exceptions.

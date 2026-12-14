@@ -331,3 +331,88 @@ fn h264_cut_at_its_end_and_joined_goes_on_the_disc_as_it_is() {
         }
     }
 }
+
+/// M6.993: two recordings made in different ways (by two cameras, or after a setting was changed) and joined end to end, each
+/// cut at the joint: both go on the disc as they are, and so does a clip that starts in the first. Before, all of it was
+/// converted. One of another picture size still is.
+#[test]
+fn h264_of_different_encoders_joined_goes_on_the_disc_as_it_is() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("bd-joined-kinds").unwrap();
+    let others = [
+        "keyint=24:min-keyint=24:bframes=2:b-adapt=0:ref=2:cabac=0:8x8dct=0",
+        "tff=1:open-gop=1:keyint=10:min-keyint=10:bframes=1:ref=2:8x8dct=0",
+    ];
+    for (coding, params) in CODINGS.iter().zip(others) {
+        let other = Coding {
+            name: "other",
+            params,
+            ..*coding
+        };
+        let made = |coding: &Coding| recording(&ffmpeg, &dir, coding);
+        let (Some(first), Some(second)) = (made(coding), made(&other)) else {
+            eprintln!("ffmpeg cannot make H.264 (no libx264?); skipping");
+            return;
+        };
+        let whole = [&first, &second].map(|file| pictures(&ffmpeg, file));
+        let [first, second] = [&first, &second].map(|file| std::fs::read(file).unwrap());
+        let video = dir.join("kinds.ts");
+        let joined = [part(&first, (0, 66)), part(&second, (30, 100))].concat();
+        std::fs::write(&video, joined).unwrap();
+        let name = coding.name;
+        let format = disccraft_dvd::BdVideoFormat::of_video(coding.video).unwrap();
+        assert_eq!(disccraft_dvd::bd_mismatch(&video, format), None, "{name}");
+        assert!(disccraft_dvd::h264_fits_bd(&video, format), "{name}");
+        let out = dir.join("kinds-disc");
+        let made = title(&ffmpeg, &disc(&video, coding.video), &out, name);
+        let probe = disccraft_transcode::probe_video(&video).unwrap();
+        assert_eq!(
+            made.len(),
+            (probe.seconds * coding.fps).round() as usize,
+            "{name}"
+        );
+        // The first one's pictures up to where it was cut, the second one's first whole picture, held, and the rest of it.
+        let [whole, other] = whole;
+        let own = made.iter().zip(&whole).take_while(|(a, b)| a == b).count();
+        assert!(
+            own.abs_diff(PICTURES * 66 / 100) <= PICTURES / 6,
+            "{name}: {own}"
+        );
+        let after = made.get(own..).unwrap();
+        let held = after
+            .iter()
+            .take_while(|made| Some(*made) == after.first())
+            .count();
+        let rest = after.get(held - 1..).unwrap();
+        assert!(held as f64 <= coding.fps * 1.2, "{name}: {held} held");
+        assert!(rest.len() > PICTURES / 3 && other.ends_with(rest), "{name}");
+        std::fs::remove_dir_all(&out).unwrap();
+        // A clip from the first one on, and one of the second one only.
+        let cuts = disccraft_dvd::bd_cut_points(&disc(&video, coding.video), &video, dir.path());
+        let second = cuts.unwrap().unwrap().nearest(75, true, &|_| true);
+        check_clips(&ffmpeg, &dir, coding, &video, &made, &[16, second.unwrap()]);
+    }
+    // Another size.
+    let coding = CODINGS.first().unwrap();
+    let Some(recording) = recording(&ffmpeg, &dir, coding) else {
+        return;
+    };
+    let small = dir.join("small.ts");
+    let status = Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&recording)
+        .args(["-vf", "scale=1440:1080,setdar=16/9", "-c:v", "libx264"])
+        .args(["-preset", "veryfast", "-level", "4.1", "-c:a", "copy"])
+        .arg(&small)
+        .status();
+    assert!(status.is_ok_and(|status| status.success()));
+    let format = disccraft_dvd::BdVideoFormat::of_video(coding.video).unwrap();
+    let joined = [&recording, &small].map(|file| std::fs::read(file).unwrap());
+    let video = dir.join("sizes.ts");
+    std::fs::write(&video, joined.concat()).unwrap();
+    assert!(disccraft_dvd::h264_fits_bd(&small, format));
+    assert!(!disccraft_dvd::h264_fits_bd(&video, format));
+}

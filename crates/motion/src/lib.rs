@@ -41,6 +41,13 @@ pub struct Rendered {
 /// How long a render may run before it is given up.
 const RENDER_LIMIT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+/// The most frames of a composition (M6.999): 10 hours at 60 frames a second, as long as DiscCraft takes media. A
+/// damaged project says it lasts longer than that, and a render of it wrote until the disk was full.
+const MOST_FRAMES: u64 = 10 * 60 * 60 * 60;
+
+/// How long a stopped render may take to end.
+const STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Whether the path is an EffectCraft project (`.ecproj`, case-insensitive).
 #[must_use]
 pub fn is_project(path: &Path) -> bool {
@@ -126,13 +133,20 @@ pub fn render(
         if let Some(state) = session.render_progress()
             && state.total > 0
         {
+            if state.total > MOST_FRAMES {
+                stop(&mut session);
+                return Err(engine(format!(
+                    "the composition {name} says it has {} frames, so the project is damaged",
+                    state.total
+                )));
+            }
             // Frame counts as a fraction; the precision of f32 is plenty for a progress bar.
             #[allow(clippy::cast_precision_loss)]
             progress((state.done as f32 / state.total as f32).clamp(0.0, 1.0));
         }
         let _ = session.poll_render();
         if started.elapsed() > RENDER_LIMIT {
-            let _ = session.execute("renderQueue.stop", json!({}));
+            stop(&mut session);
             return Err(engine("the render took too long".to_owned()));
         }
     }
@@ -159,6 +173,16 @@ pub fn render(
     Ok(Rendered { composition: name })
 }
 
+/// Stops the render and waits for its end, so that its file can be deleted.
+fn stop(session: &mut effectcraft_engine::Session) {
+    let _ = session.execute("renderQueue.stop", json!({}));
+    let asked = std::time::Instant::now();
+    while session.is_rendering() && asked.elapsed() < STOP_LIMIT {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let _ = session.poll_render();
+    }
+}
+
 fn absolute(path: &Path) -> Result<String, MotionError> {
     std::path::absolute(path)
         .map(|path| path.to_string_lossy().into_owned())
@@ -175,7 +199,52 @@ fn io_err(path: &Path, message: &str) -> MotionError {
 #[cfg(test)]
 mod tests {
     use super::{MotionError, is_project, render};
+    use serde_json::json;
     use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// M6.999: a project whose composition's length is damaged (a million times the second it had) is refused at once,
+    /// with the composition's name; the project as it was is rendered. Before, the render ran for 6 hours and wrote
+    /// all that time.
+    #[test]
+    fn a_composition_of_a_damaged_length_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = disccraft_test_support::TempDir::new("damaged-composition")?;
+        let project = folder.path().join("intro.ecproj");
+        let mut session = effectcraft_host::session();
+        let _ = session.execute(
+            "comp.new",
+            json!({"name": "Intro", "width": 64, "height": 48, "frameRate": 30, "duration": 1.0}),
+        )?;
+        let _ = session.execute(
+            "layer.newSolid",
+            json!({"name": "Back", "color": "#336699"}),
+        )?;
+        let _ = session.execute("file.saveAs", json!({"path": project.to_string_lossy()}))?;
+        let text = std::fs::read_to_string(&project)?;
+        let damaged = text.replace("254016000000", "254016000000000000");
+        assert_ne!(text, damaged);
+
+        let rendered = |name: &str, text: &str| {
+            let project = folder.path().join(name);
+            let movie = project.with_extension("mp4");
+            std::fs::write(&project, text).unwrap();
+            let (done, answer) = mpsc::channel();
+            let _ = std::thread::spawn(move || {
+                let _ = done.send(render(&project, &movie, None, &mut |_| {}));
+            });
+            answer.recv_timeout(Duration::from_secs(60))
+        };
+        assert_eq!(rendered("whole.ecproj", &text)??.composition, "Intro");
+        let refused = rendered("damaged.ecproj", &damaged)?
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("Intro") && refused.contains("30000000 frames"),
+            "{refused}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn is_project_checks_extension() {

@@ -263,6 +263,8 @@ impl DiscCraftApp {
                 let mut session =
                     disccraft_engine::Session::of(project, entry.meta.original.clone());
                 session.changed();
+                // M6.968: what was made for it in the temporary folder is this window's now.
+                session.adopt_files();
                 self.session = session;
                 let document = self.session.document();
                 // Taken as this project's, so neither the change of project nor its first autosave loses the copy.
@@ -285,22 +287,99 @@ impl DiscCraftApp {
         }
     }
 
-    /// DiscCraft quits: the copy of the project goes, whatever was answered about its unsaved changes.
+    /// DiscCraft quits: the copy of the project goes, whatever was answered about its unsaved changes, and with it the
+    /// temporary files made for the project (M6.968).
     pub(crate) fn recovery_exiting(&mut self) {
+        // M6.1000: closed at the question between two copies of a disc: the image (as large as the disc) goes too.
+        self.writing_exiting();
         let document = self.session.document();
         self.recovery.discard(document);
+        self.session.release_files();
     }
+
+    /// M6.968: removes, on a thread of its own, the temporary files that DiscCrafts which crashed left, except those of
+    /// a project whose copy is still in the recovery folder.
+    pub fn clean_up_left_files(&self) {
+        // Where the copies are is not known: nothing is taken away.
+        let Some(dir) = recovery_dir() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("left-files".to_owned())
+            .spawn(move || {
+                disccraft_engine::clean_up_left_files(&|folder| names(&dir, folder, COPIES_DEEP));
+            });
+    }
+}
+
+/// How many folders deep the copies in the recovery folder are looked for.
+const COPIES_DEEP: u32 = 4;
+
+/// Whether a file in `dir` or its folders holds `text`, or one cannot be read.
+fn names(dir: &std::path::Path, text: &str, deep: u32) -> bool {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().any(|entry| {
+        let Ok(entry) = entry else { return true };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => deep == 0 || names(&entry.path(), text, deep - 1),
+            Ok(_) => std::fs::read(entry.path())
+                .map_or(true, |bytes| String::from_utf8_lossy(&bytes).contains(text)),
+            Err(_) => true,
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use super::{Recovery, interval, interval_choices};
+    use super::{COPIES_DEEP, Recovery, interval, interval_choices, names};
     use crate::app::DiscCraftApp;
     use serde_json::json;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// M6.968: a sound taken out of a disc for a project that was not saved is still there when the project is
+    /// recovered after a crash, comes along when it is saved, and nothing is left in the temporary folder then.
+    #[test]
+    fn a_recovered_project_has_its_temporary_files() {
+        let dir = disccraft_test_support::TempDir::new("recovery-files").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = DiscCraftApp::new(&ctx);
+        let folder = app.session.subtitle_folder();
+        std::fs::create_dir_all(&folder).unwrap();
+        let sound = folder.join("film.wav");
+        std::fs::write(&sound, "sound").unwrap();
+        let run = folder.parent().unwrap().to_path_buf();
+        let name = run.file_name().unwrap().to_str().unwrap().to_owned();
+        let _ = app
+            .session
+            .execute("asset.import", &json!({ "path": &sound }))
+            .unwrap();
+        let copy = disccraft_project::to_json(&app.session.project).unwrap();
+        assert!(!names(&dir, &name, COPIES_DEEP));
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        std::fs::write(dir.join("run/copy.dcproj"), &copy).unwrap();
+        assert!(names(&dir, &name, COPIES_DEEP), "the copy needs the folder");
+        // A crash: nothing is cleared.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _app = app;
+            std::panic::resume_unwind(Box::new("crash"));
+        }));
+        assert!(sound.is_file());
+
+        let mut app = DiscCraftApp::new(&ctx);
+        let project = disccraft_project::from_json(&copy).unwrap();
+        app.session = disccraft_engine::Session::of(project, None);
+        app.session.adopt_files();
+        let _ = app.session.save(Some(&dir.join("disc.dcproj"))).unwrap();
+        assert!(dir.join("disc.subtitles/film.wav").is_file());
+        app.recovery_exiting();
+        assert!(!run.exists());
+    }
 
     #[test]
     fn the_interval_follows_the_stored_minutes() {

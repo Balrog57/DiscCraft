@@ -21,6 +21,32 @@ pub fn to_90k(t: i64) -> i64 {
     t / 300
 }
 
+/// M6.1051: the bytes of a stream that a parser asks for, a few at a time: of a file, which is not in memory.
+type Bytes<'a> = dyn Fn(std::ops::Range<usize>) -> Result<Vec<u8>, EsError> + 'a;
+
+/// The bytes of a stream in memory.
+fn in_memory(data: &[u8]) -> impl Fn(std::ops::Range<usize>) -> Result<Vec<u8>, EsError> + '_ {
+    |range| {
+        let bytes = data.get(range).map(<[u8]>::to_vec);
+        bytes.ok_or_else(|| EsError("past the end of the stream".to_string()))
+    }
+}
+
+/// The bytes of a stream the multiplexer reads ([`crate::mux::FileBytes`]).
+fn read_from(
+    data: &dyn crate::mux::VideoBytes,
+) -> impl Fn(std::ops::Range<usize>) -> Result<Vec<u8>, EsError> + '_ {
+    |range| {
+        data.bytes(range)
+            .map_err(|error| EsError(error.to_string()))
+    }
+}
+
+/// At most `most` of the `len` bytes of a stream, from the one at `from` on.
+fn head(bytes: &Bytes<'_>, len: usize, from: usize, most: usize) -> Result<Vec<u8>, EsError> {
+    bytes(from..from.saturating_add(most).min(len))
+}
+
 /// MPEG-2 video elementary stream parser.
 pub mod mpeg2v;
 
@@ -36,11 +62,11 @@ pub mod mpa;
 /// WAV to DVD LPCM parser.
 pub mod wav;
 
-pub use ac3::{Ac3Frame, Ac3Stream, parse_ac3};
-pub use dts::{DtsFrame, DtsStream, parse_dts};
+pub use ac3::{Ac3Frame, Ac3Stream, parse_ac3, parse_ac3_from};
+pub use dts::{DtsForm, DtsFrame, DtsStream, parse_dts, parse_dts_from};
 pub use mpa::{MpaStream, parse_mpa};
 pub use mpeg2v::{
     FrameCounter, Picture, PictureType, SequenceInfo, VideoStream, parse_cut_video_reader,
     parse_video, parse_video_head, parse_video_reader, starts_whole,
 };
-pub use wav::{BD_LPCM_MAX_BITRATE, LpcmStream, parse_wav, parse_wav_for_bd};
+pub use wav::{BD_LPCM_MAX_BITRATE, LpcmStream, WavSamples, open_wav, parse_wav, parse_wav_for_bd};

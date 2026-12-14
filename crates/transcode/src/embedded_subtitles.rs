@@ -41,6 +41,8 @@ const MAX_CUES: usize = 100_000;
 const MAX_FRAME: usize = 4 << 20;
 /// The most bytes of a whole extracted track.
 const MAX_TRACK: usize = 512 << 20;
+/// The most videos of one name whose subtitles a folder takes.
+const MAX_SAME_NAMES: u32 = 999;
 /// How long a text subtitle with no duration of its own is shown, at most (until the next one otherwise), seconds.
 const DEFAULT_SECONDS: f64 = 5.0;
 
@@ -90,7 +92,8 @@ pub fn embedded_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
 
 /// Takes subtitle track `stream` ([`embedded_subtitles`]) of the video file `path` out into the folder `folder`, as
 /// `<file>.<stream + 1>.<language>.srt`, `.sup` or `.idx` (with its `.sub`), and gives the file's path. The whole
-/// file is read (its frames' places).
+/// file is read (its frames' places). A file there that holds the same is used again; one that holds something else
+/// stays (M6.1017), and the new one's name has a number: `<file>-2.<stream + 1>.<language>.srt`.
 ///
 /// # Errors
 ///
@@ -136,9 +139,15 @@ pub fn extract_embedded_subtitle(
         file.seek(SeekFrom::Start(sample.offset))
             .and_then(|_| file.read_exact(&mut stored))
             .map_err(|error| fail(error.to_string()))?;
-        let Some(bytes) = decoded(&track.encodings, stored) else {
+        let Some(mut bytes) = decoded(&track.encodings, stored) else {
             continue;
         };
+        if track.codec_id == MATROSKA_WEBVTT {
+            // As a WebM frame: the cue's identifier (which does nothing here), its settings and its text.
+            let end = sample.offset.saturating_add(u64::from(sample.size));
+            let settings = cue_settings(&mut file, end);
+            bytes = [b"\n".as_slice(), &settings, b"\n", &bytes].concat();
+        }
         total = total.saturating_add(bytes.len());
         if total > MAX_TRACK {
             return Err(fail("the subtitle track is too large".to_owned()));
@@ -152,9 +161,11 @@ pub fn extract_embedded_subtitle(
     }
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     let language = language(track);
+    // A VobSub's pictures.
+    let mut pictures = None;
     let (content, extension) = match format {
         EmbeddedFormat::Text if track.codec_id.contains("WEBVTT") => {
-            (webvtt(&frames, &track.codec_id).into_bytes(), "vtt")
+            (webvtt(&frames).into_bytes(), "vtt")
         }
         EmbeddedFormat::Text if is_ass(&track.codec_id) => {
             // The header that Matroska keeps apart from the events: the script's styles among it.
@@ -182,7 +193,7 @@ pub fn extract_embedded_subtitle(
                     stream + 1
                 )));
             }
-            let _ = write_beside(path, folder, (stream, language.as_deref(), "sub"), &sub)?;
+            pictures = Some(sub);
             (idx.into_bytes(), "idx")
         }
     };
@@ -192,21 +203,22 @@ pub fn extract_embedded_subtitle(
             stream + 1
         )));
     }
-    write_beside(
-        path,
-        folder,
-        (stream, language.as_deref(), extension),
-        &content,
-    )
+    let pictures = pictures.as_deref().map(|sub| ("sub", sub));
+    let files: Vec<(&str, &[u8])> = std::iter::once((extension, content.as_slice()))
+        .chain(pictures)
+        .collect();
+    write_beside(path, folder, (stream, language.as_deref()), &files)
 }
 
-/// Writes `content` into `folder` as `<file>.<stream + 1>.<language>.<extension>` (`und` for no language), named
-/// after the video file `path`, and gives its path.
+/// Writes `files` (extensions and contents) into `folder` as `<file>.<stream + 1>.<language>.<extension>` (`und` for
+/// no language), named after the video file `path`, and gives the first one's path. M6.1017: what is there with other
+/// contents stays (another video of that name in another folder, such as the `title_t00.mkv` of two discs, or the
+/// subtitles as another app saved them); the new ones are numbered, all alike.
 fn write_beside(
     path: &Path,
     folder: &Path,
-    (stream, language, extension): (usize, Option<&str>, &str),
-    content: &[u8],
+    (stream, language): (usize, Option<&str>),
+    files: &[(&str, &[u8])],
 ) -> Result<PathBuf, TranscodeError> {
     let stem = path
         .file_stem()
@@ -220,15 +232,83 @@ fn write_beside(
         .collect();
     std::fs::create_dir_all(folder)
         .map_err(|error| TranscodeError::Decode(format!("{}: {error}", folder.display())))?;
-    let out = folder.join(format!("{stem}.{}.{language}.{extension}", stream + 1));
-    std::fs::write(&out, content)
-        .map_err(|error| TranscodeError::Decode(format!("{}: {error}", out.display())))?;
-    Ok(out)
+    for number in 1..=MAX_SAME_NAMES {
+        let number = if number == 1 {
+            String::new()
+        } else {
+            format!("-{number}")
+        };
+        let name = |extension: &str| {
+            folder.join(format!(
+                "{stem}{number}.{}.{language}.{extension}",
+                stream + 1
+            ))
+        };
+        let mut missing = Vec::new();
+        let mut taken = false;
+        for (extension, content) in files {
+            let out = name(extension);
+            if !out.exists() {
+                missing.push((out, *content));
+            } else if !holds(&out, content) {
+                taken = true;
+            }
+        }
+        if taken {
+            continue;
+        }
+        for (out, content) in missing {
+            std::fs::write(&out, content).map_err(|error| {
+                // Half of it would look like another's the next time.
+                let _ = std::fs::remove_file(&out);
+                TranscodeError::Decode(format!("{}: {error}", out.display()))
+            })?;
+        }
+        let first = files
+            .first()
+            .map(|(extension, _)| name(extension))
+            .ok_or_else(|| TranscodeError::Decode(format!("{}: nothing", path.display())))?;
+        let video = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(video) = video.to_str() {
+            let track = format!("{stream} {language} {video}");
+            crate::media_cache::remember(TAKEN_OUT, &first, &track);
+        }
+        return Ok(first);
+    }
+    Err(TranscodeError::Decode(format!(
+        "{}: too many subtitle files of the name {stem}",
+        folder.display()
+    )))
+}
+
+/// What is remembered of a file that a subtitle track was taken out into: which track of which video it is.
+const TAKEN_OUT: &str = "taken out";
+
+/// M6.1058: whether the subtitle files `one` and `other` are of the same track of the same video, and as they were taken
+/// out of it: of the video as it was then, when it has changed since. (A file that was edited afterwards is not: what is
+/// known is known of the file as it was.)
+#[must_use]
+pub fn are_of_one_track(one: &Path, other: &Path) -> bool {
+    let track = |file: &Path| crate::media_cache::fact(TAKEN_OUT, file);
+    track(one).is_some_and(|one| track(other) == Some(one))
+}
+
+/// Remembers that the subtitle file `new` is a copy of `old` ([`are_of_one_track`]).
+pub fn taken_out_too(old: &Path, new: &Path) {
+    if let Some(track) = crate::media_cache::fact(TAKEN_OUT, old) {
+        crate::media_cache::remember(TAKEN_OUT, new, &track);
+    }
+}
+
+/// Whether the file `path` holds `content`.
+fn holds(path: &Path, content: &[u8]) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| u64::try_from(content.len()) == Ok(file.len()))
+        && std::fs::read(path).is_ok_and(|file| file == content)
 }
 
 /// The subtitle tracks of an MP4 / MOV file that can be taken out: text (M6.542) and VobSub (M6.547). Their places
 /// among the file's tracks and their formats.
-fn mp4_subtitle_tracks(file: &isobmff::Mp4File) -> Vec<(usize, EmbeddedFormat)> {
+pub(crate) fn mp4_subtitle_tracks(file: &isobmff::Mp4File) -> Vec<(usize, EmbeddedFormat)> {
     let text = mp4_text_tracks(file);
     file.tracks
         .iter()
@@ -345,7 +425,7 @@ fn mp4_text_tracks(file: &isobmff::Mp4File) -> Vec<usize> {
         .collect()
 }
 
-fn open_mp4(path: &Path) -> Option<(ReadSeekSource<std::fs::File>, isobmff::Mp4File)> {
+pub(crate) fn open_mp4(path: &Path) -> Option<(ReadSeekSource<std::fs::File>, isobmff::Mp4File)> {
     let source = ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
     let file = isobmff::open(&source).ok()?;
     Some((source, file))
@@ -371,7 +451,7 @@ fn from_the_start(start: f64, duration: f64) -> Option<(f64, f64)> {
 }
 
 /// The language an MP4 track names (ISO 639-2/T); `None` for none or `und`.
-fn mp4_language(track: &isobmff::Track) -> Option<String> {
+pub(crate) fn mp4_language(track: &isobmff::Track) -> Option<String> {
     let code = track.language.trim();
     (!code.is_empty() && !code.eq_ignore_ascii_case("und")).then(|| code.to_owned())
 }
@@ -450,8 +530,8 @@ fn extract_mp4_text(path: &Path, stream: usize, folder: &Path) -> Result<PathBuf
     write_beside(
         path,
         folder,
-        (stream, mp4_language(track).as_deref(), "srt"),
-        content.as_bytes(),
+        (stream, mp4_language(track).as_deref()),
+        &[("srt", content.as_bytes())],
     )
 }
 
@@ -514,12 +594,11 @@ fn extract_mp4_vobsub(
     );
     let language = mp4_language(track);
     let (idx, sub) = vobsub_files(&header, language.as_deref(), &units);
-    let _ = write_beside(path, folder, (stream, language.as_deref(), "sub"), &sub)?;
     write_beside(
         path,
         folder,
-        (stream, language.as_deref(), "idx"),
-        idx.as_bytes(),
+        (stream, language.as_deref()),
+        &[("idx", idx.as_bytes()), ("sub", &sub)],
     )
 }
 
@@ -656,7 +735,7 @@ fn push_pts(out: &mut Vec<u8>, pts: u64) {
     out.push(0x01 | ((pts << 1) & 0xFE) as u8);
 }
 
-fn open(path: &Path, index: bool) -> Option<Demuxer<ReadSeekSource<std::fs::File>>> {
+pub(crate) fn open(path: &Path, index: bool) -> Option<Demuxer<ReadSeekSource<std::fs::File>>> {
     let mut head = [0u8; 4];
     std::fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut head))
@@ -675,19 +754,22 @@ fn open(path: &Path, index: bool) -> Option<Demuxer<ReadSeekSource<std::fs::File
 
 /// The subtitle tracks that can be taken out, with their index among all tracks and their format.
 fn usable_tracks(tracks: &[Track]) -> impl Iterator<Item = (usize, &Track, EmbeddedFormat)> {
-    tracks.iter().enumerate().filter_map(|(index, track)| {
-        if track.kind != TrackKind::Subtitle || !readable(track) {
-            return None;
-        }
-        let format = match track.codec_id.as_str() {
-            "S_TEXT/UTF8" | "S_TEXT/ASCII" | "S_TEXT/WEBVTT" | "S_TEXT/ASS" | "S_TEXT/SSA"
-            | "S_ASS" | "S_SSA" => EmbeddedFormat::Text,
-            id if id.starts_with("D_WEBVTT/") => EmbeddedFormat::Text,
-            "S_HDMV/PGS" => EmbeddedFormat::Pgs,
-            "S_VOBSUB" => EmbeddedFormat::VobSub,
-            _ => return None,
-        };
-        Some((index, track, format))
+    let tracks = tracks.iter().enumerate();
+    tracks.filter_map(|(index, track)| Some((index, track, format(track)?)))
+}
+
+/// What a track of a Matroska file is taken out as; `None` when it is no subtitle track or cannot be taken out.
+pub(crate) fn format(track: &Track) -> Option<EmbeddedFormat> {
+    if track.kind != TrackKind::Subtitle || !readable(track) {
+        return None;
+    }
+    Some(match track.codec_id.as_str() {
+        "S_TEXT/UTF8" | "S_TEXT/ASCII" | "S_TEXT/WEBVTT" | "S_TEXT/ASS" | "S_TEXT/SSA"
+        | "S_ASS" | "S_SSA" => EmbeddedFormat::Text,
+        id if id.starts_with("D_WEBVTT/") => EmbeddedFormat::Text,
+        "S_HDMV/PGS" => EmbeddedFormat::Pgs,
+        "S_VOBSUB" => EmbeddedFormat::VobSub,
+        _ => return None,
     })
 }
 
@@ -740,7 +822,7 @@ fn undone(encodings: &[ContentEncoding], mut bytes: Vec<u8>, bit: u64) -> Option
 /// The language the track names, as written; `None` for none or `und`. Matroska's `Language` is `eng` when the file
 /// does not say, so English counts only from `LanguageBCP47`, or when the track says so and another track of the
 /// file is not English (left to the caller: here `eng` is kept).
-fn language(track: &Track) -> Option<String> {
+pub(crate) fn language(track: &Track) -> Option<String> {
     let code = track
         .language_bcp47
         .clone()
@@ -860,16 +942,88 @@ fn blocks(frames: &[(f64, f64, Vec<u8>)], read: impl Fn(&[u8]) -> (String, Strin
     out
 }
 
+/// Matroska's own WebVTT, not WebM's.
+const MATROSKA_WEBVTT: &str = "S_TEXT/WEBVTT";
+
+/// M6.944: the settings (`line:0 align:start`) of the cue whose text ends at `at` in the Matroska file `file`, at the end
+/// of its Block. They are in the BlockAdditions beside the Block (matroska.org, "Subtitles", WebVTT): the addition of
+/// the number 1 holds the settings in its first line, then the cue's identifier and the comments in front of it. Empty
+/// when there are none.
+fn cue_settings(file: &mut std::fs::File, at: u64) -> Vec<u8> {
+    const BLOCK_ADDITIONS: u32 = 0x75A1;
+    const BLOCK_MORE: u32 = 0xA6;
+    const BLOCK_ADD_ID: u32 = 0xEE;
+    const BLOCK_ADDITIONAL: u32 = 0xA5;
+    // What else a BlockGroup holds (RFC 9559, 5.1.3.5): its lengths and references, and what any element may hold.
+    const BESIDE: [u32; 10] = [0xA2, 0x9B, 0xFA, 0xFB, 0xFD, 0xA4, 0x75A2, 0x8E, 0xEC, 0xBF];
+    let mut additions = None;
+    for (id, body, size) in elements(file, at, MOST_BESIDE) {
+        if id == BLOCK_ADDITIONS {
+            additions = Some((body, size));
+        }
+        if additions.is_some() || !BESIDE.contains(&id) {
+            break;
+        }
+    }
+    let Some((body, size)) = additions else {
+        return Vec::new();
+    };
+    let more: Vec<_> = elements(file, body, size.min(MOST_BESIDE))
+        .filter(|(id, _, _)| *id == BLOCK_MORE)
+        .collect();
+    for (_, body, size) in more {
+        let parts: Vec<_> = elements(file, body, size.min(MOST_BESIDE)).collect();
+        let (mut number, mut data) = (1, Vec::new());
+        for (id, body, size) in parts {
+            let mut held = vec![0_u8; usize::try_from(size.min(MOST_BESIDE)).unwrap_or(0)];
+            let read = crate::mkv_probe::read_at(file, body, &mut held).unwrap_or(0);
+            held.truncate(read);
+            if id == BLOCK_ADD_ID {
+                number = held.iter().fold(0, |number: u64, byte| {
+                    number.saturating_mul(256).saturating_add(u64::from(*byte))
+                });
+            } else if id == BLOCK_ADDITIONAL {
+                data = held;
+            }
+        }
+        if number == 1 {
+            let end = data.iter().position(|byte| matches!(byte, b'\r' | b'\n'));
+            data.truncate(end.unwrap_or(data.len()));
+            return data;
+        }
+    }
+    Vec::new()
+}
+
+/// The most bytes of what is beside a cue's text that are looked through.
+const MOST_BESIDE: u64 = 64 << 10;
+
+/// The elements from `at` on that lie in the `size` bytes there: the ID, the place of the body and its size of each.
+fn elements(
+    file: &mut std::fs::File,
+    at: u64,
+    size: u64,
+) -> impl Iterator<Item = (u32, u64, u64)> + '_ {
+    let end = at.saturating_add(size);
+    let mut next = at;
+    std::iter::from_fn(move || {
+        if next >= end {
+            return None;
+        }
+        // A head is at least two bytes long: every step goes on.
+        let (id, body, size) = crate::mkv_probe::head_at(file, next)?;
+        next = body.saturating_add(size);
+        Some((id, body, size))
+    })
+}
+
 /// WebVTT frames as a WebVTT file, whose reader knows its tags. A WebM track's frame (`D_WEBVTT/...`) is the cue's
 /// identifier and its settings, a line each (often empty), and then its text ("WebVTT in WebM", The WebM Project);
 /// M6.808: the two lines were shown with the text. M6.834: the settings go behind the times, where the file has them.
-/// Matroska's own (`S_TEXT/WEBVTT`) is the text alone.
-fn webvtt(frames: &[(f64, f64, Vec<u8>)], codec: &str) -> String {
-    let webm = codec.starts_with("D_WEBVTT/");
+/// Matroska's own (`S_TEXT/WEBVTT`) is the text alone, its settings beside it ([`cue_settings`]): put in front of it when
+/// it is read.
+fn webvtt(frames: &[(f64, f64, Vec<u8>)]) -> String {
     let cues = blocks(frames, |bytes| {
-        if !webm {
-            return (String::new(), text_of(bytes));
-        }
         let mut parts = bytes.splitn(3, |byte| *byte == b'\n').skip(1);
         let settings = text_of(parts.next().unwrap_or_default());
         let mut behind = String::new();
@@ -1082,14 +1236,91 @@ mod tests {
             (5.0, 1.0, b"\n\n".to_vec()),
         ];
         assert_eq!(
-            super::webvtt(&webm, "D_WEBVTT/SUBTITLES"),
+            super::webvtt(&webm),
             "WEBVTT\r\n\r\n1\r\n00:00:01.000 --> 00:00:02.000 line:0,end align:start\r\n\
              <v Bob>Hi, &amp; bye\r\ntwo\r\n\r\n\
              2\r\n00:00:03.000 --> 00:00:04.000\r\nplain\r\n\r\n"
         );
-        let matroska = vec![(1.0, 1.0, b"first\nsecond\nthird".to_vec())];
-        assert!(super::webvtt(&matroska, "S_TEXT/WEBVTT").contains("first\r\nsecond\r\nthird"));
-        assert_eq!(super::webvtt(&[], "S_TEXT/WEBVTT"), "");
+        assert_eq!(super::webvtt(&[]), "");
+    }
+
+    /// M6.944: Matroska's own WebVTT keeps a cue's settings beside its text, in the addition of the number 1 (its first
+    /// line; the identifier and comments follow). They were not read: every cue stood at the bottom in the middle.
+    #[test]
+    fn the_settings_beside_a_matroska_cue_are_read() {
+        use crate::test_mkv::{el, uint};
+        let addition = |number: Option<u64>, text: &[u8]| {
+            let mut parts = number.map_or_else(Vec::new, |number| el(0xEE, &uint(number)));
+            parts.extend_from_slice(&el(0xA5, text));
+            el(0xA6, &parts)
+        };
+        let cue = |time: i16, text: &[u8], beside: &[Vec<u8>]| {
+            let mut block = vec![0x81];
+            block.extend_from_slice(&time.to_be_bytes());
+            block.push(0);
+            block.extend_from_slice(text);
+            let mut group = el(0xA1, &block);
+            group.extend_from_slice(&beside.concat());
+            el(0xA0, &group)
+        };
+        let length = el(0x9B, &uint(1000));
+        let settings = addition(None, b"line:0 position:10%,line-left\nid1\nNOTE a comment");
+        let cues = [
+            // The length in front of the additions, another addition in front of the settings.
+            cue(
+                1000,
+                b"first\nsecond\nthird",
+                &[
+                    length.clone(),
+                    el(0x75A1, &[addition(Some(4), b"line:9"), settings].concat()),
+                ],
+            ),
+            // None: the next cue's are not its own.
+            cue(3000, b"plain", std::slice::from_ref(&length)),
+            cue(
+                5000,
+                b"right",
+                &[el(0x75A1, &addition(Some(1), b"align:end")), length.clone()],
+            ),
+            // An identifier alone.
+            cue(
+                7000,
+                b"named",
+                &[el(0x75A1, &addition(None, b"\nid4")), length],
+            ),
+        ];
+        let track = [
+            el(0xD7, &uint(1)),
+            el(0x73C5, &uint(1)),
+            el(0x83, &uint(0x11)),
+            el(0x86, b"S_TEXT/WEBVTT"),
+            el(0x63A2, b"WEBVTT"),
+        ];
+        let segment = [
+            el(
+                0x1549_A966,
+                &[
+                    el(0x2A_D7B1, &uint(1_000_000)),
+                    el(0x4489, &9000f64.to_be_bytes()),
+                ]
+                .concat(),
+            ),
+            el(0x1654_AE6B, &el(0xAE, &track.concat())),
+            el(0x1F43_B675, &[el(0xE7, &uint(0)), cues.concat()].concat()),
+        ];
+        let folder = disccraft_test_support::TempDir::new("mkv-webvtt-settings").unwrap();
+        let path = folder.path().join("cues.mkv");
+        let header = el(0x1A45_DFA3, &el(0x4282, b"matroska"));
+        std::fs::write(&path, [header, el(0x1853_8067, &segment.concat())].concat()).unwrap();
+        let written = super::extract_embedded_subtitle(&path, 0, folder.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(written).unwrap(),
+            "WEBVTT\r\n\r\n\
+             1\r\n00:00:01.000 --> 00:00:02.000 line:0 position:10%,line-left\r\nfirst\r\nsecond\r\nthird\r\n\r\n\
+             2\r\n00:00:03.000 --> 00:00:04.000\r\nplain\r\n\r\n\
+             3\r\n00:00:05.000 --> 00:00:06.000 align:end\r\nright\r\n\r\n\
+             4\r\n00:00:07.000 --> 00:00:08.000\r\nnamed\r\n\r\n"
+        );
     }
 
     /// M6.542: a VobSub's two files: the header kept (without its own `id:` and `timestamp:` lines), the stream's

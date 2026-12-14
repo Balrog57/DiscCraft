@@ -71,7 +71,7 @@ A timeline becomes one video title on the disc. Create one for each video.
 2. Choose **File ▸ New ▸ Timeline** (Ctrl+T).
 3. Do the same for "Journey.mp4" and "Making Of.mp4".
 
-**Result**: Three timelines are added to the Project panel, and the selected timeline opens in the Timeline panel at the
+**Result**: Three timelines are added to the Project panel, and the selected timeline opens in the Timeline Viewer at the
 bottom.
 
 ![Timeline window open](../images/en/timelines/window-timeline.png)

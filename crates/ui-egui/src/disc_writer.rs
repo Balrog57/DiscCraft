@@ -29,8 +29,57 @@ const DVD_LAYER_SECTORS: u64 = 2_295_104;
 /// The bytes of a disc sector.
 const SECTOR_BYTES: u64 = 2048;
 
+/// The recorders discs are written in: the computer's ([`System`]), or made-up ones in the tests.
+pub(crate) trait Drives: Send + Sync {
+    /// The recorders there are.
+    fn recorders(&self) -> Result<Vec<Recorder>, BurnError>;
+    /// The disc in the recorder `recorder` (its id).
+    fn media(&self, recorder: &str) -> Result<Option<Media>, BurnError>;
+    /// Whether discs may be written now (not in the UI sweep).
+    fn writes(&self) -> bool;
+    /// Writes a disc, as [`burn::burn`] does.
+    fn burn(
+        &self,
+        request: &BurnRequest,
+        progress: Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), BurnError>;
+}
+
+/// The computer's own recorders.
+struct System;
+
+impl Drives for System {
+    fn recorders(&self) -> Result<Vec<Recorder>, BurnError> {
+        if crate::sandbox::allows("look for disc recorders") {
+            burn::recorders()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn media(&self, recorder: &str) -> Result<Option<Media>, BurnError> {
+        burn::media(recorder)
+    }
+
+    fn writes(&self) -> bool {
+        crate::sandbox::allows("write a disc")
+    }
+
+    fn burn(
+        &self,
+        request: &BurnRequest,
+        progress: Arc<dyn Fn(BurnStep, f32) + Send + Sync>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), BurnError> {
+        burn::burn(request, progress, cancel)
+    }
+}
+
 /// The Build panel's disc output and the writing it starts.
 pub(crate) struct DiscWriter {
+    /// Where the discs are written.
+    pub(crate) drives: Arc<dyn Drives>,
     /// The Output list's "Disc" is chosen (the build makes an image to write).
     pub(crate) chosen: bool,
     /// The session writes the Source's own image, which stays when the session ends (the project's is removed).
@@ -64,6 +113,7 @@ pub(crate) struct DiscWriter {
 impl Default for DiscWriter {
     fn default() -> Self {
         Self {
+            drives: Arc::new(System),
             chosen: false,
             keep_image: false,
             recorders: None,
@@ -324,11 +374,7 @@ impl DiscCraftApp {
     /// Looks for the recorders again (Encore's Refresh), keeps the one chosen when it is still there, else takes the
     /// first, and looks at its disc.
     pub(crate) fn refresh_recorders(&mut self) {
-        let found = if crate::sandbox::allows("look for disc recorders") {
-            burn::recorders().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let found = self.disc.drives.recorders().unwrap_or_default();
         let keep = self
             .disc
             .recorder
@@ -343,7 +389,11 @@ impl DiscCraftApp {
 
     /// Looks at the disc in the chosen recorder (and drops a write speed it does not offer).
     pub(crate) fn refresh_media(&mut self) {
-        self.disc.media = self.disc.recorder.as_deref().map(burn::media);
+        self.disc.media = self
+            .disc
+            .recorder
+            .as_deref()
+            .map(|recorder| self.disc.drives.media(recorder));
         let speeds: Vec<u32> = match &self.disc.media {
             Some(Ok(Some(media))) => media.write_speeds.clone(),
             _ => Vec::new(),
@@ -372,8 +422,8 @@ impl DiscCraftApp {
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(tl!("Recorder:"));
-                    ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 80.0).max(160.0);
+                    crate::properties::wrapped_rest(ui, |ui| {
+                        let width = crate::properties::field_beside(ui, &[tl!("Refresh")]);
                         let current = self
                             .disc
                             .chosen_recorder()
@@ -392,7 +442,7 @@ impl DiscCraftApp {
                     ui.end_row();
 
                     ui.label(tl!("Write Speed:"));
-                    ui.horizontal(|ui| {
+                    crate::properties::wrapped_rest(ui, |ui| {
                         self.write_speed_combo(ui);
                         ui.add_space(COPIES_INDENT);
                         ui.label(tl!("Copies:"));
@@ -484,7 +534,7 @@ impl DiscCraftApp {
     /// Starts writing the session's image to the disc in the chosen recorder: copy `self.disc.copy` of
     /// `self.disc.copies`.
     pub(crate) fn start_writing(&mut self) {
-        if !crate::sandbox::allows("write a disc") {
+        if !self.disc.drives.writes() {
             self.end_writing("not written in the UI sweep".to_owned());
             return;
         }
@@ -515,11 +565,12 @@ impl DiscCraftApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancel);
         let (tx, rx) = channel();
+        let drives = Arc::clone(&self.disc.drives);
         let _ = std::thread::Builder::new()
             .name("disccraft-burn".to_owned())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    burn::burn(&request, report, stop)
+                    drives.burn(&request, report, stop)
                 }))
                 .unwrap_or_else(|_| {
                     Err(BurnError::System {
@@ -638,6 +689,13 @@ impl DiscCraftApp {
         self.disc.job = None;
         self.disc.copy = 1;
         self.status = status;
+    }
+
+    /// DiscCraft closes: a writing session that waits for an answer ends, and its image goes with it.
+    pub(crate) fn writing_exiting(&mut self) {
+        if self.disc.prompt.is_some() && !self.disc.is_writing() {
+            self.end_writing(tl!("Writing stopped").to_owned());
+        }
     }
 
     /// The question between copies or after a failure.

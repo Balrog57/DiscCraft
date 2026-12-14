@@ -1,7 +1,7 @@
 //! Encore's rendering checkboxes (M6.327), checked with ffmpeg as the oracle (skipped without it):
 //! "Use Maximum Render Quality" turns a one-pixel checkerboard scaled to the DVD's size into an even grey where the
-//! usual bilinear sampling shows a pattern of it; "Use Frame Blending" makes the 29.97 pictures that fall between
-//! two frames of a 24 fps video that flickers black and white grey mixes of the two.
+//! usual bilinear sampling shows a pattern of it; "Use Frame Blending" makes the 59.94 fields that fall between two
+//! frames of a 24 fps video that flickers black and white grey mixes of the two (M6.955: without it each shows one).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -25,15 +25,15 @@ fn make(ffmpeg: &Path, graph: &str, seconds: &str, path: &Path) {
     assert!(made.success());
 }
 
-/// Each decoded picture's (mean, 10th percentile, 90th percentile) luma, as ffmpeg's signalstats reads them; the
-/// decode must have no error.
+/// The (mean, 10th percentile, 90th percentile) luma of the two fields of each decoded picture, as ffmpeg's signalstats
+/// reads them; the decode must have no error.
 fn luma(ffmpeg: &Path, video: &Path) -> Vec<(f64, f64, f64)> {
     let output = Command::new(ffmpeg)
         .args(["-v", "error", "-xerror", "-i"])
         .arg(video)
         .args([
             "-vf",
-            "signalstats,metadata=print:file=-",
+            "separatefields,signalstats,metadata=print:file=-",
             "-f",
             "null",
             "-",
@@ -158,10 +158,10 @@ fn the_rendering_checkboxes_change_the_pictures() {
         },
         "mixed.m2v",
     );
-    eprintln!("grey pictures of {total}: held {held}, blended {mixed}");
-    assert!(total >= 29, "{total}");
+    eprintln!("grey fields of {total}: held {held}, blended {mixed}");
+    assert!(total >= 58, "{total}");
     assert_eq!(held, 0);
-    // Four of every five 29.97 pictures fall between two 24 fps frames.
+    // Four of every five 59.94 fields fall between two 24 fps frames.
     assert!(mixed >= total * 2 / 3, "{mixed} of {total}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -474,3 +474,44 @@ fn files_outside_the_roots_are_refused() -> Result<(), Box<dyn Error>> {
     let _ = std::fs::remove_dir_all(&top);
     Ok(())
 }
+
+/// M6.998: damaged messages (lines lost, doubled, cut off, with other numbers and with long runs of brackets) are
+/// answered or passed over, each at once, and the next sound one is answered.
+#[test]
+fn damaged_messages_are_answered_and_the_server_goes_on() -> Result<(), Box<dyn Error>> {
+    let lines = [
+        request(Value::from(1), "initialize", object(&[])),
+        request(Value::from(2), "tools/list", object(&[])),
+        request(
+            Value::from(3),
+            "tools/call",
+            object(&[
+                ("name", Value::from("disccraft_execute")),
+                (
+                    "arguments",
+                    object(&[
+                        ("command", Value::from("menu.create")),
+                        ("params", object(&[("name", Value::from("Main"))])),
+                    ]),
+                ),
+            ]),
+        ),
+    ]
+    .map(|line| format!("{line}\n"))
+    .concat();
+    let mut server = server()?;
+    let ping = request(Value::from(9), "ping", object(&[])).to_string();
+    let mut last = None;
+    disccraft_test_support::hostile::for_each_text_damage(&lines, 100_000, |what, bytes| {
+        let mut out = Vec::new();
+        let served = server.serve(Cursor::new(bytes), &mut out);
+        assert!(
+            served.is_ok() || std::str::from_utf8(bytes).is_err(),
+            "{what}"
+        );
+        last = server.handle_line(&ping);
+        assert!(last.is_some(), "no answer after {what}");
+    });
+    assert!(last.is_some_and(|answer| answer.contains("\"id\":9")));
+    Ok(())
+}

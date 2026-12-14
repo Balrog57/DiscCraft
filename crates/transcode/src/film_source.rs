@@ -39,6 +39,20 @@ pub fn is_film(input: &Path) -> bool {
     film
 }
 
+/// M6.955: how many pictures a second the MP4, QuickTime or Matroska file at `input` shows, by their times: a Matroska
+/// file that says no rate is read as one of 25. `None` for another kind of file and one of a few pictures. The answer is
+/// remembered.
+pub(crate) fn rate_by_times(input: &Path) -> Option<f64> {
+    const FACT: &str = "rate by times";
+    if let Some(known) = crate::media_cache::fact(FACT, input) {
+        return known.parse().ok();
+    }
+    let rate = spaces(input).and_then(|spaces| spaces.rate());
+    let found = rate.map_or_else(|| "none".to_owned(), |rate| rate.to_string());
+    crate::media_cache::remember(FACT, input, &found);
+    rate
+}
+
 fn look(input: &Path) -> bool {
     if !matches!(
         crate::field_type(input),
@@ -150,6 +164,11 @@ impl Spaces {
         }
     }
 
+    /// How many of them there are a second; `None` when they are too few to say.
+    fn rate(&self) -> Option<f64> {
+        (self.all >= 8 && self.time > 0).then(|| self.all as f64 * 1e9 / self.time as f64)
+    }
+
     /// Whether they are film's, but for one in fifty (where a file was cut and joined), and (within a millisecond, as a
     /// file may round its times) its rate is.
     fn are_film_s(&self) -> bool {
@@ -166,7 +185,7 @@ impl Spaces {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::is_film;
+    use super::{is_film, rate_by_times};
     use crate::test_mkv;
     use disccraft_test_support::TempDir;
     use std::path::{Path, PathBuf};
@@ -190,6 +209,39 @@ mod tests {
 
     fn rounded(index: usize, num: f64, den: f64) -> i16 {
         (index as f64 * 1000.0 * den / num).round() as i16
+    }
+
+    /// M6.955: a Matroska file that says no rate (read as one of 25) is taken for what its pictures' times say: 30 a second
+    /// stay whole frames on an NTSC disc, 60 give each field one, 25 go by the fields.
+    #[test]
+    fn a_rate_is_told_by_the_pictures_times() {
+        use crate::stream_fields::FieldsFrom;
+        let dir = TempDir::new("film-source-rate").unwrap();
+        let cases: [(&str, fn(usize) -> i16, f64, Option<FieldsFrom>); 3] = [
+            ("30", |index| rounded(index, 30.0, 1.0), 30.0, None),
+            (
+                "60",
+                |index| rounded(index, 60.0, 1.0),
+                60.0,
+                Some(FieldsFrom::Frames),
+            ),
+            (
+                "25",
+                |index| rounded(index, 25.0, 1.0),
+                25.0,
+                Some(FieldsFrom::Frames),
+            ),
+        ];
+        for (name, shown, rate, fields) in cases {
+            let path = file(dir.path(), &format!("{name}.mkv"), shown);
+            for _ in 0..2 {
+                let found = rate_by_times(&path).unwrap();
+                assert!((found / rate - 1.0).abs() < 0.005, "{name}: {found}");
+            }
+            let disc = 30_000.0 / 1001.0;
+            assert_eq!(FieldsFrom::at(&path, 25.0, disc), fields, "{name}");
+        }
+        assert_eq!(rate_by_times(&dir.path().join("missing.mkv")), None);
     }
 
     /// M6.883: 23.976 and 24 pictures a second are film's, also when a file rounds their times, and so is MPEG-2 film with

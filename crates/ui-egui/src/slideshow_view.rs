@@ -22,6 +22,8 @@ const SLIDE_TEXT: f32 = 11.0;
 const TILE: egui::Vec2 = egui::Vec2::new(132.0, 92.0);
 /// 右のオプションの幅。
 const OPTIONS_WIDTH: f32 = 290.0;
+/// The room of an audio file's name in the options, beside its number, its length and the ×.
+const AUDIO_NAME_WIDTH: f32 = 130.0;
 
 impl DiscCraftApp {
     /// スライドショービューア。
@@ -86,6 +88,7 @@ impl DiscCraftApp {
             .map(|(_, index)| index);
         let mut remove = None;
         let mut focus = None;
+        let mut places = Vec::with_capacity(tiles.len());
         ui.horizontal_wrapped(|ui| {
             for (index, (name, in_point, texture)) in tiles.iter().enumerate() {
                 let response = slide_tile(
@@ -96,6 +99,7 @@ impl DiscCraftApp {
                     texture.as_ref(),
                     focused == Some(index),
                 );
+                places.push(response.rect);
                 if response.clicked() || response.secondary_clicked() {
                     focus = Some(index);
                 }
@@ -106,6 +110,13 @@ impl DiscCraftApp {
                 });
             }
         });
+        // M6.1002: the arrows, Home, End, Page Up and Page Down choose a slide, and the viewer scrolls to it.
+        if let Some(index) = self.slide_by_key(ui.ctx(), &places, focused) {
+            if let Some(place) = places.get(index) {
+                ui.scroll_to_rect(*place, None);
+            }
+            focus = Some(index);
+        }
         if let Some(index) = focus {
             self.slide_focus = Some((id, index));
             // The Properties panel follows: a slide clicked in the viewer shows its sheet (as in Encore), also
@@ -286,7 +297,9 @@ impl DiscCraftApp {
                 ui.end_row();
                 for (index, asset) in clips.iter().enumerate() {
                     ui.label(index.saturating_add(1).to_string());
-                    ui.label(self.asset_name(*asset));
+                    // M6.1004: a long name put the length and the × out of sight.
+                    let _ =
+                        crate::theme::label_within(ui, &self.asset_name(*asset), AUDIO_NAME_WIDTH);
                     let probe = self.asset_probe(*asset);
                     match probe.seconds {
                         Some(seconds) => ui.label(self.duration_text_at(seconds, probe.fps)),
@@ -486,13 +499,16 @@ fn slide_tile(
         visuals.weak_text_color(),
     );
     if texture.is_none() {
-        painter.text(
-            picture.center(),
-            egui::Align2::CENTER_CENTER,
-            name,
-            egui::FontId::proportional(SLIDE_TEXT),
-            visuals.text_color(),
+        // M6.1004: within its tile (a long name lay over the tiles beside it).
+        let font = egui::FontId::proportional(SLIDE_TEXT);
+        let mut text =
+            egui::text::LayoutJob::simple_singleline(name.to_owned(), font, visuals.text_color());
+        text.wrap = egui::text::TextWrapping::truncate_at_width(
+            picture.width() - 2.0 * crate::theme::TIGHT_GAP,
         );
+        let galley = painter.layout_job(text);
+        let at = picture.center() - galley.size() / 2.0;
+        painter.galley(at, galley, visuals.text_color());
     }
     painter.text(
         egui::pos2(rect.center().x, picture.max.y + 4.0),
@@ -504,7 +520,7 @@ fn slide_tile(
     response
 }
 
-/// M6.874: a show fitted to its sound is shown as long as the disc plays it, each slide in proportion.
+/// M6.874: a show fitted to its sound is shown as long as the disc plays it, M6.1047: each slide for the same time.
 #[cfg(test)]
 #[test]
 fn a_fitted_show_is_as_long_as_its_sound() {
@@ -532,6 +548,6 @@ fn a_fitted_show_is_as_long_as_its_sound() {
     assert_eq!(window.app.slideshow_ticks(show), 6 * SECOND);
     let project = &mut window.app.session.project;
     project.slideshow_mut(show).unwrap().fit_to_audio = true;
-    assert_eq!(window.app.slide_ticks(show), [20 * SECOND, 40 * SECOND]);
+    assert_eq!(window.app.slide_ticks(show), [30 * SECOND, 30 * SECOND]);
     assert_eq!(window.app.slideshow_ticks(show), 60 * SECOND);
 }

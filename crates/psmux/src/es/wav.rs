@@ -70,20 +70,107 @@ pub fn parse_wav_for_bd(data: &[u8]) -> Result<LpcmStream, EsError> {
 }
 
 fn parse_wav_for(data: &[u8], disc: Disc) -> Result<LpcmStream, EsError> {
-    let limit = parse_riff_header(data)?;
-    let (fmt, chunk) = parse_chunks(data, limit, disc)?;
+    let (fmt, chunk) = parse_header(&super::in_memory(data), data.len(), disc)?;
+    let samples = convert_samples(data, &chunk, &fmt, disc)?;
+    stream_of(&fmt, samples)
+}
+
+/// What the header of a WAV file of `len` bytes says: how its samples are, and where.
+fn parse_header(
+    bytes: &super::Bytes<'_>,
+    len: usize,
+    disc: Disc,
+) -> Result<(FmtInfo, DataChunk), EsError> {
+    let limit = parse_riff_header(&super::head(bytes, len, 0, 12)?, len)?;
+    let (fmt, chunk) = parse_chunks(bytes, limit, disc)?;
     let fmt = fmt.ok_or_else(|| EsError("missing fmt chunk".to_string()))?;
     let chunk = chunk.ok_or_else(|| EsError("missing data chunk".to_string()))?;
-    let samples = convert_samples(data, &chunk, &fmt, disc)?;
-    let frame_bytes = frame_bytes(&fmt)?;
+    Ok((fmt, chunk))
+}
+
+fn stream_of(fmt: &FmtInfo, samples: Vec<u8>) -> Result<LpcmStream, EsError> {
     Ok(LpcmStream {
         sample_rate: fmt.sample_rate,
         channels: fmt.channels,
         bits: fmt.bits,
         data: samples,
-        frame_bytes,
+        frame_bytes: frame_bytes(fmt)?,
         channel_mask: fmt.channel_mask,
     })
+}
+
+/// M6.1051: the samples of a WAV file, read from it as they are asked for: big-endian ones, one after another, as a Blu-ray
+/// has them. (A DVD's 24-bit ones are in another order: [`LpcmStream::data`].)
+#[derive(Debug)]
+pub struct WavSamples {
+    file: crate::mux::FileBytes,
+    /// Where they are in the file.
+    start: usize,
+    len: usize,
+    /// The bytes of one.
+    sample: usize,
+}
+
+impl WavSamples {
+    /// [`crate::mux::FileBytes::rest`].
+    #[must_use]
+    pub fn rest(self) -> Self {
+        Self {
+            file: self.file.rest(),
+            ..self
+        }
+    }
+
+    /// Leaves out what comes after `len` bytes of them.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl crate::mux::VideoBytes for WavSamples {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn bytes(&self, range: std::ops::Range<usize>) -> Result<Vec<u8>, crate::mux::MuxError> {
+        if range.end > self.len || !range.start.is_multiple_of(self.sample) {
+            return Err(crate::mux::MuxError::Invalid(
+                "sound data out of range".to_string(),
+            ));
+        }
+        let place = range.start.saturating_add(self.start)..range.end.saturating_add(self.start);
+        let mut bytes = self.file.bytes(place)?;
+        for sample in bytes.chunks_mut(self.sample) {
+            sample.reverse();
+        }
+        Ok(bytes)
+    }
+}
+
+/// M6.1051: opens a WAV file for a disc's LPCM without reading its samples: what [`parse_wav`] (with `blu_ray`,
+/// [`parse_wav_for_bd`]) says of it, without data, and its samples.
+///
+/// # Errors
+///
+/// When it cannot be read, or is no WAV file a disc's LPCM can be made of.
+pub fn open_wav(
+    file: crate::mux::FileBytes,
+    blu_ray: bool,
+) -> Result<(LpcmStream, WavSamples), EsError> {
+    let disc = if blu_ray { Disc::BluRay } else { Disc::Dvd };
+    let len = crate::mux::VideoBytes::len(&file);
+    let (fmt, chunk) = parse_header(&super::read_from(&file), len, disc)?;
+    let sample = usize::from(fmt.bits / 8).max(1);
+    // Whole sample frames. Of 24 bits, the last one is there when their number is odd too (M6.1089, GitHub PR #138): they
+    // are in no groups of two here, and the multiplexer fills up the last unit with silence.
+    let frame = usize::from(fmt.channels) * sample;
+    let samples = WavSamples {
+        file,
+        start: chunk.start,
+        len: chunk.len / frame.max(1) * frame,
+        sample,
+    };
+    Ok((stream_of(&fmt, Vec::new())?, samples))
 }
 
 /// Compute the 27 MHz PTS for an LPCM frame.
@@ -91,7 +178,7 @@ pub fn lpcm_frame_pts(start_pts: i64, frame_index: i64) -> i64 {
     start_pts.saturating_add(frame_index.saturating_mul(LPCM_FRAME_PTS))
 }
 
-fn parse_riff_header(data: &[u8]) -> Result<usize, EsError> {
+fn parse_riff_header(data: &[u8], len: usize) -> Result<usize, EsError> {
     let header = data
         .get(0..12)
         .ok_or_else(|| EsError("WAV shorter than RIFF header".to_string()))?;
@@ -102,7 +189,7 @@ fn parse_riff_header(data: &[u8]) -> Result<usize, EsError> {
     let total = (riff_size as u64)
         .checked_add(8)
         .ok_or_else(|| EsError("RIFF size overflow".to_string()))?;
-    if total > data.len() as u64 {
+    if total > len as u64 {
         return Err(EsError("RIFF size exceeds input".to_string()));
     }
     let limit = total as usize;
@@ -112,8 +199,11 @@ fn parse_riff_header(data: &[u8]) -> Result<usize, EsError> {
     Ok(limit)
 }
 
+/// The bytes of a `fmt ` chunk that say something.
+const FMT_BYTES: usize = 64;
+
 fn parse_chunks(
-    data: &[u8],
+    bytes: &super::Bytes<'_>,
     limit: usize,
     disc: Disc,
 ) -> Result<(Option<FmtInfo>, Option<DataChunk>), EsError> {
@@ -130,22 +220,20 @@ fn parse_chunks(
         if body_start > limit {
             return Err(EsError("truncated chunk header".to_string()));
         }
-        let id = data
-            .get(offset..id_end)
+        let header = bytes(offset..body_start)?;
+        let (id, size) = header
+            .split_first_chunk::<4>()
             .ok_or_else(|| EsError("missing chunk id".to_string()))?;
-        let size =
-            read_u32_le(data, id_end).ok_or_else(|| EsError("missing chunk size".to_string()))?;
+        let size = read_u32_le(size, 0).ok_or_else(|| EsError("missing chunk size".to_string()))?;
         let body_end = body_start
             .checked_add(size as usize)
             .ok_or_else(|| EsError("chunk size overflow".to_string()))?;
         if body_end > limit {
             return Err(EsError("chunk extends beyond RIFF size".to_string()));
         }
-        let body = data
-            .get(body_start..body_end)
-            .ok_or_else(|| EsError("missing chunk body".to_string()))?;
         if id == FMT && fmt.is_none() {
-            fmt = Some(parse_fmt(body, disc)?);
+            let body = super::head(bytes, body_end, body_start, FMT_BYTES)?;
+            fmt = Some(parse_fmt(&body, disc)?);
         } else if id == DATA && chunk.is_none() {
             chunk = Some(DataChunk {
                 start: body_start,
@@ -270,7 +358,8 @@ fn convert_samples(
 
 /// 24-bit samples (little-endian in the WAV) in the DVD's order: for every two samples a channel (that is,
 /// `2 * channels` samples in the order they play), the two high bytes of each sample, then the low byte of each.
-/// Blu-ray pads its last unit with silence. Keep an unpaired frame by completing its pair here.
+/// A last single sample frame that fills no group is left out on a DVD (which takes whole LPCM frames only). On a
+/// Blu-ray, whose last unit is filled up with silence, it goes on with a silent one beside it (M6.1089, GitHub PR #138).
 fn convert_samples_24(
     data: &[u8],
     chunk: &DataChunk,
@@ -289,7 +378,8 @@ fn convert_samples_24(
         .filter(|group| *group > 0)
         .ok_or_else(|| EsError("frame size overflow".to_string()))?;
     let mut pairs = raw.chunks_exact(group);
-    let mut out = Vec::with_capacity(raw.len());
+    // (Room for the silent half too: a large file's samples are not moved for it.)
+    let mut out = Vec::with_capacity(raw.len().saturating_add(group));
     let mut append = |samples: &[u8]| {
         let (samples, _) = samples.as_chunks::<3>();
         for [_, mid, high] in samples {
@@ -394,6 +484,65 @@ mod tests {
         let plain = parse_wav(&pcm_wav(96_000, 16, 1, &[0x0102, 0x0304]))?;
         assert_eq!(plain.data, [1, 2, 3, 4]);
         assert_eq!(plain.frame_bytes, 320);
+        Ok(())
+    }
+
+    /// M6.1051: a WAV's samples are read from its file as they are asked for, the same ones as when it is in memory. M6.1089
+    /// (GitHub PR #138): all of them, also an odd number of 24 bits, which are in pairs in memory, the last with silence.
+    #[test]
+    fn the_samples_stay_in_the_file() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::mux::{FileBytes, VideoBytes as _};
+        let dir = disccraft_test_support::TempDir::new("wav-samples")?;
+        for (bits, channels, frames) in [
+            (16_u16, 2_u16, 1000),
+            (24, 2, 1001),
+            (24, 6, 999),
+            (24, 1, 241),
+            (16, 1, 7),
+        ] {
+            let samples: Vec<i32> = (0..i32::from(channels) * frames)
+                .map(|sample| sample * 0x01_23_45 % 0x7F_FF_FF)
+                .collect();
+            let mut wav = pcm_wav(48_000, bits, channels, &samples);
+            // (What comes after the samples is not theirs.)
+            wav.extend_from_slice(b"LIST\x04\0\0\0INFO");
+            let path = dir.path().join(format!("{bits}-{channels}.wav"));
+            std::fs::write(&path, &wav)?;
+            let mut whole = parse_wav_for_bd(&wav)?;
+            let data = std::mem::take(&mut whole.data);
+            // (Of 24 bits, the two high bytes of every two samples a channel come first.)
+            let plain: Vec<u8> = if bits == 24 {
+                let two = usize::from(channels) * 2;
+                data.chunks_exact(two * 3)
+                    .flat_map(|group| {
+                        (0..two).flat_map(|one| {
+                            [group[one * 2], group[one * 2 + 1], group[two * 2 + one]]
+                        })
+                    })
+                    .collect()
+            } else {
+                data
+            };
+            let all = samples.len() * usize::from(bits / 8);
+            let (plain, silence) = plain.split_at(all);
+            let pairs = if bits == 24 { (frames % 2) as usize } else { 0 };
+            assert_eq!(silence, vec![0; pairs * usize::from(channels) * 3]);
+
+            let (stream, samples) = super::open_wav(FileBytes::open(&path)?, true)?;
+            assert_eq!((stream, samples.len()), (whole, plain.len()));
+            let mut samples = samples.rest();
+            let part = usize::from(channels) * usize::from(bits / 8) * 2;
+            let read: Vec<u8> = (0..plain.len())
+                .step_by(part)
+                .map(|start| samples.bytes(start..(start + part).min(plain.len())))
+                .collect::<Result<Vec<_>, _>>()?
+                .concat();
+            assert!(read == plain, "{bits} bits, {channels} channels");
+            samples.truncate(part);
+            assert_eq!(samples.bytes(0..part)?, plain[..part]);
+            assert!(samples.bytes(0..part + part).is_err());
+            assert!(samples.bytes(1..part).is_err(), "in the middle of a sample");
+        }
         Ok(())
     }
 

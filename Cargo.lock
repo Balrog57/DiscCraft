@@ -1480,6 +1480,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cpu-time"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3972,6 +3982,7 @@ name = "disccraft"
 version = "0.1.0"
 dependencies = [
  "craft-update",
+ "disccraft-platform",
  "disccraft-ui-egui",
  "eframe",
  "mimalloc",
@@ -3996,6 +4007,7 @@ dependencies = [
  "craft-mcp-server",
  "craft-ui",
  "disccraft-engine",
+ "disccraft-platform",
  "disccraft-project",
  "disccraft-test-support",
  "egui",
@@ -4006,6 +4018,7 @@ dependencies = [
 name = "disccraft-bd"
 version = "0.1.0"
 dependencies = [
+ "craft-video",
  "disccraft-bdmv",
  "disccraft-dvd",
  "disccraft-m2tsmux",
@@ -4017,6 +4030,7 @@ dependencies = [
  "disccraft-test-support",
  "disccraft-transcode",
  "disccraft-vm",
+ "png 0.18.1",
  "thiserror 2.0.21",
 ]
 
@@ -4036,6 +4050,7 @@ dependencies = [
  "disccraft-ddp",
  "disccraft-dvd",
  "disccraft-ifo",
+ "disccraft-mpeg2venc",
  "disccraft-project",
  "disccraft-spu",
  "disccraft-test-support",
@@ -4051,6 +4066,7 @@ version = "0.1.0"
 dependencies = [
  "disccraft-dvd",
  "disccraft-menu",
+ "disccraft-mpeg2venc",
  "disccraft-nav",
  "disccraft-project",
  "disccraft-test-support",
@@ -4152,6 +4168,7 @@ dependencies = [
 name = "disccraft-film"
 version = "0.1.0"
 dependencies = [
+ "disccraft-test-support",
  "filmcraft-format",
  "filmcraft-project 0.21.1",
  "filmcraft-time 0.21.1",
@@ -4207,6 +4224,7 @@ dependencies = [
 name = "disccraft-motion"
 version = "0.1.0"
 dependencies = [
+ "disccraft-test-support",
  "effectcraft-engine",
  "effectcraft-host",
  "serde_json",
@@ -4253,6 +4271,8 @@ dependencies = [
  "photocraft-io",
  "photocraft-raster",
  "photocraft-text",
+ "png 0.18.1",
+ "rayon",
  "resvg",
  "thiserror 2.0.21",
 ]
@@ -4269,6 +4289,7 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
+ "zbus",
 ]
 
 [[package]]
@@ -4312,6 +4333,7 @@ dependencies = [
 name = "disccraft-test-support"
 version = "0.1.0"
 dependencies = [
+ "cpu-time",
  "craft-media-testkit",
 ]
 
@@ -4342,6 +4364,7 @@ dependencies = [
  "filmcraft-time 0.21.1",
  "miniz_oxide 0.8.9",
  "png 0.18.1",
+ "pulp",
  "rayon",
  "thiserror 2.0.21",
 ]

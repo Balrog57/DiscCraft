@@ -62,7 +62,7 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
 - DVD: タイトル（タイムライン 1 本に複数のビデオクリップをつないだものを含む）、チャプター、複数の音声トラック、字幕
   （カラーセットとカラーグループ）、16:9、リージョンコード、プレイリストとチャプター再生リスト
 - Blu-ray: BDMV フォルダと ISO イメージ、PG 字幕、IG メニュー（HDMV。常時表示 / ポップアップ、モーションメニュー）、
-  ユーザー操作（UO マスク）。映像は SD（720×480 / 720×576）の MPEG-2 か、HD（1080p 23.976 / 24、
+  ユーザー操作（UO マスク）。映像は SD（720×480 / 720×576。MPEG-2 か、ディスクのコーデックの設定で H.264）か、HD（1080p 23.976 / 24、
   720p 59.94 / 50 / 23.976 / 24 は H.264、1080i 59.94 / 50 は MPEG-2 か、ディスクのコーデックの設定でインターレースの H.264。タイトル、字幕、メニューとポップアップも HD の大きさ。
   29.97 / 25 fps の素材は 1080i 59.94 / 50 でそのままの速さの HD になる。`.m2ts` / `.mkv` / `.mp4` / `.mov` の Blu-ray に合った H.264 は、
   インターレースの 1080i も含めて、フレームレートがディスクとちょうど同じなら変換せずにそのまま収録する（23.976 のディスクの
@@ -73,7 +73,7 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
   自動アクティベート、PSD 読み込みとレイヤー名によるボタン認識、編集できる文字のレイヤー付きの PSD の書き出し、
   チャプターインデックス
 - 素材: 映像（MP4 / MOV / MKV / m2v / DV など）、音声（WAV / AC-3 / MP3 / FLAC など）、画像（PNG / JPEG / PSD / TIFF）、
-  ベクター画像（SVG。表示する大きさで描くのでぼけない）、字幕（SRT / WebVTT / タイムコード付きテキスト。UTF-8 / UTF-16 / Shift_JIS）
+  ベクター画像（SVG。表示する大きさで描くのでぼけない）、字幕（SRT / WebVTT / ASS / SSA / SCC / MCC / EBU STL / TTML / SAMI / タイムコード付きテキスト。UTF-8 / UTF-16 / Shift_JIS。VobSub と Blu-ray の `.sup` の絵の字幕も）
 - ナビゲーション: ファーストプレイ、タイトルボタン、リモートメニュー、リンク、フローチャート、プレイリスト、スライドショー
 - Blu-ray から DVD へ: ファイル ▸ 読み込み ▸ Blu-ray… で、暗号化されていない Blu-ray のプレイリストをタイムラインに（クリップ、チャプター、LPCM / AC-3 / DTS の音声と Dolby TrueHD の中の Dolby Digital、字幕）、メニューは同じボタンが同じチャプターにリンクしたモーションメニューに。そのまま DVD にビルドできる。コマンドラインの `bd-chapters` で Blu-ray のチャプターを出せる
 - ディスクへの書き込み（Windows）: ビルドパネルの出力「DVD ディスク / Blu-ray ディスク」で、レコーダー・書き込み速度・コピー数を選んで書き込む（書き換え可能ディスクの消去も）。コマンドラインの `recorders` と `burn` も
@@ -83,7 +83,7 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
   （VBR 1 パス / 2 パス、CBR）と自分のプリセット、アセットごとのトランスコード設定とオリジナルに戻す、23.976 の素材の 3:2 プルダウン、
   Windows では HD の H.264 をハードウェアエンコーダーで（環境設定）。MPEG-2 エンコーダはトレリス量子化、絵の動きで選ぶ B ピクチャーの数、
   DVD の開いた GOP、インターレースのフレームとフィールドの選び分け。1 パスの VBR でも先にクリップ全体を見て、2 パスと
-  同じ考え方でビットを配る。「最高レンダリング画質」（Lanczos での拡大縮小と、
+  同じ考え方でビットを配る（プロセッサーで作る Blu-ray の H.264 も）。「最高レンダリング画質」（Lanczos での拡大縮小と、
   前後のコマを見るインターレースの解除）は既定でオン
 - 出力: DVD-5 / DVD-9、BD-25 / BD-50、BDXL（100 GB の 3 層、128 GB の片面 4 層）、容量メーター、DVD-ROM / BD-ROM コンテンツ（パソコン用のファイルを映像と一緒に入れる）
 - 検証: プロジェクトチェック（結果は項目ごとにまとめ、Encore と同じ文言を出す）、VM シミュレータとプレビュー、読み戻し検証
@@ -105,8 +105,10 @@ ALSA の開発用パッケージ（Debian / Ubuntu の `libasound2-dev`、Fedora
 **動作を確認しているのは Windows（x64）のビルドだけ。** ほかは自動でビルドしてパッケージにしただけで、画面を出して使った
 ことも、作ったディスクを確かめたこともない。開発者の証明書での署名はしていないので、Windows ではインストーラーの初回に
 SmartScreen が確認を求め、macOS では初回に Gatekeeper に止められる（右クリックの「開く」か、
-`xattr -d com.apple.quarantine` で外す）。Linux のパッケージには ALSA（`libasound2`）と、X11 か Wayland のライブラリが要る。
-AppImage は最初の引数に `disccraft-cli` を付けるとコマンドラインが動く。動いた / 動かなかったの報告を歓迎する。
+`xattr -d com.apple.quarantine` で外す）。`.deb`、`.rpm`、Arch のパッケージは、DiscCraft に要るライブラリ（ALSA、X11、
+Wayland、EGL）も一緒に入れ、Vulkan と日本語の書体を推奨する。AppImage と `.tar.gz` はシステムのものを使う。ウィンドウが
+出ないときは端末から起動すると、足りないパッケージを知らせる。AppImage は最初の引数に `disccraft-cli` を付けると
+コマンドラインが動く。動いた / 動かなかったの報告を歓迎する。
 
 ## ビルドと使い方
 
@@ -156,7 +158,8 @@ disccraft-cli build project.dcproj --iso disc.iso
 フォルダー（`--automation-read-root`）と書いてよいフォルダー（`--automation-write-root`）を指定しないと起動せず、その外の
 ファイルは断る。
 
-MCP クライアントには、コマンドに `<リポジトリのパス>/target/release/disccraft-cli`、引数に
+MCP クライアントには、コマンドに `disccraft-cli` のパス（Windows のインストーラーなら
+`C:\Program Files\DiscCraft\disccraft-cli.exe`）、引数に
 `mcp --automation-read-root <フォルダー> --automation-write-root <フォルダー>` を登録する（標準入出力でつなぐ）。
 
 ## 構成
@@ -176,12 +179,18 @@ DiscCraft/
 │  ├─ bdmv/
 │  ├─ pgs/
 │  ├─ udf/
+│  ├─ ddp/
+│  ├─ dv/
+│  ├─ ffv1/
+│  ├─ h263/
+│  ├─ lossless/
 │  ├─ project/
 │  ├─ vm/
 │  ├─ menu/
 │  ├─ motion/
 │  ├─ photo/        （PhotoCraft 連携: PSD など）
 │  ├─ sound/        （SoundCraft 連携）
+│  ├─ film/         （FilmCraft 連携）
 │  ├─ nav/
 │  ├─ transcode/
 │  ├─ check/
@@ -191,7 +200,8 @@ DiscCraft/
 │  ├─ engine/
 │  ├─ ui-egui/
 │  ├─ automation/
-│  └─ platform/
+│  ├─ platform/
+│  └─ test-support/ （テスト専用）
 ├─ assets/
 └─ xtask/
 ```

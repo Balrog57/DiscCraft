@@ -81,7 +81,8 @@ folder), **Default** (reset to next to settings), and **Show in Explorer**. **Cl
 >
 > - Only MKV and transport streams (`.m2ts` / `.ts` / `.mpg` / `.vob`) have indexes. Large files open immediately on the
 >   next launch.
-> - Selecting a folder containing a Library opens that Library; selecting an empty folder writes current items there.
+> - Selecting a folder containing a Library opens that Library; any other folder gets a copy of your
+>   items, with their files and your own styles.
 > - The cache uses the new folder from the moment it is selected, leaving the previous folder intact.
 > - After **Clean**, files are re-read when needed next (build conversions, in `<Project Name>.cache` beside a saved
 >   project or in the build output for a project not saved yet, are not deleted).
@@ -110,11 +111,14 @@ which computer builds it).
 - **Installed RAM**
 - **Transcodes at a time**: Automatic (number of processor cores) or a specific number. Builds and "Transcode Now"
   convert multiple titles simultaneously, using memory for each conversion; reduce the number if you want to leave
-  memory for other applications.
+  memory for other applications. Of videos in H.264, HEVC, VP8, VP9 and AV1, no more than eight are converted at a time,
+  as more take longer. H.264 that the processor makes for a Blu-ray in one pass is converted in stretches when
+  the clip is 20 seconds or longer: as many at a time as this number, up to eight (about 0.7 GB of memory each for 1080p),
+  and in no more than half of the installed memory.
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by
-  default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. 1080i H.264 is encoded by
-  hardware only on an NVIDIA graphics card that can encode fields (the Blackwell generation, such as the RTX 50
-  series). On an NVIDIA graphics card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport
+  default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. Interlaced H.264 (1080i, and
+  an SD Blu-ray's 480i and 576i) is encoded by hardware only on an NVIDIA graphics card that can encode fields (the
+  Blackwell generation, such as the RTX 50 series). On an NVIDIA graphics card, progressive H.264 and HEVC video (10-bit too) in an MP4 / MOV / MKV file or a transport
   stream (`.m2ts` / `.ts` / `.mts`)
   (4K or 1440p sources, for example; HDR in HLG or PQ and BT.2020 too, its colors converted as the processor
   converts them), is decoded and encoded inside the card, without pictures coming back to
@@ -146,7 +150,7 @@ which computer builds it).
 > - Video matching the disc's dimensions and color space passes decoded frames directly to the encoder.
 > - 1080i H.264 (1440 × 1080 too) is encoded by the NVIDIA encoder, each frame as its two fields (about 2.6 times as
 >   fast as the processor, with the same quality). On cards that cannot encode fields, the processor converts it.
-> - SD and videos that fail to open or encounter errors during encoding are converted by the processor.
+> - MPEG-2 (a DVD's video, for example) and videos that the encoder fails on are converted by the processor.
 > - On the command line, environment variables choose the same: `DISCCRAFT_HARDWARE_ENCODER=1` (use the hardware
 >   encoder), `DISCCRAFT_HARDWARE_SPEED=quality` / `balanced` / `speed` (Best Quality / Balanced / Fastest) and
 >   `DISCCRAFT_GPU_CONVERSION=1` (use the graphics card to scale and convert pictures).

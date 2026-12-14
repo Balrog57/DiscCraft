@@ -1,7 +1,8 @@
 //! DVD VOBS muxer for milestone M2.
 
 use crate::es::{Ac3Stream, LpcmStream, PictureType, VideoStream, to_90k};
-use crate::sink::SectorSink;
+use crate::sink::{MemorySink, SectorSink};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 
@@ -9,10 +10,16 @@ pub mod hli;
 pub mod menu;
 pub mod nav;
 pub mod pack;
+#[cfg(test)]
+mod player_tests;
 mod rate;
 mod schedule;
+mod spu_time;
 
-pub use rate::{CodedPicture, Sent, packed_dts_rate, sent};
+pub use rate::{
+    CodedPicture, Sent, packed_dts_rate, packed_lpcm_rate, packed_mpeg_rate, rate_of_packs, sent,
+    spare_times, time_of_packs, video_room,
+};
 
 /// Muxer error.
 #[derive(Debug)]
@@ -124,7 +131,9 @@ impl VideoBytes for Vec<u8> {
 /// a title's video is never in memory whole.
 #[derive(Debug)]
 pub struct FileBytes {
-    file: std::sync::Mutex<(std::fs::File, usize, Vec<u8>)>,
+    path: std::path::PathBuf,
+    /// The file, the window's bytes and where they start in it. None while it rests ([`FileBytes::rest`]).
+    file: std::sync::Mutex<Option<(std::fs::File, usize, Vec<u8>)>>,
     len: usize,
     window: usize,
 }
@@ -152,10 +161,21 @@ impl FileBytes {
         let len = usize::try_from(file.metadata()?.len())
             .map_err(|_| io::Error::other("video file too large"))?;
         Ok(Self {
-            file: std::sync::Mutex::new((file, 0, Vec::new())),
+            path: path.to_path_buf(),
+            file: std::sync::Mutex::new(Some((file, 0, Vec::new()))),
             len,
             window: window.max(1),
         })
+    }
+
+    /// M6.1051: closes the file and lets go of what was read of it, until more is asked for: of a disc's many streams, only
+    /// those being written take memory.
+    #[must_use]
+    pub fn rest(self) -> Self {
+        Self {
+            file: std::sync::Mutex::new(None),
+            ..self
+        }
     }
 }
 
@@ -173,7 +193,12 @@ impl VideoBytes for FileBytes {
             .file
             .lock()
             .map_err(|_| invalid("video reader poisoned"))?;
-        let (file, start, window) = &mut *guard;
+        if guard.is_none() {
+            *guard = Some((std::fs::File::open(&self.path)?, 0, Vec::new()));
+        }
+        let Some((file, start, window)) = &mut *guard else {
+            return Err(invalid("video file not open"));
+        };
         let inside = range.start >= *start && range.end <= *start + window.len();
         if !inside {
             // Read on from the range's start: the next packs of the GOP follow it.
@@ -277,8 +302,9 @@ pub(crate) struct VobuRecord {
     pub(crate) nav_scr: i128,
     pub(crate) ref_last: [Option<u32>; 3],
     pub(crate) first_audio: [Option<u32>; 8],
-    pub(crate) first_subpicture: [Option<u32>; SUBPICTURE_COUNT],
     pub(crate) cell_start_ptm: u32,
+    /// When its last picture's own time ends: before the VOBU's end where the picture is held.
+    pub(crate) picture_end: u32,
 }
 
 pub(crate) struct CellInfo {
@@ -290,6 +316,22 @@ pub(crate) struct CellInfo {
 }
 
 const GOP_MAX_DURATION: i64 = 27_000_000;
+/// The least a VOBU presents (27 MHz, 0.4 s; M6.914).
+const VOBU_MIN_DURATION: i64 = 10_800_000;
+
+/// When the shortest VOBU that starts at `s_ptm` ends (90 kHz): 0.4 s later, in whole frames, as in a still menu and as
+/// Encore CS6 writes them (12 in NTSC, 10 in PAL).
+fn after_shortest_vobu(s_ptm: u32, ntsc: bool) -> Result<u32, MuxError> {
+    let (frame, frames) = if ntsc {
+        (menu::NTSC_FRAME_90K, menu::NTSC_FRAMES)
+    } else {
+        (menu::PAL_FRAME_90K, menu::PAL_FRAMES)
+    };
+    frame
+        .checked_mul(frames)
+        .and_then(|ticks| s_ptm.checked_add(ticks))
+        .ok_or_else(|| invalid("VOBU end overflow"))
+}
 
 /// Mux one title VOBS into `sink`.
 /// Options for VOBS that are not titles (motion menus).
@@ -311,6 +353,22 @@ pub fn mux_vobs(input: &MuxInput<'_>, sink: &mut dyn SectorSink) -> Result<VobsL
     mux_vobs_with(input, &MuxExtra::default(), sink)
 }
 
+/// Where the multiplexer stood before a VOBU, and the VOBU: the last [`HELD_VOBUS`] are not written yet, so that it can go
+/// back to the first of them (M6.919).
+struct Held<'a> {
+    audio: Vec<schedule::AudioState<'a>>,
+    subpictures: Vec<schedule::SubpictureState<'a>>,
+    video_buffer: schedule::VideoBuffer,
+    /// The VOBU's number, its first sector, and the time of the pack before it.
+    at: usize,
+    sector: u32,
+    scr: (i128, i128),
+    sectors: MemorySink,
+}
+
+/// About two seconds: a decoder's buffers hold no more than one.
+const HELD_VOBUS: usize = 4;
+
 /// Multiplex `input` into `sink` with menu options (see [`MuxExtra`]).
 pub fn mux_vobs_with(
     input: &MuxInput<'_>,
@@ -326,6 +384,7 @@ pub fn mux_vobs_with(
 
     let gops = build_gops(input.video, input.video_data)?;
     let mut cells = build_cells(input, &gops)?;
+    let gops = join_short_gops(gops, &mut cells)?;
     let mut audio_states = schedule::init_audio_states(input)?;
     let mut subpicture_states = schedule::init_subpicture_states(input)?;
 
@@ -335,46 +394,119 @@ pub fn mux_vobs_with(
     let mut video_buffer = schedule::VideoBuffer::default();
     let mut rem = 0i128;
 
-    for (cell_idx, cell) in cells.iter().enumerate() {
-        let cell_id = u8::try_from(cell_idx + 1).map_err(|_| invalid("too many cells"))?;
-        for gop_idx in cell.start_gop..cell.end_gop {
-            if extra.stop.is_some_and(|stop| stop()) {
-                return Err(invalid(STOPPED));
-            }
-            let next_gop_dts = gops.get(gop_idx + 1).map(|next| next.first_dts);
-            let append_seq_end = gop_idx + 1 == gops.len() && !input.video.has_sequence_end;
-            let (record, new_total, new_prev, new_rem) = schedule::mux_vobu(
-                input,
-                &gops,
-                gop_idx,
-                cell_idx,
-                cell_id,
-                cell.start_ptm,
-                next_gop_dts,
-                append_seq_end,
-                &mut audio_states,
-                &mut subpicture_states,
-                sink,
-                total_sectors,
-                prev_scr,
-                rem,
-                records.is_empty(),
-                &mut video_buffer,
-            )?;
-            records.push(record);
-            total_sectors = new_total;
-            prev_scr = new_prev;
-            rem = new_rem;
+    let vobus: Vec<(usize, &CellInfo, usize)> = cells
+        .iter()
+        .enumerate()
+        .flat_map(|(index, cell)| (cell.start_gop..cell.end_gop).map(move |gop| (index, cell, gop)))
+        .collect();
+    let mut small_buffer = schedule::has_small_buffer(&audio_states);
+    let mut held: VecDeque<Held<'_>> = VecDeque::new();
+    // The VOBUs from this one on have their sound sent as its decoder's buffer has room for it.
+    let mut keep_from = 0;
+    let mut written = 0;
+    while let Some(&(cell_idx, cell, gop_idx)) = vobus.get(records.len()) {
+        if extra.stop.is_some_and(|stop| stop()) {
+            return Err(invalid(STOPPED));
         }
+        let cell_id = u8::try_from(cell_idx + 1).map_err(|_| invalid("too many cells"))?;
+        let next_gop_dts = gops.get(gop_idx + 1).map(|next| next.first_dts);
+        let append_seq_end = gop_idx + 1 == gops.len() && !input.video.has_sequence_end;
+        let at = records.len();
+        let keep = small_buffer && at >= keep_from;
+        if small_buffer {
+            held.push_back(Held {
+                audio: audio_states.clone(),
+                subpictures: subpicture_states.clone(),
+                video_buffer: video_buffer.clone(),
+                at,
+                sector: total_sectors,
+                scr: (prev_scr, rem),
+                sectors: MemorySink::default(),
+            });
+            if held.len() > HELD_VOBUS
+                && let Some(first) = held.pop_front()
+            {
+                written += write_all(&first.sectors, sink)?;
+            }
+        }
+        let vobu = schedule::mux_vobu(
+            input,
+            &gops,
+            gop_idx,
+            cell_idx,
+            cell_id,
+            cell.start_ptm,
+            next_gop_dts,
+            append_seq_end,
+            &mut audio_states,
+            &mut subpicture_states,
+            match held.back_mut() {
+                Some(held) => &mut held.sectors,
+                None => &mut *sink,
+            },
+            total_sectors,
+            prev_scr,
+            rem,
+            records.is_empty(),
+            &mut video_buffer,
+            keep,
+        );
+        let (record, new_total, new_prev, new_rem) = match vobu {
+            // So much is due at once here that the sound has to come before, as far ahead as any other.
+            Err(MuxError::Late(_)) if keep => {
+                let first = held
+                    .pop_front()
+                    .ok_or_else(|| invalid("no VOBU to go back to"))?;
+                held.clear();
+                keep_from = at + 1;
+                records.truncate(first.at);
+                audio_states = first.audio;
+                subpicture_states = first.subpictures;
+                video_buffer = first.video_buffer;
+                total_sectors = first.sector;
+                (prev_scr, rem) = first.scr;
+                continue;
+            }
+            // The whole of it is so dense that the sound has to be ahead of it from the start.
+            Err(MuxError::Late(_)) if small_buffer => {
+                sink.take_back(written)?;
+                small_buffer = false;
+                held.clear();
+                records.clear();
+                audio_states = schedule::init_audio_states(input)?;
+                subpicture_states = schedule::init_subpicture_states(input)?;
+                video_buffer = schedule::VideoBuffer::default();
+                total_sectors = extra.base_sector;
+                (prev_scr, rem) = (0, 0);
+                continue;
+            }
+            vobu => vobu?,
+        };
+        records.push(record);
+        total_sectors = new_total;
+        prev_scr = new_prev;
+        rem = new_rem;
+    }
+    for held in &held {
+        write_all(&held.sectors, sink)?;
     }
 
     update_cell_vobu_ranges(&mut cells, &records)?;
     let layout = build_layout(&records, &cells, total_sectors)?;
 
     sink.finish()?;
-    nav::backfill(input, &records, &cells, extra.highlight, sink)?;
+    let units = nav::placed_units(input, &subpicture_states);
+    nav::backfill(input, &records, &cells, extra.highlight, &units, sink)?;
     sink.finish()?;
     Ok(layout)
+}
+
+/// Writes what was held in memory, and returns how many sectors that were.
+fn write_all(held: &MemorySink, sink: &mut dyn SectorSink) -> Result<u32, MuxError> {
+    for sector in &held.sectors {
+        sink.write_sector(sector)?;
+    }
+    u32::try_from(held.sectors.len()).map_err(|_| invalid("sector count overflow"))
 }
 
 pub(crate) fn invalid(msg: &str) -> MuxError {
@@ -605,6 +737,112 @@ fn build_cells(input: &MuxInput<'_>, gops: &[GopInfo]) -> Result<Vec<CellInfo>, 
     }
 
     Ok(cells)
+}
+
+/// M6.914: a VOBU is one GOP or more and presents 0.4 to 1 s (US 5,870,523 A; US 7,224,885 B1: 0.4 to 1.2 s). A GOP
+/// that is shorter, as one that ends at a chapter, at the end or at another timeline's chapter, goes into one VOBU with
+/// the ones beside it in its cell: here they become one entry of the list, which stands for the VOBUs from now on.
+fn join_short_gops(gops: Vec<GopInfo>, cells: &mut [CellInfo]) -> Result<Vec<GopInfo>, MuxError> {
+    let mut vobus: Vec<GopInfo> = Vec::with_capacity(gops.len());
+    let counts: Vec<Vec<usize>> = cells
+        .iter()
+        .map(|cell| {
+            let gops = gops.get(cell.start_gop..cell.end_gop).unwrap_or_default();
+            gops_per_vobu(&gop_spans(gops))
+        })
+        .collect();
+    let mut gops = gops.into_iter();
+    for (cell, counts) in cells.iter_mut().zip(counts) {
+        cell.start_gop = vobus.len();
+        for count in counts {
+            let mut vobu = gops.next().ok_or_else(|| invalid("missing GOP"))?;
+            for gop in gops.by_ref().take(count.saturating_sub(1)) {
+                vobu.join(&gop)?;
+            }
+            vobus.push(vobu);
+        }
+        cell.end_gop = vobus.len();
+    }
+    Ok(vobus)
+}
+
+/// When a GOP is shown.
+pub(crate) struct GopSpan {
+    start: i64,
+    end: i64,
+    /// Its data come right after those of the one before it.
+    follows: bool,
+}
+
+fn gop_spans(gops: &[GopInfo]) -> Vec<GopSpan> {
+    let mut before = None;
+    gops.iter()
+        .map(|gop| {
+            let follows = before == Some(gop.byte_start);
+            before = gop.byte_start.checked_add(gop.byte_len);
+            GopSpan {
+                start: gop.display_start,
+                end: gop.display_end,
+                follows,
+            }
+        })
+        .collect()
+}
+
+/// How many of a cell's GOPs go into each of its VOBUs: one, but where that leaves a VOBU too short; of all the ways that
+/// present no more than a second in a VOBU, the one with the fewest short ones, and then the fewest GOPs joined.
+pub(crate) fn gops_per_vobu(gops: &[GopSpan]) -> Vec<usize> {
+    // For the GOPs up to each one: the short VOBUs, the GOPs joined, and the GOPs in the last VOBU.
+    let mut best: Vec<(usize, usize, usize)> = vec![(0, 0, 0)];
+    for (index, last) in gops.iter().enumerate() {
+        let mut choice: Option<(usize, usize, usize)> = None;
+        let mut behind = last;
+        for (from, gop) in gops.iter().enumerate().take(index + 1).rev() {
+            let duration = last.end.saturating_sub(gop.start);
+            let joined = index - from;
+            if joined > 0 && (duration > GOP_MAX_DURATION || !behind.follows) {
+                break;
+            }
+            behind = gop;
+            if let Some((short, before, _)) = best.get(from) {
+                let short = short + usize::from(duration < VOBU_MIN_DURATION);
+                let way = (short, before + joined, joined + 1);
+                choice = Some(choice.map_or(way, |choice| choice.min(way)));
+            }
+        }
+        best.push(choice.unwrap_or_default());
+    }
+    let mut counts = Vec::new();
+    let mut end = gops.len();
+    while let Some((_, _, count)) = best.get(end).filter(|(_, _, count)| *count > 0) {
+        counts.push(*count);
+        end = end.saturating_sub(*count);
+    }
+    counts.reverse();
+    counts
+}
+
+impl GopInfo {
+    /// Puts `next`, the GOP behind this one, into one VOBU with it.
+    fn join(&mut self, next: &Self) -> Result<(), MuxError> {
+        for start in &next.pic_starts {
+            let start = start
+                .checked_add(self.byte_len)
+                .ok_or_else(|| invalid("picture offset overflow"))?;
+            self.pic_starts.push(start);
+        }
+        self.byte_len = self
+            .byte_len
+            .checked_add(next.byte_len)
+            .ok_or_else(|| invalid("GOP payload overflow"))?;
+        self.display_end = self.display_end.max(next.display_end);
+        // The first three reference pictures of the two, in decoding order.
+        let mut more = next.ref_pics.iter().copied().flatten();
+        for slot in self.ref_pics.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = more.next();
+        }
+        Ok(())
+    }
 }
 
 fn nearest_gop(gops: &[GopInfo], target: i64) -> Result<usize, MuxError> {
@@ -1203,13 +1441,11 @@ mod tests {
             .sectors
             .get(nav_idx)
             .ok_or_else(|| MuxError::Invalid("missing NAV sector".to_string()))?;
-        let offset = first_sector
-            .checked_sub(vobu.start_sector)
-            .ok_or_else(|| MuxError::Invalid("bad SP_SYNCA offset".to_string()))?;
         let value = read_u32(nav, DSI_DATA + 0x1A2 + 4 * stream)
             .ok_or_else(|| MuxError::Invalid("missing SP_SYNCA".to_string()))?;
 
-        if value != offset {
+        // M6.913: the unit is in this VOBU.
+        if value != 0x7FFF_FFFF {
             return Err(MuxError::Invalid("bad SP_SYNCA".to_string()));
         }
 
@@ -1445,13 +1681,14 @@ mod tests {
         if second.cell_id != 2 {
             return Err(MuxError::Invalid("bad second cell id".to_string()));
         }
-        let third_vobu = layout
+        // M6.914: the first cell's two GOPs, of 4 pictures each, are one VOBU.
+        let second_vobu = layout
             .vobus
-            .get(2)
-            .ok_or_else(|| MuxError::Invalid("missing third VOBU".to_string()))?;
-        if second.first_sector != third_vobu.start_sector {
+            .get(1)
+            .ok_or_else(|| MuxError::Invalid("missing second VOBU".to_string()))?;
+        if second.first_sector != second_vobu.start_sector {
             return Err(MuxError::Invalid(
-                "cell 2 does not start at third VOBU".to_string(),
+                "cell 2 does not start at the second VOBU".to_string(),
             ));
         }
 
@@ -1573,7 +1810,7 @@ mod tests {
                 if next != expected {
                     return Err(MuxError::Invalid("bad next SRI".to_string()));
                 }
-            } else if next != 0x3FFF_FFFF {
+            } else if next != 0xBFFF_FFFF {
                 return Err(MuxError::Invalid(
                     "last next SRI should be none".to_string(),
                 ));

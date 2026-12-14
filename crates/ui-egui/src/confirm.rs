@@ -190,11 +190,7 @@ impl DiscCraftApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             PendingAction::OpenProject => self.open_project(),
-            PendingAction::OpenRecent(path) => {
-                if let Err(error) = self.open_path(&path) {
-                    self.status = error;
-                }
-            }
+            PendingAction::OpenRecent(path) => self.open_or_tell(&path),
             PendingAction::NewProject(form) => self.apply_new_project(&form),
         }
     }

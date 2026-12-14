@@ -22,12 +22,26 @@ pub struct OutlineItem {
     pub out_time: u32,
     /// The play item has several angles.
     pub multi_angle: bool,
+    /// What happens at its end (M6.1025).
+    pub still: OutlineStill,
     /// Its first primary video stream's coding type and its video format and frame rate byte (M6.429).
     pub video: Option<(u8, u8)>,
     /// Its primary audio streams, in their order (M6.429).
     pub audio: Vec<OutlineStream>,
     /// Its presentation graphics and text subtitle streams, in their order (M6.429).
     pub subtitles: Vec<OutlineStream>,
+}
+
+/// How a play item ends (M6.1025, its still_mode and still_time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutlineStill {
+    /// The next play item follows, or the playlist is over.
+    #[default]
+    None,
+    /// Its last picture stays for this many seconds.
+    Seconds(u16),
+    /// Its last picture stays until a key takes the disc elsewhere (a still menu).
+    Forever,
 }
 
 /// One stream a play item lists (M6.429).
@@ -231,6 +245,7 @@ fn read_items(
             in_time,
             out_time,
             multi_angle,
+            still: still(&mut item).unwrap_or_default(),
             video,
             audio,
             subtitles,
@@ -245,6 +260,18 @@ fn read_items(
         sub_paths.push(sub_path);
     }
     Ok((items, sub_paths))
+}
+
+/// The still of a play item, whose reader is just past its OUT_time: the UO mask table (8), PlayItem_random_access_flag
+/// (1 bit) and reserved (7 bits), still_mode (1: 1 for a time, 2 without an end), still_time (2, seconds).
+fn still(item: &mut Reader<'_>) -> Option<OutlineStill> {
+    item.skip(8 + 1).ok()?;
+    let (mode, seconds) = (item.u8().ok()?, item.u16().ok()?);
+    Some(match mode {
+        1 => OutlineStill::Seconds(seconds),
+        2 => OutlineStill::Forever,
+        _ => OutlineStill::None,
+    })
 }
 
 /// One SubPath: length (4), reserved (1), SubPath_type (1), reserved and is_repeat_SubPath (2), reserved (1), number

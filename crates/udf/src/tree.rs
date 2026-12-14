@@ -39,6 +39,27 @@ pub struct TreeContent {
     pub folders: Vec<String>,
 }
 
+/// A file of the image that is on no drive yet (M6.1052): its bytes are made as the image is written, where they go.
+pub struct MadeFile<'a> {
+    /// Path inside the image.
+    pub path: String,
+    /// How many bytes it has.
+    pub size: u64,
+    /// Writes them: so many, or it fails and says why.
+    #[expect(clippy::type_complexity, reason = "a closure that writes")]
+    pub write: Box<dyn Fn(&mut dyn Write) -> Result<(), String> + 'a>,
+}
+
+/// M6.1052: what an image of a disc that was just made is written from, so that the disc is on the drive once and not twice
+/// while it is.
+#[derive(Default)]
+pub struct Making<'a> {
+    /// Files that are not among the others.
+    pub made: Vec<MadeFile<'a>>,
+    /// Told of each of the others' sources once it is in the image: it may go.
+    pub copied: Option<&'a dyn Fn(&Path)>,
+}
+
 /// A node in the image tree.
 struct Node {
     /// Whether this node is a directory.
@@ -51,6 +72,8 @@ struct Node {
     unique_id: u64,
     /// Source path for files.
     source: PathBuf,
+    /// Which of the files that are made as the image is written it is.
+    made: Option<usize>,
     /// Source size for files.
     size: u64,
     /// When the file was last changed (M6.902), for the ROM content's; the others have the image's time.
@@ -79,6 +102,7 @@ impl Node {
             children: BTreeMap::new(),
             unique_id: 0,
             source: PathBuf::new(),
+            made: None,
             size: 0,
             modified: None,
             fe_block: 0,
@@ -98,6 +122,7 @@ impl Node {
             children: BTreeMap::new(),
             unique_id: 0,
             source,
+            made: None,
             size,
             modified,
             fe_block: 0,
@@ -188,7 +213,23 @@ pub fn write_udf250_iso_with_dirs(
     out: &Path,
     unix_time: i64,
 ) -> Result<IsoReport, UdfError> {
-    let mut tree = build_tree(files)?;
+    write_udf250_iso_making(files, dirs, &Making::default(), label, out, unix_time)
+}
+
+/// [`write_udf250_iso_with_dirs`], with files that are made as it is written (`making`), where the same files would be.
+///
+/// # Errors
+///
+/// As [`write_udf250_iso_with_dirs`], and when one of them is not made, or not as long as it said.
+pub fn write_udf250_iso_making(
+    files: &[TreeFile],
+    dirs: &[String],
+    making: &Making<'_>,
+    label: &str,
+    out: &Path,
+    unix_time: i64,
+) -> Result<IsoReport, UdfError> {
+    let mut tree = build_tree(files, &making.made)?;
     add_directories(&mut tree, dirs)?;
     assign_unique_ids(&mut tree)?;
     let plan = plan_layout(&mut tree)?;
@@ -196,7 +237,7 @@ pub fn write_udf250_iso_with_dirs(
     let out_path = out.display().to_string();
     let file = File::create(out).map_err(|err| io_error(&out_path, err))?;
     let mut writer = BufWriter::new(file);
-    write_image(&mut writer, &tree, &plan, label, unix_time)?;
+    write_image(&mut writer, (&tree, making), &plan, label, unix_time)?;
     writer.flush().map_err(|err| io_error(&out_path, err))?;
 
     Ok(IsoReport {
@@ -244,8 +285,8 @@ fn find_child(tree: &Tree, parent: usize, name: &str) -> Result<Option<usize>, U
     Ok(node.children.get(name).copied())
 }
 
-fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
-    if files.is_empty() {
+fn build_tree(files: &[TreeFile], made: &[MadeFile<'_>]) -> Result<Tree, UdfError> {
+    if files.is_empty() && made.is_empty() {
         return Err(invalid("no files"));
     }
 
@@ -257,11 +298,6 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
 
     for file in files {
         let components = validate_path(&file.path)?;
-        let normalized = components.join("/");
-        if !seen.insert(normalized) {
-            return Err(invalid("duplicate path"));
-        }
-
         let source_path = file.source.display().to_string();
         let metadata = fs::metadata(&file.source).map_err(|err| io_error(&source_path, err))?;
         let size = metadata.len();
@@ -274,41 +310,60 @@ fn build_tree(files: &[TreeFile]) -> Result<Tree, UdfError> {
         } else {
             crate::desc::modified(&metadata)
         };
-
-        let mut parent = 0usize;
-        for (depth, component) in components.iter().enumerate() {
-            let is_last = depth
-                .checked_add(1)
-                .ok_or_else(|| invalid("path too deep"))?
-                == components.len();
-            if let Some(child) = find_child(&tree, parent, component)? {
-                let node = tree
-                    .nodes
-                    .get(child)
-                    .ok_or_else(|| invalid("missing child node"))?;
-                if node.is_dir != !is_last {
-                    return Err(invalid("path type conflict"));
-                }
-                parent = child;
-            } else {
-                let child = tree.nodes.len();
-                let node = if is_last {
-                    Node::new_file(parent, file.source.clone(), size, modified)
-                } else {
-                    Node::new_dir(parent)
-                };
-                tree.nodes.push(node);
-                let parent_node = tree
-                    .nodes
-                    .get_mut(parent)
-                    .ok_or_else(|| invalid("missing parent node"))?;
-                parent_node.children.insert((*component).to_string(), child);
-                parent = child;
-            }
-        }
+        let node = Node::new_file(0, file.source.clone(), size, modified);
+        add_file(&mut tree, &mut seen, &components, node)?;
+    }
+    for (number, file) in made.iter().enumerate() {
+        let components = validate_path(&file.path)?;
+        let mut node = Node::new_file(0, PathBuf::new(), file.size, None);
+        node.made = Some(number);
+        add_file(&mut tree, &mut seen, &components, node)?;
     }
 
     Ok(tree)
+}
+
+/// Adds the file `file` at the path `components`, whose directories are made, to the `tree` (with the paths `seen`).
+fn add_file(
+    tree: &mut Tree,
+    seen: &mut HashSet<String>,
+    components: &[&str],
+    file: Node,
+) -> Result<(), UdfError> {
+    if !seen.insert(components.join("/")) {
+        return Err(invalid("duplicate path"));
+    }
+    let Some((name, folders)) = components.split_last() else {
+        return Err(invalid("empty path"));
+    };
+    let mut parent = 0usize;
+    for folder in folders {
+        parent = match find_child(tree, parent, folder)? {
+            Some(child) => {
+                let node = tree.nodes.get(child);
+                if !node.ok_or_else(|| invalid("missing child node"))?.is_dir {
+                    return Err(invalid("path type conflict"));
+                }
+                child
+            }
+            None => add_child(tree, parent, folder, Node::new_dir(parent))?,
+        };
+    }
+    if find_child(tree, parent, name)?.is_some() {
+        return Err(invalid("path type conflict"));
+    }
+    let _ = add_child(tree, parent, name, Node { parent, ..file })?;
+    Ok(())
+}
+
+/// Puts `node` into the directory `parent` as `name`; returns where it is.
+fn add_child(tree: &mut Tree, parent: usize, name: &str, node: Node) -> Result<usize, UdfError> {
+    let child = tree.nodes.len();
+    tree.nodes.push(node);
+    let directory = tree.nodes.get_mut(parent);
+    let directory = directory.ok_or_else(|| invalid("missing parent node"))?;
+    let _ = directory.children.insert(name.to_string(), child);
+    Ok(child)
 }
 
 /// Adds the directories of `dirs` that the files' paths did not make.
@@ -327,14 +382,7 @@ fn add_directories(tree: &mut Tree, dirs: &[String]) -> Result<(), UdfError> {
                 }
                 parent = child;
             } else {
-                let child = tree.nodes.len();
-                tree.nodes.push(Node::new_dir(parent));
-                let parent_node = tree
-                    .nodes
-                    .get_mut(parent)
-                    .ok_or_else(|| invalid("missing parent node"))?;
-                parent_node.children.insert(component.to_string(), child);
-                parent = child;
+                parent = add_child(tree, parent, component, Node::new_dir(parent))?;
             }
         }
     }
@@ -696,7 +744,7 @@ fn write_lvid_sector<W: Write>(
 
 fn write_image<W: Write>(
     w: &mut W,
-    tree: &Tree,
+    (tree, making): (&Tree, &Making<'_>),
     plan: &Plan,
     label: &str,
     unix_time: i64,
@@ -725,7 +773,7 @@ fn write_image<W: Write>(
     sector = checked_add_u32(sector, 1)?;
 
     write_zero_until(w, sector, PARTITION_START)?;
-    write_partition(w, tree, plan, label, unix_time)?;
+    write_partition(w, (tree, making), plan, label, unix_time)?;
 
     let expected_last = checked_add_u32(PARTITION_START, plan.partition_blocks)?;
     let last = checked_sub_u32(plan.image_sectors, 1)?;
@@ -762,7 +810,7 @@ fn metadata_entry_params(
 
 fn write_partition<W: Write>(
     w: &mut W,
-    tree: &Tree,
+    (tree, making): (&Tree, &Making<'_>),
     plan: &Plan,
     label: &str,
     unix_time: i64,
@@ -811,7 +859,15 @@ fn write_partition<W: Write>(
             .nodes
             .get(*index)
             .ok_or_else(|| invalid("missing file"))?;
+        let made = node.made.and_then(|number| making.made.get(number));
+        if let Some(file) = made {
+            write_made_file(w, file, node)?;
+            continue;
+        }
         write_file_data(w, node)?;
+        if let Some(copied) = making.copied {
+            copied(&node.source);
+        }
     }
     Ok(())
 }
@@ -996,18 +1052,65 @@ fn write_file_data<W: Write>(w: &mut W, node: &Node) -> Result<(), UdfError> {
             "a source file changed size while the image was written",
         ));
     }
+    write_rest_of_blocks(w, node)
+}
+
+/// The zeros after a file's data, up to whole blocks.
+fn write_rest_of_blocks<W: Write>(w: &mut W, node: &Node) -> Result<(), UdfError> {
     let total = checked_mul_u64(u64::from(node.data_blocks), SECTOR_SIZE_U64)?;
     let rest = total
-        .checked_sub(copied)
+        .checked_sub(node.size)
         .ok_or_else(|| invalid("file larger than its blocks"))?;
     write_zero_bytes(w, rest)
+}
+
+/// Has `file` written in its place (M6.1052), and fails when it is not as long as it said: all that is after it would be
+/// somewhere else than the image says.
+fn write_made_file<W: Write>(w: &mut W, file: &MadeFile<'_>, node: &Node) -> Result<(), UdfError> {
+    let failed = |message: String| UdfError::Io {
+        path: file.path.clone(),
+        message,
+    };
+    // (It may be written a few bytes at a time.)
+    let mut data = BufWriter::with_capacity(CHUNK_SIZE, Measured { out: w, bytes: 0 });
+    (file.write)(&mut data).map_err(failed)?;
+    data.flush().map_err(|error| failed(error.to_string()))?;
+    if data.get_ref().bytes != node.size {
+        let bytes = data.get_ref().bytes;
+        return Err(failed(format!("{bytes} bytes and not {}", node.size)));
+    }
+    drop(data);
+    write_rest_of_blocks(w, node)
+}
+
+/// Counts what is written to `out`, and stops when the image is to stop.
+struct Measured<'a, W: Write> {
+    out: &'a mut W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Measured<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if crate::cancelled() {
+            return Err(std::io::Error::other(crate::CANCELLED));
+        }
+        let written = self.out.write(data)?;
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        TreeFile, metadata_extent_bytes, validate_path, write_udf250_iso,
-        write_udf250_iso_with_dirs,
+        MadeFile, Making, TreeFile, metadata_extent_bytes, validate_path, write_udf250_iso,
+        write_udf250_iso_making, write_udf250_iso_with_dirs,
     };
 
     /// M6.691: a name is measured as it is written (two bytes a character outside Latin-1): 127 Japanese
@@ -1089,6 +1192,73 @@ mod tests {
         }
         // Root, BDMV, STREAM and the two files, in each copy of the metadata.
         assert_eq!(entries, 10);
+    }
+
+    /// M6.1052: a file that is made as the image is written is where it is from a folder, and so is all else; the others may
+    /// go as soon as they are in the image. One that is not as long as it said has no image.
+    #[test]
+    fn a_file_is_made_as_the_image_is_written() -> std::io::Result<()> {
+        let dir = disccraft_test_support::TempDir::new("udf-made")?;
+        let disc = [
+            ("BDMV/CLIPINF/00001.clpi", 700),
+            ("BDMV/STREAM/00001.m2ts", 3_000_001),
+            ("BDMV/STREAM/00002.m2ts", 6144),
+            ("BDMV/index.bdmv", 100),
+        ];
+        let data = |bytes: usize| (0..bytes).map(move |at| (at / 1000 + bytes) as u8);
+        let mut files = Vec::new();
+        for (number, (path, bytes)) in disc.into_iter().enumerate() {
+            let source = dir.join(number.to_string());
+            std::fs::write(&source, data(bytes).collect::<Vec<u8>>())?;
+            files.push(TreeFile {
+                path: path.to_string(),
+                source,
+            });
+        }
+        let dirs = ["BDMV/JAR".to_string()];
+        let folder = dir.join("folder.iso");
+        write_udf250_iso_with_dirs(&files, &dirs, "TEST", &folder, 0).unwrap();
+
+        let made = |bytes: usize, size: u64| MadeFile {
+            path: "BDMV/STREAM/00001.m2ts".to_string(),
+            size,
+            write: Box::new(move |out| {
+                let data: Vec<u8> = data(bytes).collect();
+                data.chunks(192)
+                    .try_for_each(|chunk| out.write_all(chunk))
+                    .map_err(|error| error.to_string())
+            }),
+        };
+        let stream = files.remove(1).source;
+        std::fs::remove_file(stream)?;
+        let image = dir.join("made.iso");
+        let copied = std::cell::RefCell::new(Vec::new());
+        let gone = |file: &std::path::Path| {
+            copied.borrow_mut().push(file.to_path_buf());
+            let _ = std::fs::remove_file(file);
+        };
+        let image_of = |bytes: usize| {
+            let making = Making {
+                made: vec![made(bytes, 3_000_001)],
+                copied: Some(&gone),
+            };
+            write_udf250_iso_making(&files, &dirs, &making, "TEST", &image, 0)
+        };
+        let error = image_of(3_000_000).unwrap_err().to_string();
+        assert!(error.contains("BDMV/STREAM/00001.m2ts"), "{error}");
+        for (number, (_, bytes)) in disc.into_iter().enumerate() {
+            std::fs::write(
+                dir.join(number.to_string()),
+                data(bytes).collect::<Vec<u8>>(),
+            )?;
+        }
+        copied.borrow_mut().clear();
+        let _ = image_of(3_000_001).unwrap();
+        assert!(std::fs::read(&image)? == std::fs::read(&folder)?);
+        let order = ["3", "0", "2"].map(|name| dir.join(name));
+        assert_eq!(*copied.borrow(), order);
+        assert!(order.iter().all(|file| !file.exists()));
+        Ok(())
     }
 
     #[test]

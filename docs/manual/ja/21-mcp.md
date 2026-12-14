@@ -23,7 +23,8 @@
 `params` がオブジェクトでない）エラーになる。
 
 サーバーは、ツールが使えるフォルダー（`--automation-read-root` と `--automation-write-root`。それぞれ 1 回以上）を
-指定しないと起動しない（[21.1](#211-ツールが使えるフォルダー)）。MCP クライアントには、コマンドに `<リポジトリのパス>/target/release/disccraft-cli`、引数に
+指定しないと起動しない（[21.1](#211-ツールが使えるフォルダー)）。MCP クライアントには、コマンドに `disccraft-cli` のパス（Windows のインストーラーなら
+`C:\Program Files\DiscCraft\disccraft-cli.exe`）、引数に
 `mcp --automation-read-root <フォルダー> --automation-write-root <フォルダー>` を登録する（標準入出力でつなぐ）。
 
 ## 21.1 ツールが使えるフォルダー
@@ -78,9 +79,14 @@
 >   （`{"id": 1, "method": "auth", "params": {"token": …}}`）。そのあとの要求は 1 行に 1 つの JSON（`{"id", "method", "params"}`）で、
 >   答えも 1 行に 1 つ。トークンが合わないと接続を閉じる。1 MiB を超える行にはエラーを返して閉じる。同時の接続は 16 まで、
 >   30 秒なにも来ない接続は閉じる。窓が 60 秒以内に答えない要求にはエラーを返す
-> - メソッド: `ping`、`status`（プロジェクトのファイル、保存していない変更の有無、ステータスバーの文、表示言語、タイムラインビューアが再生中か（`playing`））、
+> - メソッド: `ping`、`status`（プロジェクトのファイル、保存していない変更の有無、ステータスバーの文、表示言語、
+>   タイムラインビューアが再生中か（`playing`）、動いているもの（`job`: `build`、ディスクの書き込みは `writing`、`transcode`、なければ null））、
 >   `command`（`{"command", "params"}`。ほかの Craft のアプリと同じ `engine.execute` でもよい）、`inspect`、
 >   `screenshot`（`{"png": base64, "width", "height"}`）
+> - 窓そのものが今はしないコマンドは、理由を付けて断る。ビルド中とディスクの書き込み中は、プロジェクトを何も変えられない。
+>   **今すぐトランスコード** のあいだは、別のプロジェクトを開くこととビルドができない（`status` の `job` が null になるまで待つ）。
+>   `file.new` と `file.open` は、窓のプロジェクトに保存していない変更があると断る。先に保存するか（`file.save`、
+>   `file.saveAs`）、変更を捨ててよければ `"discardChanges": true` を付ける
 > - 人の操作と同じ入力（ほかの Craft のアプリと同じ）: `ui.click`（`{"x", "y"}`。`button`、`count`、修飾キー）、`ui.move`、
 >   `ui.drag`、`ui.wheel`、`ui.key`（`{"key": "Z", "command": true}` で Ctrl+Z。Mac では ⌘Z）、`ui.release`、`ui.type`
 >   （`{"text"}`）、`ui.focus`、`ui.drop`（`{"paths"}`。ファイルのドロップ）。座標は窓の左上からのポイント。答えは窓がその入力を

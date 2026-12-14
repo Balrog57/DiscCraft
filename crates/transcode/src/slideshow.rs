@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use filmcraft_time::Tick;
 
 use crate::audio;
 use crate::moving_slide::MovingSlide;
-use crate::picture::{PIPELINE_DEPTH, TakePicture, encode_pictures, picture_pool};
+use crate::picture::{
+    PIPELINE_DEPTH, TakePicture, encode_pictures, on_the_pictures_threads, picture_pool,
+};
 use crate::source::Source;
 use crate::{TranscodeError, TranscodeOptions, TranscodeOutput, io_error};
 
@@ -136,10 +139,6 @@ impl Transition {
 const MAX_TRANSITION_SECONDS: f64 = 10.0;
 
 const OUTPUT_WIDTH: u32 = 720;
-#[cfg(test)]
-const FIXED_POINT_SHIFT: u32 = 16;
-#[cfg(test)]
-const FIXED_POINT_ONE: u64 = 1 << FIXED_POINT_SHIFT;
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -253,21 +252,43 @@ pub fn render_slideshow_hd(
         height: options.height,
         target: SIXTEEN_NINE,
         fps: rate,
+        beside: false,
     };
+    let encode =
+        |frames: Range<u64>, encoder: &mut crate::hd::H264Frames, written: &mut dyn FnMut(u64)| {
+            let mut done = 0u64;
+            let mut shown = None;
+            for_each_frame(
+                slides,
+                &frame_counts,
+                transition,
+                canvas,
+                frames,
+                &mut |rgb, still| {
+                    // M6.925: a slide's own picture is converted once, not for every frame it is held.
+                    if still.is_some() && still == shown {
+                        encoder.push_again()?;
+                    } else {
+                        encoder.push_rgb(rgb)?;
+                    }
+                    shown = still;
+                    done = done.saturating_add(1);
+                    written(done);
+                    crate::check_stop()
+                },
+            )
+        };
     let mut encoder = crate::hd::H264Frames::new(options)?;
     encoder.set_gop_starts(&slide_starts(&frame_counts))?;
-    let mut written = 0u64;
-    for_each_frame(slides, &frame_counts, transition, canvas, &mut |rgb, _| {
-        encoder.push_rgb(rgb)?;
-        written = written.saturating_add(1);
+    encode(0..total_frames, &mut encoder, &mut |written| {
         report_progress(progress, written, total_frames);
-        crate::check_stop()
     })?;
-    let (data, units) = encoder.finish()?;
+    let (data, units) =
+        encoder.finish_in_time(&mut |frames, encoder| encode(frames, encoder, &mut |_| {}))?;
     std::fs::write(es_out, &data).map_err(|error| io_error(es_out, error))?;
     crate::hd::write_h264_index(index_out, &units)?;
     progress(1.0);
-    Ok(written)
+    Ok(total_frames)
 }
 
 /// Each slide's frames, their sum, and the show's length in seconds. M6.802: a slide starts on the frame nearest to its
@@ -334,6 +355,8 @@ struct Canvas {
     height: u32,
     target: Target,
     fps: (u64, u64),
+    /// Whether they are drawn on the pictures' threads, away from the slices of an encoder that works at the same time.
+    beside: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,6 +380,7 @@ fn encode_slideshow_video(
             FOUR_THREE
         },
         fps: fps(standard),
+        beside: true,
     };
     // M6.802: a closed GOP on each slide's first frame, where its cell starts.
     let options = TranscodeOptions {
@@ -365,7 +389,7 @@ fn encode_slideshow_video(
     };
     // M6.803: coded as a title's video is (its GOPs, B pictures and rate control).
     encode_pictures(
-        &mut |take| each_frame420(slides, frame_counts, transition, canvas, take),
+        &mut |_, take| each_frame420(slides, frame_counts, transition, canvas, take),
         None,
         video_out,
         &options,
@@ -390,33 +414,33 @@ fn each_frame420(
         u16::try_from(canvas.height).map_err(|_| unsupported("output height too large"))?;
     let (sender, made) = std::sync::mpsc::sync_channel(PIPELINE_DEPTH);
     std::thread::scope(|scope| {
+        // M6.1095: not on the pictures' threads, as it was, but giving them its pictures one by one: it waits for the
+        // slides, which are opened there, and for the encoder. Two shows at a time on a PC with two such threads (up to
+        // eleven logical processors) had both of them, and their slides were never opened.
         let maker = scope.spawn(move || {
-            let make = || {
-                // A slide's own picture is converted once, not for every frame it is held.
-                let mut held: Option<(usize, Arc<Frame420>)> = None;
-                for_each_frame(
-                    slides,
-                    frame_counts,
-                    transition,
-                    canvas,
-                    &mut |rgb, still| {
-                        let frame = match (still, &held) {
-                            (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
-                            _ => Arc::new(
-                                rgb_to_frame420(width, height, rgb)
-                                    .map_err(|error| TranscodeError::Encode(error.to_string()))?,
-                            ),
-                        };
-                        held = still.map(|index| (index, Arc::clone(&frame)));
-                        // A closed channel: `take` failed or was stopped, and its error is the one told.
-                        sender
-                            .send(frame)
-                            .map_err(|_| TranscodeError::Encode("the encoder stopped".to_string()))
-                    },
-                )
-            };
-            // Away from the encoder's slices, as a video's pictures.
-            picture_pool().map_or_else(make, |pool| pool.install(make))
+            // A slide's own picture is converted once, not for every frame it is held.
+            let mut held: Option<(usize, Arc<Frame420>)> = None;
+            for_each_frame(
+                slides,
+                frame_counts,
+                transition,
+                canvas,
+                0..u64::MAX,
+                &mut |rgb, still| {
+                    let frame = match (still, &held) {
+                        (Some(index), Some((at, frame))) if *at == index => Arc::clone(frame),
+                        _ => Arc::new(
+                            on_the_pictures_threads(|| rgb_to_frame420(width, height, rgb))
+                                .map_err(|error| TranscodeError::Encode(error.to_string()))?,
+                        ),
+                    };
+                    held = still.map(|index| (index, Arc::clone(&frame)));
+                    // A closed channel: `take` failed or was stopped, and its error is the one told.
+                    sender
+                        .send(frame)
+                        .map_err(|_| TranscodeError::Encode("the encoder stopped".to_string()))
+                },
+            )
         });
         // Dropped before the maker is waited for, so that it sees the channel closed when `take` fails.
         let taken = (0_u64..)
@@ -429,65 +453,134 @@ fn each_frame420(
     })
 }
 
-/// Calls `frame` with every picture of a slideshow on `canvas`, in order: each slide held for its frames, the
-/// transitions mixed in at the cuts. `frame(rgb, still)` gets `still` = the slide's index when the picture is the
-/// slide itself (the same picture as the frame before, unless the slide just started), `None` for a mixed one.
+/// The slides opened before they are shown, two at a time: reading a photo of many pixels takes about as long as coding
+/// the pictures of a few seconds.
+const OPENED_AHEAD: usize = 2;
+
+/// Calls `frame` with every picture of a slideshow on `canvas` that is one of `frames`, in order: each slide held for its
+/// frames, the transitions mixed in at the cuts. `frame(rgb, still)` gets `still` = the slide's index when the picture is
+/// the slide itself (the same picture as the frame before, unless the slide just started), `None` for a mixed one.
+/// M6.925: the slides are opened on threads of their own, [`OPENED_AHEAD`] of the one shown.
 fn for_each_frame(
     slides: &[SlideInput],
     frame_counts: &[u64],
     transition: Transition,
     canvas: Canvas,
+    frames: Range<u64>,
     frame: &mut dyn FnMut(&[u8], Option<usize>) -> Result<(), TranscodeError>,
+) -> Result<(), TranscodeError> {
+    let needed = slides_of(frame_counts, &frames);
+    std::thread::scope(|scope| {
+        // (One waits to be put in while another is in the channel.)
+        let (sender, opened) = std::sync::mpsc::sync_channel(OPENED_AHEAD - 1);
+        let wanted = slides.get(needed.clone()).unwrap_or_default();
+        scope.spawn(move || {
+            for slide in wanted {
+                let opening = scope.spawn(move || {
+                    let _turn = disccraft_photo::Turn::to_read(&slide.image);
+                    let open = || OpenSlide::new(slide, canvas);
+                    picture_pool().map_or_else(open, |pool| pool.install(open))
+                });
+                // A closed channel: the show ended early, for an error that is told already.
+                if sender.send(opening).is_err() {
+                    break;
+                }
+            }
+        });
+        // Owned by this closure, so that an early return closes the channel before the threads are waited for.
+        let opened = opened;
+        let mut open = || {
+            opened
+                .recv()
+                .ok()
+                .and_then(|opening| opening.join().ok())
+                .unwrap_or_else(|| Err(TranscodeError::Encode("a slide crashed".to_string())))
+        };
+        let part = (needed, frames);
+        show_slides(
+            slides,
+            frame_counts,
+            transition,
+            canvas,
+            part,
+            (&mut open, frame),
+        )
+    })
+}
+
+/// M6.1029: the slides the pictures `frames` are drawn from: those shown then, and the ones beside them, which the
+/// transitions mix in.
+fn slides_of(frame_counts: &[u64], frames: &Range<u64>) -> Range<usize> {
+    let starts = slide_starts(frame_counts);
+    let first = starts.partition_point(|start| *start <= frames.start);
+    let end = starts.partition_point(|start| *start < frames.end);
+    first.saturating_sub(2)..end.saturating_add(1).min(starts.len())
+}
+
+/// [`for_each_frame`] with the slides `needed` that `open` gives, each once and in order.
+fn show_slides(
+    slides: &[SlideInput],
+    frame_counts: &[u64],
+    transition: Transition,
+    canvas: Canvas,
+    (needed, wanted): (Range<usize>, Range<u64>),
+    (open, frame): (
+        &mut dyn FnMut() -> Result<OpenSlide, TranscodeError>,
+        &mut dyn FnMut(&[u8], Option<usize>) -> Result<(), TranscodeError>,
+    ),
 ) -> Result<(), TranscodeError> {
     // The transition into each slide: the show's unless the slide has its own.
     let cuts: Vec<Transition> = slides
         .iter()
         .map(|slide| slide.transition.unwrap_or(transition))
         .collect();
-    let wanted: Vec<u64> = cuts
+    let halves: Vec<u64> = cuts
         .iter()
         .map(|cut| transition_half_frames(*cut, canvas.fps))
         .collect();
     let held: Vec<bool> = slides.iter().map(|slide| slide.held).collect();
     let show = Show {
-        cuts: cut_frames(frame_counts, &wanted, &held),
+        cuts: cut_frames(frame_counts, &halves, &held),
         frames: frame_counts,
     };
-    let open = |slide: &SlideInput| OpenSlide::new(slide, canvas);
 
     // The slide before, kept while the cut into the current slide is still blending, and the next one from the cut
     // out of it on.
     let mut previous: Option<OpenSlide> = None;
     let mut next: Option<OpenSlide> = None;
 
-    for (index, (slide, frames)) in slides.iter().zip(frame_counts).enumerate() {
+    let last = needed.end.min(slides.len());
+    let starts = slide_starts(frame_counts);
+    let shown = frame_counts.iter().zip(&starts).enumerate().take(last);
+    for (index, (frames, start)) in shown.skip(needed.start) {
         let current = match next.take() {
             Some(open) => open,
-            None => open(slide)?,
+            None => open()?,
         };
         let after = index.saturating_add(1);
         let (into, out) = (show.cut(index), show.cut(after));
-        if out.before > 0
-            && let Some(slide) = slides.get(after)
-        {
-            next = Some(open(slide)?);
+        if out.before > 0 && after < last {
+            next = Some(open()?);
         }
 
         for position in 0..*frames {
-            let now = current.at(show.moment(index, position))?;
+            if !wanted.contains(&start.saturating_add(position)) {
+                continue;
+            }
+            let now = current.drawn(show.moment(index, position), canvas)?;
             // Position within the transition at the cut before this slide or after it.
             let blend = if position < into.after {
                 let before = index.saturating_sub(1);
                 let at = into.before.saturating_add(position);
                 previous.as_ref().map(|slide| {
                     let moment = show.moment(before, show.length(before).saturating_add(position));
-                    Ok::<_, TranscodeError>((slide.at(moment)?, true, at, into, index))
+                    Ok::<_, TranscodeError>((slide.drawn(moment, canvas)?, true, at, into, index))
                 })
             } else if frames.saturating_sub(position) <= out.before {
                 let at = position.saturating_sub(frames.saturating_sub(out.before));
                 next.as_ref().map(|slide| {
                     let moment = show.moment_of_lead(after, at);
-                    Ok((slide.at(moment)?, false, at, out, after))
+                    Ok((slide.drawn(moment, canvas)?, false, at, out, after))
                 })
             } else {
                 None
@@ -604,6 +697,14 @@ impl OpenSlide {
         matches!(self, Self::Moving(..))
     }
 
+    /// [`OpenSlide::at`], made where the pictures of `canvas` are.
+    fn drawn(&self, t: f32, canvas: Canvas) -> Result<std::borrow::Cow<'_, [u8]>, TranscodeError> {
+        if canvas.beside && self.moves() {
+            return on_the_pictures_threads(|| self.at(t));
+        }
+        self.at(t)
+    }
+
     /// The frame that shows it at `t` ([`Show::moment`]).
     fn at(&self, t: f32) -> Result<std::borrow::Cow<'_, [u8]>, TranscodeError> {
         match self {
@@ -664,6 +765,17 @@ fn slide_picture(
         None
     };
     let chosen = crate::pixel_aspect::chosen_pixel_aspect(path);
+    let large = if still.is_none() {
+        large_photo(path, output, target, (fit, chosen))
+    } else {
+        None
+    };
+    if let Some(mut picture) = large {
+        if opaque {
+            make_opaque(&mut picture.rgba);
+        }
+        return Ok(picture);
+    }
     let (width, height, mut rgba, aspect) = match still {
         Some(still) => {
             let image = still.map_err(|error| TranscodeError::Decode(error.to_string()))?;
@@ -686,6 +798,10 @@ fn slide_picture(
             let aspect = chosen.unwrap_or_else(|| {
                 crate::pixel_aspect::still_own_aspect((frame.width, frame.height), frame.par)
             });
+            let pixels = u64::from(frame.width).saturating_mul(u64::from(frame.height));
+            if pixels >= disccraft_photo::LARGE_PICTURE {
+                crate::media_cache::let_go(path);
+            }
             (frame.width, frame.height, frame.to_rgba8(), aspect)
         }
     };
@@ -699,6 +815,38 @@ fn slide_picture(
         width,
         height,
         placement,
+    })
+}
+
+/// A slide's picture when it is a photo of many megapixels, made smaller while it is read (M6.1046): at least twice as
+/// large as it is drawn, and placed as the whole one is. A photo of 200 megapixels was refused (the media reader decodes
+/// at most 512 MB), and each one of 48 took 600 MB. `None` for any other picture, and for one that is not scaled.
+fn large_photo(
+    path: &Path,
+    output: (u32, u32),
+    target: Target,
+    (fit, chosen): (SlideFit, Option<(u32, u32)>),
+) -> Option<SlidePicture> {
+    if fit == SlideFit::NoScale {
+        return None;
+    }
+    let mut placed = None;
+    let picture = disccraft_photo::reduced_picture(
+        path,
+        disccraft_photo::LARGE_PICTURE,
+        |(width, height)| {
+            let aspect =
+                chosen.unwrap_or_else(|| crate::pixel_aspect::still_default_aspect(width, height));
+            let place = placement(width, height, aspect, output, target, fit)?;
+            placed = Some(place);
+            Some((place.width.checked_mul(2)?, place.height.checked_mul(2)?))
+        },
+    )?;
+    Some(SlidePicture {
+        width: picture.image.width,
+        height: picture.image.height,
+        rgba: picture.image.rgba,
+        placement: placed?,
     })
 }
 
@@ -793,11 +941,14 @@ fn transition_frame(
 /// `from` and `to` mixed, `alpha` of `to`.
 fn blend_rgb(from: &[u8], to: &[u8], alpha: f32) -> Vec<u8> {
     let alpha = alpha.clamp(0.0, 1.0);
+    let rest = 1.0 - alpha;
     from.iter()
         .zip(to)
         .map(|(a, b)| {
-            // 0..=255 after rounding; `as` saturates.
-            (f32::from(*a) * (1.0 - alpha) + f32::from(*b) * alpha).round() as u8
+            let mixed = f32::from(*a) * rest + f32::from(*b) * alpha;
+            // M6.925: 0..=255, rounded (a half up) without a call for every sample; `as` saturates.
+            let whole = mixed as i32;
+            (whole + i32::from(mixed - whole as f32 >= 0.5)) as u8
         })
         .collect()
 }
@@ -1141,9 +1292,9 @@ fn render_rgb_one_by_one(
             // Inside the frame and the placement, so these fit.
             let offset_x = u32::try_from(x.saturating_sub(placement.x)).ok()?;
             let offset_y = u32::try_from(y.saturating_sub(placement.y)).ok()?;
-            let sx = source_coordinate(offset_x, 0, placement.width, source_width);
-            let sy = source_coordinate(offset_y, 0, placement.height, source_height);
-            let pixel = sample_bilinear(rgba, source_width, source_height, sx, sy)?;
+            let sx = crate::hd::source_coordinate(offset_x, 0, placement.width, source_width);
+            let sy = crate::hd::source_coordinate(offset_y, 0, placement.height, source_height);
+            let pixel = crate::hd::sample_bilinear(rgba, source_width, source_height, sx, sy)?;
             write_rgb(
                 &mut rgb,
                 width_px,
@@ -1155,131 +1306,6 @@ fn render_rgb_one_by_one(
     }
 
     Some(rgb)
-}
-
-#[cfg(test)]
-fn source_coordinate(output_pos: u32, origin: u32, content_size: u32, source_size: u32) -> u64 {
-    if content_size <= 1 || source_size <= 1 {
-        return 0;
-    }
-
-    let offset = output_pos.saturating_sub(origin);
-    let max_source = source_size.saturating_sub(1);
-    let denom = content_size.checked_sub(1).unwrap_or(1);
-    if max_source == 0 || denom == 0 {
-        return 0;
-    }
-
-    let scaled = u64::from(offset)
-        .checked_mul(u64::from(max_source))
-        .and_then(|value| value.checked_mul(FIXED_POINT_ONE))
-        .unwrap_or(0);
-
-    scaled / u64::from(denom)
-}
-
-#[cfg(test)]
-fn sample_bilinear(
-    rgba: &[u8],
-    source_width: u32,
-    source_height: u32,
-    sx: u64,
-    sy: u64,
-) -> Option<[u8; 3]> {
-    let width = usize::try_from(source_width).ok()?;
-    let height = usize::try_from(source_height).ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-
-    let x0 = usize::try_from(sx >> FIXED_POINT_SHIFT)
-        .ok()?
-        .min(width.saturating_sub(1));
-    let y0 = usize::try_from(sy >> FIXED_POINT_SHIFT)
-        .ok()?
-        .min(height.saturating_sub(1));
-    let x1 = x0.checked_add(1).unwrap_or(x0).min(width.saturating_sub(1));
-    let y1 = y0
-        .checked_add(1)
-        .unwrap_or(y0)
-        .min(height.saturating_sub(1));
-
-    let fx = u32::try_from(sx & (FIXED_POINT_ONE - 1)).ok()?;
-    let fy = u32::try_from(sy & (FIXED_POINT_ONE - 1)).ok()?;
-
-    let p00 = pixel_at(rgba, width, x0, y0)?;
-    let p01 = pixel_at(rgba, width, x1, y0)?;
-    let p10 = pixel_at(rgba, width, x0, y1)?;
-    let p11 = pixel_at(rgba, width, x1, y1)?;
-
-    let c00 = composite_pixel(p00);
-    let c01 = composite_pixel(p01);
-    let c10 = composite_pixel(p10);
-    let c11 = composite_pixel(p11);
-
-    Some(interpolate_rgb(c00, c01, c10, c11, fx, fy))
-}
-
-#[cfg(test)]
-fn pixel_at(rgba: &[u8], width: usize, x: usize, y: usize) -> Option<[u8; 4]> {
-    let index = y.checked_mul(width)?.checked_add(x)?.checked_mul(4)?;
-    let end = index.checked_add(4)?;
-    let slice = rgba.get(index..end)?;
-    if slice.len() != 4 {
-        return None;
-    }
-
-    let mut pixel = [0u8; 4];
-    pixel.copy_from_slice(slice);
-    Some(pixel)
-}
-
-#[cfg(test)]
-fn composite_pixel(pixel: [u8; 4]) -> [u8; 3] {
-    let [r, g, b, a] = pixel;
-    [
-        composite_channel(r, a),
-        composite_channel(g, a),
-        composite_channel(b, a),
-    ]
-}
-
-#[cfg(test)]
-fn composite_channel(color: u8, alpha: u8) -> u8 {
-    let value = (u32::from(color) * u32::from(alpha) + 127) / 255;
-    u8::try_from(value).unwrap_or(255)
-}
-
-#[cfg(test)]
-fn interpolate_rgb(
-    c00: [u8; 3],
-    c01: [u8; 3],
-    c10: [u8; 3],
-    c11: [u8; 3],
-    fx: u32,
-    fy: u32,
-) -> [u8; 3] {
-    let [r00, g00, b00] = c00;
-    let [r01, g01, b01] = c01;
-    let [r10, g10, b10] = c10;
-    let [r11, g11, b11] = c11;
-
-    [
-        interpolate_channel(r00, r01, r10, r11, fx, fy),
-        interpolate_channel(g00, g01, g10, g11, fx, fy),
-        interpolate_channel(b00, b01, b10, b11, fx, fy),
-    ]
-}
-
-#[cfg(test)]
-fn interpolate_channel(c00: u8, c01: u8, c10: u8, c11: u8, fx: u32, fy: u32) -> u8 {
-    let top =
-        (u32::from(c00) * (FIXED_POINT_ONE as u32 - fx) + u32::from(c01) * fx) >> FIXED_POINT_SHIFT;
-    let bottom =
-        (u32::from(c10) * (FIXED_POINT_ONE as u32 - fx) + u32::from(c11) * fx) >> FIXED_POINT_SHIFT;
-    let value = (top * (FIXED_POINT_ONE as u32 - fy) + bottom * fy) >> FIXED_POINT_SHIFT;
-
-    u8::try_from(value).unwrap_or(255)
 }
 
 #[cfg(test)]
@@ -1371,6 +1397,107 @@ fn write_u16_le<W: Write>(path: &Path, writer: &mut W, value: u16) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::{FOUR_THREE, Placement, SIXTEEN_NINE, SlideFit, placement, slide_picture};
+
+    /// An RGB PNG at `path` of `size` pixels, `pixel` giving each one's bytes: all of them.
+    #[allow(clippy::unwrap_used)]
+    fn png(
+        path: &std::path::Path,
+        size: (u32, u32),
+        pixel: impl Fn(u32, u32) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                data.extend(pixel(x, y));
+            }
+        }
+        let file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+        let mut encoder = png::Encoder::new(file, size.0, size.1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&data).unwrap();
+        data
+    }
+
+    /// M6.1046: a photo of many megapixels, made smaller while it is read, is placed as the whole one is and drawn with
+    /// its detail, in every fit and as a still and a moving slide's picture; one shown pixel for pixel is read whole.
+    #[test]
+    fn a_large_photo_is_drawn_as_the_whole_one() {
+        #![allow(clippy::unwrap_used)]
+        let dir = disccraft_test_support::TempDir::new("slide-large-photo").unwrap();
+        for (name, size) in [("wide.png", (6400u32, 3900u32)), ("tall.png", (3900, 6400))] {
+            let path = dir.join(name);
+            // Rings growing finer to the outside (down to 5 of a frame's pixels), over a slope.
+            let rgb = png(&path, size, |x, y| {
+                let (x, y) = (f64::from(x) - 3000.0, f64::from(y) - 2000.0);
+                let ring = (x.mul_add(x, y * y) / 60_000.0).sin() * 60.0;
+                let level = |slope: f64| (128.0 + ring + slope).clamp(0.0, 255.0) as u8;
+                vec![level(x / 80.0), level(y / 80.0), level(-x / 80.0)]
+            });
+            let pixels = rgb.as_chunks::<3>().0.iter();
+            let whole: Vec<u8> = pixels.flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+            for (output, target) in [((720, 480), FOUR_THREE), ((1920, 1080), SIXTEEN_NINE)] {
+                for fit in [SlideFit::ScaleAndMatte, SlideFit::ScaleAndCrop] {
+                    let slide = slide_picture(&path, output, target, (fit, false)).unwrap();
+                    let place = placement(size.0, size.1, (1, 1), output, target, fit).unwrap();
+                    assert_eq!(slide.placement, place);
+                    let least = |side: u32, whole: u32| (side * 2).min(whole);
+                    assert!(slide.width >= least(place.width, size.0));
+                    assert!(slide.height >= least(place.height, size.1));
+                    if output.0 == 720 {
+                        assert!(slide.width <= size.0 / 2, "{}", slide.width);
+                    }
+                    let drawn = slide.frame(output).unwrap();
+                    let expected = super::render_rgb(&whole, size.0, size.1, place, output);
+                    let expected = expected.unwrap();
+                    let squares: u64 = drawn
+                        .iter()
+                        .zip(&expected)
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2))
+                        .sum();
+                    let mean = squares as f64 / drawn.len() as f64;
+                    let psnr = 10.0 * (255.0 * 255.0 / mean.max(1e-6)).log10();
+                    assert!(psnr > 40.0, "{name} {output:?} {fit:?}: {psnr:.1} dB");
+                }
+            }
+            let fit = (SlideFit::NoScale, false);
+            let slide = slide_picture(&path, (720, 480), FOUR_THREE, fit).unwrap();
+            assert_eq!((slide.width, slide.height), size);
+        }
+    }
+
+    /// M6.1046: a photo that takes more than 512 MB decoded (179 megapixels, 134 with an alpha channel), which the media
+    /// reader refuses, is a slide.
+    #[test]
+    fn a_photo_of_140_megapixels_is_a_slide() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use std::io::Write as _;
+        let dir = disccraft_test_support::TempDir::new("slide-huge-photo").unwrap();
+        let path = dir.join("huge.png");
+        let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let mut encoder = png::Encoder::new(file, 14_000, 10_000);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().unwrap();
+        let mut rows = writer.stream_writer().unwrap();
+        let half = |level: u8| [level, level, level, 255].repeat(7000);
+        let row = [half(60), half(190)].concat();
+        for _ in 0..10_000 {
+            rows.write_all(&row).unwrap();
+        }
+        rows.finish().unwrap();
+        writer.finish().unwrap();
+        let fit = (SlideFit::ScaleAndMatte, false);
+        let slide = slide_picture(&path, (720, 480), FOUR_THREE, fit).unwrap();
+        let frame = slide.frame((720, 480)).unwrap();
+        let middle = &frame[240 * 720 * 3..][..720 * 3];
+        assert_eq!((middle[100 * 3], middle[600 * 3]), (60, 190));
+        // And wherever else a picture is shown, as a title's still.
+        let (_, _, rgb) = crate::first_frame(&path).unwrap();
+        let middle = &rgb[240 * 720 * 3..][..720 * 3];
+        assert_eq!((middle[100 * 3], middle[600 * 3]), (60, 190));
+    }
 
     /// M6.365: the two-by-two scaler gives, byte for byte, what the pixel-at-a-time one gave: inside the frame,
     /// reaching past each edge (pan and zoom), enlarged and reduced, with see-through pixels, and wholly outside.
@@ -1620,6 +1747,21 @@ mod tests {
         assert_eq!((held.moment(1, 0), held.moment(1, 89)), (0.0, 1.0));
     }
 
+    /// M6.925: two pictures mixed without a call for every sample are what rounding each gives.
+    #[test]
+    fn mixed_samples_are_rounded() {
+        let levels = |step: usize| (0..65_536).map(move |at| (at / step % 256) as u8);
+        let (from, to): (Vec<u8>, Vec<u8>) = (levels(256).collect(), levels(1).collect());
+        for part in 0..=60 {
+            let alpha = part as f32 / 60.0;
+            let mixed = super::blend_rgb(&from, &to, alpha);
+            for ((a, b), mixed) in from.iter().zip(&to).zip(mixed) {
+                let plain = (f32::from(*a) * (1.0 - alpha) + f32::from(*b) * alpha).round() as u8;
+                assert_eq!(mixed, plain, "{a} to {b}, {alpha}");
+            }
+        }
+    }
+
     /// M6.801: in a cross dissolve both slides go on moving: a line on each is further along in every frame that shows
     /// it (they had stood still there).
     #[test]
@@ -1660,6 +1802,7 @@ mod tests {
             height: 180,
             target: SIXTEEN_NINE,
             fps: (10, 1),
+            beside: true,
         };
         let transition = Transition {
             kind: SlideTransition::CrossDissolve,
@@ -1667,17 +1810,24 @@ mod tests {
         };
         // Where each line's middle is in each frame, as the mean column weighed by its colour.
         let mut lines: [Vec<Option<f64>>; 2] = Default::default();
-        for_each_frame(&slides, &[20, 20], transition, canvas, &mut |rgb, still| {
-            assert_eq!(still, None);
-            let row = rgb.get(90 * 320 * 3..91 * 320 * 3).unwrap_or_default();
-            for (channel, line) in [0, 2].into_iter().zip(&mut lines) {
-                let levels = row.iter().skip(channel).step_by(3).map(|v| f64::from(*v));
-                let total: f64 = levels.clone().sum();
-                let places: f64 = levels.enumerate().map(|(x, v)| x as f64 * v).sum();
-                line.push((total > 60.0).then(|| places / total));
-            }
-            Ok(())
-        })?;
+        for_each_frame(
+            &slides,
+            &[20, 20],
+            transition,
+            canvas,
+            0..40,
+            &mut |rgb, still| {
+                assert_eq!(still, None);
+                let row = rgb.get(90 * 320 * 3..91 * 320 * 3).unwrap_or_default();
+                for (channel, line) in [0, 2].into_iter().zip(&mut lines) {
+                    let levels = row.iter().skip(channel).step_by(3).map(|v| f64::from(*v));
+                    let total: f64 = levels.clone().sum();
+                    let places: f64 = levels.enumerate().map(|(x, v)| x as f64 * v).sum();
+                    line.push((total > 60.0).then(|| places / total));
+                }
+                Ok(())
+            },
+        )?;
         // 25 frames each, five of them past the cut: the same step of the 34 pixels' way in each.
         for (line, shown) in lines.iter().zip([0..25, 15..40]) {
             assert_eq!(line.len(), 40);
@@ -1687,6 +1837,77 @@ mod tests {
                 let &[from, to] = pair else { continue };
                 assert!((0.7..2.6).contains(&(to - from)), "{from} {to}: {line:?}");
             }
+        }
+        Ok(())
+    }
+
+    /// M6.1029: the pictures from one on to another are those of the whole show, whatever slides they are drawn from.
+    #[test]
+    fn a_part_of_a_show_is_the_same_pictures() -> Result<(), Box<dyn Error>> {
+        use super::{Canvas, SlideInput, SlideTransition, Transition, for_each_frame};
+        let dir = disccraft_test_support::TempDir::new("transcode-part-of-a-show")?;
+        let mut slides = Vec::new();
+        for level in [0_u8, 50, 100, 150, 200] {
+            let path = dir.path().join(format!("{level}.png"));
+            let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let encoder = png::Encoder::new(file, 16, 9);
+            encoder.write_header()?.write_image_data(&[level; 16 * 9])?;
+            slides.push(SlideInput {
+                image: path,
+                seconds: 1.0,
+                fit: SlideFit::ScaleAndMatte,
+                // (The third slide is cut to.)
+                transition: (level == 100).then_some(Transition::NONE),
+                motion: None,
+                opaque: false,
+                held: false,
+            });
+        }
+        let canvas = Canvas {
+            width: 32,
+            height: 18,
+            target: SIXTEEN_NINE,
+            fps: (10, 1),
+            beside: true,
+        };
+        let transition = Transition {
+            kind: SlideTransition::CrossDissolve,
+            seconds: 0.6,
+        };
+        let counts = [7, 10, 8, 10, 9];
+        let drawn = |frames: std::ops::Range<u64>| {
+            let mut pictures = Vec::new();
+            for_each_frame(
+                &slides,
+                &counts,
+                transition,
+                canvas,
+                frames,
+                &mut |rgb, still| {
+                    pictures.push((rgb.to_vec(), still));
+                    Ok(())
+                },
+            )
+            .map(|()| pictures)
+        };
+        let whole = drawn(0..44)?;
+        assert_eq!(whole.len(), 44);
+        for frames in [
+            0..7,
+            0..17,
+            5..9,
+            7..17,
+            14..16,
+            17..25,
+            18..44,
+            30..44,
+            43..44,
+        ] {
+            let expected = whole.get(frames.start as usize..frames.end as usize);
+            assert!(
+                Some(drawn(frames.clone())?.as_slice()) == expected,
+                "{frames:?}"
+            );
         }
         Ok(())
     }

@@ -8,31 +8,38 @@
 > - Check the structure of a built disc
 
 You can perform the same operations as in the GUI using `disccraft-cli` (building, inspecting projects, running
-scripts).
+scripts). On Windows it is in the folder of `disccraft.exe` (`C:\Program Files\DiscCraft` when installed); for macOS it is
+a download of its own (`disccraft-cli-…-macos-universal.zip`); the Linux packages install it as a command, and the
+AppImage runs it with `disccraft-cli` as its first argument.
 
 ```
-cargo run -p disccraft-cli -- commands [--json]
-cargo run -p disccraft-cli -- exec <project.dcproj> <command> [params-json]
-cargo run -p disccraft-cli -- run <project.dcproj> <script.jsonl>
-cargo run -p disccraft-cli -- inspect <project.dcproj> [--json]
-cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
-cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
-cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
-cargo run -p disccraft-cli -- build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
-cargo run -p disccraft-cli -- bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
-cargo run -p disccraft-cli -- check-disc <disc folder | .iso | DDP folder> [--json]
-cargo run -p disccraft-cli -- disc-info [--recorder E:]
+disccraft-cli commands [--json]
+disccraft-cli exec <project.dcproj> <command> [params-json]
+disccraft-cli run <project.dcproj> <script.jsonl>
+disccraft-cli inspect <project.dcproj> [--json]
+disccraft-cli build <project.dcproj> --out <dir>
+disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
+disccraft-cli build <project.dcproj> --ddp <dir>
+disccraft-cli build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
+disccraft-cli bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
+disccraft-cli check-disc <disc folder | .iso | DDP folder> [--json]
+disccraft-cli disc-info [--recorder E:]
 ```
 
 - `commands` lists the engine commands (ID, display name, menu location, shortcut, parameters). Use `--json` for JSON
   output. The same list is in [25. Command Reference](25-commands.md#25-command-reference)
-- `exec` runs a single command and outputs the result as JSON. If the project is unsaved, it saves it.
+- `exec` runs a single command and outputs the result as JSON. Its changes are saved to the project's file: the one
+  named on the command line, and after `file.saveAs` the new one.
 - `run` executes a JSON Lines script. Each line is one command in the format `{"command": "...", "params": {...}}`.
-  Lines starting with `#` or `//` are ignored. A script may be up to 16 MB.
+  Lines starting with `#` or `//` are ignored. A script may be up to 16 MB. What has changed at the end is saved to the file of the
+  project the script is in then: after `file.open` or `file.saveAs` that one, not the one named on the command line.
+  `file.open` and `file.new` in a script drop unsaved changes, so put a `file.save` before them.
 - `inspect` provides a project summary (use `--json` for the JSON of `project.inspect`).
 - `build` creates a folder with `--out`, an image with `--iso`, or a DVD DDP Image in that folder with `--ddp`. Use
   `--cache` to specify the location for converted assets, and `--audio-language` to specify the language (ISO 639-1) for
-  audio tracks without a language tag.
+  audio tracks without a language tag. When a drive it writes to has less room than the disc and the conversions take, a
+  warning on the standard error says so before the build starts (`warning: the build needs about 23000 MiB, …`). The need
+  is an estimate, so the build goes on.
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).

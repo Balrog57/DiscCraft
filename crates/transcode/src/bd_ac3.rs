@@ -136,7 +136,7 @@ fn syncframe(data: &[u8]) -> Option<(usize, i64)> {
 
 /// The AC-3 syncframes of a unit (one PES packet's payload): all of them when it is AC-3 syncframes back to back to
 /// its end, else none (a TrueHD access unit, or something cut short or damaged).
-fn unit_frames(payload: &[u8]) -> Vec<(Range<usize>, i64)> {
+pub(crate) fn unit_frames(payload: &[u8]) -> Vec<(Range<usize>, i64)> {
     let mut frames = Vec::new();
     let mut at = 0usize;
     while at < payload.len() {
@@ -152,7 +152,7 @@ fn unit_frames(payload: &[u8]) -> Vec<(Range<usize>, i64)> {
 
 /// What makes syncframes one stream: their sampling frequency and nominal bit rate (fscod and frmsizecod / 2), so
 /// that every frame has the size of the first (as a `.ac3` is read).
-fn stream_form(frame: &[u8]) -> Option<u32> {
+pub(crate) fn stream_form(frame: &[u8]) -> Option<u32> {
     let code = *frame.get(4)?;
     Some(u32::from(code >> 6) << 8 | u32::from((code & 0x3F) >> 1))
 }

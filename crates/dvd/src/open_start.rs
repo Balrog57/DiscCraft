@@ -132,6 +132,21 @@ pub(crate) struct MadePicture {
     pub(crate) dts: i64,
     /// Whether it is the I picture that starts a group of pictures.
     pub(crate) key: bool,
+    /// Its number in the order those of its group are shown in, for one that is held ([`crate::on_time`]).
+    pub(crate) number: Option<u16>,
+}
+
+impl MadePicture {
+    /// The bytes it has, or may have: what is only worked out for a held picture has a black one ([`crate::on_time`]).
+    pub(crate) fn most_bytes(&self) -> u64 {
+        let is_still = self.key && self.number.is_some();
+        let least = if is_still {
+            crate::on_time::MOST_OF_A_STILL
+        } else {
+            0
+        };
+        u64::try_from(self.bytes.len().max(least)).unwrap_or(u64::MAX)
+    }
 }
 
 /// One of the recordings joined end to end in an MPEG-2 stream (M6.776), or the only one, as it goes on the disc.
@@ -205,6 +220,7 @@ fn new_start(
                     // A B picture is decoded when it is shown; the others say when.
                     dts: unit.dts.unwrap_or(pts).min(pts),
                     key: unit.key,
+                    number: None,
                 })
             })
             .collect::<Option<_>>()?;
@@ -245,7 +261,7 @@ fn held_units(
         .clone()
         .skip(first)
         .take(count.saturating_add(1))
-        .map(|unit| file.read_unit(source, index, unit).ok())
+        .map(|unit| disccraft_transcode::read_unit(source, file, index, unit).ok())
         .collect::<Option<_>>()?;
     let frame = frame_90k(read.first()?)?;
     // The pictures of the group that its I picture is shown in place of, and when the first of them was.
@@ -293,6 +309,7 @@ fn held_units(
                 pts,
                 dts,
                 key: picture.starts_gop,
+                number: None,
             })
         })
         .collect::<Option<_>>()?;
@@ -330,7 +347,7 @@ fn closed_units(
 ) -> Option<Vec<Vec<u8>>> {
     let units: Vec<Vec<u8>> = recording
         .take(START_UNITS)
-        .map(|unit| file.read_unit(source, index, unit).ok())
+        .map(|unit| disccraft_transcode::read_unit(source, file, index, unit).ok())
         .collect::<Option<_>>()?;
     overlaid(closed(&units.concat(), false)?, units)
 }
@@ -440,6 +457,40 @@ mod tests {
         close_in_place(&whole_path).unwrap();
         assert!(std::fs::read(&whole_path).unwrap() == whole);
         assert!(!is_closed_for_disc(&dir.join("none.m2v")));
+    }
+
+    /// M6.990: a clip cut in two at an open GOP, the two side by side, is the recording's own bytes again: nothing at the cut
+    /// is closed, and no picture is repeated there.
+    #[test]
+    fn a_clip_cut_in_two_is_joined_as_it_was() {
+        use disccraft_project::{ClipTrim, Project, VideoStandard};
+        let dir = disccraft_test_support::TempDir::new("cut-in-two").unwrap();
+        let (whole, _) = streams();
+        let path = dir.join("whole.m2v");
+        std::fs::write(&path, &whole).unwrap();
+        let cut = crate::prepare::read_through(&path).unwrap().starts[1];
+        let cut = u32::try_from(cut).unwrap();
+        let mut project = Project::default();
+        project.settings.standard = VideoStandard::Ntsc;
+        let asset = project.add_asset(&path).unwrap();
+        let id = project.add_timeline(asset, None).unwrap();
+        let join = project.settings.frame_rate().tick_of(i64::from(cut));
+        let _ = project.append_timeline_video(id, asset, join).unwrap();
+        let mut joined = |trims: [(u32, Option<u32>); 2]| {
+            let trims = trims.map(|(start, end)| ClipTrim { start, end });
+            project.timeline_mut(id).unwrap().video_trims = trims.to_vec();
+            let budget = crate::prepare::budget(&project).unwrap();
+            let timeline = project.timeline(id).unwrap();
+            let cache = dir.join("cache");
+            let made =
+                crate::prepare::prepare_title(&project, timeline, &cache, &budget, &mut |_, _| {})
+                    .unwrap();
+            std::fs::read(made.video_path).unwrap()
+        };
+        assert!(joined([(0, Some(cut)), (cut, None)]) == whole);
+        // The other way round, its second group starts the title: closed.
+        let turned = joined([(cut, None), (0, Some(cut))]);
+        assert!(turned != whole && starts_whole(&turned));
     }
 
     #[test]

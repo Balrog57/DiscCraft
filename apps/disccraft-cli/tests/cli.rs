@@ -73,6 +73,56 @@ fn a_closed_output_is_not_a_crash() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// M6.965: what a script changes after `file.saveAs` or `file.open` goes into that file. It was written over the one on
+/// the command line. A project made with `file.new` has no file of its own: it goes to the command line's.
+#[test]
+fn a_script_saves_to_the_project_it_is_in() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("own_file")?;
+    let file = |name: &str| dir.join(format!("{name}.dcproj"));
+    let menu = |name: &str| json!({ "command": "menu.create", "params": { "name": name } });
+    let go = |project: &str, lines: &[Value]| -> Result<(), Box<dyn Error>> {
+        let script = dir.join("script.jsonl");
+        let text: Vec<String> = lines.iter().map(Value::to_string).collect();
+        fs::write(&script, text.join("\n"))?;
+        let result = run_cli(&["run", &path_arg(&file(project)), &path_arg(&script)])?;
+        assert_success(&result, project)
+    };
+    let holds = |name: &str| -> Vec<&'static str> {
+        let text = fs::read_to_string(file(name)).unwrap_or_default();
+        ["First", "Second", "Third"]
+            .into_iter()
+            .filter(|menu| text.contains(&format!("\"{menu}\"")))
+            .collect()
+    };
+    let save_as = json!({ "command": "file.saveAs", "params": { "path": file("b") } });
+    go("a", &[menu("First")])?;
+    go("a", &[save_as, menu("Second")])?;
+    assert_eq!(
+        (holds("a"), holds("b")),
+        (vec!["First"], vec!["First", "Second"])
+    );
+
+    let open = json!({ "path": file("b") }).to_string();
+    let opened = run_cli(&["exec", &path_arg(&file("a")), "file.open", &open])?;
+    assert_success(&opened, "file.open")?;
+    go(
+        "a",
+        &[
+            json!({ "command": "file.open", "params": { "path": file("b") } }),
+            menu("Third"),
+        ],
+    )?;
+    assert_eq!(
+        (holds("a"), holds("b")),
+        (vec!["First"], vec!["First", "Second", "Third"])
+    );
+
+    go("a", &[json!({ "command": "file.new" }), menu("Second")])?;
+    assert_eq!(holds("a"), ["Second"]);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
 #[test]
 fn commands_json() -> Result<(), Box<dyn Error>> {
     let result = run_cli(&["commands", "--json"])?;

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use disccraft_dvd::build_video_ts;
 use disccraft_ifo::{read_vmgi, read_vtsi};
-use disccraft_project::{AudioTrack, DiscKind, Project, Tick, VideoStandard};
+use disccraft_project::{AudioTrack, DiscKind, Project, Tick, TimelineId, VideoStandard};
 use disccraft_test_support::{ffmpeg, ffprobe, fixtures};
 
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
@@ -368,12 +368,22 @@ fn a_compliant_recording_cut_at_an_open_gop_is_repackaged() -> Result<(), Box<dy
 /// Four seconds of compliant PAL DVD video with AC-3 in a transport stream (or as `format` says), every GOP after the
 /// first an open one: its bytes.
 fn pal_recording(ffmpeg: &Path, path: &Path, format: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    recording_of(ffmpeg, path, format, ["5M", "8M", "4:3"])
+}
+
+/// [`pal_recording`] at another bit rate, another highest one and in another shape.
+fn recording_of(
+    ffmpeg: &Path,
+    path: &Path,
+    format: &str,
+    [rate, most, aspect]: [&str; 3],
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let made = Command::new(ffmpeg)
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
         .args(["testsrc2=size=720x576:rate=25", "-f", "lavfi", "-i"])
         .args(["sine=frequency=440:sample_rate=48000", "-t", "4"])
-        .args(["-c:v", "mpeg2video", "-b:v", "5M", "-maxrate", "8M"])
-        .args(["-bufsize", "1835k", "-aspect", "4:3", "-bf", "2"])
+        .args(["-c:v", "mpeg2video", "-b:v", rate, "-maxrate", most])
+        .args(["-bufsize", "1835k", "-aspect", aspect, "-bf", "2"])
         .args(["-g", "12", "-sc_threshold", "1000000000"])
         .args(["-c:a", "ac3", "-b:a", "192k", "-ac", "2", "-f", format])
         .arg(path)
@@ -486,6 +496,41 @@ fn compliant_recordings_cut_anywhere_and_joined_are_repackaged() -> Result<(), B
     // In the packets of a transport stream, and in the packs of a program stream.
     for (name, format, packet) in [("ts", "mpegts", 188), ("mpg", "vob", 2048)] {
         cut_and_joined(&ffmpeg, (name, format, packet))?;
+    }
+    Ok(())
+}
+
+/// M6.993: so are recordings whose sequence headers differ in what may change on a disc, the bit rate; one of another shape
+/// is not.
+#[test]
+fn compliant_recordings_of_two_bit_rates_joined_are_repackaged() -> Result<(), Box<dyn Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("dvd-joined-rates")?;
+    let first = pal_recording(&ffmpeg, &dir.join("first.ts"), "mpegts")?;
+    let mut own = picture_hashes(&ffmpeg, &dir.join("first.ts"))?.0;
+    for (kind, fits) in [(["3M", "6M", "4:3"], true), (["5M", "8M", "16:9"], false)] {
+        let second = recording_of(&ffmpeg, &dir.join("second.ts"), "mpegts", kind)?;
+        own.truncate(100);
+        own.extend(picture_hashes(&ffmpeg, &dir.join("second.ts"))?.0);
+        let video = dir.join(format!("joined{fits}.ts"));
+        fs::write(&video, [&first[..], &second].concat())?;
+        let mut project = Project::default();
+        project.settings.kind = DiscKind::Dvd;
+        project.settings.standard = VideoStandard::Pal;
+        let asset = project.add_asset(&video)?;
+        project.add_timeline(asset, Some("Joined".to_string()))?;
+        let seconds = disccraft_dvd::estimate(&project)?.transcode_seconds;
+        assert_eq!(seconds.abs() < 1e-9, fits, "{kind:?}: {seconds}");
+        if fits {
+            let out = dir.join("out");
+            let _ = build_video_ts(&project, &out)?;
+            let (disc, said) = picture_hashes(&ffmpeg, &out.join("VIDEO_TS/VTS_01_1.VOB"))?;
+            assert!(said.is_empty(), "{said}");
+            assert_eq!(disc, own);
+        }
     }
     Ok(())
 }
@@ -1128,6 +1173,124 @@ fn joins_a_clip_that_needs_a_transcode() -> Result<(), Box<dyn Error>> {
     })();
     let _ = fs::remove_dir_all(&dir);
     result
+}
+
+/// M6.963: the sound of a converted video is made only for a title that plays it. A title with another sound got it all
+/// the same (1.4 GB for two hours), and the build stopped at sound DiscCraft cannot decode (DTS) that nothing plays.
+#[test]
+fn the_sound_of_a_video_is_made_only_when_it_is_played() -> Result<(), Box<dyn Error>> {
+    let Some(ffmpeg) = ffmpeg() else {
+        println!("skipped: ffmpeg not found");
+        return Ok(());
+    };
+    let dir = disccraft_test_support::TempDir::new("dvd-own-sound")?;
+    let sources = dir.join("sources");
+    fs::create_dir_all(&sources)?;
+    let make = |name: &str, codec: &str| -> Result<PathBuf, Box<dyn Error>> {
+        let path = sources.join(name);
+        let args = [
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:r=30000/1001:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=440:r=48000:d=2",
+            "-ac",
+            "2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-strict",
+            "-2",
+            "-c:a",
+            codec,
+        ];
+        run_success(&ffmpeg, &args, &path)?;
+        Ok(path)
+    };
+    let other = sources.join("other.ac3");
+    let tone = [
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=880:r=48000:d=2",
+    ];
+    run_success(
+        &ffmpeg,
+        &[&tone[..], &["-ac", "2", "-c:a", "ac3"]].concat(),
+        &other,
+    )?;
+    let files = |cache: &Path, extension: &str| -> Result<Vec<String>, Box<dyn Error>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(cache)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(extension) {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    };
+    let build = |project: &Project, out: &str, cache: &Path| -> Result<Vec<u8>, Box<dyn Error>> {
+        let out = dir.join(out);
+        let _ = disccraft_dvd::build_video_ts_with(project, &out, cache, &mut |_, _| {})?;
+        let titles = project.timelines.len();
+        let title = format!("VTS_{titles:02}_1.VOB");
+        Ok(fs::read(out.join("VIDEO_TS").join(title))?)
+    };
+
+    // DTS beside the picture, and a track of another file.
+    let cache = dir.join("dts-cache");
+    let mut project = Project::default();
+    let video = project.add_asset(&make("dts.mkv", "dca")?)?;
+    let sound = project.add_asset(&other)?;
+    let timeline = project.add_timeline(video, None)?;
+    let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+    found.audio.push(AudioTrack::of(sound));
+    let _ = build(&project, "dts", &cache)?;
+    assert_eq!(files(&cache, ".wav")?, Vec::<String>::new());
+
+    // Sound that could be made is not, and the transcode does not look whole to a version that takes it for one. Two
+    // titles of one video, both with the track.
+    let cache = dir.join("cache");
+    let mut project = Project::default();
+    let video = project.add_asset(&make("pcm.mkv", "pcm_s16le")?)?;
+    let sound = project.add_asset(&other)?;
+    let mut timeline = TimelineId(0);
+    for _ in 0..2 {
+        timeline = project.add_timeline(video, None)?;
+        let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+        found.audio.push(AudioTrack::of(sound));
+    }
+    let _ = build(&project, "with-track", &cache)?;
+    let pictures = files(&cache, ".m2v")?;
+    let key = pictures.first().and_then(|name| name.split_once('.'));
+    let (key, _) = key.ok_or("no picture in the cache")?;
+    let file = |extension: &str| cache.join(format!("{key}.{extension}"));
+    assert!(!file("wav").exists() && !file("ok").exists());
+    assert!(file("video.ok").is_file());
+    // Built again, the picture is the one made before.
+    let made = fs::metadata(file("m2v"))?.modified()?;
+    let _ = build(&project, "with-track-again", &cache)?;
+    assert_eq!(fs::metadata(file("m2v"))?.modified()?, made);
+
+    // The second title without the track plays the video's own sound: made now, beside the same picture, and the disc is
+    // the one a new cache gives.
+    let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+    found.audio.clear();
+    let own = build(&project, "own", &cache)?;
+    assert_eq!(fs::metadata(file("m2v"))?.modified()?, made);
+    assert!(file("wav").is_file() && file("ok").is_file() && !file("video.ok").exists());
+    assert_eq!(own, build(&project, "own-anew", &dir.join("new-cache"))?);
+    Ok(())
 }
 
 fn run_dvd_test(

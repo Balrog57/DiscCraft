@@ -20,6 +20,96 @@ pub(crate) const IDENTITY: Xform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// of memory.
 const MAX_MASK_PIXELS: usize = 8192 * 8192;
 
+/// The most pixels a text covers that is drawn whole: over twice the largest frame.
+const WHOLE_PIXELS: f32 = 2560.0 * 2048.0;
+
+/// The longest side of a text that is drawn whole, in pixels.
+const LONGEST: f32 = 65_536.0;
+
+/// The largest frame, and how far outside it a text is still seen: its shadow (moved and blurred 100 pixels at most)
+/// and its effects.
+const LARGEST_FRAME: (f32, f32) = (1920.0, 1080.0);
+/// See [`LARGEST_FRAME`].
+const AROUND_FRAME: f32 = 256.0;
+
+/// The coverage mask of a laid out text, with where its corner lands. M6.995: of a text far larger than a frame (a
+/// damaged project's sizes and spaces) only the characters that can be seen: the mask of one wrong number took more
+/// memory than the computer has, and DiscCraft ended. Empty when those alone are too large.
+pub(crate) fn rasterize(laid: &Layout, xf: &Xform) -> (Mask, i32, i32) {
+    if let [left, top, right, bottom] = screen_bounds(laid.bounds, xf)
+        && (0.0..=LONGEST).contains(&(right - left))
+        && (0.0..=LONGEST).contains(&(bottom - top))
+        && (right - left) * (bottom - top) <= WHOLE_PIXELS
+    {
+        return render::rasterize(laid, xf);
+    }
+    let nothing = (Mask::new(0, 0), 0, 0);
+    // A character reaches a line's height or its own width past where it begins.
+    let [whole_left, whole_top, whole_right, whole_bottom] = laid.bounds;
+    let mut reach = 2.0 * (whole_bottom - whole_top) / laid.lines.len().max(1) as f32;
+    for (glyph, next) in laid.glyphs.iter().zip(laid.glyphs.iter().skip(1)) {
+        let (across, down) = ((next.x - glyph.x).abs(), (next.y - glyph.y).abs());
+        // Both far: the next line's first character.
+        if across.min(down) < 1.0 {
+            reach = reach.max(across.max(down));
+        }
+    }
+    let [a, b, c, d, e, f] = *xf;
+    let around = AROUND_FRAME + reach * (a.abs() + c.abs()).max(b.abs() + d.abs());
+    let mut part = laid.clone();
+    part.glyphs.retain(|glyph| {
+        let x = a * glyph.x + c * glyph.y + e;
+        let y = b * glyph.x + d * glyph.y + f;
+        (-around..=LARGEST_FRAME.0 + around).contains(&x)
+            && (-around..=LARGEST_FRAME.1 + around).contains(&y)
+    });
+    let seen = part.glyphs.iter().fold(None, |seen, glyph| {
+        let [left, top, right, bottom] = seen.unwrap_or([glyph.x, glyph.y, glyph.x, glyph.y]);
+        Some([
+            left.min(glyph.x),
+            top.min(glyph.y),
+            right.max(glyph.x),
+            bottom.max(glyph.y),
+        ])
+    });
+    let Some([left, top, right, bottom]) = seen else {
+        return nothing;
+    };
+    let [x0, y0, x1, y1] = [
+        (left - reach).max(whole_left),
+        (top - reach).max(whole_top),
+        (right + reach).min(whole_right),
+        (bottom + reach).min(whole_bottom),
+    ];
+    let [left, top, right, bottom] = screen_bounds([x0, y0, x1, y1], xf);
+    if x0 > x1
+        || y0 > y1
+        || (right - left).max(bottom - top) > LONGEST
+        || (right - left) * (bottom - top) > MAX_MASK_PIXELS as f32
+    {
+        return nothing;
+    }
+    part.bounds = [x0, y0, x1, y1];
+    for [left, top, right, bottom] in &mut part.underlines {
+        (*left, *right) = (left.clamp(x0, x1), right.clamp(x0, x1));
+        (*top, *bottom) = (top.clamp(y0, y1), bottom.clamp(y0, y1));
+    }
+    render::rasterize(&part, xf)
+}
+
+/// The box `[left, top, right, bottom]` after `xf`.
+fn screen_bounds([x0, y0, x1, y1]: [f32; 4], xf: &Xform) -> [f32; 4] {
+    let [a, b, c, d, e, f] = *xf;
+    let across = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| a * x + c * y + e);
+    let down = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| b * x + d * y + f);
+    [
+        across.into_iter().fold(f32::INFINITY, f32::min),
+        down.into_iter().fold(f32::INFINITY, f32::min),
+        across.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        down.into_iter().fold(f32::NEG_INFINITY, f32::max),
+    ]
+}
+
 /// `outer` after `inner`: a point goes through `inner` first.
 pub(crate) fn compose(outer: &Xform, inner: &Xform) -> Xform {
     let [a, b, c, d, e, f] = *outer;
@@ -287,7 +377,7 @@ fn spread_down(laid: &Arc<Layout>, room: &[(usize, f32)]) -> Arc<Layout> {
 pub(crate) fn rasterize_pieces(pieces: &[Piece]) -> (Mask, i32, i32) {
     let mut rendered: Vec<(Mask, i32, i32)> = pieces
         .iter()
-        .map(|(laid, xf)| render::rasterize(laid, xf))
+        .map(|(laid, xf)| rasterize(laid, xf))
         .filter(|(mask, _, _)| mask.w > 0 && mask.h > 0)
         .collect();
     if rendered.len() <= 1 {
@@ -331,7 +421,7 @@ pub(crate) fn rasterize_pieces(pieces: &[Piece]) -> (Mask, i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDENTITY, compose, runs, upright};
+    use super::{IDENTITY, compose, rasterize, runs, upright};
 
     /// Japanese stands upright; Latin letters, digits and half-width punctuation go sideways; a line splits where
     /// that changes.
@@ -350,6 +440,52 @@ mod tests {
             ]
         );
         assert!(runs("").is_empty());
+    }
+
+    /// M6.995: of a text far longer than the frame is wide the same is seen, from a mask that does not grow with it.
+    #[test]
+    fn a_text_far_larger_than_the_frame_is_drawn_where_it_is_seen() {
+        let style = filmcraft_text::TextStyle {
+            size: 200.0,
+            underline: true,
+            ..Default::default()
+        };
+        let laid = |letters: usize| {
+            let text = "Hg".repeat(letters / 2);
+            filmcraft_text::layout(&text, &style, &filmcraft_text::ParagraphStyle::default())
+        };
+        for xf in [
+            [1.0, 0.0, 0.0, 1.0, 10.0, 300.0],
+            [0.0, 1.0, -1.0, 0.0, 900.0, -500.0],
+        ] {
+            let seen = |letters: usize| {
+                let (mask, x, y) = rasterize(&laid(letters), &xf);
+                assert!(mask.w * mask.h <= 4096 * 4096, "{} x {}", mask.w, mask.h);
+                let mut seen = Vec::new();
+                for row in 0..1080_i32 {
+                    for column in 0..1920_i32 {
+                        let at = usize::try_from(column - x)
+                            .ok()
+                            .filter(|column| *column < mask.w)
+                            .zip(usize::try_from(row - y).ok())
+                            .and_then(|(column, row)| mask.a.get(row * mask.w + column));
+                        seen.push(at.copied().unwrap_or(0.0).to_bits());
+                    }
+                }
+                assert!(seen.iter().any(|value| *value != 0));
+                seen
+            };
+            assert!(seen(60) == seen(2_000));
+        }
+        // Letters of hundreds of thousands of pixels, and a transform no text is drawn with.
+        for xf in [
+            [9e4, 0.0, 0.0, 9e4, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1e9, 0.0, 0.0],
+        ] {
+            let (mask, _, _) = rasterize(&laid(2), &xf);
+            assert_eq!((mask.w, mask.h), (0, 0), "{xf:?}");
+        }
     }
 
     /// Composing transforms applies the inner one first.

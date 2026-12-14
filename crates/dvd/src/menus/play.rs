@@ -14,11 +14,11 @@ use disccraft_transcode::{
 use rayon::prelude::*;
 
 use super::MotionSource;
-use crate::thumbnails::{MovingThumbnails, ThumbnailFrame, pictures, still_thumbnails};
+use crate::thumbnails::{InFields, MovingThumbnails, ThumbnailFrame, pictures, still_thumbnails};
 
 /// The video of a moving menu on a DVD or a Blu-ray disc with standard-definition menus: bits a second, the average
 /// and the peak.
-const DVD_BITRATE: (u32, u32) = (6_000_000, 8_000_000);
+pub(crate) const DVD_BITRATE: (u32, u32) = (6_000_000, 8_000_000);
 /// The pictures drawn at once, each on a thread of its own: the drawing (the texts, the shapes, the buttons' videos)
 /// takes longer than the encoder.
 const DRAWN_AT_ONCE: usize = 16;
@@ -45,6 +45,14 @@ impl PlayFormat<'_> {
             Self::Hd(options) => (options.fps_num, options.fps_den),
         }
     }
+
+    /// Whether its frames are two fields, shown one after the other.
+    fn has_fields(self) -> bool {
+        match self {
+            Self::Dvd(_) => true,
+            Self::Hd(options) => options.has_fields(),
+        }
+    }
 }
 
 /// One play of a moving menu.
@@ -68,7 +76,7 @@ impl<'a> Play<'a> {
     ) -> Self {
         let moving = menu
             .plays_buttons()
-            .then(|| MovingThumbnails::open(project, menu, format.rate()));
+            .then(|| MovingThumbnails::open(project, menu, format.rate(), format.has_fields()));
         let still = if moving.is_some() {
             Vec::new()
         } else {
@@ -155,12 +163,13 @@ impl<'a> Play<'a> {
         if let Some(frame) = loop_frame {
             encoder.set_gop_starts(&[frame])?;
         }
-        self.each(
-            0..frames,
-            &|drawn| Ok(drawn.rgb),
-            &mut |_, rgb: &Vec<u8>| encoder.push_rgb(rgb),
-        )?;
-        encoder.finish()
+        let encode = |frames: Range<u64>, encoder: &mut H264Frames| {
+            self.each(frames, &|drawn| Ok(drawn.rgb), &mut |_, rgb: &Vec<u8>| {
+                encoder.push_rgb(rgb)
+            })
+        };
+        encode(0..frames, &mut encoder)?;
+        encoder.finish_in_time(&mut |frames, encoder| encode(frames, encoder))
     }
 
     /// Draws the pictures `frames` and gives them to `take` one after another as `make` makes them, each with its
@@ -181,16 +190,12 @@ impl<'a> Play<'a> {
             }
         };
         let mut background = path.map(|path| self.background(path)).transpose()?;
-        let rate = self.format.rate();
+        let top_first = self.fields_over(background.as_ref());
         let indexes: Vec<u64> = frames.collect();
         for indexes in indexes.chunks(DRAWN_AT_ONCE) {
             if disccraft_transcode::stop_requested() {
                 return Err(TranscodeError::Stopped);
             }
-            let times: Vec<f64> = indexes
-                .iter()
-                .map(|index| frame_seconds(*index, rate))
-                .collect();
             // The background is decoded while the buttons' videos are.
             let (backgrounds, buttons) = rayon::join(
                 || {
@@ -203,17 +208,23 @@ impl<'a> Play<'a> {
                         .collect::<Result<Vec<Option<MenuVideoFrame>>, TranscodeError>>()
                 },
                 || match &self.moving {
-                    Some(moving) => moving.frames_at(&times),
-                    None => times.iter().map(|_| Vec::new()).collect(),
+                    Some(moving) => moving.frames_at(indexes),
+                    None => indexes.iter().map(|_| InFields::default()).collect(),
                 },
             );
             let drawn: Vec<Result<T, TranscodeError>> = backgrounds?
                 .into_par_iter()
                 .zip(buttons)
-                .map(|(background, moving)| {
+                .map(|(background, (moving, later))| {
                     let background = background.map(|frame| frame.rgb()).transpose()?;
                     let buttons = self.moving.as_ref().map_or(&self.still, |_| &moving);
-                    make(draw(project, menu, background.as_deref(), buttons)?)
+                    let mut drawn = draw(project, menu, background.as_deref(), buttons)?;
+                    // M6.958: the buttons' videos half a frame later, in the second field's lines.
+                    if let (Some(later), Some(top_first)) = (later, top_first) {
+                        let second = draw(project, menu, background.as_deref(), &later)?;
+                        second_field(&mut drawn, &second, top_first);
+                    }
+                    make(drawn)
                 })
                 .collect();
             for (index, picture) in indexes.iter().zip(drawn) {
@@ -238,10 +249,36 @@ impl<'a> Play<'a> {
 
     /// Of a play whose frames are two fields of two moments, whether the top one comes first.
     fn top_first(&self) -> Result<Option<bool>, TranscodeError> {
-        match self.source {
-            MotionSource::Video { path, .. } => Ok(self.background(path)?.top_first()),
-            MotionSource::Still { .. } => Ok(None),
-        }
+        let background = match self.source {
+            MotionSource::Video { path, .. } => Some(self.background(path)?),
+            MotionSource::Still { .. } => None,
+        };
+        Ok(self.fields_over(background.as_ref()))
+    }
+
+    /// [`Play::top_first`] over the video `background`: as its fields are, else (M6.958) when the buttons' videos have
+    /// two moments in a frame, the top one first.
+    fn fields_over(&self, background: Option<&MenuVideo>) -> Option<bool> {
+        let buttons = self
+            .moving
+            .as_ref()
+            .is_some_and(MovingThumbnails::has_fields);
+        background
+            .and_then(MenuVideo::top_first)
+            .or_else(|| buttons.then_some(true))
+    }
+}
+
+/// Puts the second field's lines of `second` in `drawn`: the bottom field's when the top one is shown first
+/// (`top_first`), else the top one's.
+fn second_field(drawn: &mut RenderedMenu, second: &RenderedMenu, top_first: bool) {
+    let stride = usize::from(drawn.width).saturating_mul(3).max(1);
+    let lines = drawn
+        .rgb
+        .chunks_exact_mut(stride)
+        .zip(second.rgb.chunks_exact(stride));
+    for (line, later) in lines.skip(usize::from(top_first)).step_by(2) {
+        line.copy_from_slice(later);
     }
 }
 
@@ -262,12 +299,6 @@ fn draw(
         },
     )
     .map_err(|error| TranscodeError::Encode(error.to_string()))
-}
-
-/// The time of the frame `index` at `rate` (numerator, denominator), in seconds.
-fn frame_seconds(index: u64, (num, den): (u32, u32)) -> f64 {
-    // Frame counts of a menu are small; the float holds them exactly.
-    index as f64 * f64::from(den) / f64::from(num.max(1))
 }
 
 /// The frame of a play of `frames` at `rate` a menu's later plays start on: the one at its loop point, to the nearest.

@@ -292,12 +292,12 @@ A guide (the score's 1 to 5 are the same five steps as the scores people give wh
 | DVD | LPCM | sound set to PCM in its transcode settings (48 kHz, 16-bit, stereo or 5.1); WAV clips that are moved, trimmed or joined; menu sound | WAV at 48 or 96 kHz, 16, 20 or 24-bit | — |
 | DVD | Dolby Digital (AC-3) | the usual form of converted sound (192 kbit/s for stereo, 448 kbit/s for 5.1) | AC-3 files, and the AC-3 of MPEG program and transport streams | — |
 | DVD | MPEG-1 Layer II (PAL DVD only) | — | on a PAL DVD, `.mp2` and `.mpa` at 48 kHz | cannot make it (on an NTSC DVD it is converted to Dolby Digital) |
-| DVD | DTS | — | `.dts` (48 kHz, up to 1509.75 kbit/s) | cannot make it |
+| DVD | DTS | — | `.dts` and the DTS in videos (48 kHz, up to 1509.75 kbit/s; of DTS-HD, its core) | cannot make it |
 | Blu-ray | LPCM | WAV clips that are moved, trimmed or joined; menu sound (48 kHz, 16-bit) | WAV at 48, 96 or 192 kHz, 16, 20 or 24-bit (up to 8 channels and 27.648 Mbit/s) | other converted sound cannot be made PCM (it becomes Dolby Digital) |
 | Blu-ray | Dolby Digital (AC-3) | the usual form of converted sound (as on a DVD) | as on a DVD; also the Dolby Digital carried in the Dolby TrueHD of an imported Blu-ray | — |
-| Blu-ray | DTS | — | `.dts` (48 kHz, up to 1509.75 kbit/s); the core of the DTS and DTS-HD of an imported Blu-ray | cannot make it |
-| Blu-ray | Dolby TrueHD | — | — | cannot make it or put it in as it is (from an imported Blu-ray, the Dolby Digital in it goes in) |
-| Blu-ray | DTS-HD Master Audio | — | — | cannot make it or put it in as it is (from an imported Blu-ray, its DTS core goes in) |
+| Blu-ray | DTS | — | as on a DVD; also the core of the DTS and DTS-HD of an imported Blu-ray | cannot make it |
+| Blu-ray | Dolby TrueHD | — | — | cannot make it or put it in as it is (from an imported Blu-ray, and from an `.m2ts` or `.ts`, the Dolby Digital in it goes in) |
+| Blu-ray | DTS-HD Master Audio | — | — | cannot make it or put it in as it is (its DTS core goes in) |
 | Blu-ray | Dolby Digital Plus (E-AC-3) | — | — | cannot make it or put it in as it is (it is converted to Dolby Digital) |
 
 What goes in as it is does not change, so only the sound DiscCraft converts is compared here.

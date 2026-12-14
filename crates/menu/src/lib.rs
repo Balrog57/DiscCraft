@@ -16,9 +16,12 @@
 mod borrowed;
 mod draw;
 mod effects;
+mod families;
 mod graphic;
 mod highlight;
+mod known_texts;
 pub mod label;
+mod made_pictures;
 mod palette;
 mod route;
 mod shadow;
@@ -88,10 +91,19 @@ pub fn image_rgb(
     asset: disccraft_project::AssetId,
 ) -> Option<(Vec<u8>, usize, usize)> {
     let (width, height) = frame_size(&project.settings);
-    let image = draw::load_image(project, asset, width, height).ok()?;
+    let found = project.assets.get(&asset)?;
+    let image = made_pictures::picture(
+        std::path::Path::new(&found.path),
+        made_pictures::Made::Whole {
+            opaque: found.ignore_alpha,
+        },
+        (usize::from(width), usize::from(height)),
+        || draw::load_image(project, asset, width, height),
+    )
+    .ok()?;
     let pixels = image.width.checked_mul(image.height)?;
     let rgb: Vec<u8> = match image.channels {
-        3 => image.data,
+        3 => image.data.clone(),
         4 => image
             .data
             .as_chunks::<4>()
@@ -716,7 +728,8 @@ const THUMBNAIL_PLACEHOLDER: [u8; 4] = [128, 128, 128, 255];
 ///
 /// # Errors
 ///
-/// When the background cannot be drawn or the file cannot be written.
+/// When the background cannot be drawn or the file cannot be written, or when a page has more texts, pictures or
+/// buttons than are drawn: each is a layer of its own, and 3,000 of them in a damaged project took all memory (M6.999).
 pub fn export_menu_psd(
     project: &Project,
     menu: &Menu,
@@ -737,6 +750,17 @@ pub fn export_menu_psd(
         .collect();
     let first = pages.first().copied().unwrap_or(menu);
     let paged = pages.len() > 1;
+    for page in pages.iter().copied().chain([first]) {
+        let items = page.texts.len().max(page.graphics.len());
+        let items = items.max(page.buttons.len());
+        if items > draw::MOST_ITEMS {
+            return Err(MenuError::Invalid(format!(
+                "menu {} has {items} items of one kind, more than the {} a PSD is written with",
+                page.name,
+                draw::MOST_ITEMS
+            )));
+        }
+    }
     let (width, height) = frame_size(&project.settings);
     // A menu whose background is a PSD (made from one, or edited in an image editor) keeps that PSD's layers, and
     // what was added to it since goes over them (M6.399); a PSD of another size keeps its size (M6.401). A motion

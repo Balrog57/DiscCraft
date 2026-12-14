@@ -467,8 +467,8 @@ impl DiscCraftApp {
                     ui.end_row();
 
                     group_label(ui, "", LABEL_COLUMN);
-                    ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 80.0).max(120.0);
+                    crate::properties::wrapped_rest(ui, |ui| {
+                        let width = crate::properties::field_beside(ui, &[tl!("Browse…")]);
                         let (text, hint) = match kind {
                             SourceKind::Project => (None, ""),
                             SourceKind::Image => (
@@ -526,8 +526,8 @@ impl DiscCraftApp {
                 .show(ui, |ui| {
                     group_label(ui, tl!("Location:"), LABEL_COLUMN);
 
-                    ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 80.0).max(120.0);
+                    crate::properties::wrapped_rest(ui, |ui| {
+                        let width = crate::properties::field_beside(ui, &[tl!("Browse…")]);
                         // Empty: the build goes next to the project; the box shows where.
                         let hint = self.default_build_path().to_string_lossy().into_owned();
                         ui.add(
@@ -583,9 +583,10 @@ impl DiscCraftApp {
                         tl!("BD-ROM content:")
                     };
                     group_label(ui, label, LABEL_COLUMN);
-                    ui.horizontal(|ui| {
+                    crate::properties::wrapped_rest(ui, |ui| {
                         let folder = self.session.project.settings.rom_content.clone();
-                        let width = (ui.available_width() - 150.0).max(120.0);
+                        let buttons = [tl!("Browse…"), tl!("Clear")];
+                        let width = crate::properties::field_beside(ui, &buttons);
                         let mut shown = folder.clone().unwrap_or_default();
                         ui.add_enabled(
                             false,
@@ -630,15 +631,23 @@ impl DiscCraftApp {
             );
             // Encore: one line under the bar, each part after a swatch of its colour in the bar.
             let rom = format_bytes(usage.rom_bytes);
-            // M6.498: what the used part is made of (the streams and what multiplexing adds).
+            // M6.498: what the used part is made of (the streams and what multiplexing adds; M6.930: the menus and the
+            // subtitles).
+            let others = [
+                usage.menu_bytes,
+                usage.subtitle_bytes,
+                usage.mux_bytes,
+                usage.rom_bytes,
+            ];
             let made_of = tlf!(
-                "Video and sound {streams}, multiplexing {mux}, ROM content {rom}",
+                "Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}",
                 streams = format_bytes(
-                    usage
-                        .estimated_bytes
-                        .saturating_sub(usage.mux_bytes)
-                        .saturating_sub(usage.rom_bytes)
+                    others
+                        .into_iter()
+                        .fold(usage.estimated_bytes, u64::saturating_sub)
                 ),
+                menus = format_bytes(usage.menu_bytes),
+                subtitles = format_bytes(usage.subtitle_bytes),
                 mux = format_bytes(usage.mux_bytes),
                 rom = format_bytes(usage.rom_bytes)
             );
@@ -653,9 +662,15 @@ impl DiscCraftApp {
                         "{size} used for multiplexing.",
                         size = format_bytes(usage.mux_bytes)
                     ))
-                    .tip(tl!(
-                        "What the disc adds to the video and sound: the headers of its packs and a navigation pack every half second"
-                    ));
+                    .tip(if self.session.project.settings.kind == DiscKind::Dvd {
+                        tl!(
+                            "What the disc adds to the video and sound: the headers of its packs and a navigation pack every half second"
+                        )
+                    } else {
+                        tl!(
+                            "What the disc adds to the video and sound: the headers of its packets, its tables and its clock"
+                        )
+                    });
                 }
                 swatch(ui, ROM_COLOR);
                 ui.label(if self.session.project.settings.kind == DiscKind::Dvd {

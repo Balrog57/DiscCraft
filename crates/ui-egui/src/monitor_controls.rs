@@ -359,14 +359,12 @@ impl DiscCraftApp {
 
     /// ← / → で、タイムラインビューアのタイムラインを 1 フレームずつ戻す / 進める（押し続けると続けて送る。
     /// 再生中なら止める）。Home / End で頭と終わりへ（Encore と同じ。M6.476 でモニターの 先頭へ / 末尾へ の
-    /// ボタンの代わりに）。文字の入力中と、モニターでビルドしたディスクをプレビューしている間（矢印は
+    /// ボタンの代わりに）。Page Up / Page Down は前 / 次のチャプターポイントか編集点（クリップの境目と終わり）へ
+    /// （M6.1002）。文字の入力中と、モニターでビルドしたディスクをプレビューしている間（矢印は
     /// リモコン）は何もしない。メニュービューアで選んだボタンを矢印で動かしたときは、そちらが先にキーを使う。
     pub(crate) fn step_frames_by_keys(&mut self, ctx: &egui::Context) {
-        // M6.519: an open list or menu takes the arrow keys.
-        if ctx.egui_wants_keyboard_input()
-            || egui::Popup::is_any_open(ctx)
-            || (self.project_preview.is_none() && self.preview.open)
-        {
+        // M6.519: an open list or menu takes the arrow keys (M6.1002: a dialog too).
+        if !self.keys_are_the_panels(ctx) || (self.project_preview.is_none() && self.preview.open) {
             return;
         }
         let Some(id) = self.viewer_timeline() else {
@@ -384,6 +382,10 @@ impl DiscCraftApp {
                 Some(Jump::Start)
             } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
                 Some(Jump::End)
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+                Some(Jump::Previous)
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+                Some(Jump::Next)
             } else {
                 None
             };
@@ -409,18 +411,46 @@ impl DiscCraftApp {
             Some(Jump::End) => Some(self.timeline_seconds(id))
                 .filter(|seconds| *seconds > 0.0)
                 .unwrap_or(end),
+            Some(Jump::Previous) => {
+                crate::monitor::prev_point(&self.edit_points(id), now, 1.0 / fps)
+            }
+            Some(Jump::Next) => {
+                crate::monitor::next_point(&self.edit_points(id), now).unwrap_or(now)
+            }
             None => step_frames(now, frames, fps, end),
         };
         self.playback = None;
         set_playhead_seconds(ctx, id, to);
     }
+
+    /// Where Page Up and Page Down stop: the chapter points, and where the video clips start and end.
+    fn edit_points(&mut self, id: disccraft_project::TimelineId) -> Vec<f64> {
+        let mut points: Vec<f64> = self
+            .session
+            .project
+            .timeline(id)
+            .map(|timeline| {
+                timeline
+                    .chapters
+                    .iter()
+                    .map(|chapter| crate::timeline_view::ticks_to_seconds(chapter.time.0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for clip in self.timeline_clips(id) {
+            points.extend([clip.start, clip.start + clip.duration]);
+        }
+        points
+    }
 }
 
-/// Home / End で動かす先。
+/// Home / End / Page Up / Page Down で動かす先。
 #[derive(Clone, Copy)]
 enum Jump {
     Start,
     End,
+    Previous,
+    Next,
 }
 
 /// `now` から `frames` フレーム（負なら戻る）動かした時刻。フレームの頭にそろえ、0 から `end` の間に収める。

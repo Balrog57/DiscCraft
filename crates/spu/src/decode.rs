@@ -23,22 +23,76 @@ struct DcsqState {
     start_delay: Option<u16>,
     stop_delay: Option<u16>,
     /// What the colours were after each control sequence.
-    looks: Vec<Look>,
+    looks: Vec<LookAt>,
 }
 
 /// M6.833: the colours of a unit from a time on.
 #[derive(Debug, Clone)]
-struct Look {
+struct LookAt {
     delay: u16,
     colors: [u8; 4],
     alpha: [u8; 4],
     changes: Rc<Vec<LineChange>>,
 }
 
+/// M6.943: what a unit's pixel values stand for from a time on ([`decode_looks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Look {
+    /// When, in steps of 1024 / 90000 seconds from the unit's time.
+    pub delay: u16,
+    /// The palette index of each pixel value.
+    pub colors: [u8; 4],
+    /// The contrast of each pixel value.
+    pub alpha: [u8; 4],
+    /// The lines in which they stand for others.
+    pub changes: Vec<LineChange>,
+}
+
+/// M6.943: what a subpicture unit shows one after another, from its start to its stop: its colours and contrasts, which
+/// its control sequences may change while it is up (it fades in and out, or its words light up in turn). One for a unit
+/// that stays as it is.
+///
+/// # Errors
+///
+/// When its control sequences cannot be read.
+pub fn decode_looks(data: &[u8]) -> Result<Vec<Look>, SpuError> {
+    let total = parse_header(data)?;
+    let first = parse_first_dcsq(data, total)?;
+    let mut state = DcsqState::new();
+    parse_dcsqs(data, total, first, &mut state)?;
+    let start = state.start_delay.unwrap_or(0);
+    let mut looks: Vec<Look> = Vec::new();
+    for look in &state.looks {
+        if state.stop_delay.is_some_and(|stop| look.delay >= stop) {
+            break;
+        }
+        // What is set before the unit shows is what it starts with; a time that goes back is now.
+        let delay = look
+            .delay
+            .max(start)
+            .max(looks.last().map_or(0, |last| last.delay));
+        if looks.last().is_some_and(|last| last.delay == delay) {
+            let _ = looks.pop();
+        }
+        if looks.last().is_some_and(|last| {
+            (last.colors, last.alpha) == (look.colors, look.alpha) && last.changes == *look.changes
+        }) {
+            continue;
+        }
+        looks.push(Look {
+            delay,
+            colors: look.colors,
+            alpha: look.alpha,
+            changes: look.changes.to_vec(),
+        });
+    }
+    Ok(looks)
+}
+
 impl DcsqState {
     /// The colours that the unit shows for the longest time between its start and its stop (a later one of two that
     /// it shows as long).
-    fn longest_look(&self) -> Option<&Look> {
+    fn longest_look(&self) -> Option<&LookAt> {
         let end = self.stop_delay.map_or(u32::MAX, u32::from);
         let start = u32::from(self.start_delay.unwrap_or(0));
         let ends = self.looks.iter().skip(1).map(|look| u32::from(look.delay));
@@ -139,7 +193,7 @@ fn parse_dcsqs(
             .ok_or_else(|| spu_error("DCSQ count overflow"))?;
         let (delay, next, cmd_start, limit) = parse_dcsq_header(data, total, offset)?;
         parse_commands(data, limit, cmd_start, delay, state)?;
-        state.looks.push(Look {
+        state.looks.push(LookAt {
             delay,
             colors: state.colors,
             alpha: state.alpha,

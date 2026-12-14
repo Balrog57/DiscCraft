@@ -33,6 +33,42 @@ const MOST_SETUP: u32 = 1 << 20;
 /// The largest coded frame read from an Ogg file (its packets may span any number of pages).
 const MOST_PACKET: u64 = 64 << 20;
 
+/// `reader` read from its start on, as a file is (M6.991).
+pub(crate) struct Walk {
+    reader: SharedReader,
+    at: u64,
+}
+
+impl Walk {
+    pub(crate) fn new(reader: SharedReader) -> Self {
+        Self { reader, at: 0 }
+    }
+}
+
+impl io::Read for Walk {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.reader.len().saturating_sub(self.at);
+        let count = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        if let Some(buf) = buf.get_mut(..count).filter(|buf| !buf.is_empty()) {
+            self.reader.read_at(self.at, buf)?;
+        }
+        self.at = self.at.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
+impl io::Seek for Walk {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            io::SeekFrom::Start(at) => Some(at),
+            io::SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            io::SeekFrom::End(by) => self.reader.len().checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
+}
+
 /// Where a file's coded frames are.
 enum Frames {
     /// An AVI stream's chunks: where each one's data is and its length (0: the frame before it repeated).
@@ -818,7 +854,7 @@ mod tests {
         let rate = FrameRate { num: 25, den: 1 };
         let mut opened = 0_usize;
         for case in crate::test_mkv::corruptions(&bytes, 1_000, 0x6f77_6e73) {
-            let started = std::time::Instant::now();
+            let effort = disccraft_test_support::Effort::start();
             let reader: SharedReader = Arc::new(Bytes(case.clone()));
             let head = case.get(..4).unwrap_or_default();
             if let Ok(source) = with_own_video(&reader, head, matroska_general(case.len())) {
@@ -827,11 +863,9 @@ mod tests {
                     let _ = source.video_frame(FrameRequest::full(rate.tick_of(frame)));
                 }
             }
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "a corrupted file of {} bytes took {:?}",
-                case.len(),
-                started.elapsed()
+            effort.assert_within(
+                std::time::Duration::from_secs(5),
+                &format!("a corrupted file of {} bytes", case.len()),
             );
         }
         assert!(opened > 0);

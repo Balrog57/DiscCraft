@@ -482,16 +482,16 @@ fn mux_input<'a>(loaded: &'a LoadedTitle) -> MuxInput<'a> {
         .map(|item| match item {
             LoadedAudio::Ac3 { stream, data, .. } => AudioSource::Ac3 {
                 stream,
-                data: data.as_slice(),
+                data: data.in_memory(),
             },
             LoadedAudio::Dts { stream, data, .. } => AudioSource::Dts {
                 stream,
-                data: data.as_slice(),
+                data: data.in_memory(),
             },
             LoadedAudio::Lpcm { stream, .. } => AudioSource::Lpcm(stream),
             LoadedAudio::Mp2 { stream, data, .. } => AudioSource::Mpeg {
                 stream,
-                data: data.as_slice(),
+                data: data.in_memory(),
             },
         })
         .collect();
@@ -536,7 +536,9 @@ fn build_audio_attrs(audio: &[LoadedAudio]) -> Result<Vec<AudioAttr>, DvdError> 
             LoadedAudio::Dts {
                 stream, language, ..
             } => (AudioCoding::Dts, stream.channels, *language, (16, 48_000)),
-            LoadedAudio::Lpcm { stream, language } => (
+            LoadedAudio::Lpcm {
+                stream, language, ..
+            } => (
                 AudioCoding::Lpcm,
                 channels_u8(stream.channels)?,
                 *language,

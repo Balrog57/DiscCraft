@@ -89,6 +89,7 @@ fn encode_at(
     })
     .unwrap();
     encoder.set_b_frames(2);
+    encoder.set_reconstruct_all(true);
     if interlaced {
         encoder.set_interlaced(true);
     }

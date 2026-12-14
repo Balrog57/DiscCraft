@@ -10,6 +10,10 @@
 //! ([`Encoded`]): those from the start of a file whose edit hides the start of a group of pictures up to the next one.
 //! M6.789: an out point in front of an open group is where the first of the pictures shown before the group's I picture is:
 //! those are decoded after that one. An older project's is on the I picture itself: its clip has them encoded.
+//!
+//! M6.990: clips that are one part of the file (one cut in two, the two side by side) are trimmed as one: nothing between
+//! them is missing then, wherever the cut is. So an in point can be on the first of those pictures too, when the clip
+//! before it ends there ([`CutPoints::nearest_beside`]); once that clip has gone, they are encoded.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -116,6 +120,10 @@ fn key_frames(units: &[AccessUnit], origin: i64, rate: (u32, u32)) -> Vec<(i64, 
     keys
 }
 
+/// How many units before a picture are looked at for one shown after it: more than a decoder keeps waiting (16 pictures, of
+/// two fields), and than are decoded and shown while it does. (Not all of them: that is asked of every group of a file.)
+const WAITING: usize = 256;
+
 /// M6.789: where a clip ends that ends in front of the key picture `index` of `units`, and how many pictures are shown from
 /// there to that one: the first of those it leads (an open group's, shown before it but decoded after it). The key
 /// picture's own time when there are none, or when one decoded before it is shown among them.
@@ -131,7 +139,7 @@ fn end_before(units: &[AccessUnit], index: usize) -> Option<(i64, u32)> {
         return Some((key, 0));
     };
     let among = units
-        .get(..index)?
+        .get(index.saturating_sub(WAITING)..index)?
         .iter()
         .any(|unit| (first..key).contains(&unit.pts));
     if among {
@@ -142,20 +150,23 @@ fn end_before(units: &[AccessUnit], index: usize) -> Option<(i64, u32)> {
 
 /// What plays of a stream that is trimmed ([`trimmed_units`]).
 #[derive(Debug, PartialEq, Eq)]
-struct Kept {
+pub(crate) struct Kept {
     /// The units, by their numbers in the whole stream; and the same, timed as a whole stream is (the first shown picture
     /// where the whole stream's was).
-    indices: Vec<usize>,
-    units: Vec<AccessUnit>,
+    pub(crate) indices: Vec<usize>,
+    pub(crate) units: Vec<AccessUnit>,
+    /// M6.990: the pictures before them from the in point on, which need the group before it: the time of the first in the
+    /// stream, and how many there are.
+    pub(crate) led: Option<(i64, u32)>,
     /// M6.789: the pictures after them up to the out point, which cannot be decoded without the one it is on: the time of
     /// the first in the stream, and how many there are.
     missed: Option<(i64, u32)>,
 }
 
 /// The units of `units`, whose file starts at `origin`, that play when the clip is trimmed to `trim`. `None` when the
-/// trim's in point is not on a key picture, or its out point is neither where a clip can end in front of one
-/// ([`end_before`]), nor on one, nor at (or past) the end.
-fn trimmed_units(
+/// trim's in point is neither on a key picture nor on the first of those it leads, or its out point is neither where a clip
+/// can end in front of one ([`end_before`]), nor on one, nor at (or past) the end.
+pub(crate) fn trimmed_units(
     units: &[AccessUnit],
     origin: i64,
     trim: ClipTrim,
@@ -167,19 +178,28 @@ fn trimmed_units(
             .find(|(on, _)| *on == i64::from(frame))
             .map(|(_, index)| *index)
     };
+    let leads_on = |frame: u32| {
+        keys.iter().find_map(|(_, index)| {
+            let (end, count) = end_before(units, *index)?;
+            let on = frame_of(end.checked_sub(origin)?, rate)?;
+            (on == i64::from(frame)).then_some((*index, end, count))
+        })
+    };
+    let ends_on = |frame: u32| leads_on(frame).map(|(index, end, _)| (index, end));
+    let mut led = None;
     let (first, from) = if trim.start == 0 {
         // (What a file shows before its first unit is encoded: [`TrimmedClip::before`].)
         (0, units.iter().map(|unit| unit.pts).min())
     } else {
-        let first = key_on(trim.start)?;
+        let first = match (key_on(trim.start), leads_on(trim.start)) {
+            (Some(first), _) => first,
+            (None, Some((first, time, count))) => {
+                led = (count > 0).then_some((time, count));
+                first
+            }
+            (None, None) => return None,
+        };
         (first, Some(units.get(first)?.pts))
-    };
-    let ends_on = |frame: u32| {
-        keys.iter().find_map(|(_, index)| {
-            let (end, _) = end_before(units, *index)?;
-            let on = frame_of(end.checked_sub(origin)?, rate)?;
-            (on == i64::from(frame)).then_some((*index, end))
-        })
     };
     let mut missed = None;
     let (last, to) = match trim.end {
@@ -229,6 +249,7 @@ fn trimmed_units(
     (!kept.is_empty()).then_some(Kept {
         indices,
         units: kept,
+        led,
         missed,
     })
 }
@@ -356,7 +377,6 @@ impl Passthrough {
         units: &[AccessUnit],
         index: usize,
     ) -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
         match self {
             Self::Samples(samples) => samples.read(file, index),
             Self::Transport(ts) | Self::TransportMpeg2(ts) => ts.read(file, index),
@@ -364,10 +384,7 @@ impl Passthrough {
                 let unit = units
                     .get(index)
                     .ok_or_else(|| std::io::Error::other(format!("no unit {index}")))?;
-                let _ = file.seek(SeekFrom::Start(unit.offset))?;
-                let mut bytes = vec![0u8; unit.len as usize];
-                file.read_exact(&mut bytes)?;
-                Ok(bytes)
+                disccraft_transcode::hd::read_unit(file, unit.offset, unit.len)
             }
         }
     }
@@ -415,10 +432,11 @@ impl Passthrough {
         let Some(kept) = start.and_then(|start| trimmed_units(&units, start, trim, rate)) else {
             return Ok(None);
         };
-        let after = kept
-            .missed
-            .zip(start)
-            .and_then(|(missed, start)| self.encoded_end(&units, start, missed));
+        let beside = |pictures: Option<(i64, u32)>| {
+            let (pictures, start) = pictures.zip(start)?;
+            self.encoded_beside(&units, start, pictures)
+        };
+        let (led, after) = (beside(kept.led), beside(kept.missed));
         let mut part = Part {
             indices: kept.indices,
             units: kept.units,
@@ -462,12 +480,55 @@ impl Passthrough {
                 units: part.units,
             },
         };
-        let before = self.encoded_start().filter(|_| trim.start == 0);
+        let before = match trim.start {
+            0 => self.encoded_start(),
+            _ => led,
+        };
         Ok(Some(TrimmedClip { before, own, after }))
     }
 
+    /// When the picture is shown that a clip trimmed to start on the frame `frame` (of `rate`) starts with, on the clock of
+    /// `units` ([`Self::units`]), whose file starts at `start`.
+    fn shown_on(units: &[AccessUnit], start: i64, frame: u32, rate: (u32, u32)) -> Option<i64> {
+        if frame == 0 {
+            return Some(start);
+        }
+        let on = |unit: &AccessUnit| frame_of(unit.pts.checked_sub(start)?, rate);
+        let frame = i64::from(frame);
+        let key = units
+            .iter()
+            .find(|unit| unit.keyframe && on(unit) == Some(frame));
+        let first = || units.iter().filter(|unit| on(unit) >= Some(frame));
+        key.map(|unit| unit.pts)
+            .or_else(|| first().map(|unit| unit.pts).min())
+    }
+
+    /// M6.990: how long after the first picture of the part that starts on the frame `from` (of `rate`) the first one of
+    /// each clip is shown that starts on one of the frames `starts` within it (90 kHz).
+    ///
+    /// # Errors
+    ///
+    /// When the stream's index cannot be read.
+    pub fn times_within(
+        &self,
+        from: u32,
+        starts: &[u32],
+        rate: (u32, u32),
+    ) -> Result<Vec<Option<i64>>, DvdError> {
+        let units = self.units()?;
+        let times = |start: i64| {
+            let first = Self::shown_on(&units, start, from, rate);
+            let time =
+                |frame: &u32| Self::shown_on(&units, start, *frame, rate)?.checked_sub(first?);
+            starts.iter().map(time).collect()
+        };
+        Ok(self
+            .start(&units)
+            .map_or_else(|| vec![None; starts.len()], times))
+    }
+
     /// M6.789: what is encoded for the `count` pictures from the time `first` of `units` on, whose file starts at `start`.
-    fn encoded_end(
+    fn encoded_beside(
         &self,
         units: &[AccessUnit],
         start: i64,
@@ -534,22 +595,76 @@ impl CutPoints {
     /// leading pictures).
     #[must_use]
     pub fn nearest(&self, asked: i64, start: bool, allowed: &dyn Fn(i64) -> bool) -> Option<i64> {
+        self.nearest_beside(asked, start, None, allowed)
+    }
+
+    /// [`Self::nearest`] for a clip beside another of the same file, without a gap between them, whose point at the cut is on
+    /// the frame `beside` (its out point when this is an in point, and the other way round). M6.990: that frame is a point
+    /// too, wherever it is: the two are one part of the file then, and nothing is missing between them. It takes the place
+    /// of the group's whose pictures it is among: next to each of those points the two clips lost the pictures an open
+    /// group shows before its I picture, for neither could have them alone.
+    #[must_use]
+    pub fn nearest_beside(
+        &self,
+        asked: i64,
+        start: bool,
+        beside: Option<i64>,
+        allowed: &dyn Fn(i64) -> bool,
+    ) -> Option<i64> {
         let mut near = self.around(asked);
         near.extend(&self.keys);
-        if !start {
-            for (frame, unit) in &mut near {
-                let end = end_before(&self.units, *unit)
-                    .and_then(|(end, _)| frame_of(end.checked_sub(self.origin)?, self.rate));
-                *frame = end.unwrap_or(*frame);
+        for (frame, unit) in &mut near {
+            let end = self.first_of((*frame, *unit));
+            match beside {
+                Some(beside) if (end..=*frame).contains(&beside) => *frame = beside,
+                _ if !start => *frame = end,
+                _ => {}
             }
         }
+        // (It needs no picture of its own to be on.)
+        let beside = beside.filter(|beside| allowed(*beside));
+        let nearer = |found: Option<i64>| {
+            found
+                .into_iter()
+                .chain(beside)
+                .min_by_key(|frame| (frame.abs_diff(asked), *frame))
+        };
         near.retain(|(frame, _)| allowed(*frame));
         near.sort_unstable_by_key(|(frame, unit)| (frame.abs_diff(asked), *frame, *unit));
         near.dedup_by_key(|(frame, _)| *frame);
-        near.into_iter()
+        let own = near
+            .into_iter()
             .take(if start { MOST_TRIED } else { 1 })
-            .find(|(frame, unit)| !start || *frame == 0 || self.starts(*unit))
-            .map(|(frame, _)| frame)
+            .find(|(frame, unit)| {
+                !start || *frame == 0 || Some(*frame) == beside || self.starts(*unit)
+            });
+        nearer(own.map(|(frame, _)| frame))
+    }
+
+    /// M6.992: the first frame each group of pictures shows, of those that are known without a look into the file: all of an
+    /// MPEG-2 file's.
+    #[must_use]
+    pub fn groups(&self) -> Vec<i64> {
+        self.keys.iter().map(|key| self.first_of(*key)).collect()
+    }
+
+    /// The first frame that the group of the key picture in `unit`, on the frame `own`, shows.
+    fn first_of(&self, (own, unit): (i64, usize)) -> i64 {
+        end_before(&self.units, unit)
+            .and_then(|(first, _)| frame_of(first.checked_sub(self.origin)?, self.rate))
+            .unwrap_or(own)
+    }
+
+    /// M6.992: the frame a player starts at when it jumps to the frame `frame`: the I picture of the group of pictures it is
+    /// in. (An open group's starts with the pictures shown before its I picture, so that can be a little after `frame`.)
+    #[must_use]
+    pub fn plays_from(&self, frame: i64) -> Option<i64> {
+        self.around(frame)
+            .iter()
+            .chain(&self.keys)
+            .filter(|key| self.first_of(**key) <= frame)
+            .map(|(own, _)| *own)
+            .max()
     }
 
     /// The pictures near the frame `asked` that open GOPs, but are not known as key pictures: the frame each is on, with
@@ -782,6 +897,7 @@ mod tests {
             Some(Kept {
                 indices: (0..6).collect(),
                 units: units[..6].to_vec(),
+                led: None,
                 missed,
             })
         };
@@ -801,6 +917,37 @@ mod tests {
         mixed[3].pts = time(7);
         assert_eq!(end_before(&mixed, 6), Some((time(8), 0)));
         assert_eq!(end_before(&units, 18), None);
+    }
+
+    /// M6.990: a clip beside another of the same file is cut where that one is, so nothing is missing between them.
+    #[test]
+    fn a_clip_goes_on_where_the_one_beside_it_is_cut() {
+        let units = stream(true);
+        let time = |frame: i64| 3003 + frame * 3003;
+        let cuts = CutPoints::new(units.clone(), 3003, NTSC);
+        let cut = |asked, start, beside| cuts.nearest_beside(asked, start, beside, &|_| true);
+        // After one that ends in front of the pictures the second group's I picture (8) leads, and before one that starts on
+        // that; asked for anywhere near.
+        for asked in 5..=10 {
+            assert_eq!(cut(asked, true, Some(6)), Some(6), "{asked}");
+            assert_eq!(cut(asked, false, Some(8)), Some(8), "{asked}");
+        }
+        // The other groups' points are what they were, and a cut between them is a point too.
+        assert_eq!(cut(13, true, Some(6)), Some(14));
+        assert_eq!(cut(13, false, Some(8)), Some(12));
+        assert_eq!(cut(10, true, Some(10)), Some(10));
+        // M6.992: a player that jumps to a frame starts at the I picture of its group.
+        let played: Vec<_> = (0..=9).map(|frame| cuts.plays_from(frame)).collect();
+        assert_eq!(played, [0, 0, 0, 0, 0, 0, 8, 8, 8, 8].map(Some));
+        // Once the clip before it has gone, the pictures up to its I picture are encoded.
+        let trim = ClipTrim {
+            start: 6,
+            end: None,
+        };
+        let kept = super::trimmed_units(&units, 3003, trim, NTSC).unwrap();
+        assert_eq!(kept.indices, [6, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(kept.led, Some((time(6), 2)));
+        assert_eq!(frames(&kept.units), (0..10).collect::<Vec<_>>());
     }
 
     /// M6.788: a file that shows four pictures before the first of its units (they are encoded).

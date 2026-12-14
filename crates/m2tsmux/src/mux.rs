@@ -1,12 +1,15 @@
 //! BDAV m2ts multiplexer.
 
+use crate::buffer::Decoder;
 use crate::packet::{Packetizer, TS_SIZE, null_packet, pcr_packet, pes_packet, source_packet};
 use crate::psi::{PmtStream, pat_section, pmt_section};
+use crate::room::Room;
 use crate::{
     ALIGNED_UNIT_PACKETS, EpEntry, EsInput, M2tsError, M2tsLayout, MuxConfig, PCR_PID, PMT_PID,
     StreamKind, UnitData,
 };
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
 
@@ -17,6 +20,8 @@ const AUDIO_WINDOW: u64 = 6_750_000;
 const GRAPHICS_WINDOW: u64 = 27_000_000;
 const TICKS_PER_90KHZ: u64 = 300;
 const PACKET_TIME_NUMERATOR: u64 = 192 * 8 * 27_000_000;
+/// The packets of the tables in front of an entry point: the PAT, the PMT and the PCR.
+const ENTRY_TABLES: u32 = 3;
 
 /// One scheduled PES packet: built from its unit when it is written, so a clip's units need not all be in memory.
 struct PesItem {
@@ -27,23 +32,14 @@ struct PesItem {
     pts: u64,
     /// Its decoding time (27 MHz): a packet sent later is late.
     deadline: u64,
-    /// When it must start to be sent (27 MHz), the order the streams are served in: its decoding time, or earlier
-    /// for video that a burst ahead of it needs sent early.
+    /// When it must start to be sent (27 MHz), at `packet_time` a packet, to be in by its decoding time, or earlier
+    /// for what comes after it. The streams are served in this order, packet by packet.
     send_by: u64,
+    /// How long each of its packets takes when it is planned (27 MHz).
+    packet_time: u64,
     earliest: u64,
     random_access: bool,
 }
-
-/// The most of the mux rate video is planned at when it is sent ahead of a burst (the rest is left to audio, graphics
-/// and PSI). At 48 Mbit/s, 36: above what a Blu-ray's video mostly takes, so the decoder's buffer holds no more than
-/// the encoder's VBV model let it. With much sound it is what that leaves (M6.857, [`video_packet_times`]), and so it is
-/// for video that takes more than this for long ([`LONGEST_LEAD`]).
-const VIDEO_SHARE_NUMERATOR: u64 = 3;
-const VIDEO_SHARE_DENOMINATOR: u64 = 4;
-/// The part of the mux rate that the tables and the clock take at most: one in this many.
-const CONTROL_SHARE: u64 = 200;
-/// The least of the mux rate video is planned at: one part in this many.
-const LEAST_VIDEO_SHARE: u64 = 8;
 
 /// The longest (27 MHz; 1.5 s) that video planned at the usual share is sent before its time (M6.908). An encoder's
 /// buffer (48 Mbit) takes 1.3 s at 36 Mbit/s; what is longer is video that goes on above that rate, each second of which
@@ -53,8 +49,59 @@ const LONGEST_LEAD: u64 = 40_500_000;
 /// Transport stream payload bytes per packet.
 const TS_PAYLOAD: u64 = 184;
 
-/// How long before its decoding time (27 MHz) a PES packet is to be in when a picture is interrupted for it: 10 ms.
+/// How long before its decoding time (27 MHz) a PES packet of sound or graphics is to be in: 10 ms.
 const IN_TIME: u64 = 270_000;
+
+/// The packets that are left of a PES packet.
+enum Packets {
+    Made(std::vec::IntoIter<[u8; TS_SIZE]>),
+    /// Only so many, of a clip that is not written ([`plan_m2ts`]).
+    Counted(u64),
+}
+
+impl Packets {
+    /// The next one is sent: its bytes, or (of a clip that is not written) any.
+    fn next(&mut self) -> Option<[u8; TS_SIZE]> {
+        match self {
+            Self::Made(packets) => packets.next(),
+            Self::Counted(left) => {
+                *left = left.checked_sub(1)?;
+                Some([0; TS_SIZE])
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Made(packets) => packets.len() == 0,
+            Self::Counted(left) => *left == 0,
+        }
+    }
+}
+
+/// One stream on its way into the clip.
+struct Lane {
+    graphics: bool,
+    queue: VecDeque<PesItem>,
+    /// The packets that are left of the first PES packet in `queue`, once it has begun.
+    packets: Packets,
+    /// How many of them have been sent.
+    sent: u64,
+    /// What the decoder holds of it.
+    decoder: Decoder,
+}
+
+impl Lane {
+    /// From when the next packet may be sent (27 MHz), and when it must be at the latest. It comes no earlier than the
+    /// decoder has room for it (M6.917, M6.918), unless it would be late then.
+    fn next(&self) -> Option<(u64, u64)> {
+        let item = self.queue.front()?;
+        let sent = self.sent.saturating_mul(item.packet_time);
+        let latest = item.send_by.saturating_add(sent);
+        let room = self.decoder.room_at(item.deadline);
+        Some((item.earliest.max(room).min(latest), latest))
+    }
+}
 
 /// Clock and packetizer state for one multiplexing run.
 struct Scheduler<'a> {
@@ -68,17 +115,17 @@ struct Scheduler<'a> {
     pmt: Packetizer,
     pmt_section: Vec<u8>,
     streams: Vec<Packetizer>,
-    out: &'a mut dyn Write,
+    /// `None`: the packets are only counted ([`plan_m2ts`]).
+    out: Option<&'a mut dyn Write>,
 }
 
 impl<'a> Scheduler<'a> {
     /// Write one source packet at the current clock and advance the clock.
     fn write_source(&mut self, ts: &[u8; TS_SIZE]) -> Result<(), M2tsError> {
-        let source = source_packet(self.t, ts);
-
-        self.out
-            .write_all(&source)
-            .map_err(|error| M2tsError(format!("write failed: {error}")))?;
+        if let Some(out) = &mut self.out {
+            out.write_all(&source_packet(self.t, ts))
+                .map_err(|error| M2tsError(format!("write failed: {error}")))?;
+        }
 
         self.t = self
             .t
@@ -155,6 +202,21 @@ impl<'a> Scheduler<'a> {
 
         Ok(())
     }
+
+    /// Goes on to `time`, when the next packet may be sent: the tables and the clock keep coming while nothing is
+    /// (M6.916; ITU-T H.222.0 2.7.2: a clock reference at least every 100 ms).
+    fn wait_until(&mut self, time: u64) -> Result<(), M2tsError> {
+        loop {
+            let due = self.next_psi_time.min(self.next_pcr_time);
+            if due >= time {
+                break;
+            }
+            self.t = self.t.max(due);
+            self.write_due_control()?;
+        }
+        self.t = self.t.max(time);
+        Ok(())
+    }
 }
 
 /// Multiplex elementary streams into a BDAV m2ts clip.
@@ -190,12 +252,46 @@ pub fn mux_m2ts_stoppable(
     stop: fn() -> bool,
     out: &mut dyn std::io::Write,
 ) -> Result<M2tsLayout, M2tsError> {
+    run(streams, readers, (config, stop), Some(out))
+}
+
+/// The layout that [`mux_m2ts_stoppable`] gives for the same clip, without writing it (M6.1052: what comes before a clip in
+/// a disc image says where things are in it). Units are read only where their reader does not know how long they are
+/// ([`UnitData::size`]).
+pub fn plan_m2ts(
+    streams: &[EsInput],
+    readers: &[Option<&dyn UnitData>],
+    config: &MuxConfig,
+    stop: fn() -> bool,
+) -> Result<M2tsLayout, M2tsError> {
+    run(streams, readers, (config, stop), None)
+}
+
+/// Multiplexes `streams` to `out`, or (`None`) goes through it without.
+fn run(
+    streams: &[EsInput],
+    readers: &[Option<&dyn UnitData>],
+    (config, stop): (&MuxConfig, fn() -> bool),
+    out: Option<&mut dyn Write>,
+) -> Result<M2tsLayout, M2tsError> {
     validate(streams, config)?;
+    let written = out.is_some();
     let reader = |stream: usize| readers.get(stream).copied().flatten();
 
     let packet_time = packet_time(config.mux_rate)?;
     let pmt_section = build_pmt_section(streams)?;
-    let (queues, start) = build_queues(streams, readers, packet_time)?;
+    let mut decoders = Vec::with_capacity(streams.len());
+    for (index, stream) in streams.iter().enumerate() {
+        let first = if stream.kind.is_video() && !stream.units.is_empty() {
+            unit_data(streams, index, 0, reader(index))?
+        } else {
+            Cow::default()
+        };
+        decoders.push(Decoder::new(stream.kind, &first));
+    }
+    let leaks: Vec<u64> = decoders.iter().map(Decoder::leak).collect();
+    let room = Room::of_streams(streams, readers, config);
+    let (queues, start) = build_queues(streams, readers, &leaks, (packet_time, &room))?;
     let start = start.unwrap_or(0);
 
     let (first_video_index, first_video_pid) = first_video(streams);
@@ -218,116 +314,102 @@ pub fn mux_m2ts_stoppable(
         out,
     };
 
-    // PAT / PMT / PCR are written when due, and always right before a random access video unit, so the clip starts with
-    // a PAT and every EP-map entry points at a PAT that is followed by everything a decoder needs.
-    let mut queues = queues;
+    // PAT / PMT / PCR are written when due, and always right before a random access video unit: the clip starts with a
+    // PAT, and an EP-map entry names the first packet of its picture (M6.940) behind everything a demultiplexer needs.
+    // They are in the aligned unit of that packet, which a player reads (and decrypts) as a whole.
+    let mut lanes: Vec<Lane> = streams
+        .iter()
+        .zip(queues)
+        .zip(decoders)
+        .map(|((stream, queue), decoder)| Lane {
+            graphics: stream.kind.is_graphics(),
+            queue,
+            packets: Packets::Counted(0),
+            sent: 0,
+            decoder,
+        })
+        .collect();
     let mut ep_map = Vec::new();
+    let mut late_at = None;
     // M10.28, as Encore multiplexes a menu: no graphics before the first video picture, so the clip's first EP-map
     // entry (where a player starts) comes before its interactive graphics; those due before the picture is in
-    // follow its first packet.
-    let graphics: Vec<bool> = streams
-        .iter()
-        .map(|stream| matches!(stream.kind, StreamKind::Pgs | StreamKind::Igs))
-        .collect();
-    // (A video stream without units has nothing to wait for.)
+    // follow its first packet. (A video stream without units has nothing to wait for.)
     let mut video_begun = first_video_index
-        .and_then(|index| queues.get(index))
-        .is_none_or(VecDeque::is_empty);
+        .and_then(|index| lanes.get(index))
+        .is_none_or(|lane| lane.queue.is_empty());
 
-    while let Some(stream_index) = next_stream(&queues, &graphics, video_begun) {
-        if stop() {
-            return Err(M2tsError(STOPPED.to_string()));
-        }
-        let queue = queues
-            .get_mut(stream_index)
-            .ok_or_else(|| M2tsError("missing stream queue".to_string()))?;
-
-        let item = queue
-            .pop_front()
+    // Packet by packet (M6.917), of the streams that may send now the one that must first: sound and graphics go
+    // between the packets of a large picture (M6.876), and no stream more than its decoder has room for.
+    while let Some(next) = next_lane(&lanes, video_begun, scheduler.t) {
+        let index = match next {
+            Next::Send(index) => index,
+            Next::Wait(time) => {
+                scheduler.wait_until(time)?;
+                continue;
+            }
+        };
+        let (Some(lane), Some(packetizer)) =
+            (lanes.get_mut(index), scheduler.streams.get_mut(index))
+        else {
+            return Err(M2tsError("missing stream".to_string()));
+        };
+        let item = lane
+            .queue
+            .front()
             .ok_or_else(|| M2tsError("missing scheduled PES packet".to_string()))?;
+        let begins = lane.sent == 0;
+        if begins {
+            if stop() {
+                return Err(M2tsError(STOPPED.to_string()));
+            }
+            lane.packets = if written {
+                let pes = build_pes(streams, index, item.unit, reader(index))?;
+                Packets::Made(packetizer.pes_packets(&pes).into_iter())
+            } else {
+                let length = pes_length(streams, index, item.unit, reader(index))?;
+                Packets::Counted(packets_of(length))
+            };
+        }
+        let video = first_video_index == Some(index);
+        if begins && video && item.random_access {
+            while scheduler.spn % ALIGNED_UNIT_PACKETS >= ALIGNED_UNIT_PACKETS - ENTRY_TABLES {
+                scheduler.write_source(&null_packet())?;
+            }
+            scheduler.write_pat_pmt()?;
+            scheduler.write_pcr()?;
+        }
+        scheduler.write_due_control()?;
+        if begins && video && item.random_access {
+            ep_map.push(EpEntry {
+                pts: item.pts,
+                spn: scheduler.spn,
+                picture_packets: 0,
+            });
+        }
+        video_begun = video_begun || video;
 
-        let record_ep = first_video_index == Some(stream_index) && item.random_access;
-
-        let pes = build_pes(streams, stream_index, item.unit, reader(stream_index))?;
-        let packets = scheduler
-            .streams
-            .get_mut(stream_index)
-            .ok_or_else(|| M2tsError("missing stream packetizer".to_string()))?
-            .pes_packets(&pes);
-
-        if !video_begun && first_video_index == Some(stream_index) {
-            video_begun = true;
-            let mut packets = packets.into_iter();
-            let head: Vec<_> = packets.next().into_iter().collect();
-            write_pes_item(&mut scheduler, &item, head, record_ep, &mut ep_map)?;
-            // The graphics due before this picture is in.
-            while let Some(index) = next_stream(&queues, &graphics, true)
-                .filter(|index| graphics.get(*index).copied().unwrap_or(false))
-                .filter(|index| {
-                    queues
-                        .get(*index)
-                        .and_then(VecDeque::front)
-                        .is_some_and(|due| due.send_by <= item.deadline)
-                })
+        if let Some(packet) = lane.packets.next() {
+            if scheduler.t > item.deadline {
+                scheduler.late = scheduler
+                    .late
+                    .checked_add(1)
+                    .ok_or_else(|| M2tsError("late packet count overflow".to_string()))?;
+                let _ = late_at.get_or_insert(item.deadline);
+            }
+            lane.decoder.push(scheduler.t, item.deadline);
+            scheduler.write_source(&packet)?;
+            lane.sent = lane.sent.saturating_add(1);
+        }
+        if lane.packets.is_empty() {
+            if video
+                && item.random_access
+                && let Some(entry) = ep_map.last_mut()
             {
-                let due = queues
-                    .get_mut(index)
-                    .and_then(VecDeque::pop_front)
-                    .ok_or_else(|| M2tsError("missing scheduled PES packet".to_string()))?;
-                let pes = build_pes(streams, index, due.unit, reader(index))?;
-                let due_packets = scheduler
-                    .streams
-                    .get_mut(index)
-                    .ok_or_else(|| M2tsError("missing stream packetizer".to_string()))?
-                    .pes_packets(&pes);
-                write_pes_item(&mut scheduler, &due, due_packets, false, &mut ep_map)?;
+                entry.picture_packets = scheduler.spn.saturating_sub(entry.spn);
             }
-            write_pes_item(&mut scheduler, &item, packets.collect(), false, &mut ep_map)?;
-            continue;
+            lane.queue.pop_front();
+            lane.sent = 0;
         }
-
-        // M6.876: a picture of a megabyte or more (a still's, after a second of nothing to code) takes longer than sound
-        // can be sent ahead, so what would be late behind it goes between its packets.
-        if streams
-            .get(stream_index)
-            .is_some_and(|stream| stream.kind.is_video())
-        {
-            let mut rest = VecDeque::from(packets);
-            let mut record = record_ep;
-            while !rest.is_empty() {
-                let from = scheduler.t.max(item.earliest);
-                let end = from.saturating_add(sending(rest.len(), packet_time));
-                let Some((index, at)) = next_late(&queues, stream_index, end, packet_time) else {
-                    break;
-                };
-                // The picture's packets until then.
-                while scheduler.t < at {
-                    let Some(packet) = rest.pop_front() else {
-                        break;
-                    };
-                    write_pes_item(&mut scheduler, &item, vec![packet], record, &mut ep_map)?;
-                    record = false;
-                }
-                if rest.is_empty() {
-                    break;
-                }
-                let due = queues
-                    .get_mut(index)
-                    .and_then(VecDeque::pop_front)
-                    .ok_or_else(|| M2tsError("missing scheduled PES packet".to_string()))?;
-                let pes = build_pes(streams, index, due.unit, reader(index))?;
-                let packets = scheduler
-                    .streams
-                    .get_mut(index)
-                    .ok_or_else(|| M2tsError("missing stream packetizer".to_string()))?
-                    .pes_packets(&pes);
-                write_pes_item(&mut scheduler, &due, packets, false, &mut ep_map)?;
-            }
-            write_pes_item(&mut scheduler, &item, rest.into(), record, &mut ep_map)?;
-            continue;
-        }
-
-        write_pes_item(&mut scheduler, &item, packets, record_ep, &mut ep_map)?;
     }
 
     while !scheduler.spn.is_multiple_of(ALIGNED_UNIT_PACKETS) {
@@ -340,6 +422,7 @@ pub fn mux_m2ts_stoppable(
         ep_map,
         ep_pid: first_video_pid,
         late_packets: scheduler.late,
+        late_at: late_at.map(|time| time / TICKS_PER_90KHZ),
     })
 }
 
@@ -376,7 +459,7 @@ fn validate(streams: &[EsInput], config: &MuxConfig) -> Result<(), M2tsError> {
 }
 
 /// Compute the source packet duration in 27 MHz ticks.
-fn packet_time(mux_rate: u32) -> Result<u64, M2tsError> {
+pub(crate) fn packet_time(mux_rate: u32) -> Result<u64, M2tsError> {
     let rate = u64::from(mux_rate);
 
     PACKET_TIME_NUMERATOR
@@ -399,7 +482,27 @@ fn build_pmt_section(streams: &[EsInput]) -> Result<Vec<u8>, M2tsError> {
     pmt_section(1, PCR_PID, &pmt_streams)
 }
 
-/// One unit's PES packet, its data from `reader` when the stream has one.
+/// One unit's data, from `reader` when the stream has one.
+fn unit_data<'a>(
+    streams: &'a [EsInput],
+    stream: usize,
+    unit: usize,
+    reader: Option<&dyn UnitData>,
+) -> Result<Cow<'a, [u8]>, M2tsError> {
+    if let Some(reader) = reader {
+        return reader
+            .read(unit)
+            .map(Cow::Owned)
+            .map_err(|error| M2tsError(format!("reading unit {unit}: {error}")));
+    }
+    streams
+        .get(stream)
+        .and_then(|input| input.units.get(unit))
+        .map(|es| Cow::Borrowed(&es.data[..]))
+        .ok_or_else(|| M2tsError("missing unit".to_string()))
+}
+
+/// One unit's PES packet.
 fn build_pes(
     streams: &[EsInput],
     stream: usize,
@@ -413,30 +516,47 @@ fn build_pes(
         .units
         .get(unit)
         .ok_or_else(|| M2tsError("missing unit".to_string()))?;
-    let read;
-    let payload: &[u8] = match reader {
-        Some(reader) => {
-            read = reader
-                .read(unit)
-                .map_err(|error| M2tsError(format!("reading unit {unit}: {error}")))?;
-            &read
-        }
-        None => &es.data,
-    };
     pes_packet(
         input.kind.stream_id(),
         es.pts,
         Some(es.dts),
-        payload,
+        &unit_data(streams, stream, unit, reader)?,
         !input.kind.is_video(),
     )
 }
 
-/// Build per-stream PES queues and the initial clock (`packet_time`: one source packet at the mux rate, 27 MHz).
+/// The length of one unit's PES packet ([`build_pes`]).
+fn pes_length(
+    streams: &[EsInput],
+    stream: usize,
+    unit: usize,
+    reader: Option<&dyn UnitData>,
+) -> Result<usize, M2tsError> {
+    let input = streams
+        .get(stream)
+        .ok_or_else(|| M2tsError("missing stream".to_string()))?;
+    let es = input
+        .units
+        .get(unit)
+        .ok_or_else(|| M2tsError("missing unit".to_string()))?;
+    let payload = match reader {
+        Some(reader) => reader
+            .size(unit)
+            .map_err(|error| M2tsError(format!("reading unit {unit}: {error}")))?,
+        None => es.data.len(),
+    };
+    let bounded = !input.kind.is_video();
+    let header = pes_packet(input.kind.stream_id(), es.pts, Some(es.dts), &[], bounded)?;
+    Ok(header.len().saturating_add(payload))
+}
+
+/// Build per-stream PES queues and the initial clock (`packet_time`: one source packet at the mux rate, 27 MHz; `room`:
+/// what the sounds leave the video; `leaks`: each stream's [`Decoder::leak`]).
 fn build_queues(
     streams: &[EsInput],
     readers: &[Option<&dyn UnitData>],
-    packet_time: u64,
+    leaks: &[u64],
+    (packet_time, room): (u64, &Room),
 ) -> Result<(Vec<VecDeque<PesItem>>, Option<u64>), M2tsError> {
     let mut queues = Vec::with_capacity(streams.len());
 
@@ -476,6 +596,7 @@ fn build_queues(
                 pts: unit.pts,
                 deadline,
                 send_by: deadline,
+                packet_time,
                 earliest: 0,
                 random_access: unit.random_access,
             });
@@ -484,87 +605,71 @@ fn build_queues(
         queues.push(queue);
     }
 
-    let (usual, fastest) = video_packet_times(streams, &queues, packet_time);
-    for (stream, queue) in streams.iter().zip(&mut queues) {
+    for ((stream, queue), leak) in streams.iter().zip(&mut queues).zip(leaks) {
+        let window = window_ticks(stream.kind);
         if stream.kind.is_video() {
-            plan_video_ahead(queue, usual);
+            // At the usual share, or at what the sound leaves when that is less (M6.857: six channels of 24-bit 96 kHz
+            // LPCM leave 32 Mbit/s of 48); and at what the sound leaves, whatever it is (M6.908). M6.1031: that of the
+            // sounds which still play then.
+            let usual = |end, packets| room.start(end, packets, *leak, true);
+            let fastest = |end, packets| room.start(end, packets, *leak, false);
+            plan_ahead(queue, usual, 0);
             let lead = |item: &PesItem| item.deadline.saturating_sub(item.send_by);
             if queue.iter().map(lead).max() > Some(LONGEST_LEAD) {
-                plan_video_ahead(queue, fastest);
+                plan_ahead(queue, fastest, 0);
             }
-        }
-        for item in queue.iter_mut() {
-            item.earliest = item.send_by.saturating_sub(window_ticks(stream.kind));
+            for item in queue.iter_mut() {
+                item.earliest = item.send_by.saturating_sub(window);
+            }
+            // It comes from then on, as the decoder has room for it, but must only when it would be late otherwise.
+            plan_ahead(queue, fastest, 0);
+        } else {
+            let packet_time = packet_time.max(*leak);
+            let plan = |end: u64, packets: u64| {
+                (
+                    end.saturating_sub(packets.saturating_mul(packet_time)),
+                    packet_time,
+                )
+            };
+            plan_ahead(queue, plan, IN_TIME);
+            for item in queue.iter_mut() {
+                item.earliest = item.deadline.saturating_sub(window).min(item.send_by);
+            }
         }
     }
 
-    let start = queues
+    // M6.916: graphics wait for the first picture, so the clock does not start for them: the clip begins with the tables
+    // of its first entry point.
+    let waits = streams
         .iter()
-        .filter_map(|queue| queue.iter().map(|item| item.earliest).min())
+        .zip(&queues)
+        .any(|(stream, queue)| stream.kind.is_video() && !queue.is_empty());
+    let start = streams
+        .iter()
+        .zip(&queues)
+        .filter(|(stream, _)| !waits || !stream.kind.is_graphics())
+        .filter_map(|(_, queue)| queue.iter().map(|item| item.earliest).min())
         .min();
     Ok((queues, start))
 }
 
-/// How long a video packet takes when video is planned ahead (27 MHz; `packet_time`: one at the mux rate): at
-/// [`VIDEO_SHARE_NUMERATOR`] of the mux rate, or at what the sound of `streams` leaves when that is less (M6.857: six
-/// channels of 24-bit 96 kHz LPCM leave 32 Mbit/s of 48); and at what the sound leaves, whatever it is (M6.908).
-fn video_packet_times(
-    streams: &[EsInput],
-    queues: &[VecDeque<PesItem>],
-    packet_time: u64,
-) -> (u64, u64) {
-    let usual = packet_time.saturating_mul(VIDEO_SHARE_DENOMINATOR) / VIDEO_SHARE_NUMERATOR.max(1);
-    let is_sound =
-        |kind: StreamKind| matches!(kind, StreamKind::Lpcm | StreamKind::Ac3 | StreamKind::Dts);
-    // The packets a tick of each sound, over the time from its first unit to its last, as parts in a thousand of the
-    // mux rate.
-    let mut sound = 0_u64;
-    for (_, queue) in streams
-        .iter()
-        .zip(queues)
-        .filter(|(stream, _)| is_sound(stream.kind))
-    {
-        let (Some(first), Some(last)) = (queue.front(), queue.back()) else {
-            continue;
-        };
-        let span = last.deadline.saturating_sub(first.deadline);
-        if span == 0 {
-            continue;
-        }
-        let packets: u64 = queue
-            .iter()
-            .skip(1)
-            .map(|item| packets_of(item.pes_len))
-            .sum();
-        let busy = u128::from(packets) * u128::from(packet_time) * 1_000;
-        let share = busy.div_ceil(u128::from(span));
-        sound = sound.saturating_add(u64::try_from(share).unwrap_or(u64::MAX));
-    }
-    let left = 1_000_u64
-        .saturating_sub(1_000 / CONTROL_SHARE)
-        .saturating_sub(sound)
-        .max(1_000 / LEAST_VIDEO_SHARE);
-    let fastest = packet_time.saturating_mul(1_000) / left;
-    (usual.max(fastest), fastest)
-}
-
 /// The transport packets a PES packet of `length` bytes takes.
-fn packets_of(length: usize) -> u64 {
+pub(crate) fn packets_of(length: usize) -> u64 {
     u64::try_from(length)
         .unwrap_or(u64::MAX)
         .div_ceil(TS_PAYLOAD)
 }
 
-/// Moves each video PES's `send_by` early enough that, sent one after another with `video_packet_time` a packet, every
-/// one is in by its decoding time: walking back from the last, a PES must start a send time before the earlier of its
-/// own deadline and the start of the next. A burst of large pictures (which an H.264 encoder's VBV buffer allows) is so
-/// sent ahead of time instead of arriving late.
-fn plan_video_ahead(queue: &mut VecDeque<PesItem>, video_packet_time: u64) {
+/// Moves each PES packet's `send_by` early enough that, sent one after another, every one is in `in_time` before its
+/// decoding time. `plan` says when that many transport packets must start to be sent to be in by a time, and how long
+/// each takes: walking back from the last, a PES must be in by the earlier of its own time and the start of the next. A
+/// burst of large pictures (which an H.264 encoder's VBV buffer allows) is so sent ahead of time instead of arriving
+/// late.
+fn plan_ahead(queue: &mut VecDeque<PesItem>, plan: impl Fn(u64, u64) -> (u64, u64), in_time: u64) {
     let mut next_start = u64::MAX;
     for item in queue.iter_mut().rev() {
-        let send_time = packets_of(item.pes_len).saturating_mul(video_packet_time);
-        let finish_by = item.deadline.min(next_start);
-        item.send_by = finish_by.saturating_sub(send_time);
+        let finish_by = item.deadline.saturating_sub(in_time).min(next_start);
+        (item.send_by, item.packet_time) = plan(finish_by, packets_of(item.pes_len));
         next_start = item.send_by;
     }
 }
@@ -589,102 +694,35 @@ fn first_video(streams: &[EsInput]) -> (Option<usize>, u16) {
     (None, 0)
 }
 
-/// Return the stream index whose next PES must be sent first; a graphics stream's (`graphics` by stream) only once
-/// `video_begun`.
-fn next_stream(
-    queues: &[VecDeque<PesItem>],
-    graphics: &[bool],
-    video_begun: bool,
-) -> Option<usize> {
-    let mut best: Option<(usize, u64)> = None;
+/// What the multiplexer does next.
+enum Next {
+    /// Sends a packet of this stream.
+    Send(usize),
+    /// Nothing until this time (27 MHz), when the next packet may be sent.
+    Wait(u64),
+}
 
-    for (index, queue) in queues.iter().enumerate() {
-        if !video_begun && graphics.get(index).copied().unwrap_or(false) {
+/// Of the streams whose next packet may be sent `now`, the one whose must be sent first; a graphics stream's only once
+/// `video_begun`. `None` when everything has been sent.
+fn next_lane(lanes: &[Lane], video_begun: bool, now: u64) -> Option<Next> {
+    let mut ready: Option<(usize, u64)> = None;
+    let mut soonest: Option<u64> = None;
+    for (index, lane) in lanes.iter().enumerate() {
+        if lane.graphics && !video_begun {
             continue;
         }
-        if let Some(item) = queue.front() {
-            match best {
-                None => best = Some((index, item.send_by)),
-                Some((_, best_send_by)) => {
-                    if item.send_by < best_send_by {
-                        best = Some((index, item.send_by));
-                    }
-                }
-            }
+        let Some((from, latest)) = lane.next() else {
+            continue;
+        };
+        if from > now {
+            soonest = Some(soonest.map_or(from, |time| time.min(from)));
+        } else if ready.is_none_or(|(_, first)| latest < first) {
+            ready = Some((index, latest));
         }
     }
-
-    best.map(|(index, _)| index)
-}
-
-/// How long `packets` transport packets take.
-fn sending(packets: usize, packet_time: u64) -> u64 {
-    u64::try_from(packets)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(packet_time)
-}
-
-/// The stream other than `video` whose next PES packet would be late if it waited until `end`, where the picture being
-/// sent ends, and from when it may be sent (the first of them, when there are several).
-fn next_late(
-    queues: &[VecDeque<PesItem>],
-    video: usize,
-    end: u64,
-    packet_time: u64,
-) -> Option<(usize, u64)> {
-    queues
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != video)
-        .filter_map(|(index, queue)| Some((index, queue.front()?)))
-        .filter(|(_, item)| {
-            let packets = item.pes_len.div_ceil(184);
-            end.saturating_add(sending(packets, packet_time))
-                .saturating_add(IN_TIME)
-                > item.deadline
-        })
-        .min_by_key(|(_, item)| item.earliest)
-        .map(|(index, item)| (index, item.earliest))
-}
-
-/// Write one PES item as transport packets.
-fn write_pes_item(
-    scheduler: &mut Scheduler<'_>,
-    item: &PesItem,
-    packets: Vec<[u8; TS_SIZE]>,
-    record_ep: bool,
-    ep_map: &mut Vec<EpEntry>,
-) -> Result<(), M2tsError> {
-    let mut first = true;
-
-    for ts in packets {
-        if first && scheduler.t < item.earliest {
-            scheduler.t = item.earliest;
-        }
-
-        if first && record_ep {
-            ep_map.push(EpEntry {
-                pts: item.pts,
-                spn: scheduler.spn,
-            });
-            scheduler.write_pat_pmt()?;
-            scheduler.write_pcr()?;
-        }
-
-        scheduler.write_due_control()?;
-
-        if scheduler.t > item.deadline {
-            scheduler.late = scheduler
-                .late
-                .checked_add(1)
-                .ok_or_else(|| M2tsError("late packet count overflow".to_string()))?;
-        }
-
-        scheduler.write_source(&ts)?;
-        first = false;
-    }
-
-    Ok(())
+    ready
+        .map(|(index, _)| Next::Send(index))
+        .or(soonest.map(Next::Wait))
 }
 
 #[cfg(test)]
@@ -873,12 +911,12 @@ mod tests {
                 .get(offset..offset + SOURCE_PACKET_SIZE)
                 .ok_or_else(|| M2tsError("EP SPN out of range".to_string()))?;
 
-            // Every entry point starts with a PAT (PID 0, PUSI) written right before the I picture.
+            // Every entry point is the first packet of its picture (PUSI).
             let pid = (u16::from(chunk[5] & 0x1F) << 8) | u16::from(chunk[6]);
-            assert_eq!(pid, 0);
+            assert_eq!(pid, VIDEO_PID);
             assert_ne!(chunk[5] & 0x40, 0);
         }
-        assert_eq!(layout.ep_map.first().map(|entry| entry.spn), Some(0));
+        assert_eq!(layout.ep_map.first().map(|entry| entry.spn), Some(3));
 
         let mut last_cc: HashMap<u16, u8> = HashMap::new();
 
@@ -902,6 +940,87 @@ mod tests {
             }
         }
 
+        Ok(())
+    }
+
+    /// M6.940: an entry point tells how many packets there are from its first to the last of its picture, the sound's
+    /// between them too: a player that reads no further has the whole picture. And wherever the pictures before it end,
+    /// the tables in front of it are in its aligned unit.
+    #[test]
+    fn an_entry_point_tells_how_far_its_picture_goes() -> Result<(), M2tsError> {
+        let sizes = [300_000_usize, 1_000, 60_000, 150, 184 * 1000];
+        let video_units: Vec<EsUnit> = (0..60_u64)
+            .map(|index| {
+                let dts = 90_000 + 3_003 * index;
+                let random_access = index % 12 == 0;
+                let size = if random_access {
+                    sizes[usize::try_from(index / 12).unwrap_or(0)]
+                } else {
+                    // Every place of an entry point in its aligned unit comes up.
+                    4_000 + 211 * usize::try_from(index).unwrap_or(0)
+                };
+                EsUnit {
+                    pts: dts,
+                    dts,
+                    data: vec![0xAA_u8; size],
+                    random_access,
+                }
+            })
+            .collect();
+        let audio_units: Vec<EsUnit> = (0..62_u64)
+            .map(|index| {
+                let pts = 90_000 + 2_880 * index;
+                EsUnit {
+                    pts,
+                    dts: pts,
+                    data: vec![0_u8; 1_792],
+                    random_access: true,
+                }
+            })
+            .collect();
+        let streams = vec![
+            EsInput {
+                pid: VIDEO_PID,
+                kind: StreamKind::H264Video,
+                units: video_units,
+            },
+            EsInput {
+                pid: AUDIO_PID,
+                kind: StreamKind::Ac3,
+                units: audio_units,
+            },
+        ];
+        let mut out = Vec::new();
+        let layout = mux_m2ts(&streams, &MuxConfig::default(), &mut out)?;
+        assert_eq!(layout.ep_map.len(), 5);
+        // Where each picture begins, and where the video's last packet before the next one is.
+        let packets: Vec<(u16, bool)> = out
+            .as_chunks::<SOURCE_PACKET_SIZE>()
+            .0
+            .iter()
+            .map(|packet| {
+                let pid = (u16::from(packet[5] & 0x1F) << 8) | u16::from(packet[6]);
+                (pid, packet[5] & 0x40 != 0)
+            })
+            .collect();
+        for entry in &layout.ep_map {
+            let first = usize::try_from(entry.spn).unwrap_or(0);
+            assert_eq!(packets[first], (VIDEO_PID, true));
+            let next = (first + 1..packets.len())
+                .find(|at| packets[*at] == (VIDEO_PID, true))
+                .unwrap_or(packets.len());
+            let last = (first..next)
+                .rfind(|at| packets[*at].0 == VIDEO_PID)
+                .unwrap_or(first);
+            assert_eq!(
+                usize::try_from(entry.picture_packets).unwrap_or(0),
+                last - first + 1
+            );
+            assert_eq!(packets[first - 3], (0, true));
+            assert_eq!(first / 32, (first - 3) / 32);
+        }
+        // 300,000 bytes are 1,631 packets, and sound goes between them.
+        assert!(layout.ep_map[0].picture_packets > 1_631);
         Ok(())
     }
 

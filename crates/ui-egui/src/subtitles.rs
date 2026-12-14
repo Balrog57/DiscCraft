@@ -143,10 +143,16 @@ pub(crate) fn parse_look(cue: &Value) -> disccraft_project::CueLook {
     }
 }
 
-/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。
+/// 字幕ファイルの名前の最後の部分が言語コードなら取り出す（`movie.en.srt` → `en`）。M6.1000: 地域の付いたもの
+/// （`movie.pt-BR.srt`）と、種類の言葉が続くもの（`movie.en.forced.srt`）も。
 pub(crate) fn language_from_name(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_str()?;
-    let (_, code) = stem.rsplit_once('.')?;
+    let mut parts = path.file_stem()?.to_str()?.split('.');
+    // The first part is the film's name.
+    let _ = parts.next()?;
+    let last = parts.rfind(|part| {
+        !["forced", "sdh", "cc", "hi"].contains(&part.to_ascii_lowercase().as_str())
+    })?;
+    let code = last.split(['-', '_']).next()?;
     (code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()))
         .then(|| code.to_ascii_lowercase())
 }
@@ -450,7 +456,10 @@ impl DiscCraftApp {
         if count == 0 {
             return;
         }
-        let language = language_from_name(path).unwrap_or_else(|| "ja".to_owned());
+        // M6.1000: the subtitle language of the preferences, the disc's or the interface's, as any new track's (it was
+        // Japanese whatever they were).
+        let language = language_from_name(path)
+            .unwrap_or_else(|| self.default_track_language(TrackKind::Subtitle));
         self.open_track_dialog_with(timeline, TrackKind::Subtitle, asset, language);
         self.status = tlf!("Read {n} subtitles", n = count);
     }
@@ -532,6 +541,13 @@ mod tests {
         );
         assert_eq!(language_from_name(Path::new("movie.srt")), None);
         assert_eq!(language_from_name(Path::new("movie.eng.srt")), None);
+        // M6.1000: with a region, and with what kind of subtitles they are after it.
+        let code = |name: &str| language_from_name(Path::new(name));
+        assert_eq!(code("movie.pt-BR.srt").as_deref(), Some("pt"));
+        assert_eq!(code("movie.en.forced.srt").as_deref(), Some("en"));
+        assert_eq!(code("movie.2024.de.SDH.srt").as_deref(), Some("de"));
+        assert_eq!(code("movie.forced.srt"), None);
+        assert_eq!(code("My-Movie.srt"), None);
     }
 
     #[test]

@@ -23,7 +23,8 @@ and writing discs are commands too). A tool's arguments must match its listing (
 arguments, `params` an object), or the call is an error.
 
 The server does not start without the folders the tools may use: `--automation-read-root` and
-`--automation-write-root`, each given once or more ([21.1](#211-the-folders-the-tools-may-use)). In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with
+`--automation-write-root`, each given once or more ([21.1](#211-the-folders-the-tools-may-use)). In your MCP client, register the path of `disccraft-cli` (with the Windows installer,
+`C:\Program Files\DiscCraft\disccraft-cli.exe`) as the command with
 `mcp --automation-read-root <FOLDER> --automation-write-root <FOLDER>` as its arguments (connected over stdio).
 
 ## 21.1 The folders the tools may use
@@ -85,8 +86,14 @@ the window's picture, `disccraft_screenshot`, is added.
 >   a line longer than 1 MiB gets an error and the connection is closed. At most 16 connections are served at once,
 >   one idle for 30 seconds is closed, and a request the window does not answer within 60 seconds gets an error.
 > - Methods: `ping`, `status` (the project's file, whether it has unsaved changes, the status bar's text, the interface
->   language, whether the timeline viewer plays (`playing`)), `command` (`{"command", "params"}`; `engine.execute`, as the other Craft apps call it, works too),
->   `inspect`, `screenshot` (`{"png": base64, "width", "height"}`).
+>   language, whether the timeline viewer plays (`playing`), what runs (`job`: `build`, `writing` for a disc being
+>   written, `transcode`, or null)), `command` (`{"command", "params"}`; `engine.execute`, as the other Craft apps call
+>   it, works too), `inspect`, `screenshot` (`{"png": base64, "width", "height"}`).
+> - A command the window itself would not run now is refused, and the error says why. While a build runs or a disc is
+>   written nothing in the project can be changed; while **Transcode Now** runs, no other project can be opened and no
+>   build started: wait until `status` says `job` is null. `file.new` and `file.open` are refused while the window's
+>   project has unsaved changes: save them first (`file.save`, `file.saveAs`), or give `"discardChanges": true` to lose
+>   them.
 > - Input as a person gives it (as in the other Craft apps): `ui.click` (`{"x", "y"}`, with `button`, `count` and
 >   modifier keys), `ui.move`, `ui.drag`, `ui.wheel`, `ui.key` (`{"key": "Z", "command": true}` is Ctrl+Z, ⌘Z on a
 >   Mac), `ui.release`, `ui.type` (`{"text"}`), `ui.focus`, `ui.drop` (`{"paths"}`, files dropped). Positions are in

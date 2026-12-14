@@ -7,31 +7,39 @@
 > - コマンドラインでプロジェクトを作り、ビルドする
 > - ビルドしたディスクの構造を検査する
 
-GUI と同じ操作は `disccraft-cli` からでもできる（ビルド、プロジェクトの検査、スクリプトの実行）。
+GUI と同じ操作は `disccraft-cli` からでもできる（ビルド、プロジェクトの検査、スクリプトの実行）。Windows では
+`disccraft.exe` と同じフォルダー（インストールしたなら `C:\Program Files\DiscCraft`）にある。macOS では別のダウンロード
+（`disccraft-cli-…-macos-universal.zip`）、Linux のパッケージではコマンドとして入り、AppImage は最初の引数に `disccraft-cli` を
+付けると動く。
 
 ```
-cargo run -p disccraft-cli -- commands [--json]
-cargo run -p disccraft-cli -- exec <project.dcproj> <command> [params-json]
-cargo run -p disccraft-cli -- run <project.dcproj> <script.jsonl>
-cargo run -p disccraft-cli -- inspect <project.dcproj> [--json]
-cargo run -p disccraft-cli -- build <project.dcproj> --out <dir>
-cargo run -p disccraft-cli -- build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
-cargo run -p disccraft-cli -- build <project.dcproj> --ddp <dir>
-cargo run -p disccraft-cli -- build-from <ディスクのフォルダー | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <名前>]
-cargo run -p disccraft-cli -- bd-chapters <D: | ディスクのフォルダー | .mpls> [--playlist 1 | --all] [--json | --ogm]
-cargo run -p disccraft-cli -- check-disc <ディスクのフォルダー | .iso | DDP のフォルダー> [--json]
-cargo run -p disccraft-cli -- disc-info [--recorder E:]
+disccraft-cli commands [--json]
+disccraft-cli exec <project.dcproj> <command> [params-json]
+disccraft-cli run <project.dcproj> <script.jsonl>
+disccraft-cli inspect <project.dcproj> [--json]
+disccraft-cli build <project.dcproj> --out <dir>
+disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-language ja]
+disccraft-cli build <project.dcproj> --ddp <dir>
+disccraft-cli build-from <ディスクのフォルダー | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <名前>]
+disccraft-cli bd-chapters <D: | ディスクのフォルダー | .mpls> [--playlist 1 | --all] [--json | --ogm]
+disccraft-cli check-disc <ディスクのフォルダー | .iso | DDP のフォルダー> [--json]
+disccraft-cli disc-info [--recorder E:]
 ```
 
 - `commands` はエンジンのコマンドの一覧（ID、表示名、メニューの場所、ショートカット、パラメータ）。`--json` で JSON。
   同じ一覧は [25. コマンドの一覧](25-commands.md#25-コマンドの一覧) にもある
-- `exec` はコマンド 1 つを実行して結果を JSON で出す。プロジェクトが未保存なら保存する
+- `exec` はコマンド 1 つを実行して結果を JSON で出す。変更はプロジェクトのファイルに保存する: コマンドラインで指定した
+  もの、`file.saveAs` のあとは新しいほう
 - `run` は JSON Lines のスクリプトを実行する。1 行が 1 コマンドで `{"command": "...", "params": {...}}`。
-  `#` と `//` で始まる行は無視。スクリプトは 16 MB まで
+  `#` と `//` で始まる行は無視。スクリプトは 16 MB まで。最後に残った変更は、そのときスクリプトがいるプロジェクトのファイルに保存する:
+  `file.open` か `file.saveAs` のあとはそのファイルで、コマンドラインで指定したものではない。スクリプトの中の `file.open` と
+  `file.new` は保存していない変更を捨てるので、その前に `file.save` を置く
 - `inspect` はプロジェクトの要約（`--json` で `project.inspect` の JSON）
 - `build` は `--out` でフォルダー、`--iso` でイメージ、`--ddp` で DVD の DDP イメージ（そのフォルダーに）を作る。
   `--cache` で変換した素材の置き場所を、
-  `--audio-language` で言語の付いていない音声の言語（ISO 639-1）を指定する
+  `--audio-language` で言語の付いていない音声の言語（ISO 639-1）を指定する。書き込み先のドライブの空きが、ディスクと変換の分より
+  少ないときは、始める前に標準エラー出力の警告で知らせる（`warning: the build needs about 23000 MiB, …`）。必要な大きさは
+  見積もりなので、ビルドは続ける
 - `build-from` は、プロジェクトなしで、前に作ったディスクから作る（ビルドパネルの **ソース** と同じ。[14.6](14-build.md#146-出力について)）: ディスクのフォルダー（`VIDEO_TS` か `BDMV` のあるフォルダー、そのフォルダー、ドライブ）から `--iso` でイメージ、`--ddp` で DVD の DDP イメージ。イメージ（`.iso`）から `--out` でディスクのフォルダー、`--ddp` で DVD の DDP イメージ。DVD か Blu-ray かはソースのとおり。`--name` でフォルダーから作るイメージのボリューム名（なければイメージのファイル名から）
 - `bd-chapters` は Blu-ray のプレイリストの一覧（長さ、チャプターの数、クリップ）と、いちばん長いメインのプレイリストのチャプター（始まりの時刻と長さ）を出す。
 

@@ -11,9 +11,9 @@
     clippy::indexing_slicing
 )]
 
-use disccraft_test_support::{TempDir, ffmpeg};
+use disccraft_test_support::{Effort, TempDir, ffmpeg};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use disccraft_ffv1::Decoder;
 
@@ -126,7 +126,7 @@ fn stream(
 /// Decodes `frame` (after `before`, the frames that come first) with a decoder for the stream's size and record,
 /// and checks the answer is a picture of at most the frame's size or an error, in time.
 fn decode_safely(size: (u32, u32), record: Option<&[u8]>, before: &[Vec<u8>], frame: &[u8]) {
-    let started = Instant::now();
+    let effort = Effort::start();
     if let Ok(mut decoder) = Decoder::new(size.0, size.1, record) {
         for earlier in before {
             let _ = decoder.decode(earlier);
@@ -139,11 +139,9 @@ fn decode_safely(size: (u32, u32), record: Option<&[u8]>, before: &[Vec<u8>], fr
             }
         }
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a damaged frame of {} bytes took {:?}",
-        frame.len(),
-        started.elapsed()
+    effort.assert_within(
+        Duration::from_secs(2),
+        &format!("a damaged frame of {} bytes", frame.len()),
     );
 }
 

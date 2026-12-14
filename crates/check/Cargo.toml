@@ -14,6 +14,7 @@ disccraft-menu.workspace = true
 disccraft-dvd.workspace = true
 
 [dev-dependencies]
+disccraft-mpeg2venc.workspace = true
 disccraft-test-support.workspace = true
 
 [lints]

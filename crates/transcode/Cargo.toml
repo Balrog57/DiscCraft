@@ -43,6 +43,10 @@ craft-video = { workspace = true, features = ["h264-encode", "h264-decode", "hap
 thiserror.workspace = true
 rayon.workspace = true
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# The sums of the scaling of pictures, sixteen at a time (M6.923).
+pulp.workspace = true
+
 [features]
 # HEVC (H.265) for Ultra HD video (M12.43, M12.44): craft-video's HEVC encoder, and the hardware encoder's HEVC. Off
 # by default (M12.45): left out of the published programs until the patent check of AGENTS.md rule 6; without it an

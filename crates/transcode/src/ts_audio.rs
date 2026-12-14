@@ -13,6 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::near_units::{NearUnits, read_unit};
 use crate::placed_sound::{FrameLength, PlacedSound, Run, runs, strict_runs};
 use craft_media::ReadSeekSource;
 use craft_media::mpegts::{Codec, File, Kind, Stream};
@@ -20,8 +21,9 @@ use craft_media::mpegts::{Codec, File, Kind, Stream};
 /// The most bytes of sound taken out of one file (about 2 hours of 8-channel 24-bit 48 kHz LPCM).
 const MAX_BYTES: u64 = 8 << 30;
 
-/// The remembered fact whether a file has a sound stream that [`is_misplayed`].
-const MISPLAYED: &str = "misplayed stream";
+/// The remembered fact whether a file has a sound stream that [`is_misplayed`]. ("misplayed stream" was told before M6.991,
+/// without MPEG audio that goes from mono to stereo.)
+const MISPLAYED: &str = "misplayed stream 2";
 
 /// How many frames over a file are looked at to tell whether the channels of its sounds change, and how many of each
 /// sound at least: each may be a seek of a disc.
@@ -168,6 +170,18 @@ enum Said {
     Aac(u8),
     /// The channels of Dolby Digital, and whether it has an LFE.
     Dolby(u8, bool),
+    /// Whether MPEG audio has one channel (M6.991).
+    Mpeg(bool),
+}
+
+/// The frames that are looked at to tell whether those of a sound, `count` of them, all have the same channels, when the
+/// file has `sounds` of it: the first, the last, and some over the whole of it.
+pub(crate) fn looked_at(count: usize, sounds: usize) -> std::collections::BTreeSet<usize> {
+    let last = count.saturating_sub(1);
+    let looks = (LOOKS / sounds.max(1)).max(LEAST_LOOKS);
+    (0..=looks)
+        .map(|look| last.saturating_mul(look) / looks)
+        .collect()
 }
 
 /// Whether the channels of the frames in the stream `stream` of the index `file` are not all alike (M6.856), or those of
@@ -178,30 +192,30 @@ fn has_other_channels(source: &ReadSeekSource<fs::File>, file: &File, stream: us
         return false;
     };
     let said = |unit: usize| -> Option<Said> {
-        let frame = file.read_unit(source, stream, unit).ok()?;
+        let frame = read_unit(source, file, stream, unit).ok()?;
         if audio.codec == Codec::AacAdts {
             let header = craft_audio::aac::AdtsHeader::parse(&frame).ok()?;
             Some(Said::Aac(header.channel_config))
+        } else if audio.codec == Codec::MpegAudio {
+            crate::raw_mpa::header(&frame).map(|header| Said::Mpeg(header.mono))
         } else {
             let header = craft_audio::ac3::parse_header(&frame).ok()?;
             let heard = header.is_primary();
             heard.then_some(Said::Dolby(header.acmod, header.lfeon))
         }
     };
-    if !matches!(audio.codec, Codec::AacAdts | Codec::Ac3 | Codec::Eac3) {
+    if !matches!(
+        audio.codec,
+        Codec::AacAdts | Codec::Ac3 | Codec::Eac3 | Codec::MpegAudio
+    ) {
         return false;
     }
-    let last = audio.units.len().saturating_sub(1);
     let sounds = file
         .streams
         .iter()
         .filter(|stream| stream.kind() == Kind::Audio);
-    let looks = (LOOKS / sounds.count().max(1)).max(LEAST_LOOKS);
-    let looked: std::collections::BTreeSet<usize> = (0..=looks)
-        .map(|look| last.saturating_mul(look) / looks)
-        .collect();
     let mut first = None;
-    looked
+    looked_at(audio.units.len(), sounds.count())
         .into_iter()
         .filter_map(said)
         .any(|said| said == Said::Aac(0) || *first.get_or_insert(said) != said)
@@ -249,8 +263,7 @@ pub(crate) fn dolby_digital_of(path: &Path, streams: usize) -> Vec<PathBuf> {
 
 /// The file the sound number `number` of `path` is taken out into.
 fn taken_out(path: &Path, number: usize, extension: &str) -> Option<PathBuf> {
-    let name = format!("ts-audio-{:016x}.{extension}", sound_hash(path, number)?);
-    Some(cache_dir()?.join(name))
+    file_for(path, "ts-audio", number, extension)
 }
 
 /// How the file a stream is taken out into is named.
@@ -285,7 +298,7 @@ fn listed_from(
     stream: usize,
     first: usize,
 ) -> usize {
-    let frame = |unit: usize| file.read_unit(source, stream, unit).ok();
+    let frame = |unit: usize| read_unit(source, file, stream, unit).ok();
     let lists = |unit: &usize| {
         frame(*unit).is_some_and(|frame| crate::aac::program_config(&frame).is_some())
     };
@@ -315,7 +328,7 @@ fn frame_length(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -
     });
     let over_a_second = ticks_over(&times, 32);
     let stated = file.streams.get(stream).and_then(|audio| {
-        let head = file.read_unit(source, stream, 0).ok()?;
+        let head = read_unit(source, file, stream, 0).ok()?;
         let (samples, rate) = match audio.codec {
             Codec::Ac3 | Codec::Eac3 => {
                 let header = craft_audio::ac3::parse_header(&head).ok()?;
@@ -349,12 +362,14 @@ fn frame_length(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -
 
 /// Whether a sound stream of `path` was not played as it is ([`is_misplayed`]): what was made of it before M6.854 has
 /// holes and overlaps, AAC that lists its channels was silent before M6.855, and what comes after a change of the
-/// channels was silent or had them in the wrong places before M6.856 (in an AAC file of its own too). It is made again. The
-/// answer is remembered.
+/// channels was silent or had them in the wrong places before M6.856 (in an AAC file of its own too), or M6.991 (MPEG audio,
+/// and the sound of an MP4 or Matroska file). It is made again. The answer is remembered.
 #[must_use]
 pub fn stream_was_misplayed(path: &Path) -> bool {
     if !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
-        return crate::parted_aac::is_parted(path);
+        return crate::parted_aac::is_parted(path)
+            || crate::raw_mpa::file_has_both(path)
+            || crate::changing_sound::has_changing_sound(path);
     }
     if let Some(known) = crate::media_cache::fact(MISPLAYED, path) {
         return known == "1";
@@ -405,8 +420,9 @@ fn extract(
         let mut writer = std::io::BufWriter::new(fs::File::create(&partial).ok()?);
         let mut total = 0u64;
         let mut wav: Option<WavOut> = None;
+        let mut read = NearUnits::new(source, file, stream);
         for unit in first..audio.units.len() {
-            let bytes = file.read_unit(source, stream, unit).ok()?;
+            let bytes = read.read(unit).ok()?;
             total = total.saturating_add(u64::try_from(bytes.len()).ok()?);
             if total > MAX_BYTES {
                 return None;
@@ -509,12 +525,18 @@ fn filled_in(stated: &[Option<i64>]) -> Vec<Option<i64>> {
 /// changed for a month goes from it, M6.630).
 fn cache_dir() -> Option<PathBuf> {
     let dir = crate::media_cache::probe_cache_dir().unwrap_or_else(|| {
-        let dir = std::env::temp_dir().join("disccraft-ts-audio");
+        let dir = disccraft_project::temporary_folder().join("disccraft-ts-audio");
         crate::temp_cache::tidy(&dir);
         dir
     });
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// The file something is taken out of the sound number `number` of `path` into, named `what` and what they are.
+pub(crate) fn file_for(path: &Path, what: &str, number: usize, extension: &str) -> Option<PathBuf> {
+    let name = format!("{what}-{:016x}.{extension}", sound_hash(path, number)?);
+    Some(cache_dir()?.join(name))
 }
 
 /// A name for the sound number `number` of the file `path` as it is now (its path, size and time).

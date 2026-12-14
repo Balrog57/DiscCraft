@@ -14,6 +14,9 @@
   In an SRT file, text after an empty line inside a subtitle, and a block whose timing line is missing, are read as the
   rest of the subtitle before them, as other players read them. Text in an older encoding of another language
   (Windows-1252, Windows-1251, GBK, Big5, EUC-KR and so on) is recognized.
+- The track's language is the one at the end of the file's name (`movie.en.srt`, `movie.pt-BR.srt`,
+  `movie.en.forced.srt`), else the subtitle language of the preferences ([18.3](18-preferences.md#183-timeline)), the
+  disc's or the interface's. It can be chosen before the track is added.
 - Formatting inside the file is left out (italics, colors, the tags of WebVTT), except for a subtitle's place: `{\an1}`
   to `{\an9}` in an SRT file (`{\an8}` puts it at the top of the picture), the alignment of ASS / SSA, and `line:`,
   `position:` and `align:` in WebVTT. It becomes the nearest place that a DiscCraft subtitle can have.
@@ -36,7 +39,9 @@
   > - Moving and trimming work the same as for other subtitles.
 - Import a subtitle file as an asset, then drag it into the Timeline Viewer to create clips.
 - **Subtitles in the Video** (MKV subtitle tracks, MP4 / MOV text subtitles and VobSub): When you create a timeline
-  from such a video, the internal subtitles become subtitle tracks (up to 32).
+  from such a video, the internal subtitles become subtitle tracks (up to 32). Those DiscCraft cannot read (the DVB
+  subtitles and teletext of a TV recording, the captions of a Japanese one, WebVTT and TTML in an MP4, closed captions in
+  a MOV) are left out, and the status bar names them.
 
   > **Details**
   >
@@ -48,8 +53,8 @@
   > - The language is taken from what is written in the file.
   > - A VobSub without a palette (such as an MKV made from a VOB alone) is extracted with a default palette that
   >   shows white letters with a black edge.
-  > - In a Blu-ray project, each VobSub picture becomes a PGS subtitle (its colors and transparency as they are,
-  >   enlarged to the Blu-ray's frame).
+  > - In a Blu-ray project, each VobSub picture becomes a PGS subtitle (its colors and transparency as they are, and
+  >   changing while it is shown if they do on the DVD, as in a fade; enlarged to the Blu-ray's frame).
   > - In a DVD project, PGS pictures are turned into the DVD's four subtitle colors (transparent and three colors
   >   chosen from the whole track). White letters with a black edge become white, black and the gray between.
   > - Forced subtitles (shown even with subtitles turned off, such as translations of foreign-language lines) stay
@@ -59,6 +64,8 @@
   >   same language and kind go on one track, and a track the timeline already has from one of the clips is extended.
   >   Subtitles that are all there are not added twice, unless you have edited them: then the video's own are added
   >   beside yours.
+  > - When the video has been exported again with other subtitles, choose the same item: the new ones take the place of
+  >   the old ones on their track. Those you have edited stay, and the new ones are added beside them.
 - A `.sup` (Blu-ray PGS) or `.idx` + `.sub` (VobSub) file made for another frame size, such as a 1920 x 1080 disc's
   subtitles on a 720p title or a PAL disc's on an NTSC one, is scaled to the title's.
 - Subtitles of one track that are shown at the same time go on the disc together: the later one is placed clear of the

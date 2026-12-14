@@ -188,6 +188,7 @@ fn picture_struct(top_first: bool) -> u32 {
 
 /// The display aspect ratio of `width` x `height` pixels shaped `sar`, in lowest terms (the encoder works the VUI's
 /// sample aspect ratio out from it).
+#[cfg(any(windows, test))]
 fn display_aspect(width: u32, height: u32, sar: (u32, u32)) -> (u32, u32) {
     let across = u64::from(width).saturating_mul(u64::from(sar.0.max(1)));
     let down = u64::from(height).saturating_mul(u64::from(sar.1.max(1)));
@@ -1119,8 +1120,9 @@ mod imp {
     /// The stream's settings over the preset's (`stream`, an NV_ENC_CONFIG): High profile at level 4.1 (the
     /// Blu-ray's), each frame coded as two fields (`fields`) or as a frame (M12.54), no B pictures, the GOP and its IDR period,
     /// the rate (peak-constrained VBR or CBR) and decoder buffer, CABAC, the slices, an access unit delimiter before
-    /// each picture, the parameter sets before each IDR, buffering period and picture timing SEI (the HRD a
-    /// Blu-ray player checks), and BT.709 marked in the VUI.
+    /// each picture, the parameter sets before each IDR, and BT.709 marked in the VUI. M6.933: no HRD parameters and no
+    /// buffering period and picture timing SEI messages: the encoder's own tell a Blu-ray player the wrong times, so
+    /// the disc's are written where its streams are laid out (`disccraft_transcode::h264_hrd`).
     fn set_stream(stream: &mut Block, config: &HwVideoConfig, fields: bool) {
         stream.put_u32(NV_ENC_CONFIG__VERSION, NV_ENC_CONFIG_VER);
         stream.put_guid(NV_ENC_CONFIG__PROFILE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID);
@@ -1173,11 +1175,11 @@ mod imp {
         stream.set_bit(bits + NV_ENC_CONFIG_H264__DISABLE_SPSPPS_BIT, false);
         stream.set_bit(
             bits + NV_ENC_CONFIG_H264__OUTPUT_BUFFERING_PERIOD_SEI_BIT,
-            true,
+            false,
         );
         stream.set_bit(
             bits + NV_ENC_CONFIG_H264__OUTPUT_PICTURE_TIMING_SEI_BIT,
-            true,
+            false,
         );
         let vui = h264 + NV_ENC_CONFIG_H264__H264_VUI_PARAMETERS;
         stream.put_u32(

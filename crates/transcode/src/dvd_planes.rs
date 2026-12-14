@@ -24,6 +24,16 @@ use crate::picture::{Target, target_geometry};
 use crate::plane_colour::{ColourMap, PlanePicture, colour_map_to};
 use crate::resample::{Samples, Shrink};
 
+/// M6.922: what of a picture is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    /// All of it, to be coded.
+    Picture,
+    /// Its luma, all that a scan before the encode looks at ([`crate::picture::encode_pictures_to`]): the chroma that
+    /// comes with it may be anything.
+    Luma,
+}
+
 /// [`plane_frame420_as`], made smaller as a progressive picture is.
 #[cfg(test)]
 pub(crate) fn plane_frame420(
@@ -33,18 +43,20 @@ pub(crate) fn plane_frame420(
     max_quality: bool,
     fields: bool,
 ) -> Option<disccraft_mpeg2venc::Frame420> {
-    plane_frame420_as(frame, size, target, (max_quality, fields), Shrink::Sharp)
+    let how = (Shrink::Sharp, Wanted::Picture);
+    plane_frame420_as(frame, size, target, (max_quality, fields), how)
 }
 
 /// `frame` as the DVD's `width` x `height` 4:2:0 picture at the display aspect `target`, fields kept apart when
 /// `fields`, made smaller as `shrink` says (M6.767: [`Shrink::Whole`] for a field's moment, whose lines are woven with
-/// the other field's); `None` when the planes do not take it (it is then rendered through RGB).
+/// the other field's), and as much of it as is `wanted`; `None` when the planes do not take it (it is then rendered
+/// through RGB).
 pub(crate) fn plane_frame420_as(
     frame: &VideoFrame,
     (width, height): (u16, u16),
     target: Target,
     (max_quality, fields): (bool, bool),
-    shrink: Shrink,
+    (shrink, wanted): (Shrink, Wanted),
 ) -> Option<disccraft_mpeg2venc::Frame420> {
     let Some(map) = colour_map_to(frame.color, Matrix::Bt601) else {
         // M12.71: HDR and BT.2020, by a table of the conversion through RGB.
@@ -56,7 +68,7 @@ pub(crate) fn plane_frame420_as(
             (width, height),
             target,
             (max_quality, fields),
-            shrink,
+            (shrink, wanted),
         );
     };
     let (picture, map) = crate::plane_colour::mapped_picture(frame, map, fields)?;
@@ -145,7 +157,7 @@ pub(crate) fn plane_frame420_as(
             (ow, oh),
             place,
             (max_quality, fields, shrink),
-            after.map_or(16, |map| map.black),
+            (after.map_or(16, |map| map.black), wanted),
         )?
     };
     if let Some(map) = after {
@@ -163,13 +175,14 @@ pub(crate) fn plane_frame420_as(
     })
 }
 
-/// `picture`'s planes scaled into `place` of an `ow` x `oh` frame, `black` luma and 128 chroma around it.
+/// `picture`'s planes scaled into `place` of an `ow` x `oh` frame, `black` luma and 128 chroma around it (and all over
+/// it where only the luma is `wanted`).
 fn scaled(
     picture: &PlanePicture<'_>,
     (ow, oh): (usize, usize),
     place: (usize, usize, usize, usize),
     (max_quality, fields, shrink): (bool, bool, Shrink),
-    black: u8,
+    (black, wanted): (u8, Wanted),
 ) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     let (sw, sh) = (picture.width, picture.height);
     let mut out_y = vec![black; ow.checked_mul(oh)?];
@@ -203,6 +216,9 @@ fn scaled(
         )?;
     } else {
         crate::hd::scale_plane_bilinear_as(&picture.y, (sw, sh), &mut out_y, ow, place, fields)?;
+    }
+    if wanted == Wanted::Luma {
+        return Some((out_y, out_u, out_v));
     }
     let (x, y, w, h) = place;
     for (source, out) in [(&*picture.u, &mut out_u), (&*picture.v, &mut out_v)] {

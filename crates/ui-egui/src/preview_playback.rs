@@ -1150,7 +1150,12 @@ impl DiscCraftApp {
             .unwrap_or_default();
         // The track's sound stream of its file (M6.418).
         let stream = chosen.map_or(0, |track| track.stream as usize);
-        let player_audio = match (&device, audio_path) {
+        // M6.1040: DTS is not decoded.
+        let is_dts = chosen.is_some_and(|track| disccraft_engine::is_dts_track(project, track));
+        if is_dts {
+            self.status = crate::undecoded::not_heard_words();
+        }
+        let player_audio = match (&device, audio_path.filter(|_| !is_dts)) {
             (Some(device), Some(path)) => Some(PlayerAudio {
                 stream,
                 parts,
@@ -1380,13 +1385,13 @@ impl DiscCraftApp {
                 (path, seconds)
             })
             .collect();
-        // The slides' own durations, or (Fit Slideshow to Audio Duration) stretched to the sound's length.
+        // The slides' own durations, or (Fit Slideshow to Audio Duration) the sound's length shared out.
         let seconds: Vec<f64> = self
             .slide_ticks(show)
             .into_iter()
             .map(crate::timeline_view::ticks_to_seconds)
             .collect();
-        let held = found.held_slides();
+        let held = found.held_slides(self.session.project.most_chapters());
         let slides: Vec<(AssetId, f64, f64, bool)> = found
             .slides
             .iter()
@@ -1460,7 +1465,7 @@ impl DiscCraftApp {
 
     /// The shape of slide asset `asset`'s pixels as the build draws them (width over height), when not square: the
     /// one chosen for it, else the picture's own (a DVD-sized still has SD pixels).
-    fn slide_pixel(&mut self, asset: AssetId) -> Option<f32> {
+    pub(crate) fn slide_pixel(&mut self, asset: AssetId) -> Option<f32> {
         let found =
             self.run_query_quiet("asset.pixelAspect", serde_json::json!({ "asset": asset.0 }))?;
         let pair = |value: &serde_json::Value| {
@@ -1632,6 +1637,10 @@ impl DiscCraftApp {
                 })
             });
         }
+        // M6.1046: the next slide's picture is made while this one is up (on a thread of its own).
+        if let Some((asset, ..)) = play.slides.get(index.saturating_add(1)).copied() {
+            let _ = self.slide_picture(ctx, asset);
+        }
         // The sound: the clip for the time when none plays yet, the next one when a clip has ended.
         let ended = play
             .sound
@@ -1664,14 +1673,18 @@ impl DiscCraftApp {
             play.silent = play.sound.is_none();
         }
         let at = playback.at;
+        // M6.1048: a long show's last slides are all in its last chapter.
+        let chapter = index
+            .saturating_add(1)
+            .min(self.session.project.most_chapters());
+        let chapter = u16::try_from(chapter).unwrap_or(u16::MAX);
         playback.slides = Some(play);
         self.preview_playback = Some(playback);
         if finished {
             self.preview_playback = None;
             self.send_remote(RemoteKey::Finish);
-        } else if index > on {
+        } else if chapter > at.1 {
             // The next slide came up by itself: the VM follows, and the show runs on.
-            let chapter = u16::try_from(index.saturating_add(1)).unwrap_or(u16::MAX);
             self.preview_chapter(chapter);
             if self.preview.title == Some((at.0, chapter))
                 && let Some(playback) = self.preview_playback.as_mut()

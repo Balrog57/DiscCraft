@@ -7,9 +7,9 @@
 //! (`craft_dialogs::Dialogs::set_override`).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use craft_dialogs::{Answer, FileDialog};
+use craft_dialogs::{Answer, FileDialog, Filter};
 use disccraft_project::{AssetId, MenuId, TimelineId};
 
 use crate::app::DiscCraftApp;
@@ -129,14 +129,111 @@ fn chosen(answer: Answer, status: &mut String) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// `answer`, or why there was no dialog when `missing` (asked only when no file was chosen) says that nothing here shows
+/// one (M6.1067): on such a Linux each dialog is answered at once as cancelled, or as one that "closed at once", which
+/// says nothing about what to do.
+fn told(answer: Answer, missing: impl FnOnce() -> bool) -> Answer {
+    if matches!(answer, Answer::Cancelled | Answer::Unavailable(_)) && missing() {
+        Answer::Unavailable(
+            tl!("this desktop has none to offer; install zenity or xdg-desktop-portal").to_owned(),
+        )
+    } else {
+        answer
+    }
+}
+
+/// Whether the system's Save panel gives a name the extension of the file type chosen in it, as Windows' and macOS' do.
+/// The one of a Linux desktop answers the name as it was typed.
+const PANEL_ADDS_EXTENSION: bool = cfg!(any(windows, target_os = "macos"));
+
+/// The file a Save dialog's answer `path` stands for where the panel answers the name as typed (M6.1067): with the
+/// extension of the file type `picked` (else the dialog's first) when it has none of the dialog's types, or when only
+/// the type was changed beside the name the dialog suggested. "Summer" became a project that no Open dialog listed, and
+/// a text script chosen beside "Track.srt" an SRT file.
+fn saved_path(dialog: &FileDialog, path: &Path, picked: Option<usize>) -> PathBuf {
+    let typed = path.extension().and_then(|extension| extension.to_str());
+    let is_of = |filter: &Filter| {
+        filter
+            .extensions
+            .iter()
+            .any(|known| typed.is_some_and(|typed| known.eq_ignore_ascii_case(typed)))
+    };
+    let picked = picked.and_then(|index| dialog.filters.get(index));
+    let wanted = picked
+        .or(dialog.filters.first())
+        .and_then(|filter| filter.extensions.first());
+    let (Some(wanted), Some(name)) = (wanted, path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let suggested = dialog.file_name.as_deref().is_some_and(|own| name == own);
+    if !dialog.filters.iter().any(is_of) {
+        let mut name = name.to_os_string();
+        name.push(".");
+        name.push(wanted);
+        path.with_file_name(name)
+    } else if suggested && picked.is_some_and(|filter| !is_of(filter)) {
+        path.with_extension(wanted)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Whether `path` is in the folder a sandboxed program (a Flatpak) gets its files through: only the very name chosen in
+/// the panel can be written there.
+fn in_document_portal(path: &Path) -> bool {
+    let mut parts = path.components().skip(1).map(|part| part.as_os_str());
+    let parts = [parts.next(), parts.next(), parts.next(), parts.next()];
+    matches!(
+        parts.map(|part| part.and_then(|part| part.to_str())),
+        [Some("run"), Some("user"), Some(_), Some("doc")]
+            | [Some("run"), Some("flatpak"), Some("doc"), _]
+    )
+}
+
+/// A Save dialog's answer with its name settled ([`saved_path`]); or the dialog to show again with that name, for the
+/// panel to ask about replacing a file it has not asked about.
+fn settled(dialog: &FileDialog, answer: Answer) -> Result<Answer, Box<FileDialog>> {
+    let Answer::Saved { path, filter } = answer else {
+        return Ok(answer);
+    };
+    if PANEL_ADDS_EXTENSION {
+        return Ok(Answer::Saved { path, filter });
+    }
+    let wanted = saved_path(dialog, &path, filter);
+    let portal = in_document_portal(&path);
+    if wanted != path && (portal || wanted.exists()) {
+        let mut again = dialog.clone();
+        again.file_name = wanted
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        if !portal {
+            again.directory = wanted.parent().map(Path::to_path_buf);
+        }
+        return Err(Box::new(again));
+    }
+    Ok(Answer::Saved {
+        path: wanted,
+        filter,
+    })
+}
+
 impl DiscCraftApp {
     /// Hands the dialogs asked for to craft-dialogs and the answers that came in to what comes after them. Called at
     /// the start of each frame.
     pub(crate) fn pump_dialogs(&mut self, ctx: &egui::Context) {
         for (dialog, then) in take_asked() {
-            self.dialogs.ask(dialog, then);
+            self.dialogs.ask(dialog.clone(), (dialog, then));
         }
-        for (then, answer) in self.dialogs.take_answers() {
+        for ((dialog, then), answer) in self.dialogs.take_answers() {
+            // (A test answers its dialogs itself.)
+            let missing = || !cfg!(test) && disccraft_platform::no_file_panel();
+            let answer = match settled(&dialog, told(answer, missing)) {
+                Ok(answer) => answer,
+                Err(again) => {
+                    self.dialogs.ask((*again).clone(), (*again, then));
+                    continue;
+                }
+            };
             // M6.697: what a dialog's answer does is one Edit ▸ Undo (each file of an import was a step).
             self.session.begin_undo_group();
             self.dialog_answered(ctx, then, answer);
@@ -147,15 +244,18 @@ impl DiscCraftApp {
     /// Shows the next dialog asked for, over the window (`parent`). Called at the end of each frame.
     pub fn show_dialogs(&mut self, parent: &eframe::Frame) {
         for (dialog, then) in take_asked() {
-            self.dialogs.ask(dialog, then);
+            self.dialogs.ask(dialog.clone(), (dialog, then));
         }
         self.dialogs.show_pending(Some(parent));
     }
 
     /// Goes on from a dialog's answer.
     pub(crate) fn dialog_answered(&mut self, ctx: &egui::Context, then: Then, answer: Answer) {
+        let canceled = !matches!(answer, Answer::Unavailable(_));
         let Some(paths) = chosen(answer, &mut self.status) else {
             match then {
+                // (Why there was no dialog stays said: M6.1067.)
+                Then::ImportAssets | Then::SaveProject { .. } if !canceled => {}
                 Then::ImportAssets => self.status = tl!("Import canceled").to_string(),
                 Then::SaveProject { .. } => self.status = tl!("Save canceled").to_string(),
                 // The sound is optional: Cancel locates the video alone.
@@ -170,18 +270,18 @@ impl DiscCraftApp {
             return;
         };
         match then {
-            Then::OpenProject => {
-                let _ = self.open_path(&first);
-            }
+            Then::OpenProject => self.open_or_tell(&first),
             Then::SaveProject { save_as, after } => {
                 self.save_project_to(ctx, &first, save_as, after);
             }
             Then::ImportAssets => {
-                // M6.694: the layered documents among them read first, on threads of their own.
-                self.after_reading(paths.clone(), move |app| {
-                    for path in paths {
-                        let _ = app.import_asset_id(&path);
-                    }
+                // M6.694: the layered documents among them read first, on threads of their own. (M6.1046: not the
+                // photos, which an import does not read.)
+                let documents = paths
+                    .iter()
+                    .filter(|path| disccraft_photo::is_document(path));
+                self.after_reading(documents.cloned().collect(), move |app| {
+                    app.import_dropped(&paths, Vec::new());
                 });
             }
             Then::ImportTimelines => self.import_timeline_paths(&paths),
@@ -285,6 +385,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M6.995: a file that is no project says so, with its name (the dialog closed and nothing was said), and the
+    /// project that was open stays.
+    #[test]
+    fn a_damaged_project_chosen_says_what_is_wrong() {
+        let dir = scratch("damaged");
+        let path = dir.join("chosen.dcproj");
+        let mut session = disccraft_engine::Session::new();
+        let _ = session.save(Some(&path)).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = DiscCraftApp::new(&ctx);
+        let document = app.session.document();
+        app.open_project();
+        answer_all(&mut app, &ctx, Answer::Paths(vec![path.clone()]));
+        assert!(
+            app.status.contains("chosen.dcproj") && app.status.contains("damaged"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.session.document(), document);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Save on a project with no file, asked for by closing it: it is written where the Save dialog says, and the
     /// close it waited for happens then (before M9.64, a dialog answered later would have cancelled the close).
     #[test]
@@ -313,6 +437,93 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M6.1067: where the panel answers the name as typed, the file gets the extension of the type picked; a name with
+    /// one of the dialog's, in any letter case, stays.
+    #[test]
+    fn a_name_without_the_extension_gets_it() {
+        let subtitles = FileDialog::save()
+            .filter("SRT", &["srt"])
+            .filter("Text Script", &["txt"])
+            .file_name("Track 1.srt");
+        let named = |name: &str, picked: Option<usize>| {
+            let path = saved_path(&subtitles, &Path::new("folder").join(name), picked);
+            assert_eq!(path.parent(), Some(Path::new("folder")));
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        assert_eq!(named("Summer", None), "Summer.srt");
+        assert_eq!(named("Summer", Some(1)), "Summer.txt");
+        assert_eq!(named("Vol. 1.2", Some(0)), "Vol. 1.2.srt");
+        assert_eq!(named("Summer.SRT", Some(0)), "Summer.SRT");
+        // Only the type was changed; a name typed with an extension is what was wanted.
+        assert_eq!(named("Track 1.srt", Some(1)), "Track 1.txt");
+        assert_eq!(named("Track 1.srt", Some(0)), "Track 1.srt");
+        assert_eq!(named("Other.txt", Some(0)), "Other.txt");
+        let any = FileDialog::save();
+        assert_eq!(saved_path(&any, Path::new("a"), None), Path::new("a"));
+
+        for (path, portal) in [
+            ("/run/user/1000/doc/1a2b/Summer", true),
+            ("/run/flatpak/doc/1a2b/Summer", true),
+            ("/home/me/doc/Summer", false),
+            ("/run/media/me/doc/Summer", false),
+        ] {
+            assert_eq!(in_document_portal(Path::new(path)), portal, "{path}");
+        }
+    }
+
+    /// M6.1067: on a Linux desktop, a project saved as "Summer" is `Summer.dcproj`; when that is there already, the
+    /// panel is shown again with the whole name (it asks about replacing the file), and nothing is written before.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn a_project_saved_by_a_bare_name_is_a_project_file() {
+        let dir = scratch("bare-name");
+        let ctx = egui::Context::default();
+        let mut app = DiscCraftApp::new(&ctx);
+        let _ = app
+            .session
+            .execute("disc.setBlurayCodec", &json!({"codec": "h264"}))
+            .unwrap();
+        let bare = Answer::Saved {
+            path: dir.join("Summer"),
+            filter: Some(0),
+        };
+        app.save_project_then(true, None);
+        answer_all(&mut app, &ctx, bare.clone());
+        let file = dir.join("Summer.dcproj");
+        assert!(file.is_file(), "{}", app.status);
+        assert!(!dir.join("Summer").exists());
+        assert_eq!(app.session.path.as_deref(), Some(file.as_path()));
+
+        std::fs::write(&file, b"another's").unwrap();
+        let asked = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        app.dialogs.set_override(Some(Box::new(move |request| {
+            let craft_dialogs::Request::File(dialog) = request else {
+                panic!("{request:?}");
+            };
+            seen.borrow_mut()
+                .push((dialog.file_name.clone(), dialog.directory.clone()));
+            if seen.borrow().len() == 1 {
+                bare.clone()
+            } else {
+                Answer::Cancelled
+            }
+        })));
+        app.save_project_then(true, None);
+        for _ in 0..4 {
+            app.pump_dialogs(&ctx);
+            app.dialogs.show_pending(None::<&eframe::Frame>);
+        }
+        app.pump_dialogs(&ctx);
+        assert_eq!(asked.borrow().len(), 2);
+        assert_eq!(
+            asked.borrow()[1],
+            (Some("Summer.dcproj".to_owned()), Some(dir.clone()))
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"another's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Cancel says so where the old dialogs did; a dialog that could not be shown says why, never taken for Cancel.
     #[test]
     fn cancel_and_a_missing_dialog_are_reported() {
@@ -329,5 +540,31 @@ mod tests {
         );
         assert!(app.status.contains("no file chooser"), "{}", app.status);
         assert!(app.session.path.is_none());
+    }
+
+    /// M6.1067: a Cancel, or a dialog that "closed at once", where no dialog can be shown is told as that, with what to
+    /// do; any other answer stands.
+    #[test]
+    fn a_desktop_without_file_dialogs_is_told() {
+        assert_eq!(told(Answer::Cancelled, || false), Answer::Cancelled);
+        let closed = Answer::Unavailable("closed at once".to_owned());
+        assert_eq!(told(closed.clone(), || false), closed);
+        let missing = told(closed, || true);
+        assert_eq!(told(Answer::Cancelled, || true), missing);
+        let Answer::Unavailable(why) = &missing else {
+            panic!("taken for Cancel");
+        };
+        assert!(why.contains("zenity"), "{why}");
+        let ctx = egui::Context::default();
+        let mut app = DiscCraftApp::new(&ctx);
+        app.import_assets();
+        answer_all(&mut app, &ctx, missing.clone());
+        assert!(app.status.contains("zenity"), "{}", app.status);
+        app.status.clear();
+        app.save_project_then(true, None);
+        answer_all(&mut app, &ctx, missing);
+        assert!(app.status.contains("zenity"), "{}", app.status);
+        let chosen = Answer::Paths(vec![PathBuf::from("a.mpg")]);
+        assert_eq!(told(chosen.clone(), || true), chosen);
     }
 }

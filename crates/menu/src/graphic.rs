@@ -3,7 +3,10 @@
 //! Every graphic is painted through one pixel sink, so the same code fills the RGB frame of a built menu and the
 //! transparent RGBA layer of a PSD export.
 
+use std::path::Path;
+
 use crate::draw::{SourceImage, load_image};
+use crate::made_pictures::{Made, picture};
 use disccraft_project::{
     GraphicKind, Menu, MenuGraphic, Orientation, Project, Rect, ShapeKind, rotated_bounds,
 };
@@ -21,7 +24,8 @@ pub(crate) fn paint_graphics(
     height: u16,
     sink: &mut Sink<'_>,
 ) {
-    for graphic in menu.graphics.iter().filter(|graphic| !graphic.hidden) {
+    let shown = menu.graphics.iter().filter(|graphic| !graphic.hidden);
+    for graphic in shown.take(crate::draw::MOST_ITEMS) {
         paint_graphic(project, graphic, width, height, sink);
     }
 }
@@ -109,7 +113,18 @@ fn paint_body(
             } else {
                 (graphic.rect.w, graphic.rect.h)
             };
-            if let Ok(source) = load_image(project, asset, w, h) {
+            // M6.1012: the file was read, decoded and made the box's size each time the menu was drawn.
+            let size = (usize::from(w), usize::from(h));
+            let made = project.assets.get(&asset).map(|found| {
+                let made = Made::Layer {
+                    opaque: found.ignore_alpha,
+                };
+                picture(Path::new(&found.path), made, size, || {
+                    let source = load_image(project, asset, w, h)?;
+                    Ok(reduced(&source, size).unwrap_or(source))
+                })
+            });
+            if let Some(Ok(source)) = made {
                 paint_image(&source, &place, graphic.orientation, area, opacity, sink);
             }
         }
@@ -259,9 +274,7 @@ fn paint_image(
     } else {
         (dst_w, dst_h)
     };
-    let reduced = (source.width > box_w || source.height > box_h)
-        .then(|| scaled_rgba(source, box_w, box_h))
-        .flatten();
+    let reduced = reduced(source, (box_w, box_h));
     let source = reduced.as_ref().unwrap_or(source);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -284,6 +297,13 @@ fn paint_image(
             }
         }
     }
+}
+
+/// `source` made the size of its box when it is larger.
+fn reduced(source: &SourceImage, (box_w, box_h): (usize, usize)) -> Option<SourceImage> {
+    (source.width > box_w || source.height > box_h)
+        .then(|| scaled_rgba(source, box_w, box_h))
+        .flatten()
 }
 
 /// Paints `shape` filling the graphic's box with `color`, anti-aliased at its edge.
@@ -348,35 +368,42 @@ pub(crate) fn scaled_rgba(src: &SourceImage, width: usize, height: usize) -> Opt
     }
     let columns = axis_taps(src.width, width, Enlarge::Lanczos);
     let rows = axis_taps(src.height, height, Enlarge::Lanczos);
-    let one = ONE as f32;
-    // Across, premultiplied: [r a, g a, b a, a] for each source row and output column.
+    let part = |weight: &i32| *weight as f32 / ONE as f32;
+    // Across, premultiplied: [r a, g a, b a, a] for each source row and output column. (M6.1012: a row at a time; each
+    // pixel was looked up and multiplied again for every output pixel that takes a part of it.)
     let mut across = vec![[0f32; 4]; src.height.checked_mul(width)?];
-    for y in 0..src.height {
-        for (x, taps) in columns.iter().enumerate() {
+    let mut line = vec![[0f32; 4]; src.width];
+    for (y, out) in across.chunks_exact_mut(width).enumerate() {
+        for (x, pixel) in line.iter_mut().enumerate() {
+            let ([r, g, b], a) = sample_rgba(src, x, y);
+            *pixel = [r * a, g * a, b * a, a];
+        }
+        for (out, taps) in out.iter_mut().zip(&columns) {
             let mut sum = [0f32; 4];
-            for (offset, weight) in taps.weights.iter().enumerate() {
-                let ([r, g, b], a) = sample_rgba(src, taps.first + offset, y);
-                let w = *weight as f32 / one;
-                for (total, value) in sum.iter_mut().zip([r * a, g * a, b * a, a]) {
-                    *total += value * w;
+            let pixels = line.get(taps.first..).unwrap_or_default();
+            for (pixel, weight) in pixels.iter().zip(&taps.weights) {
+                let weight = part(weight);
+                for (total, value) in sum.iter_mut().zip(pixel) {
+                    *total += value * weight;
                 }
             }
-            *across.get_mut(y * width + x)? = sum;
+            *out = sum;
         }
     }
     let mut data = Vec::with_capacity(width.checked_mul(height)?.checked_mul(4)?);
+    let mut sums = vec![[0f32; 4]; width];
     for taps in &rows {
-        for x in 0..width {
-            let mut sum = [0f32; 4];
-            for (offset, weight) in taps.weights.iter().enumerate() {
-                let Some(value) = across.get((taps.first + offset) * width + x) else {
-                    continue;
-                };
-                let w = *weight as f32 / one;
-                for (total, channel) in sum.iter_mut().zip(value) {
-                    *total += channel * w;
+        sums.fill([0.0; 4]);
+        let lines = across.chunks_exact(width).skip(taps.first);
+        for (line, weight) in lines.zip(&taps.weights) {
+            let weight = part(weight);
+            for (total, value) in sums.iter_mut().zip(line) {
+                for (total, channel) in total.iter_mut().zip(value) {
+                    *total += channel * weight;
                 }
             }
+        }
+        for sum in &sums {
             let alpha = sum[3].clamp(0.0, 1.0);
             let colour = |premultiplied: f32| {
                 if alpha > 0.0 {

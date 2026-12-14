@@ -98,10 +98,35 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
                         disccraft_project::DiscKind::BluRay,
                     )),
                 ),
+                // Why MPEG-2 that a DVD would take by its first pictures is converted for one (M6.1033).
+                ("dvdReason", dvd_reason(&session.project, asset)),
             ])
         })
         .collect();
     Ok(object(&[("assets", Value::Array(assets))]))
+}
+
+/// `{"code", "message"}` of what keeps a video that is otherwise a DVD's from going on one as it is, for `"longGop"` with
+/// the GOP's `"frames"`, the `"timecode"` it starts at in the file and the `"most"` frames a DVD allows; null when nothing
+/// does, or it is other video.
+fn dvd_reason(project: &disccraft_project::Project, asset: disccraft_project::AssetId) -> Value {
+    let Some(reason) = disccraft_build::dvd_mismatch(project, asset) else {
+        return Value::Null;
+    };
+    let mut fields = vec![
+        ("code", Value::from(reason.code())),
+        ("message", Value::from(reason.to_string())),
+    ];
+    if let disccraft_build::DvdMisfit::LongGop(gop) = reason {
+        let start = project.settings.frame_rate().tick_of(gop.start);
+        let timecode = disccraft_project::format_time(start, &project.settings);
+        fields.extend([
+            ("frames", Value::from(gop.frames())),
+            ("timecode", Value::from(timecode)),
+            ("most", Value::from(gop.most_frames())),
+        ]);
+    }
+    object(&fields)
 }
 
 /// The system's language as ISO 639-1 (`ja` from `ja_JP.UTF-8`), from the usual environment variables, as the GUI

@@ -108,6 +108,28 @@ pub fn pixel_aspect(input: &Path) -> Result<(u32, u32), TranscodeError> {
 /// again. The file's own shape is remembered.
 #[must_use]
 pub fn was_drawn_narrow(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    picture_shape(input)
+        .is_some_and(|(size, par)| crate::picture::was_drawn_narrow(size, par, (standard, wide)))
+}
+
+/// M6.951: whether the pictures of the video at `input` are made another size for a disc of `standard`, on a title that is
+/// 16:9 when `wide`. Without "Use Maximum Render Quality" those came out a little dark: the conversions' caches make them
+/// again.
+#[must_use]
+pub fn is_resized(input: &Path, standard: crate::Standard, wide: bool) -> bool {
+    picture_shape(input)
+        .is_some_and(|(size, par)| crate::picture::is_resized(size, par, (standard, wide)))
+}
+
+/// The width and height of the pictures of the video at `input`, as it is turned.
+#[must_use]
+pub fn picture_size(input: &Path) -> Option<(u32, u32)> {
+    picture_shape(input).map(|(size, _)| size)
+}
+
+/// The size of the pictures of the video at `input` and the shape of their pixels: the chosen one, else the file's own
+/// (remembered).
+fn picture_shape(input: &Path) -> Option<((u32, u32), (u32, u32))> {
     const FACT: &str = "picture shape";
     let known = crate::media_cache::fact(FACT, input).or_else(|| {
         let source = crate::source::Source::open(input).ok()?;
@@ -115,17 +137,16 @@ pub fn was_drawn_narrow(input: &Path, standard: crate::Standard, wide: bool) -> 
         let shape = format!("{width} {height} {} {}", par.0, par.1);
         crate::media_cache::remember(FACT, input, &shape);
         Some(shape)
-    });
+    })?;
     let numbers: Vec<u32> = known
-        .iter()
-        .flat_map(|shape| shape.split(' '))
+        .split(' ')
         .filter_map(|number| number.parse().ok())
         .collect();
     let &[width, height, num, den] = numbers.as_slice() else {
-        return false;
+        return None;
     };
     let par = chosen_pixel_aspect(input).unwrap_or((num, den));
-    crate::picture::was_drawn_narrow((width, height), par, (standard, wide))
+    Some(((width, height), par))
 }
 
 #[cfg(test)]

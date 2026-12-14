@@ -529,18 +529,60 @@ fn documents_dir() -> Option<String> {
     }
 }
 
-/// The user's Documents folder (`Documents` in the home folder), else the home folder.
+/// The user's Documents folder (on Linux the one `user-dirs.dirs` names, else `Documents` in the home folder), else the
+/// home folder.
 #[cfg(not(test))]
 fn user_documents_dir() -> Option<String> {
     #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE");
+    let (home, named) = (
+        PathBuf::from(std::env::var_os("USERPROFILE")?),
+        None::<PathBuf>,
+    );
     #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-
-    let home = PathBuf::from(home?);
-    let documents = home.join("Documents");
-    let folder = if documents.is_dir() { documents } else { home };
+    let (home, named) = {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let named = crate::workspace::config_dir()
+            .and_then(|dir| std::fs::read_to_string(dir.join("user-dirs.dirs")).ok())
+            .and_then(|dirs| xdg_documents_dir(&dirs, &home));
+        (home, named)
+    };
+    let folder = named
+        .into_iter()
+        .chain([home.join("Documents")])
+        .find(|folder| folder.is_dir())
+        .unwrap_or(home);
     Some(folder.display().to_string())
+}
+
+/// The Documents folder in the text of xdg-user-dirs' `user-dirs.dirs` (M6.974): a Linux desktop names it in its own
+/// language (`~/ドキュメント`). A line gives it as `XDG_DOCUMENTS_DIR="$HOME/…"` or a whole path, with the shell's `\`
+/// before a quote, a `$` or another `\` in it; the home folder itself stands for none.
+#[cfg(any(not(windows), test))]
+fn xdg_documents_dir(dirs: &str, home: &Path) -> Option<PathBuf> {
+    let value = dirs
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("XDG_DOCUMENTS_DIR="))
+        .next_back()?
+        .trim_matches('"');
+    let folder = match value.strip_prefix("$HOME") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(unescaped(rest.trim_matches('/')))
+        }
+        Some(_) => return None,
+        None => PathBuf::from(unescaped(value)),
+    };
+    (folder.is_absolute() && folder != home).then_some(folder)
+}
+
+/// `text` without the `\` in front of the characters the shell would take for something else.
+#[cfg(any(not(windows), test))]
+fn unescaped(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        plain.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    plain
 }
 
 /// Asks for a folder; the one chosen goes into the form ([`crate::welcome::Welcome::set_location`]).
@@ -599,16 +641,18 @@ mod tests {
 
     #[test]
     fn project_path_uses_the_trimmed_safe_name() {
+        // A whole path on this system (elsewhere than on Windows "C:/work" is a folder in Documents).
+        let location = if cfg!(windows) { "C:/work" } else { "/work" };
         let form = NewProjectForm {
             name: "  a/b:c  ".to_owned(),
-            location: "C:/work".to_owned(),
+            location: location.to_owned(),
             ..NewProjectForm::default()
         };
         assert_eq!(file_name(&form).as_deref(), Some("a_b_c.dcproj"));
         assert_eq!(
             form.project_path()
                 .and_then(|path| path.parent().map(PathBuf::from)),
-            Some(PathBuf::from("C:/work"))
+            Some(PathBuf::from(location))
         );
     }
 
@@ -625,6 +669,38 @@ mod tests {
         assert!(path.is_absolute(), "{}", path.display());
         assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
         assert!(path.ends_with("-1/-1.dcproj"), "{}", path.display());
+    }
+
+    /// M6.974: the Documents folder of a Linux desktop in another language. New projects were offered the home folder
+    /// itself there, as it has no "Documents".
+    #[test]
+    fn the_documents_folder_is_the_one_the_desktop_names() {
+        let home = std::env::temp_dir().join("home");
+        let found = |dirs: &str| super::xdg_documents_dir(dirs, &home);
+        let file = "# This file is written by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/デスクトップ\"\n\
+                    XDG_DOCUMENTS_DIR=\"$HOME/ドキュメント\"\nXDG_MUSIC_DIR=\"$HOME/ミュージック\"\n";
+        assert_eq!(found(file), Some(home.join("ドキュメント")));
+        let other = std::env::temp_dir().join("my docs");
+        let whole = format!(
+            "XDG_DOCUMENTS_DIR=\"{}\"",
+            other.display().to_string().replace('\\', "\\\\")
+        );
+        assert_eq!(found(&whole), Some(other));
+        assert_eq!(
+            found(r#"XDG_DOCUMENTS_DIR="$HOME/a \$ b/""#),
+            Some(home.join("a $ b"))
+        );
+        // No such line, the home folder (xdg-user-dirs' way to say there is none), a relative path, another variable.
+        for none in [
+            "",
+            "#XDG_DOCUMENTS_DIR=\"$HOME/Documents\"",
+            "XDG_DOCUMENTS_DIR=\"$HOME/\"",
+            "XDG_DOCUMENTS_DIR=\"$HOME\"",
+            "XDG_DOCUMENTS_DIR=\"Documents\"",
+            "XDG_DOCUMENTS_DIR=\"$HOMER/Documents\"",
+        ] {
+            assert_eq!(found(none), None, "{none}");
+        }
     }
 
     #[test]

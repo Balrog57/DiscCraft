@@ -9,7 +9,7 @@
 
 use disccraft_photo::taps::{Taps, taps_around};
 
-use crate::resample::{Table, across_value, down_row, in_rows, render_rgb_filtered};
+use crate::resample::{interleave, planes_by_taps, render_rgb_filtered};
 
 /// The most picture pixels kept for a pixel of the frame, along each axis.
 const MOST_DENSE: f64 = 2.0;
@@ -22,8 +22,8 @@ const SHARP: f64 = 0.9;
 
 /// A slide's picture on the frame it moves across.
 pub(crate) struct MovingSlide {
-    /// RGB, `across.pixels` x `down.pixels`.
-    rgb: Vec<u8>,
+    /// Its red, green and blue (M6.925: each on its own), `across.pixels` x `down.pixels`.
+    planes: [Vec<u8>; 3],
     across: Axis,
     down: Axis,
     /// The frame's size.
@@ -135,8 +135,13 @@ impl MovingSlide {
         (across.pixels, down.pixels) = (across.kept(), down.kept());
         let kept = (size(&across)?, size(&down)?);
         let rgb = render_rgb_filtered(cut.as_flattened(), shown, (0, 0, kept.0, kept.1), kept)?;
+        let pixels = rgb.as_chunks::<3>().0;
         Some(Self {
-            rgb,
+            planes: [
+                pixels.iter().map(|[red, _, _]| *red).collect(),
+                pixels.iter().map(|[_, green, _]| *green).collect(),
+                pixels.iter().map(|[_, _, blue]| *blue).collect(),
+            ],
             across,
             down,
             frame: (
@@ -153,48 +158,11 @@ impl MovingSlide {
         let scale = f64::from(scale).max(1.0);
         let centre = |size: usize, from_middle: f32| size as f64 * (0.5 + f64::from(from_middle));
         let columns = self.across.taps(width, scale, centre(width, x));
-        let columns = Table::new(&columns, self.across.pixels)?;
-        let mut rows = self.down.taps(height, scale, centre(height, y));
-        let stride = width.checked_mul(3)?;
-
-        // Across: the picture's rows the frame takes something of.
-        let top = rows.iter().map(|taps| taps.first).min()?;
-        let bottom = rows
-            .iter()
-            .map(|taps| taps.first + taps.weights.len())
-            .max()?;
-        for taps in &mut rows {
-            taps.first -= top;
-        }
-        let line = self.across.pixels.checked_mul(3)?;
-        let mut across = vec![0i32; bottom.checked_sub(top)?.checked_mul(stride)?];
-        in_rows(&mut across, stride, |row, out| {
-            let from = (top + row) * line;
-            let (pixels, _) = self
-                .rgb
-                .get(from..from + line)
-                .unwrap_or_default()
-                .as_chunks::<3>();
-            let (out, _) = out.as_chunks_mut::<3>();
-            for (slot, (first, weights)) in out.iter_mut().zip(columns.samples()) {
-                let mut sum = [0i32; 3];
-                let pixels = pixels.get(first..first + weights.len()).unwrap_or_default();
-                for (pixel, weight) in pixels.iter().zip(weights) {
-                    for (total, value) in sum.iter_mut().zip(pixel) {
-                        *total += i32::from(*value) * i32::from(*weight);
-                    }
-                }
-                *slot = sum.map(across_value);
-            }
-        });
-
-        // Down, into the frame.
-        let mut rgb = vec![0u8; stride.checked_mul(height)?];
-        in_rows(&mut rgb, stride, |index, out| {
-            if let Some(taps) = rows.get(index) {
-                down_row(&across, stride, taps, out);
-            }
-        });
+        let rows = self.down.taps(height, scale, centre(height, y));
+        let source = (self.across.pixels, self.down.pixels);
+        let [red, green, blue] = planes_by_taps(&self.planes, source, &columns, &rows)?;
+        let mut rgb = vec![0u8; width.checked_mul(height)?.checked_mul(3)?];
+        interleave([&red, &green, &blue], &mut rgb);
         Some(rgb)
     }
 }

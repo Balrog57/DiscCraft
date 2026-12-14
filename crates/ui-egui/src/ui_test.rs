@@ -24,6 +24,12 @@ pub(crate) struct Window {
     pub(crate) ctx: egui::Context,
     pub(crate) app: DiscCraftApp,
     time: f64,
+    /// The window's size (points), and the display's pixels per point.
+    screen: (egui::Vec2, f32),
+    /// Whether it has the focus ([`Window::focus`]).
+    focused: bool,
+    /// The texts and frames the last pass painted only a part of.
+    pub(crate) cut: Vec<Cut>,
     /// What the last pass painted.
     pub(crate) shown: Vec<(String, egui::Rect)>,
     /// The pictures the last pass painted (a texture and where: the menu viewer's canvas is its menu's).
@@ -51,10 +57,28 @@ impl Window {
             ctx,
             app,
             time: 0.0,
+            screen: (SCREEN, 1.0),
+            focused: true,
+            cut: Vec::new(),
             shown: Vec::new(),
             images: Vec::new(),
             _sandbox: sandbox,
         }
+    }
+
+    /// A window of `size` points at `scale` around an app made elsewhere (the sweep's, with something of everything).
+    pub(crate) fn around(ctx: egui::Context, app: DiscCraftApp, screen: (egui::Vec2, f32)) -> Self {
+        Self {
+            ctx,
+            app,
+            screen,
+            ..Self::new()
+        }
+    }
+
+    /// The window has the focus from now on, or another app's.
+    pub(crate) fn focus(&mut self, focused: bool) {
+        self.focused = focused;
     }
 
     /// File and message dialogs answered by `answer` from now on.
@@ -108,14 +132,27 @@ impl Window {
         self.time += 0.25;
         let mut input = egui::RawInput {
             time: Some(self.time),
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            focused: self.focused,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen.0)),
             ..Default::default()
         };
+        if let Some(root) = input.viewports.get_mut(&egui::ViewportId::ROOT) {
+            root.native_pixels_per_point = Some(self.screen.1);
+        }
         change(&mut input);
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         app.dialogs.show_pending(None::<&eframe::Frame>);
         output.textures_delta.clear();
+        self.cut.clear();
+        for clipped in &output.shapes {
+            cuts(
+                &clipped.shape,
+                egui::emath::TSTransform::IDENTITY,
+                clipped.clip_rect,
+                &mut self.cut,
+            );
+        }
         let mut shown = Vec::new();
         let mut pictures = Vec::new();
         for clipped in &output.shapes {
@@ -127,6 +164,23 @@ impl Window {
         &self.shown
     }
 
+    /// One turn of the minimized window, as eframe gives it (no pass: only the app's `logic`); what it asked of the
+    /// window.
+    pub(crate) fn hidden_pass(&mut self) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        let _ = input.viewports.insert(
+            egui::ViewportId::ROOT,
+            egui::ViewportInfo {
+                minimized: Some(true),
+                occluded: Some(false),
+                ..Default::default()
+            },
+        );
+        let app = &mut self.app;
+        let output = self.ctx.run_logic(&input, |ctx| app.while_hidden(ctx));
+        output.viewport_commands.into_values().flatten().collect()
+    }
+
     /// A few passes with no input (what a gesture opened is laid out and drawn).
     pub(crate) fn settle(&mut self) -> &[(String, egui::Rect)] {
         for _ in 0..3 {
@@ -135,12 +189,12 @@ impl Window {
         &self.shown
     }
 
-    /// Passes until the media files opened are read (their status line is over), at most 10 s.
+    /// Passes until the media files opened are read (their status line is over), at most two minutes.
     pub(crate) fn settle_media(&mut self) -> &[(String, egui::Rect)] {
         let reading = crate::i18n::tl!("Reading media…");
         let started = std::time::Instant::now();
         while (self.app.media_pending || self.app.status == reading)
-            && started.elapsed() < std::time::Duration::from_secs(10)
+            && started.elapsed() < std::time::Duration::from_secs(120)
         {
             let _ = self.pass(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -314,6 +368,58 @@ fn images(shape: &egui::Shape, out: &mut Vec<(egui::TextureId, egui::Rect)>) {
                         (texture, clipped.transform_after_tessellation * rect)
                     }),
                 );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A text, or the frame of a button or a field (`text` is empty), the last pass painted only a part of.
+#[derive(Debug)]
+pub(crate) struct Cut {
+    pub(crate) text: String,
+    /// The part in sight (where the text is, when none of it is).
+    pub(crate) seen: egui::Rect,
+    /// It ends in "…" (else its side lies outside of what it is drawn in).
+    pub(crate) dots: bool,
+}
+
+/// The texts and frames of `shape` that are not whole, the lists' scrolled down or up left out.
+fn cuts(shape: &egui::Shape, by: egui::emath::TSTransform, clip: egui::Rect, out: &mut Vec<Cut>) {
+    match shape {
+        egui::Shape::Text(text) => {
+            let rect = by * text.visual_bounding_rect();
+            let seen = rect.intersect(clip);
+            let in_height = rect.top() < clip.bottom() && rect.bottom() > clip.top();
+            let dots = text.galley.elided;
+            if rect.is_positive() && in_height && (dots || seen.width() < rect.width() - 1.5) {
+                out.push(Cut {
+                    text: text.galley.text().to_owned(),
+                    seen: if seen.is_positive() { seen } else { rect },
+                    dots,
+                });
+            }
+        }
+        // A button's or a field's frame (a panel's ground is higher, a line lower).
+        egui::Shape::Rect(frame) => {
+            let rect = by * frame.visual_bounding_rect();
+            let seen = rect.intersect(clip);
+            if (16.0..36.0).contains(&rect.height())
+                && seen.is_positive()
+                && seen.width() < rect.width() - 3.0
+            {
+                out.push(Cut {
+                    text: String::new(),
+                    seen,
+                    dots: false,
+                });
+            }
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| cuts(shape, by, clip, out)),
+        egui::Shape::PaintChunk(shapes) => {
+            for clipped in shapes.iter() {
+                let by = by * clipped.transform_after_tessellation;
+                cuts(&clipped.shape, by, clipped.clip_rect.intersect(clip), out);
             }
         }
         _ => {}

@@ -7,7 +7,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use disccraft_engine::Session;
 use disccraft_test_support::TempDir;
@@ -165,7 +165,7 @@ fn places(value: &Value, at: &str, out: &mut Vec<String>) {
 /// Opens `path` in a new session and asks what the panels ask; `what` names the variant in a failure. Whether it
 /// opened.
 fn open_and_ask(path: &Path, what: &str) -> bool {
-    let start = Instant::now();
+    let effort = disccraft_test_support::Effort::start();
     let mut session = Session::new();
     let opened = session
         .execute("file.open", &json!({ "path": path }))
@@ -197,8 +197,7 @@ fn open_and_ask(path: &Path, what: &str) -> bool {
             }
         }
     }
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(20), "{what} took {took:?}");
+    effort.assert_within(Duration::from_secs(20), what);
     opened
 }
 

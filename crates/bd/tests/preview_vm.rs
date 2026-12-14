@@ -559,6 +559,72 @@ fn a_timelines_pop_up_is_over_its_chapter_playlists_and_parental_versions() {
     assert!(vm.has_popup());
 }
 
+/// M6.942: a slideshow whose Remote Menu is a pop-up menu has it over its slides, as a timeline does, on every play item
+/// of a show whose slides wait for the viewer too; a menu that is no pop-up does not come over them. The setting did
+/// nothing on a Blu-ray.
+#[test]
+fn a_slideshows_remote_menu_pops_up_over_it() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("popup-slides").unwrap();
+    let mut p = Project::default();
+    p.settings.kind = DiscKind::BluRay;
+    let show = p.add_slideshow(Some("Show".to_string())).unwrap();
+    for colour in ["red", "blue"] {
+        let slide = dir.path().join(format!("{colour}.png"));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color={colour}:size=320x240"))
+            .args(["-frames:v", "1"])
+            .arg(&slide)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let slide = p.add_asset(&slide).unwrap();
+        let _ = p.add_slide(show, slide, Tick(TICKS_PER_SECOND)).unwrap();
+    }
+    p.slideshow_mut(show).unwrap().manual_advance = true;
+    let popup = p.add_menu(Some("Go".to_string())).unwrap();
+    p.menu_mut(popup).unwrap().buttons.clear();
+    let again = Link::Slideshow { id: show };
+    p.add_button(popup, "Again".to_string(), None, again.clone())
+        .unwrap();
+    p.slideshow_mut(show).unwrap().menu_remote = Link::Menu {
+        id: popup,
+        button: None,
+    };
+    p.settings.first_play = again;
+
+    for pops_up in [true, false] {
+        p.menu_mut(popup).unwrap().popup = pops_up;
+        let out = dir.path().join(format!("out-{pops_up}"));
+        let _ = build_bdmv(&p, &out).unwrap();
+        let list = disccraft_bdmv::mpls::read_mpls(
+            &std::fs::read(out.join("BDMV/PLAYLIST/00001.mpls")).unwrap(),
+        )
+        .unwrap();
+        assert!(!list.items.is_empty());
+        assert_eq!(list.sub_paths.len(), usize::from(pops_up));
+        for item in &list.items {
+            assert_eq!(item.streams.ig.len(), usize::from(pops_up));
+        }
+        let disc = load_bdmv(&out).unwrap();
+        let mut vm = BdVm::start(&disc).unwrap();
+        assert_eq!(vm.has_popup(), pops_up);
+        if pops_up {
+            vm.popup_key();
+            vm.press(Key::Enter).unwrap();
+            let playing = BdLocation::Playing {
+                playlist: 1,
+                mark: 0,
+            };
+            assert_eq!(vm.state().location, playing);
+        }
+    }
+}
+
 /// M6.543: a title with a parental level asks the player's parental setting (PSR13, an age): a player set below
 /// its age plays what the title names in its place, one set to it or older (or with no setting) plays the title; a
 /// disc level the player is below stops it before anything plays.

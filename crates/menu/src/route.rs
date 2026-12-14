@@ -6,6 +6,11 @@ use disccraft_project::{ButtonKind, Menu, Rect, RouteOptions, WrapMode};
 /// layout, or — with "Automatically Route Buttons" off — each button's own routes, the automatic ones for buttons
 /// without any. Targets past the last button count as nowhere.
 pub fn button_routes(menu: &Menu, options: &RouteOptions) -> Vec<(u8, u8, u8, u8)> {
+    // M6.995: buttons past those a disc can number (a damaged project: `project.check` names the menu) have no routes.
+    // Finding them takes far longer than their number grows: hours for a few thousand.
+    if menu.buttons.len() > usize::from(u8::MAX) {
+        return vec![(0, 0, 0, 0); menu.buttons.len()];
+    }
     let rects: Vec<Rect> = menu.buttons.iter().map(|button| button.rect).collect();
     let automatic = automatic_routes(menu, &rects, options);
     if menu.auto_route {
@@ -151,7 +156,128 @@ fn automatic_routes(menu: &Menu, rects: &[Rect], options: &RouteOptions) -> Vec<
             *route = (up, down, left, right);
         }
     }
+    connect(&mut routes, rects, options);
     routes
+}
+
+/// M6.949: leads the arrow keys from every button to every other one. A row whose buttons are in no column goes neither
+/// up nor down while wrapping is on (as in Encore), and so do the buttons of a column sideways: where no other button
+/// leads into such a line, or out of it, the viewer could not get there, or not back. One route is added for each way
+/// that is missing, between the buttons nearest to each other: in a direction that stays on its button, else in the place
+/// of one that wraps, else of any that is not needed elsewhere. Routes that lead everywhere already, as on every page
+/// measured in Encore CS6, stay as they are, and so do those of a menu on which one of the two directions is off.
+fn connect(routes: &mut [(u8, u8, u8, u8)], rects: &[Rect], options: &RouteOptions) {
+    let numbered = routes.len() == rects.len() && routes.len() < usize::from(u8::MAX);
+    if !options.vertical || !options.horizontal || !numbered {
+        return;
+    }
+    let centres: Vec<Centre> = rects.iter().copied().map(Centre::from_rect).collect();
+    // Each turn leads to one button more at the least, or back from one more.
+    for _ in 0..routes.len().saturating_mul(2) {
+        let (there, back) = (reached(routes, false), reached(routes, true));
+        let (from, to): (Vec<bool>, Vec<bool>) = if there.contains(&false) {
+            (there.clone(), there.iter().map(|seen| !seen).collect())
+        } else if back.contains(&false) {
+            (back.iter().map(|seen| !seen).collect(), back.clone())
+        } else {
+            return;
+        };
+        let mut ways = missing_ways(routes, &centres, &from, &to);
+        ways.sort_unstable();
+        let keeps = |before: &[bool], after: &[bool]| {
+            let kept = before
+                .iter()
+                .zip(after)
+                .all(|(before, after)| !before || *after);
+            let count = |list: &[bool]| list.iter().filter(|seen| **seen).count();
+            kept.then(|| count(after) - count(before))
+        };
+        // (The first one nearly always does. The bound is for a page of very many buttons.)
+        let found = ways
+            .into_iter()
+            .take(1000)
+            .find_map(|(_, _, from, to, slot)| {
+                let mut tried = routes.to_vec();
+                let (up, down, left, right) = tried.get_mut(from)?;
+                *[up, down, left, right].into_iter().nth(slot)? = one_based(to);
+                let more = keeps(&there, &reached(&tried, false))?
+                    .checked_add(keeps(&back, &reached(&tried, true))?)?;
+                (more > 0).then_some(tried)
+            });
+        let Some(found) = found else {
+            return;
+        };
+        routes.copy_from_slice(&found);
+    }
+}
+
+/// The routes that could lead from a button of `from` to one of `to`: what they take the place of (0: staying on the
+/// button, 1: a wrap, 2: a button ahead), how far they go (what lies aside counts double), the two buttons, and the
+/// direction's place in the first one's routes.
+fn missing_ways(
+    routes: &[(u8, u8, u8, u8)],
+    centres: &[Centre],
+    from: &[bool],
+    to: &[bool],
+) -> Vec<(u8, i128, usize, usize, usize)> {
+    let of = |wanted: &[bool]| -> Vec<(usize, Centre)> {
+        let all = centres.iter().copied().enumerate();
+        all.filter(|(index, _)| wanted.get(*index) == Some(&true))
+            .collect()
+    };
+    let targets = of(to);
+    let mut ways = Vec::new();
+    for (index, centre) in of(from) {
+        let Some(&(up, down, left, right)) = routes.get(index) else {
+            continue;
+        };
+        for (direction, now) in [
+            (Direction::Up, up),
+            (Direction::Down, down),
+            (Direction::Left, left),
+            (Direction::Right, right),
+        ] {
+            let now = usize::from(now).checked_sub(1).filter(|now| *now != index);
+            let rank = match now.and_then(|now| centres.get(now)) {
+                None => 0,
+                Some(now) if direction.step(&centre, now).0 <= 0 => 1,
+                Some(_) => 2,
+            };
+            for (target, place) in &targets {
+                let (step, distance) = direction.step(&centre, place);
+                if step > 0 {
+                    let length = 4 * distance - 3 * step * step;
+                    ways.push((rank, length, index, *target, direction.slot()));
+                }
+            }
+        }
+    }
+    ways
+}
+
+/// The buttons the routes lead to from the first one, itself among them, or, `back`, those from which they lead to it.
+fn reached(routes: &[(u8, u8, u8, u8)], back: bool) -> Vec<bool> {
+    let mut next = vec![Vec::new(); routes.len()];
+    for (from, &(up, down, left, right)) in routes.iter().enumerate() {
+        for to in [up, down, left, right] {
+            let Some(to) = usize::from(to).checked_sub(1) else {
+                continue;
+            };
+            let (at, other) = if back { (to, from) } else { (from, to) };
+            if let Some(list) = next.get_mut(at) {
+                list.push(other);
+            }
+        }
+    }
+    let mut seen = vec![false; routes.len()];
+    let mut pending = vec![0];
+    while let Some(index) = pending.pop() {
+        if let Some(slot) = seen.get_mut(index).filter(|seen| !**seen) {
+            *slot = true;
+            pending.extend(next.get(index).into_iter().flatten().copied());
+        }
+    }
+    seen
 }
 
 /// As [`auto_route`], with the project's routing options (Encore's Preferences ▸ Menus ▸ Button Routing). A lone
@@ -167,7 +293,7 @@ pub fn auto_route_with(rects: &[Rect], options: &RouteOptions) -> Vec<(u8, u8, u
     if rects.len() == 2 && all_ways {
         return vec![(2, 2, 2, 2), (1, 1, 1, 1)];
     }
-    Router::new(rects, &[], options)
+    let mut routes: Vec<(u8, u8, u8, u8)> = Router::new(rects, &[], options)
         .routes()
         .into_iter()
         .map(|[up, down, left, right]| {
@@ -178,7 +304,9 @@ pub fn auto_route_with(rects: &[Rect], options: &RouteOptions) -> Vec<(u8, u8, u
                 one_based(right),
             )
         })
-        .collect()
+        .collect();
+    connect(&mut routes, rects, options);
+    routes
 }
 
 /// Buttons whose left / top edges or centres are this close are lined up (Encore CS6: a button 9 px off its column
@@ -3217,5 +3345,81 @@ mod tests {
         ]);
         assert_eq!(routes[1], (1, 3, 3, 1));
         assert_eq!(routes[4], (6, 4, 4, 6));
+    }
+
+    /// M6.949: the top row (buttons 1, 4 and 6) has no column, so that it goes neither up nor down, and the buttons below
+    /// it, which lead to it, were led to from none of it: one of it goes down to the nearest now, and all else stays.
+    #[test]
+    fn a_row_closed_in_itself_gets_a_way_to_the_others() {
+        let page = rects(&[
+            (305, 19, 159, 80),
+            (457, 371, 159, 80),
+            (161, 156, 159, 80),
+            (480, 23, 159, 80),
+            (507, 182, 159, 80),
+            (78, 22, 159, 80),
+        ]);
+        assert_eq!(
+            auto_route_with(&page, &RouteOptions::default()),
+            vec![
+                (1, 1, 6, 4),
+                (5, 2, 3, 5),
+                (6, 2, 6, 5),
+                (4, 5, 1, 6),
+                (4, 2, 3, 4),
+                (6, 6, 4, 1)
+            ]
+        );
+    }
+
+    /// M6.949: whatever the layout, the arrow keys lead from every button to every other one, with wrapping and without,
+    /// and beside next and previous buttons.
+    #[test]
+    fn the_arrow_keys_lead_from_every_button_to_every_other_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{ButtonKind, Link, Project};
+        let mut project = Project::default();
+        let mut state = 0x9E37_79B9_u64;
+        let mut below = |end: u16| -> u16 {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            u16::try_from((state >> 33) % u64::from(end)).unwrap_or_default()
+        };
+        for page in 0..1500 {
+            let mut places: Vec<Rect> = Vec::new();
+            for _ in 0..40 {
+                let place = Rect {
+                    x: below(78) * 8,
+                    y: below(54) * 8,
+                    w: 80,
+                    h: 48,
+                };
+                let apart = |other: &Rect| {
+                    other.x.abs_diff(place.x) >= 80 || other.y.abs_diff(place.y) >= 48
+                };
+                if places.len() < 8 && places.iter().all(apart) {
+                    places.push(place);
+                }
+            }
+            let id = project.add_menu(None)?;
+            for place in &places {
+                let _ = project.add_button(id, "B".to_string(), Some(*place), Link::Stop)?;
+            }
+            let menu = project.menu_mut(id).ok_or("menu")?;
+            if page % 3 == 0 {
+                menu.buttons[6].kind = ButtonKind::Previous;
+                menu.buttons[7].kind = ButtonKind::Next;
+            }
+            let options = RouteOptions {
+                vertical_wrap: page % 5 != 0,
+                horizontal_wrap: page % 7 != 0,
+                ..RouteOptions::default()
+            };
+            let routes = super::button_routes(menu, &options);
+            for back in [false, true] {
+                let seen = super::reached(&routes, back);
+                assert!(!seen.contains(&false), "{places:?}: {routes:?}");
+            }
+        }
+        Ok(())
     }
 }

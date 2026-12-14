@@ -290,7 +290,7 @@ fn track_blocks(mkv: &MkvFile, track: usize) -> Option<(u64, Option<u64>)> {
 
 /// The head of the element at offset `at`: its ID, where its body starts and its size; `None` when it cannot be read
 /// or its size is unknown.
-fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
+pub(crate) fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
     let mut head = [0u8; MOST_HEADER];
     let read = read_at(file, at, &mut head)?;
     let head = head.get(..read)?;
@@ -487,9 +487,9 @@ fn rate(duration_ns: u64) -> Option<f64> {
 mod tests {
     #![allow(clippy::indexing_slicing)]
 
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use disccraft_test_support::TempDir;
+    use disccraft_test_support::{Effort, TempDir};
 
     use super::{LastBlocks, picture_length_ns, quick, rate};
     use crate::test_mkv;
@@ -664,9 +664,9 @@ mod tests {
             tail: spec_tail,
         });
         std::fs::write(&path, bytes).unwrap();
-        let started = Instant::now();
+        let effort = Effort::start();
         assert_eq!(picture_length_ns(&path), None);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        effort.assert_within(Duration::from_secs(5), "150,000 empty elements");
     }
 
     /// M6.672: every corruption of a small Matroska file (each truncation, each byte set to the values that make
@@ -679,14 +679,12 @@ mod tests {
         let mut lengths = 0_usize;
         for case in test_mkv::corruptions(&bytes, 1_000, 0x6d6b_7670) {
             std::fs::write(&path, &case).unwrap();
-            let started = Instant::now();
+            let effort = Effort::start();
             let length = picture_length_ns(&path);
             let probe = quick(&path);
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "a corrupted file of {} bytes took {:?}",
-                case.len(),
-                started.elapsed()
+            effort.assert_within(
+                Duration::from_secs(5),
+                &format!("a corrupted file of {} bytes", case.len()),
             );
             if let Some(length) = length {
                 assert!(length > 0);

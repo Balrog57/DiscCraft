@@ -11,9 +11,9 @@
 )]
 
 use disccraft_lossless::{Error, Picture, Pixels, animation, huffyuv, utvideo};
-use disccraft_test_support::{TempDir, ffmpeg};
+use disccraft_test_support::{Effort, TempDir, ffmpeg};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn le32(bytes: &[u8], at: usize) -> usize {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
@@ -109,7 +109,7 @@ fn made(dir: &TempDir, name: &str, options: &[&str]) -> Option<std::path::PathBu
 
 /// Runs `decode` and checks that its answer is a whole picture of `size` or an error, in time.
 fn safely(size: (u32, u32), bytes: &[u8], decode: impl FnOnce() -> Result<Picture, Error>) {
-    let started = Instant::now();
+    let effort = Effort::start();
     if let Ok(picture) = decode() {
         assert_eq!((picture.width, picture.height), size);
         let pixels = size.0 as usize * size.1 as usize;
@@ -126,11 +126,9 @@ fn safely(size: (u32, u32), bytes: &[u8], decode: impl FnOnce() -> Result<Pictur
             }
         }
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a damaged frame of {} bytes took {:?}",
-        bytes.len(),
-        started.elapsed()
+    effort.assert_within(
+        Duration::from_secs(2),
+        &format!("a damaged frame of {} bytes", bytes.len()),
     );
 }
 

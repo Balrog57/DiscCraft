@@ -243,5 +243,15 @@ mod tests {
         let found = decode_spu(&bytes).unwrap();
         assert_eq!(found.params.alpha, [0, 15, 0, 0]);
         assert_eq!(found.params.stop_delay, Some(100));
+        // M6.943: and what it shows one after another.
+        let looks: Vec<(u16, [u8; 4])> = crate::decode_looks(&bytes)
+            .unwrap()
+            .iter()
+            .map(|look| (look.delay, look.alpha))
+            .collect();
+        assert_eq!(
+            looks,
+            [(0, [0, 15, 0, 0]), (80, [0, 7, 0, 0]), (90, [0, 0, 0, 0])]
+        );
     }
 }

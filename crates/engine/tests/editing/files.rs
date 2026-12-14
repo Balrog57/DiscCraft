@@ -156,7 +156,10 @@ pub fn write(dir: &Path) -> Vec<PathBuf> {
     .unwrap();
     std::fs::write(
         at("colors.json"),
-        r##"{"format": "disccraft.subtitleColorSet", "groups": [{"fill": [255, 255, 0]}]}"##,
+        r##"{"format": "disccraft.subtitleColorSet", "groups": [
+            {"fill": [255, 255, 0], "stroke": [0, 0, 0]},
+            {"fill": [255, 0, 0], "stroke": [0, 0, 0]},
+            {"fill": [0, 0, 255], "stroke": [0, 0, 0]}]}"##,
     )
     .unwrap();
     menu(&at("menu.psd"));

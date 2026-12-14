@@ -4,7 +4,7 @@
 //! title's slide and as a menu's background.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use disccraft_photo::{Image8, OwnStill, own_still};
 use filmcraft_color::ColorInfo;
@@ -19,6 +19,9 @@ use crate::TranscodeError;
 /// The seconds a still is said to last, as the media reader says of one (nothing asks for a picture of another time).
 const STILL_SECONDS: i64 = 5;
 
+/// The large picture read last to open its file, until it is asked for: what is opened is mostly shown next.
+static OPENED: Mutex<Option<Arc<VideoFrame>>> = Mutex::new(None);
+
 /// A picture read by [`disccraft_photo::own_still`].
 struct Still {
     path: PathBuf,
@@ -29,6 +32,11 @@ struct Still {
     general: Option<Arc<dyn MediaSource>>,
     /// The picture, made the first time it is asked for; `None` when it cannot be.
     made: OnceLock<Option<Arc<VideoFrame>>>,
+    /// Whether `made` keeps it. Not a large one (M6.1079: one of 48 megapixels takes 200 megabytes, and the sources opened
+    /// last are kept): it is read again when it is asked for and nobody has it any more.
+    keeps: bool,
+    /// The picture that is not kept, while somebody has it.
+    used: Mutex<Weak<VideoFrame>>,
 }
 
 /// Whether the picture at `path` is shown in other colours than its numbers as sRGB (M6.797: what is made of it, kept
@@ -37,7 +45,13 @@ struct Still {
 pub fn has_own_colours(path: &Path) -> bool {
     matches!(
         own_still(path),
-        Some(OwnStill::Profiled | OwnStill::AdobeRgb | OwnStill::Cmyk | OwnStill::Layered)
+        Some(
+            OwnStill::Profiled
+                | OwnStill::Noted
+                | OwnStill::AdobeRgb
+                | OwnStill::Cmyk
+                | OwnStill::Layered
+        )
     )
 }
 
@@ -50,12 +64,15 @@ pub(crate) fn in_srgb(path: &Path, general: Arc<dyn MediaSource>) -> Arc<dyn Med
     let Some(what) = own_still(path) else {
         return general;
     };
+    let video = general.info().video.as_ref();
     Arc::new(Still {
         path: path.to_path_buf(),
         what,
+        keeps: !video.is_some_and(|video| is_large((video.width, video.height))),
         info: general.info().clone(),
         general: Some(general),
         made: OnceLock::new(),
+        used: Mutex::default(),
     })
 }
 
@@ -77,41 +94,95 @@ pub(crate) fn open(
     let image = what
         .read(path)
         .map_err(|error| TranscodeError::Decode(error.to_string()))?;
-    let info = MediaInfo {
-        name: name.to_owned(),
-        kind: MediaKind::Still,
-        duration: Tick(STILL_SECONDS.saturating_mul(TICKS_PER_SECOND)),
-        video: Some(VideoStreamInfo {
-            width: image.width,
-            height: image.height,
-            frame_rate: FrameRate {
-                num: 30_000,
-                den: 1001,
-            },
-            par: (1, 1),
-            codec: codec.to_owned(),
-            pixel_format: "RGB 8-bit".to_owned(),
-            color: ColorInfo::SRGB_FULL,
-            has_alpha: image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255),
-            bitrate: None,
-            hdr: None,
-            color_assumed: None,
-        }),
-        audio_streams: Vec::new(),
-        container: "Image".to_owned(),
-        start_timecode: None,
-        file_size: std::fs::metadata(path).ok().map(|file| file.len()),
-    };
-    Ok(Some(Arc::new(Still {
-        path: path.to_path_buf(),
-        what,
-        info,
-        general: None,
-        made: OnceLock::from(Some(Arc::new(frame(image)))),
-    })))
+    let keeps = !is_large((image.width, image.height));
+    Ok(Some(Arc::new(Still::of(
+        name,
+        path,
+        (what, codec),
+        image,
+        keeps,
+    ))))
+}
+
+/// The picture `name` at `path`, which the media reader refuses, as a menu takes it (M6.1046): a photo of more than
+/// 512 MB decoded (200 megapixels, made smaller while it is read), a TIFF with a palette or in Lab. `None` when a menu
+/// does not take it either.
+pub(crate) fn as_in_a_menu(name: &str, path: &Path) -> Option<Arc<dyn MediaSource>> {
+    if !disccraft_photo::is_flat_picture(path) {
+        return None;
+    }
+    let image = disccraft_photo::load_image(path).ok()?;
+    let what = (OwnStill::Profiled, "Image");
+    // (Kept, smaller than the file says: it could not be read again as it is.)
+    Some(Arc::new(Still::of(name, path, what, image, true)))
 }
 
 impl Still {
+    /// The picture `image` read of the file `name` at `path`, as a source of `codec` that `keeps` it or not.
+    fn of(
+        name: &str,
+        path: &Path,
+        (what, codec): (OwnStill, &str),
+        image: Image8,
+        keeps: bool,
+    ) -> Self {
+        let info = MediaInfo {
+            name: name.to_owned(),
+            kind: MediaKind::Still,
+            duration: Tick(STILL_SECONDS.saturating_mul(TICKS_PER_SECOND)),
+            video: Some(VideoStreamInfo {
+                width: image.width,
+                height: image.height,
+                frame_rate: FrameRate {
+                    num: 30_000,
+                    den: 1001,
+                },
+                par: (1, 1),
+                codec: codec.to_owned(),
+                pixel_format: "RGB 8-bit".to_owned(),
+                color: ColorInfo::SRGB_FULL,
+                has_alpha: image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255),
+                bitrate: None,
+                hdr: None,
+                color_assumed: None,
+            }),
+            audio_streams: Vec::new(),
+            container: "Image".to_owned(),
+            start_timecode: None,
+            file_size: std::fs::metadata(path).ok().map(|file| file.len()),
+        };
+        let picture = Arc::new(frame(image));
+        let used = Mutex::new(Arc::downgrade(&picture));
+        let made = OnceLock::new();
+        if keeps {
+            let _ = made.set(Some(picture));
+        } else {
+            *OPENED.lock().unwrap_or_else(PoisonError::into_inner) = Some(picture);
+        }
+        Self {
+            path: path.to_path_buf(),
+            what,
+            info,
+            general: None,
+            made,
+            keeps,
+            used,
+        }
+    }
+
+    /// The picture, read when it is not there.
+    fn picture(&self) -> Option<Arc<VideoFrame>> {
+        if self.keeps {
+            return self.made.get_or_init(|| self.make()).clone();
+        }
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        let picture = used.upgrade().or_else(|| self.make())?;
+        *used = Arc::downgrade(&picture);
+        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = opened.take_if(|opened| Arc::ptr_eq(opened, &picture));
+        Some(picture)
+    }
+
     /// The picture in sRGB, when the file can be decoded here and is as large as the media reader says.
     fn make(&self) -> Option<Arc<VideoFrame>> {
         let image = self.what.read(&self.path).ok()?;
@@ -121,6 +192,11 @@ impl Still {
             .is_some_and(|video| (video.width, video.height) == (image.width, image.height))
             .then(|| Arc::new(frame(image)))
     }
+}
+
+/// Whether a picture of `size` is too large to be kept.
+fn is_large((width, height): (u32, u32)) -> bool {
+    u64::from(width) * u64::from(height) >= disccraft_photo::LARGE_PICTURE
 }
 
 /// `image` as a frame in sRGB.
@@ -141,8 +217,8 @@ impl MediaSource for Still {
     }
 
     fn video_frame(&self, req: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
-        match (self.made.get_or_init(|| self.make()), &self.general) {
-            (Some(frame), _) => Ok(frame.clone()),
+        match (self.picture(), &self.general) {
+            (Some(frame), _) => Ok(frame),
             (None, Some(general)) => general.video_frame(req),
             (None, None) => Err(MediaError::Decode(format!(
                 "{}: cannot be decoded",
@@ -257,6 +333,58 @@ mod tests {
         );
     }
 
+    /// M6.1081: a PNG whose gamma is 1.8 (an old Mac's) has the same colours as a title's slide as in a menu, where its
+    /// numbers had been taken for sRGB's, and what was made of it before is made again.
+    #[test]
+    fn a_title_s_png_has_the_colours_it_notes() {
+        let dir = disccraft_test_support::TempDir::new("transcode-still-noted").unwrap();
+        let write = |name: &str, gamma: f32| {
+            let path = dir.path().join(name);
+            let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), 8, 8);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_source_gamma(png::ScaledFloat::new(gamma));
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[200, 40, 40].repeat(64)).unwrap();
+            writer.finish().unwrap();
+            path
+        };
+        for (path, noted, expected) in [
+            (write("mac.png", 1.0 / 1.8), true, [210, 53, 53]),
+            (write("plain.png", 1.0 / 2.2), false, [200, 40, 40]),
+        ] {
+            assert_eq!(super::has_own_colours(&path), noted);
+            let image = disccraft_photo::load_image(&path).unwrap();
+            let off = |(got, expected): (&u8, u8)| got.abs_diff(expected);
+            assert!(image.rgba.iter().zip(expected).map(off).all(|off| off <= 2));
+            if noted {
+                assert_eq!(shown(&path).0, image);
+            }
+        }
+    }
+
+    /// M6.1079: a large picture is read again when nobody has it any more, instead of being kept with its source.
+    #[test]
+    fn a_large_picture_is_not_kept() {
+        let dir = disccraft_test_support::TempDir::new("transcode-still-large").unwrap();
+        let path = dir.path().join("red.tif");
+        std::fs::write(&path, cmyk_tiff([0, 200, 200, 20])).unwrap();
+        for (keeps, size) in [(true, (5_999, 4_000)), (false, (6_000, 4_000))] {
+            assert_eq!(super::is_large(size), !keeps);
+            let what = (OwnStill::Cmyk, "Image");
+            let image = OwnStill::Cmyk.read(&path).unwrap();
+            let still = super::Still::of("red.tif", &path, what, image, keeps);
+            let (one, other) = (still.picture().unwrap(), still.picture().unwrap());
+            assert!(
+                std::sync::Arc::ptr_eq(&one, &other),
+                "shared while it is in use"
+            );
+            let gone = std::sync::Arc::downgrade(&one);
+            drop((one, other));
+            assert_eq!(gone.upgrade().is_some(), keeps);
+            assert!(still.picture().is_some());
+        }
+    }
+
     /// M6.797: a HEIC and an AVIF picture are stills as any other.
     #[test]
     fn heic_and_avif_pictures_open() {
@@ -286,5 +414,53 @@ mod tests {
             std::fs::write(&path, &whole[..length]).unwrap();
             assert!(Source::open(&path).is_err(), "{length} bytes");
         }
+    }
+
+    /// M6.1046: a TIFF of a palette's colours (a scan of a drawing), which the media reader refuses and a menu takes, is a
+    /// title's still and a slide too.
+    #[test]
+    fn a_tiff_with_a_palette_is_a_still() {
+        let dir = disccraft_test_support::TempDir::new("still-palette").unwrap();
+        // 8 x 4 pixels of the colours 0 (the left half) and 1: (200, 40, 60) and (20, 160, 220).
+        let mut file = b"II*\0\x08\0\0\0".to_vec();
+        let tags: [(u16, u16, u32, u32); 10] = [
+            (256, 3, 1, 8),
+            (257, 3, 1, 4),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 3),
+            (273, 4, 1, 134),
+            (277, 3, 1, 1),
+            (278, 3, 1, 4),
+            (279, 4, 1, 32),
+            (320, 3, 768, 166),
+        ];
+        file.extend((tags.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in tags {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(count.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        assert_eq!(file.len(), 134);
+        for _ in 0..4 {
+            file.extend([0, 0, 0, 0, 1, 1, 1, 1]);
+        }
+        // All reds, then all greens, then all blues, 16 bits each.
+        for [first, second] in [[200u16, 20], [40, 160], [60, 220]] {
+            let mut levels = vec![0u16; 256];
+            (levels[0], levels[1]) = (first * 257, second * 257);
+            file.extend(levels.into_iter().flat_map(u16::to_le_bytes));
+        }
+        let path = dir.join("palette.tif");
+        std::fs::write(&path, &file).unwrap();
+        let (_, _, rgb) = crate::first_frame(&path).unwrap();
+        let at = |x: usize| <[u8; 3]>::try_from(&rgb[(240 * 720 + x) * 3..][..3]).unwrap();
+        assert_eq!((at(150), at(570)), ([200, 40, 60], [20, 160, 220]));
+        // A file that is no picture is still refused.
+        let path = dir.join("broken.tif");
+        std::fs::write(&path, &file[..100]).unwrap();
+        assert!(crate::first_frame(&path).is_err());
     }
 }

@@ -10,7 +10,7 @@
 use super::always_enabled;
 use crate::params::opt_str;
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{DiscKind, Project, Timeline};
+use disccraft_project::{DiscKind, MenuId, Project, Timeline};
 use disccraft_vm::{
     BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, Registers, Vm,
     load_bdmv_from, load_video_ts_from,
@@ -155,7 +155,33 @@ impl BdPreview {
         })
     }
 
+    /// The state with the menu's button `number` (as [`Self::state`] counts them, from 1) selected; `None` without a
+    /// menu on screen or such a button.
+    fn with_button(&self, number: u8) -> Option<BdState> {
+        let vm = BdVm::restore(&self.disc, self.state.clone());
+        let (menu, view) = vm.menu()?;
+        let id = menu
+            .pages
+            .get(usize::from(view.page))?
+            .buttons
+            .iter()
+            .filter(|button| button.id < disccraft_build::PAGE_PICTURE_BUTTON)
+            .nth(usize::from(number).checked_sub(1)?)?
+            .id;
+        let mut state = self.state.clone();
+        state.menu.as_mut()?.button = id;
+        Some(state)
+    }
+
     fn press(&mut self, key: &str) -> Result<(), String> {
+        // M6.1002: a digit is the button of that number, pressed.
+        if let Some(number) = button_digit(key) {
+            let Some(state) = self.with_button(number) else {
+                return Ok(());
+            };
+            self.state = state;
+            return self.press("enter");
+        }
         let mut vm = BdVm::restore(&self.disc, self.state.clone());
         let result = match key {
             "up" => vm.press(Key::Up),
@@ -335,15 +361,15 @@ impl Default for Preview {
 /// ポップアップメニュー（M6.579。なければリモートメニュー）が「Blu-ray のポップアップメニューに設定」した
 /// ボタンのあるメニューなら（`Project::timeline_popup`）、そのページの PGCN
 /// （メニューの順。ページがまとめてポップアップになるメニューは全ページ、最初のページが先。そうでなければその
-/// メニューだけ）。スライドショーにはない（空）。チャプター再生リストは、元のタイムラインのもの（M6.849）。DVD では
-/// 空。
+/// メニューだけ）。スライドショーは、リモートメニューがポップアップのとき（`Project::slideshow_popup`、M6.942）。
+/// チャプター再生リストは、元のタイムラインのもの（M6.849）。DVD では空。
 fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
     if project.settings.kind != DiscKind::BluRay {
         return Vec::new();
     }
     let groups = disccraft_build::popup_page_groups(project);
     let pgcn = |index: usize| u16::try_from(index.saturating_add(1)).ok();
-    let popup = |timeline: &Timeline| match project.timeline_popup(timeline) {
+    let pages = |popup: Option<MenuId>| match popup {
         Some(id) => {
             project
                 .menus
@@ -361,6 +387,7 @@ fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
         }
         None => Vec::new(),
     };
+    let popup = |timeline: &Timeline| pages(project.timeline_popup(timeline));
     let lists = project
         .chapter_playlists
         .values()
@@ -369,7 +396,12 @@ fn popup_menus(project: &Project) -> Vec<Vec<u16>> {
         .timelines
         .values()
         .map(popup)
-        .chain(project.slideshows.values().map(|_| Vec::new()))
+        .chain(
+            project
+                .slideshows
+                .values()
+                .map(|show| pages(project.slideshow_popup(show))),
+        )
         .chain(lists)
         .collect()
 }
@@ -519,12 +551,18 @@ impl Preview {
 
     /// リモコンキーを送る。`finish` はタイトルを終わらせる。Blu-ray では、ポップアップメニューのあるタイトルの
     /// 再生中に `menu`（`popup`）でそのポップアップを映像の上に出し、出ている間はキーがポップアップに行く。
+    ///
+    /// M6.1002: `1`〜`9` は出ているメニュー（ポップアップも）のその番号のボタンを選んで決定する（Encore のプレビューの
+    /// 数字のキー。プレーヤーのリモコンの数字と同じ）。メニューが出ていない、その番号のボタンがないときは何もしない。
     pub(crate) fn press(&mut self, key: &str) -> Result<(), String> {
         if let Some(bd) = self.bd.as_mut() {
             return bd.press(key);
         }
         if self.model.is_none() {
             return Err("preview is not open".to_string());
+        }
+        if let Some(number) = button_digit(key) {
+            return self.press_button(number);
         }
         if let Some((pgcn, button)) = self.popup
             && self.press_in_popup(key, pgcn, button)?
@@ -572,6 +610,37 @@ impl Preview {
 
         self.location = *vm.location();
         self.registers = vm.registers();
+        Ok(())
+    }
+
+    /// The digit `number` on the remote ([`Self::press`]).
+    fn press_button(&mut self, number: u8) -> Result<(), String> {
+        let model = self.model.as_ref().ok_or("preview is not open")?;
+        let there = |location| Vm::restore(model, location).is_ok();
+        if let Some((pgcn, _)) = self.popup {
+            let button = number;
+            if there(Location::Menu { pgcn, button }) {
+                self.popup = Some((pgcn, button));
+                return self.press("enter");
+            }
+            return Ok(());
+        }
+        let wanted = match self.location {
+            Location::Menu { pgcn, .. } => Location::Menu {
+                pgcn,
+                button: number,
+            },
+            Location::VtsMenu { vts, pgcn, .. } => Location::VtsMenu {
+                vts,
+                pgcn,
+                button: number,
+            },
+            Location::Title { .. } | Location::Stopped => return Ok(()),
+        };
+        if there(wanted) {
+            self.location = wanted;
+            return self.press("enter");
+        }
         Ok(())
     }
 
@@ -722,6 +791,13 @@ fn location_value(location: Location) -> Value {
     }
 }
 
+/// The button a digit of the remote names: "1" to "9".
+fn button_digit(key: &str) -> Option<u8> {
+    key.parse()
+        .ok()
+        .filter(|number| key.len() == 1 && (1..=9).contains(number))
+}
+
 pub(crate) const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         id: "preview.open",
@@ -738,7 +814,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Remote Control Key",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"}"#,
+        params: r#"{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}"#,
         enabled: enabled_open,
         run: run_key,
         journal: false,
@@ -1097,6 +1173,38 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1002: a digit presses the menu's button of that number, as on a player's remote; a digit without a button,
+    /// and one while a title plays, does nothing.
+    #[test]
+    fn a_digit_presses_the_button_of_its_number() -> Result<(), Box<dyn Error>> {
+        let mut disc = sample_disc();
+        // The second button: JumpSS VMGM pgcn 1 (the menu again), the first: the title.
+        if let Some(button) = disc
+            .vmgm
+            .first_mut()
+            .and_then(|menu| menu.buttons.get_mut(1))
+        {
+            button.command = [0x30, 0x06, 0x00, 0x01, 0x00, 0xC0, 0x00, 0x00];
+        }
+        let mut preview = Preview::with_model(disc)?;
+        preview.press("3")?;
+        assert_eq!(
+            location_of(&preview.state()),
+            Some(Location::Menu { pgcn: 1, button: 1 })
+        );
+        preview.press("1")?;
+        let title = Some(Location::Title {
+            title: 1,
+            chapter: 1,
+        });
+        assert_eq!(location_of(&preview.state()), title);
+        preview.press("2")?;
+        assert_eq!(location_of(&preview.state()), title);
+        assert!(preview.press("0").is_err());
+        assert!(preview.press("12").is_err());
+        Ok(())
+    }
+
     #[test]
     fn preview_tracks_the_remote() -> Result<(), Box<dyn Error>> {
         let mut preview = Preview::with_model(sample_disc())?;
@@ -1433,9 +1541,17 @@ mod tests {
         // M6.849: a title each for the timeline, a slideshow (without a pop-up) and a chapter playlist of the timeline
         // (with its pop-up).
         let mut more = session.project.clone();
-        let _ = more.add_slideshow(None)?;
+        let slides = more.add_slideshow(None)?;
         let _ = more.add_chapter_playlist(timeline, None)?;
         assert_eq!(super::popup_menus(&more), vec![vec![1], vec![], vec![1]]);
+        // M6.942: the slideshow's remote menu is the pop-up.
+        if let Some(found) = more.slideshow_mut(slides) {
+            found.menu_remote = Link::Menu {
+                id: popup,
+                button: None,
+            };
+        }
+        assert_eq!(super::popup_menus(&more), vec![vec![1], vec![1], vec![1]]);
 
         let state = session.execute("preview.open", &json!({}))?;
         let _ = std::fs::remove_dir_all(&dir);
@@ -2065,6 +2181,19 @@ mod tests {
             assert_eq!(
                 state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
                 Some(1)
+            );
+            // M6.1002: the digits: the menu's third button is not there, its second goes to the second chapter.
+            let state = session.execute("preview.key", &json!({ "key": "3" }))?;
+            assert_eq!(
+                state.pointer("/location/menu/pgcn").and_then(Value::as_u64),
+                Some(1)
+            );
+            let state = session.execute("preview.key", &json!({ "key": "2" }))?;
+            assert_eq!(
+                state
+                    .pointer("/location/title/chapter")
+                    .and_then(Value::as_u64),
+                Some(2)
             );
         }
         Ok(())

@@ -75,6 +75,7 @@ fn an_interrupted_build_leaves_nothing_half_made() {
     a_folder_stopped_while_transcoding_keeps_the_disc_before(dir.path(), &video, DiscKind::BluRay);
     saving_elsewhere_waits_for_the_build(dir.path(), &video);
     a_folder_that_cannot_be_written_is_no_disc(dir.path(), &video);
+    an_image_s_disc_folder_that_fails_does_not_stay(dir.path(), &video);
     a_folder_whose_rom_content_is_cut_short_is_no_disc(dir.path(), &video, DiscKind::Dvd);
     a_folder_whose_rom_content_is_cut_short_is_no_disc(dir.path(), &video, DiscKind::BluRay);
 }
@@ -228,6 +229,30 @@ fn a_folder_that_cannot_be_written_is_no_disc(dir: &Path, video: &Path) {
     .unwrap();
     assert!(!transcoded, "the clip was transcoded again");
     assert!(blocker.is_file());
+}
+
+/// M6.1102: an image (and a DDP image) is made from a disc folder beside it. One that cannot be written to its end leaves
+/// none of it: it stayed, as large as the disc, whenever such a build was stopped. The transcodes stay.
+fn an_image_s_disc_folder_that_fails_does_not_stay(dir: &Path, video: &Path) {
+    let rom = dir.join("image-rom");
+    std::fs::create_dir_all(&rom).unwrap();
+    let project = project(video, DiscKind::Dvd, &rom);
+    for (output, name) in [(OutputKind::Iso, "fails.iso"), (OutputKind::Ddp, "fails")] {
+        // (The last file cannot be written: a folder stands where it goes.)
+        let made_from = dir.join("fails.files");
+        std::fs::create_dir_all(made_from.join("VIDEO_TS").join("VIDEO_TS.IFO")).unwrap();
+        let options = BuildOptions {
+            output,
+            path: dir.join(name),
+            cache: None,
+            audio_language: None,
+            project_cache: None,
+        };
+        let error = build(&project, &options).unwrap_err();
+        assert!(error.contains("VIDEO_TS.IFO"), "{error}");
+        assert!(!made_from.join("VIDEO_TS").exists(), "{name}: it stays");
+        assert!(made_from.is_dir(), "{name}: the transcodes went, too");
+    }
 }
 
 /// M6.684: an image whose writing fails part way (here a ROM content file gone once the image is begun) leaves the

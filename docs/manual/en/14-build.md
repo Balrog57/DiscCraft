@@ -17,11 +17,11 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 | Field | Description |
 |---|---|
 | Format / Output | DVD / Blu-ray, **Disc** (write to a recorder's disc), Folder (`VIDEO_TS` / `BDMV`), ISO Image, and for DVD also **DDP Image** (for pressing) |
-| Build | Start the build. When pressed, it first saves the project and runs checks |
+| Build | Start the build. When pressed, it first saves the project and runs checks. A project that cannot be saved is not built: a dialog says why |
 | Source | The current project, or a previously created **Disc image** / **Disc folder** (the list has those the output can be made from: [14.6](#146-about-output)). Enter its path in the field below the list or choose it via **Browse…** |
 | Destination | The location to export to. If empty, it creates files in the faint text location (next to the project) ([14.2](#142-destination)) |
 | Disc Info | Usage bar, disc name, size, DVD-ROM / BD-ROM Content ([14.3](#143-disc-info)) |
-| Layer Break | Only for DVD-9. Automatic / Manual. For manual, set it via the timeline and position (timecode / frames / seconds, **Playhead**) |
+| Layer Break | Only for DVD-9. Automatic / Manual. For manual, set it via the timeline and position (timecode / frames / seconds, **Playhead**). It stays on its picture when clips are trimmed, moved or deleted, and goes back to Automatic when that picture or the timeline is deleted |
 | Region Code | Only for DVD. **Valid**: All regions / Custom (1–8) and **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Parental Control | Only for Blu-ray. **Parental level** ([14.4](#144-region-and-parental-level)) |
 | Project Check | Check results (the same rows as the Check Project window) |
@@ -51,8 +51,11 @@ field (the **Custom size** field in the disc's Properties).
 >   Blu-ray BDXL (1 GiB = 1,073,741,824 bytes). Larger DVDs are DVD9
 > - Sizes are displayed in binary MiB and GiB (1 MiB = 1,048,576 bytes). Names like 4.7 GB for disc types use the
 >   manufacturer's notation (billions of bytes)
-> - Usage includes the overhead added by multiplexing video and audio (approx. 2%). This appears in orange on the bar
->   and as a separate item in the row (hover over the row to see the full breakdown)
+> - Usage includes the overhead added by multiplexing video and audio (approx. 2% on a DVD, 6% on an SD Blu-ray). This
+>   appears in orange on the bar and as a separate item in the row (hover over the row to see the full breakdown)
+> - Menus and subtitles count too. A moving menu takes about 0.8 MB a second on DVDs and SD Blu-rays, and about 2 MB on HD
+>   Blu-rays (3 MB in MPEG-2). A still menu takes about 0.2 MB a page, or 1.4 MB in HD. What they take beyond 0.5% of the
+>   disc comes off the video converted at the automatic bit rate
 > - For DVD9 with a manual Layer Break, rows appear for each layer. Layer 0 goes up to the break, with a maximum of
 >   2,086,912 sectors (4,076 MiB); Layer 1 must be less than or equal to Layer 0. If it does not fit, the project check
 >   warns
@@ -113,7 +116,12 @@ until the build finishes (including key operations and file drops).
 > - Use **Cancel** to stop the build at the next picture
 > - Completed conversions remain for the next build
 > - The window can be minimized: On Windows, the taskbar button shows a moving bar during the build, a red bar on
->   failure, and flashes when the build finishes while the window is not in the foreground
+>   failure, and flashes when the build finishes while the window is not in the foreground. A disc is written while it
+>   is minimized too
+> - Before it starts, a build that needs more room than the drive has free asks whether to go on
+> - The computer does not go to sleep until the build is finished (a closed lid still puts it to sleep, and so does
+>   **Sleep** chosen by hand on Windows and macOS). On Linux this needs systemd or elogind (the Flatpak asks the desktop
+>   instead), and you at the computer itself, not over SSH
 > - If the build fails, the dialog explains why (use **Copy** to copy errors to the clipboard)
 > - Errors also remain in "Result"
 
@@ -125,12 +133,15 @@ until the build finishes (including key operations and file drops).
   conversion is skipped from the second time on, and folder and ISO builds use the same ones). The destination gets
   only the disc, and the `disccraft-cache` an earlier build left there is removed. A project not saved yet keeps them
   in `disccraft-cache` at the destination and moves them beside the project file when it is first saved. **Save As**
-  under another name or in another folder takes the cache along (not to another drive: the next build converts again). When a build goes through, what it did not use (conversions made before a
+  under another name or in another folder takes the cache along (not to another drive: the next build converts again).
+  A project in a folder that can only be read keeps them at the destination, too. When a build goes through, what it did not use (conversions made before a
   setting changed, conversions of assets taken out of the project) is removed from there. Use the command line
   `--cache` to place them elsewhere and share them (nothing is removed from a shared cache)
 - ISO is UDF + ISO 9660. On Windows, double-clicking in Explorer mounts it. The disc folder is built alongside
-  (`<Name>.files`) and made into the image, then removed once the image is written (it would be as large as the ISO;
-  for a project not saved yet, the converted assets in `disccraft-cache` stay there). The Monitor plays a built image by reading inside it
+  (`<Name>.files`) and made into the image. Each of its files is removed as soon as it is in the image, and the large clips
+  of a Blu-ray (64 MB and more) are written into the image only, so the drive needs room for the disc once, and for a DVD
+  1 GB more (for a project not saved yet, the converted assets in `disccraft-cache` stay in that folder). The Monitor plays
+  a built image by reading inside it
 - If you specify a Layer Break for a DVD-9 image, a record is saved in `<Name>.layerbreak.txt` at the same location. To
   match dual-layer discs, the break is placed at the start of a 16-sector block: if the break cell starts elsewhere,
   that title set is shifted back several sectors within the image (the build of the VIDEO_TS folder is not shifted). The

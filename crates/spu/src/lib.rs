@@ -17,7 +17,7 @@ mod encode;
 mod rle;
 
 pub use changes::{ColumnChange, LineChange, changed_color_positions};
-pub use decode::decode_spu;
+pub use decode::{Look, decode_looks, decode_spu};
 pub use encode::encode_spu;
 
 pub(crate) const MAX_SPU_SIZE: usize = 53_220;

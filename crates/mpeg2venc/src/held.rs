@@ -7,8 +7,8 @@
 //! in its own group when that stays short enough for the disc, else in groups before it, each with a copy of it.
 
 use super::opening::{
-    FRAME_PICTURE, Headers, TYPE_I, close_first_gop, headers, macroblocks, repeat_picture,
-    set_flags,
+    FRAME_PICTURE, Headers, TYPE_I, close_first_gop, headers, macroblocks, renumber,
+    repeat_picture, set_flags,
 };
 
 /// The most pictures held: three seconds at 60 a second.
@@ -25,7 +25,7 @@ pub struct HeldPicture {
 
 /// The first group of pictures of an MPEG-2 stream, `gop` (decoding order, each picture with the headers before it and
 /// one picture after the group's, if there is one), with `held` pictures more shown before it that repeat its I picture.
-/// A group is at most `longest` pictures long, when the stream's are. The pictures are given in decoding order: `held`
+/// A group is shown for at most `longest` frames, when the stream's are. The pictures are given in decoding order: `held`
 /// more than the group's `count`, whose other pictures are as they were.
 ///
 /// `None` when it cannot be done: the group does not start with a sequence header, a group header and an I picture, it
@@ -73,7 +73,13 @@ pub fn hold_start(
     if held > 0 {
         set_flags(&mut first, &intra, plain)?;
     }
-    if held.saturating_add(count) <= longest || held == 0 {
+    // (M6.1033: in fields, as a disc counts: four pictures of film with pulldown are shown for ten.)
+    let fields = pictures.iter().try_fold(0_usize, |fields, unit| {
+        let repeated = headers(unit)?.repeat_first_field;
+        fields.checked_add(2)?.checked_add(usize::from(repeated))
+    })?;
+    let together = held.saturating_mul(2).saturating_add(fields);
+    if together <= longest.saturating_mul(2) || held == 0 {
         // In the group itself: the I picture first, its pictures numbered on.
         out.push(HeldPicture {
             data: first,
@@ -83,7 +89,11 @@ pub fn hold_start(
             out.push(repeat(number, if number == held { own } else { plain })?);
         }
         for mut unit in pictures.into_iter().skip(1) {
-            renumber(&mut unit, u16::try_from(held).ok()?)?;
+            let found = headers(&unit)?;
+            let number = found
+                .temporal_reference
+                .checked_add(u16::try_from(held).ok()?)?;
+            renumber(&mut unit, &found, number)?;
             out.push(HeldPicture {
                 data: unit,
                 starts_gop: false,
@@ -120,20 +130,6 @@ pub fn hold_start(
             }),
     );
     Some(out)
-}
-
-/// Adds `by` to the temporal reference of the picture in `unit`.
-fn renumber(unit: &mut [u8], by: u16) -> Option<()> {
-    let found = headers(unit)?;
-    let number = found.temporal_reference.checked_add(by)?;
-    if number > 0x3FF {
-        return None;
-    }
-    let [high, low] = (number << 6).to_be_bytes();
-    *unit.get_mut(found.picture)? = high;
-    let byte = unit.get_mut(found.picture.checked_add(1)?)?;
-    *byte = (*byte & 0x3F) | low;
-    Some(())
 }
 
 /// Whether a decoder's buffer has the I picture in `unit`, `columns` macroblocks wide, whole again `frames` frames after

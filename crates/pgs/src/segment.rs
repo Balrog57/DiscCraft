@@ -294,6 +294,9 @@ pub struct CompositionObject {
 /// The composition object flag of [`CompositionObject::forced`] (forced_on_flag; 0x80 is object_cropped_flag).
 const FORCED_ON: u8 = 0x40;
 
+/// The composition flag of [`Composition::palette_update`].
+const PALETTE_UPDATE: u8 = 0x80;
+
 /// A presentation composition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composition {
@@ -305,6 +308,8 @@ pub struct Composition {
     pub number: u16,
     /// Composition state.
     pub state: u8,
+    /// M6.943: only the palette changes (palette_update_flag): what is on the screen stays, in its new colours.
+    pub palette_update: bool,
     /// Palette id.
     pub palette_id: u8,
     /// Composition objects.
@@ -321,6 +326,32 @@ pub fn name_frame_rate(data: &mut [u8], code: u8) {
     }
 }
 
+/// M6.941: counts the compositions of `segments` from 0, in their order: a player takes one that has the number of the one
+/// before it for the same and may leave it out, and the sets of a disc's own subtitles come with the numbers they had there
+/// (two files joined on a timeline each count from 0). An acquisition point that repeats what is shown keeps its number.
+pub fn number_compositions<'a>(segments: impl IntoIterator<Item = &'a mut Vec<u8>>) {
+    /// The state of a set that brings again what is shown, for a player that starts there.
+    const ACQUISITION_POINT: u8 = 0x40;
+    let mut last: Option<([u8; 2], u16)> = None;
+    for data in segments {
+        if data.first() != Some(&PCS_TYPE) {
+            continue;
+        }
+        let state = data.get(10).copied().unwrap_or(0);
+        let Some(number) = data.get_mut(8..).and_then(|at| at.first_chunk_mut::<2>()) else {
+            continue;
+        };
+        let own = *number;
+        let counted = match last {
+            None => 0,
+            Some((before, counted)) if before == own && state == ACQUISITION_POINT => counted,
+            Some((_, counted)) => counted.wrapping_add(1),
+        };
+        *number = counted.to_be_bytes();
+        last = Some((own, counted));
+    }
+}
+
 /// Build a presentation composition segment (PCS).
 pub fn pcs(c: &Composition) -> Result<Vec<u8>, PgsError> {
     let count = u8::try_from(c.objects.len()).map_err(|_| err("too many composition objects"))?;
@@ -331,7 +362,11 @@ pub fn pcs(c: &Composition) -> Result<Vec<u8>, PgsError> {
     body.push(0x10);
     body.extend_from_slice(&c.number.to_be_bytes());
     body.push(c.state);
-    body.push(0x00);
+    body.push(if c.palette_update {
+        PALETTE_UPDATE
+    } else {
+        0x00
+    });
     body.push(c.palette_id);
     body.push(count);
 
@@ -399,6 +434,7 @@ mod tests {
             height: 5,
             number: 6,
             state: 0x80,
+            palette_update: false,
             palette_id: 0,
             objects: vec![CompositionObject {
                 object_id: 7,

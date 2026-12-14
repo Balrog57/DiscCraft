@@ -454,12 +454,19 @@ fn dvd_image(
             layer::set_title_set_starts(&dir, &placing.moved)?;
             placing = place_files(&folder.main, &files)?;
         }
-        let sectors = write_dvd_files(&placing.files, content, label, image, &placing.before)?;
+        // M6.1010: the break is settled before the image is written (it was written again for one that was moved).
+        let placed = layer::Placed::new(&placing.files, &placing.before, content)?;
+        // (The files are the user's, and stay.)
+        let kept = |_: &Path| {};
+        let before = (&placing.before[..], &kept as &dyn Fn(&Path));
+        let write = || write_dvd_files(&placing.files, content, label, image, before);
+        let sectors = placed.sectors();
         if sectors <= SINGLE_LAYER_SECTORS {
+            let sectors = write()?;
             let _ = std::fs::remove_file(note);
             return Ok((sectors, None));
         }
-        let starts = layer::iso_cell_starts_by_vts(image, &folder.main)?;
+        let starts = layer::cell_starts_by_vts(&placed, &folder.main)?;
         let sectors_only: Vec<u32> = starts.iter().map(|(_, sector)| *sector).collect();
         let sector = choose_layer_break(sectors, &sectors_only).ok_or_else(|| {
             "the disc needs two layers, but no cell boundary of its video fits the layer break"
@@ -475,8 +482,8 @@ fn dvd_image(
                 requested_90k: None,
             };
             // The video standard only says the time of a break's place, which a folder's does not have.
-            std::fs::write(note, layer::note_text(&found, VideoStandard::Ntsc))
-                .map_err(|e| format!("{}: {e}", note.display()))?;
+            let sectors = write()?;
+            layer::write_note(note, &found, VideoStandard::Ntsc)?;
             return Ok((sectors, Some(found)));
         }
         let vts = starts
@@ -573,11 +580,7 @@ fn image_files(kind: DiscKind, image: &Path) -> Result<(ImageSource, Listing), S
 /// Whether a name is longer than a folder takes: 255 UTF-16 units on Windows and macOS, 255 bytes elsewhere (M6.903: it
 /// was bytes everywhere, so a Japanese name of 86 characters, which an image holds, was refused).
 fn too_long(name: &str) -> bool {
-    if cfg!(any(windows, target_os = "macos")) {
-        name.encode_utf16().count() > 255
-    } else {
-        name.len() > 255
-    }
+    disccraft_project::name_units(name) > disccraft_project::MOST_NAME_UNITS
 }
 
 /// Whether Windows takes a name for a device (what is written to `NUL` is gone).

@@ -37,6 +37,18 @@ impl Timeline {
             .saturating_sub(1)
     }
 
+    /// The presented frame showing at `time` ([`Self::frame_at`]), when it starts and when the next one does (the last one:
+    /// when the video ends). Of frames that start at the same time the last one is shown.
+    pub(crate) fn shown_at(&self, time: Tick) -> Option<(usize, Tick, Tick)> {
+        let frame = self.frame_at(time);
+        let next = self.starts.get(frame.saturating_add(1));
+        Some((
+            frame,
+            *self.starts.get(frame)?,
+            *next.unwrap_or(&self.duration),
+        ))
+    }
+
     /// The timeline from the presented frames' durations in fields; `None` when there are no frames.
     pub(crate) fn from_fields(fields: &[u32], rate: FrameRate) -> Option<Self> {
         let mut starts = Vec::with_capacity(fields.len());
@@ -75,6 +87,29 @@ impl Timeline {
         Some(Self {
             starts: pts.iter().map(|&value| to_tick(value)).collect(),
             duration: to_tick(last + (last - before_last)),
+        })
+    }
+
+    /// M6.1019: [`Timeline::from_pts_since`] of clips joined by copying. Two frames may have the same time (one clip may
+    /// start with the last picture of the one before it): the second one is shown. A frame counts as shown a millisecond
+    /// early, as the times of frames of film's rate are rounded ones.
+    pub(crate) fn of_joined(pts: &[Option<i64>], origin: i64) -> Option<Self> {
+        let pts: Vec<i64> = pts.iter().copied().collect::<Option<_>>()?;
+        let (&first, &last) = (pts.first()?, pts.last()?);
+        if first < origin || !pts.is_sorted() {
+            return None;
+        }
+        // The last frame lasts as long as the last one of another time before it.
+        let before_last = *pts.iter().rev().find(|time| **time != last)?;
+        let to_tick = |value: i64| value.saturating_sub(origin).saturating_mul(TICKS_PER_90K);
+        Some(Self {
+            starts: pts
+                .iter()
+                .map(|&value| Tick(to_tick(value).saturating_sub(EARLY)))
+                .collect(),
+            duration: Tick(to_tick(
+                last.saturating_add(last.saturating_sub(before_last)),
+            )),
         })
     }
 
@@ -489,6 +524,26 @@ mod tests {
         let timeline = Timeline::from_fields(&[2; 30], NTSC).unwrap();
         assert_eq!(timeline.duration(), NTSC.tick_of(30));
         assert!(!timeline.is_uneven(NTSC));
+    }
+
+    /// M6.1019: clips of three pictures of 25 a second: the second one starts on the last picture of the first, the third
+    /// one 0.6 of a picture after the end of the second.
+    #[test]
+    fn clips_joined_by_copying_are_shown_at_their_times() {
+        let pts = [0, 3600, 7200, 7200, 10_800, 14_400, 20_160, 23_760, 27_360].map(Some);
+        assert_eq!(Timeline::from_pts(&pts), None);
+        let timeline = Timeline::of_joined(&pts, 0).unwrap();
+        assert_eq!(timeline.duration(), Tick(30_960 * super::TICKS_PER_90K));
+        let shown = |time: i64| timeline.frame_at(Tick(time * super::TICKS_PER_90K));
+        let times = [
+            0, 3600, 7200, 10_800, 14_400, 18_000, 20_000, 20_160, 27_360,
+        ];
+        assert_eq!(times.map(shown), [0, 1, 3, 4, 5, 5, 5, 6, 8]);
+        // A time rounded up to 90 kHz is its picture's all the same.
+        assert_eq!(shown(3599), 1);
+        assert_eq!(Timeline::of_joined(&pts, 1), None);
+        assert_eq!(Timeline::of_joined(&[Some(3600), Some(0)], 0), None);
+        assert_eq!(Timeline::of_joined(&[Some(0), Some(0)], 0), None);
     }
 
     #[test]

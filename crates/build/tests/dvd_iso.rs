@@ -6,7 +6,7 @@
 
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_project::{Link, Project};
-use disccraft_test_support::{ffmpeg, fixtures};
+use disccraft_test_support::{ffmpeg, ffmpeg_dvd, fixtures};
 use disccraft_udf::read::list_udf;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -135,7 +135,7 @@ fn backups_lie_past_a_gap_that_the_ifos_count() {
     }
 
     // ffmpeg's DVD navigation reads both titles from the image.
-    if let Some(ffmpeg) = ffmpeg() {
+    if let Some(ffmpeg) = ffmpeg_dvd() {
         for title in ["1", "2"] {
             let out = Command::new(&ffmpeg)
                 .args(["-v", "error", "-f", "dvdvideo", "-title", title, "-i"])

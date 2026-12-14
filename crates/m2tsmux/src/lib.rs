@@ -11,18 +11,23 @@
     clippy::unreachable
 )]
 
+mod buffer;
 mod lpcm;
 mod mux;
 mod packet;
+#[cfg(test)]
+mod player_tests;
 mod psi;
 mod read;
+mod room;
 
 pub use lpcm::{
-    BdLpcmFormat, LpcmSource, bd_lpcm_layout, bd_lpcm_stored, bd_lpcm_units, bd_lpcm_units_of,
-    read_bd_lpcm_header,
+    BdLpcmFormat, LpcmSource, LpcmUnits, bd_lpcm_layout, bd_lpcm_stored, bd_lpcm_units,
+    bd_lpcm_units_of, read_bd_lpcm_header,
 };
-pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with};
+pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with, plan_m2ts};
 pub use read::pes_payloads;
+pub use room::{Buffer, Picture, Room, Sound, unit_packets};
 
 use std::fmt;
 
@@ -104,6 +109,12 @@ impl StreamKind {
     pub fn is_video(self) -> bool {
         matches!(self, Self::Mpeg2Video | Self::H264Video)
     }
+
+    /// Return whether this is a graphics stream (subtitles, menus and pop-ups).
+    #[must_use]
+    pub fn is_graphics(self) -> bool {
+        matches!(self, Self::Pgs | Self::Igs)
+    }
 }
 
 /// One access unit (or audio frame, or graphics segment) to put in one PES packet.
@@ -128,8 +139,18 @@ pub trait UnitData {
     ///
     /// When they cannot be read.
     fn read(&self, unit: usize) -> std::io::Result<Vec<u8>>;
-    /// Unit `unit`'s length in bytes.
+    /// Unit `unit`'s length in bytes; of video (whose PES packets do not say theirs), no less than it is: what it takes to
+    /// send is planned by it.
     fn len(&self, unit: usize) -> usize;
+    /// How many bytes [`UnitData::read`] gives of unit `unit` (M6.1052: what [`plan_m2ts`] asks). Read to know it, unless
+    /// the source does.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn size(&self, unit: usize) -> std::io::Result<usize> {
+        self.read(unit).map(|data| data.len())
+    }
 }
 
 /// One elementary stream of the clip.
@@ -165,6 +186,9 @@ pub struct EpEntry {
     pub pts: u64,
     /// Number of the source packet that starts its PES packet.
     pub spn: u32,
+    /// How many source packets there are from that one to the last of its picture, both counted: what a player reads to
+    /// have the whole picture.
+    pub picture_packets: u32,
 }
 
 /// What the multiplexer wrote.
@@ -178,6 +202,8 @@ pub struct M2tsLayout {
     pub ep_pid: u16,
     /// Packets that arrived after their decoding time (should be 0).
     pub late_packets: u32,
+    /// M6.1031: the decoding time (90 kHz) of the first of them.
+    pub late_at: Option<u64>,
 }
 
 #[cfg(test)]

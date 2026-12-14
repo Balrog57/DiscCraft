@@ -1,10 +1,10 @@
 //! SRT subtitle parsing and 2-bit subpicture rendering.
 
-use crate::MenuError;
+use crate::known_texts::KnownTexts;
+use crate::{MenuError, families};
 use disccraft_project::Tick;
 use filmcraft_text::{
-    Align, Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, families, fonts, layout_rich,
-    render,
+    Align, Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, fonts, layout_rich, render,
 };
 use std::borrow::Cow;
 use std::ops::Range;
@@ -20,8 +20,9 @@ const BOTTOM_MARGIN: f32 = 0.08;
 /// The title-safe inset on each side, as a part of the frame's width.
 const SIDE_MARGIN: f32 = 0.10;
 
+/// How much of a pixel a letter covers to fill it. What fills a pixel has the outline around it: a stem whose edge covered
+/// just half of its pixels was filled there and had no outline on that side (M6.1069).
 const FILL_THRESHOLD: f32 = 0.5;
-const DILATE_THRESHOLD: f32 = 0.5;
 /// The widest outline around a cue's letters, in pixels of an SD frame.
 const MAX_OUTLINE: u8 = 4;
 /// The lines of the frame an outline's width is given for, and of the tallest one it is drawn in as it is.
@@ -34,16 +35,6 @@ const OUTLINE: u8 = 2;
 pub const ANTIALIAS: u8 = 3;
 /// The least coverage that makes an anti-alias pixel.
 const ANTIALIAS_THRESHOLD: f32 = 0.2;
-
-const FONT_FAMILIES: [&str; 7] = [
-    "Yu Gothic UI",
-    "Yu Gothic",
-    "Meiryo",
-    "Noto Sans CJK JP",
-    "Noto Sans JP",
-    "Hiragino Sans",
-    "Inter",
-];
 
 /// The families asked, in this order, for characters the subtitles' own family lacks ([`fonts_for`]): those of
 /// Windows, macOS and Linux that hold the other scripts, and pictographs.
@@ -203,6 +194,14 @@ impl Default for CueStyle {
 /// text reaches into the edges a television may hide, or off the frame. Text that cannot be laid out fits.
 #[must_use]
 pub fn cue_overflows(text: &str, frame_width: u16, frame_height: u16) -> bool {
+    static KNOWN: KnownTexts<(u16, u16), bool> = KnownTexts::new();
+    KNOWN.of(text, (frame_width, frame_height), || {
+        overflows(text, frame_width, frame_height)
+    })
+}
+
+/// [`cue_overflows`], laid out to see.
+fn overflows(text: &str, frame_width: u16, frame_height: u16) -> bool {
     let text = drawn_text(text);
     if !text_shows(&text) || frame_width == 0 || frame_height == 0 {
         return false;
@@ -337,10 +336,17 @@ pub fn text_shows(text: &str) -> bool {
     drawn_text(text).chars().any(has_ink)
 }
 
+/// The most of a subtitle that is drawn, characters and lines: what `subtitle.setCue` takes (2,000 characters), and far
+/// more lines than a frame has.
+const MOST_DRAWN: (usize, usize) = (2_000, 100);
+
 /// A subtitle's text as it is drawn: without its formatting tags, and without the variation selectors that ask for
 /// a colour or a plain pictograph (a disc has the one kind, and most fonts have no glyph for them).
+///
+/// M6.995: no more of it than [`MOST_DRAWN`]: a damaged file's cue of a megabyte took gigabytes of memory.
 fn drawn_text(text: &str) -> String {
-    strip_tags_text(text.strip_prefix('\u{feff}').unwrap_or(text))
+    let text = strip_tags_text(text.strip_prefix('\u{feff}').unwrap_or(text));
+    crate::wrap::drawn_part(&text, MOST_DRAWN.0, MOST_DRAWN.1)
         .chars()
         .filter(|c| !matches!(c, '\u{fe00}'..='\u{fe0f}'))
         .filter(|c| *c == '\n' || !c.is_control())
@@ -379,8 +385,10 @@ fn title_safe_width(frame_width: u16) -> f32 {
 
 /// A subtitle's text in lines no wider than the title-safe area, each character in a family that has it.
 fn lay_out(text: &str, align: Align, frame_width: u16, frame_height: u16) -> Arc<Layout> {
+    #[cfg(test)]
+    tests::LAID_OUT.with(|count| count.set(count.get() + 1));
     let size = font_size(frame_height);
-    let (family, others) = fonts_for(text);
+    let ((family, _), others) = fonts_for(text);
     let runs: Vec<StyleRun> = others
         .into_iter()
         .map(|(range, family)| StyleRun {
@@ -393,36 +401,39 @@ fn lay_out(text: &str, align: Align, frame_width: u16, frame_height: u16) -> Arc
         width: Some(title_safe_width(frame_width)),
         ..ParagraphStyle::default()
     };
-    layout_rich(text, &text_style(&family, size), &runs, &para)
+    layout_rich(text, &text_style(family, size), &runs, &para)
 }
 
 /// The family a subtitle's text is drawn in, and the parts of it (byte ranges) drawn in another.
 ///
-/// M6.807: [`choose_family`]'s is a Japanese family; what it lacks (Arabic, Korean, Thai, the simplified characters
+/// M6.807: [`own_face`]'s is a Japanese family; what it lacks (Arabic, Korean, Thai, the simplified characters
 /// of Chinese, pictographs) came out as boxes. Text with letters it lacks is drawn whole in the first of
 /// [`OTHER_FAMILIES`] that has all its letters, so that a word is not put together from two families; what is still
 /// missing (a pictograph, a second script) is drawn in the first that has it.
-fn fonts_for(text: &str) -> (String, Vec<(Range<usize>, &'static str)>) {
-    let mut family = choose_family();
-    let mut face = fonts::face(fonts::resolve(&family, "Regular").face);
+fn fonts_for(
+    text: &str,
+) -> (
+    &'static (&'static str, Arc<fonts::Face>),
+    Vec<(Range<usize>, &'static str)>,
+) {
+    let mut own = own_face();
     let lacks = |face: &fonts::Face, c: char| has_ink(c) && !face.has_char(c);
-    if !text.chars().any(|c| lacks(&face, c)) {
-        return (family, Vec::new());
+    if !text.chars().any(|c| lacks(&own.1, c)) {
+        return (own, Vec::new());
     }
     let others = other_faces();
     let letters = || text.chars().filter(|c| c.is_alphabetic());
-    if letters().any(|c| lacks(&face, c))
-        && let Some((name, other)) = others
+    if letters().any(|c| lacks(&own.1, c))
+        && let Some(other) = others
             .iter()
             .find(|(_, other)| !letters().any(|c| lacks(other, c)))
     {
-        family = (*name).to_owned();
-        face = Arc::clone(other);
+        own = other;
     }
     let mut runs: Vec<(Range<usize>, &'static str)> = Vec::new();
     let mut last: Option<&(&'static str, Arc<fonts::Face>)> = None;
     for (at, c) in text.char_indices() {
-        if !lacks(&face, c) {
+        if !lacks(&own.1, c) {
             continue;
         }
         // The family of the characters before it when it has this one too.
@@ -437,15 +448,20 @@ fn fonts_for(text: &str) -> (String, Vec<(Range<usize>, &'static str)>) {
             _ => runs.push((at..end, other.0)),
         }
     }
-    (family, runs)
+    (own, runs)
 }
 
 /// The characters of a subtitle's text that no font it is drawn in has, each once: they are boxes on the disc.
 #[must_use]
 pub fn characters_without_a_font(text: &str) -> Vec<char> {
+    static KNOWN: KnownTexts<(), Vec<char>> = KnownTexts::new();
+    KNOWN.of(text, (), || missing_characters(text))
+}
+
+/// [`characters_without_a_font`], asked of the fonts.
+fn missing_characters(text: &str) -> Vec<char> {
     let text = drawn_text(text);
-    let (family, others) = fonts_for(&text);
-    let face = fonts::face(fonts::resolve(&family, "Regular").face);
+    let ((_, face), others) = fonts_for(&text);
     let mut found = Vec::new();
     for (at, c) in text.char_indices() {
         if has_ink(c)
@@ -464,7 +480,7 @@ pub fn characters_without_a_font(text: &str) -> Vec<char> {
 fn other_faces() -> &'static [(&'static str, Arc<fonts::Face>)] {
     static FACES: OnceLock<Vec<(&'static str, Arc<fonts::Face>)>> = OnceLock::new();
     FACES.get_or_init(|| {
-        ensure_system_fonts();
+        let _ = families::all();
         OTHER_FAMILIES
             .into_iter()
             .filter_map(|family| {
@@ -480,11 +496,9 @@ fn other_faces() -> &'static [(&'static str, Arc<fonts::Face>)] {
 pub(crate) fn fallback_faces() -> &'static [(String, Arc<fonts::Face>)] {
     static FACES: OnceLock<Vec<(String, Arc<fonts::Face>)>> = OnceLock::new();
     FACES.get_or_init(|| {
-        let own = choose_family();
-        let face = fonts::face(fonts::resolve(&own, "Regular").face);
-        let others = other_faces().iter();
-        std::iter::once((own, face))
-            .chain(others.map(|(family, face)| ((*family).to_owned(), Arc::clone(face))))
+        std::iter::once(own_face())
+            .chain(other_faces())
+            .map(|(family, face)| ((*family).to_owned(), Arc::clone(face)))
             .collect()
     })
 }
@@ -921,25 +935,13 @@ fn text_style(family: &str, size: f32) -> TextStyle {
     }
 }
 
-/// Registers the platform's font folders with filmcraft-text once per process.
-fn ensure_system_fonts() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| {
-        filmcraft_text::fonts::add_source(&filmcraft_text::fonts::DirectorySource::system());
-    });
-}
-
-fn choose_family() -> String {
-    ensure_system_fonts();
-    let available = families();
-
-    for candidate in FONT_FAMILIES.iter() {
-        if available.iter().any(|(family, _)| family == candidate) {
-            return candidate.to_string();
-        }
-    }
-
-    "Inter".to_string()
+/// The family subtitles are drawn in, with its regular face.
+fn own_face() -> &'static (&'static str, Arc<fonts::Face>) {
+    static FACE: OnceLock<(&'static str, Arc<fonts::Face>)> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let family = families::own();
+        (family, fonts::face(fonts::resolve(family, "Regular").face))
+    })
 }
 
 pub(crate) fn strip_tags_text(text: &str) -> String {
@@ -1341,10 +1343,7 @@ fn bounding_box(
                 continue;
             };
 
-            let fill = alpha >= FILL_THRESHOLD;
-            let strong = alpha > DILATE_THRESHOLD;
-
-            if !fill && !strong {
+            if alpha < FILL_THRESHOLD {
                 continue;
             }
 
@@ -1362,26 +1361,20 @@ fn bounding_box(
                 continue;
             };
 
-            if fill {
-                builder.add_rect(dx, dy, dx, dy, frame_w_i, frame_h_i);
-            }
+            let Some(x0) = dx.checked_sub(radius) else {
+                continue;
+            };
+            let Some(x1) = dx.checked_add(radius) else {
+                continue;
+            };
+            let Some(y0) = dy.checked_sub(radius) else {
+                continue;
+            };
+            let Some(y1) = dy.checked_add(radius) else {
+                continue;
+            };
 
-            if strong {
-                let Some(x0) = dx.checked_sub(radius) else {
-                    continue;
-                };
-                let Some(x1) = dx.checked_add(radius) else {
-                    continue;
-                };
-                let Some(y0) = dy.checked_sub(radius) else {
-                    continue;
-                };
-                let Some(y1) = dy.checked_add(radius) else {
-                    continue;
-                };
-
-                builder.add_rect(x0, y0, x1, y1, frame_w_i, frame_h_i);
-            }
+            builder.add_rect(x0, y0, x1, y1, frame_w_i, frame_h_i);
         }
     }
 
@@ -1436,7 +1429,7 @@ impl<'a> Solid<'a> {
             let mut count = 0u32;
             before.push(count);
             for x in 0..mask.w {
-                count += u32::from(alpha_at(mask, x, y).is_some_and(|a| a > DILATE_THRESHOLD));
+                count += u32::from(alpha_at(mask, x, y).is_some_and(|a| a >= FILL_THRESHOLD));
                 before.push(count);
             }
         }
@@ -1566,6 +1559,42 @@ mod tests {
     use super::{parse_srt, render_cue, tick_from_ms};
     use disccraft_project::Tick;
     use std::error::Error;
+
+    thread_local! {
+        /// How many subtitles this thread laid out.
+        pub(super) static LAID_OUT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    /// M6.1011: the project check asks of every subtitle after every edit whether it fits; a text is laid out for it
+    /// once for each frame, and the answers stay what they are.
+    #[test]
+    fn a_text_is_laid_out_once_for_the_check() {
+        use super::{characters_without_a_font, cue_overflows, missing_characters, overflows};
+        let wide = "M".repeat(200);
+        let high = ["line"; 30].join("\n");
+        let texts = [
+            "One line",
+            "Two\nlines",
+            "",
+            &wide,
+            &high,
+            "\u{f0000}\u{f0001}",
+        ];
+        let ask = |height| texts.map(|text| cue_overflows(text, 720, height));
+        for height in [480, 576] {
+            let looked = texts.map(|text| overflows(text, 720, height));
+            assert!(looked[3] && looked[4] && !looked[0] && !looked[1] && !looked[2]);
+            assert_eq!(ask(height), looked);
+            LAID_OUT.with(|count| count.set(0));
+            assert_eq!(ask(height), looked);
+            assert_eq!(LAID_OUT.with(std::cell::Cell::get), 0);
+        }
+        for text in texts {
+            let missing = missing_characters(text);
+            assert_eq!(characters_without_a_font(text), missing);
+            assert_eq!(characters_without_a_font(text), missing);
+        }
+    }
 
     #[test]
     fn parse_srt_accepts_common_input() -> Result<(), Box<dyn Error>> {
@@ -1917,7 +1946,7 @@ mod text_tests {
             assert!(
                 layout.glyphs.iter().all(|glyph| glyph.id != 0),
                 "{text}: {:?}",
-                fonts_for(&text)
+                (fonts_for(&text).0.0, fonts_for(&text).1)
             );
         }
         if cfg!(windows) {
@@ -1967,7 +1996,8 @@ mod text_tests {
 #[cfg(test)]
 mod style_tests {
     use super::{
-        ANTIALIAS, CueStyle, OUTLINE, Outline, cue_overflows, render_cue, render_cue_styled,
+        ANTIALIAS, CueStyle, FILL, Mask, OUTLINE, Outline, bounding_box, characters_without_a_font,
+        cue_overflows, rasterize_pixels, render_cue, render_cue_styled,
     };
 
     fn outlined(text: &str, (width, height): (u16, u16), outline: u8) -> super::CueBitmap {
@@ -1983,6 +2013,10 @@ mod style_tests {
     #[test]
     fn an_outline_is_as_wide_beside_its_letters_in_every_frame() {
         for text in ["Hello, world", "字幕の見本です"] {
+            // (A Linux without a Japanese font draws boxes, as thin as they come.)
+            if !characters_without_a_font(text).is_empty() {
+                continue;
+            }
             for outline in 1..=4 {
                 // How much of the letters and their outlines is outline.
                 let part = |frame| {
@@ -2026,6 +2060,21 @@ mod style_tests {
             [1, 2, 3, 4].map(|outline| out((1920, 1080), outline)),
             [2, 5, 7, 9]
         );
+    }
+
+    /// M6.1069: a letter's edge that covers just half of its pixels is filled, and the outline goes around it.
+    #[test]
+    fn an_edge_of_half_a_pixel_has_its_outline() -> Result<(), Box<dyn std::error::Error>> {
+        // A stem two pixels wide whose left one is half covered.
+        let mut mask = Mask::new(2, 1);
+        mask.a.copy_from_slice(&[0.5, 1.0]);
+        let outline = Outline::new(1, 480);
+        let drawn = bounding_box(&mask, 10, 10, (720, 480), outline.radius())?;
+        assert_eq!((drawn.x, drawn.width), (9, 4));
+        assert_eq!((drawn.y, drawn.height), (9, 4), "an even height");
+        let pixels = rasterize_pixels(&mask, 10, 10, &drawn, &outline)?;
+        assert_eq!(pixels.get(4..8), Some(&[OUTLINE, FILL, FILL, OUTLINE][..]));
+        Ok(())
     }
 
     /// An SD frame's outline is what it was: every pixel in the square around one of the letters'.

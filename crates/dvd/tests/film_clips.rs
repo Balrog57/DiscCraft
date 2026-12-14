@@ -21,11 +21,12 @@ const FIELD: i64 = 450_450;
 fn lumas(title: &TitleStreams) -> Vec<u8> {
     let mut decoder = craft_video::mpeg2::Decoder::new();
     let mut frames = Vec::new();
-    for (at, range) in craft_video::mpeg2::access_units(&title.video_data)
+    let stream = title.video_data.bytes(0..title.video_data.len()).unwrap();
+    for (at, range) in craft_video::mpeg2::access_units(&stream)
         .into_iter()
         .enumerate()
     {
-        frames.extend(decoder.decode(&title.video_data[range], at as i64).unwrap());
+        frames.extend(decoder.decode(&stream[range], at as i64).unwrap());
     }
     frames.extend(decoder.flush());
     assert_eq!(decoder.errors(), 0, "{:?}", decoder.last_error());

@@ -12,9 +12,9 @@
     clippy::indexing_slicing
 )]
 
-use disccraft_test_support::{TempDir, ffmpeg};
+use disccraft_test_support::{Effort, TempDir, ffmpeg};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A small deterministic generator (xorshift64*), so a failing case is the same on every run.
 struct Noise(u64);
@@ -101,7 +101,7 @@ fn first_frame(dir: &TempDir, name: &str, size: &str, rate: &str, pixels: &str) 
 }
 
 fn read_safely(frame: &[u8]) {
-    let started = Instant::now();
+    let effort = Effort::start();
     let _ = disccraft_dv::sniff(frame);
     let _ = disccraft_dv::header(frame);
     if let Ok(picture) = disccraft_dv::decode_video(frame) {
@@ -131,11 +131,9 @@ fn read_safely(frame: &[u8]) {
         }
     }
     let _ = disccraft_dv::decode_audio(frame);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a damaged frame of {} bytes took {:?}",
-        frame.len(),
-        started.elapsed()
+    effort.assert_within(
+        Duration::from_secs(2),
+        &format!("a damaged frame of {} bytes", frame.len()),
     );
 }
 

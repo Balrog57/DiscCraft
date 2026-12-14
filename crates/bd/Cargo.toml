@@ -23,6 +23,9 @@ thiserror.workspace = true
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true
 disccraft-vm.workspace = true
+# Reads a clip's pictures back, and makes the slides (M6.1077).
+craft-video = { workspace = true, features = ["mpeg2-decode"] }
+png.workspace = true
 
 [lints]
 workspace = true

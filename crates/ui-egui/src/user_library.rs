@@ -5,7 +5,7 @@
 use crate::i18n::{tl, tlf};
 use disccraft_project::{ButtonSpec, MenuGraphic, MenuSpec, MenuText};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The most items the user library holds (M6.403: a folder of an Encore library has hundreds of files).
 pub(crate) const MAX_USER_ITEMS: usize = 5000;
@@ -104,6 +104,30 @@ pub(crate) struct UserItem {
     pub(crate) set: String,
 }
 
+/// A file of the library's own to be copied into the library's new folder (Preferences ▸ Media, M6.1000).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileCopy {
+    /// The copy as the items name it now, and as they will.
+    file: String,
+    new: String,
+    /// Where it is, and where it goes.
+    from: PathBuf,
+    pub(crate) to: PathBuf,
+}
+
+/// Copies `files`, each into a folder that may not be there yet.
+pub(crate) fn copy_files(files: &[FileCopy]) -> Result<(), String> {
+    for file in files {
+        if let Some(folder) = file.to.parent() {
+            std::fs::create_dir_all(folder)
+                .map_err(|error| format!("{}: {error}", folder.display()))?;
+        }
+        let _ = std::fs::copy(&file.from, &file.to)
+            .map_err(|error| format!("{}: {error}", file.to.display()))?;
+    }
+    Ok(())
+}
+
 /// The user library file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -162,6 +186,59 @@ impl UserLibrary {
             path,
             &crate::json_file::with_unread(value, "items", &self.unread),
         )
+    }
+
+    /// The files of its items in the folder `old` (those that are there) as they go into the folder `new`: under the
+    /// same names, or numbered where `new` has another file of that name.
+    pub(crate) fn files_into(&self, old: &Path, new: &Path) -> Vec<FileCopy> {
+        let mut copies: Vec<FileCopy> = Vec::new();
+        for item in &self.items {
+            let UserItemKind::File(item) = &item.kind else {
+                continue;
+            };
+            let relative = Path::new(&item.file);
+            let inside = relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)));
+            let from = old.join(relative);
+            if !inside || copies.iter().any(|copy| copy.file == item.file) || !from.is_file() {
+                continue;
+            }
+            let (Some(folder), Some(stem), Some(ext)) = (
+                new.join(relative).parent().map(Path::to_path_buf),
+                relative.file_stem().map(|stem| stem.to_string_lossy()),
+                relative.extension().map(|ext| ext.to_string_lossy()),
+            ) else {
+                continue;
+            };
+            let taken: Vec<&Path> = copies.iter().map(|copy| copy.to.as_path()).collect();
+            let to = crate::photocraft::unique_path_besides(&folder, &stem, &ext, &taken);
+            let Some(name) = to.file_name() else {
+                continue;
+            };
+            let new = relative
+                .with_file_name(name)
+                .to_string_lossy()
+                .replace('\\', "/");
+            copies.push(FileCopy {
+                file: item.file.clone(),
+                new,
+                from,
+                to,
+            });
+        }
+        copies
+    }
+
+    /// The items name their files as `copies` put them.
+    pub(crate) fn files_are_in(&mut self, copies: &[FileCopy]) {
+        for item in &mut self.items {
+            if let UserItemKind::File(item) = &mut item.kind
+                && let Some(copy) = copies.iter().find(|copy| copy.file == item.file)
+            {
+                item.file.clone_from(&copy.new);
+            }
+        }
     }
 
     /// Adds an item (the newest last). Fails when the library is full.

@@ -22,6 +22,8 @@ use serde_json::{Value, json};
 
 /// The room between the tool buttons under the library's list (Encore's are close together).
 const TOOL_GAP: f32 = 2.0;
+/// The widest the list of sets shows its choice.
+const SET_WIDTH: f32 = 192.0;
 
 /// 一覧で選べるもの: プリセット、プロジェクトの画像アセット、シェイプ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +206,8 @@ impl DiscCraftApp {
                 .options(sets)
                 .unlisted(current)
                 .tooltip(tl!("Select a library set"))
+                // M6.1004: no wider than the panel (the actions below ended where this did, the last out of sight).
+                .width(ui.available_width().min(SET_WIDTH))
                 .show(ui);
             let chosen = shown.picked;
             if let Some(set) = chosen
@@ -399,6 +403,8 @@ impl DiscCraftApp {
         egui::ScrollArea::vertical()
             .id_salt("library_rows")
             .auto_shrink([false, false])
+            // M6.1004: in a low panel no higher than the list (egui's least height laid a row over the actions below).
+            .min_scrolled_height(0.0)
             .show(&mut inside, |ui| {
                 crate::theme::item_gap_y(ui, 0.0);
                 let row_height = ui.spacing().interact_size.y.max(18.0);
@@ -796,7 +802,7 @@ impl DiscCraftApp {
     }
 
     /// 削除: ユーザーの項目を外す（ライブラリのファイルは、ほかの項目が使っていなければ一緒に消す。M6.403）。
-    fn remove_user_item(&mut self, index: usize) {
+    pub(crate) fn remove_user_item(&mut self, index: usize) {
         if self.user_library.remove_item(index).is_none() {
             return;
         }

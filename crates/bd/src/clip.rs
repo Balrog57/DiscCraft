@@ -1,6 +1,7 @@
 use std::convert::TryInto;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use disccraft_bdmv::clpi::{self, ClipInfo};
 use disccraft_bdmv::mpls::{PlayItem, StnTable};
@@ -12,6 +13,7 @@ use disccraft_m2tsmux::{
 };
 use disccraft_project::DiscSettings;
 use disccraft_psmux::es::{Ac3Frame, Ac3Stream, LpcmStream, PictureType, VideoStream};
+use disccraft_psmux::mux::VideoBytes;
 
 use crate::hd::HdTitle;
 use crate::{BdError, frame_rate, invalid, io_error, video_format, write_bytes};
@@ -31,12 +33,16 @@ pub(crate) struct BuiltClip {
     pub(crate) entry_points: Vec<u32>,
 }
 
+/// Where the units of a stream come from as the clip is written.
+type Reader = Box<dyn disccraft_m2tsmux::UnitData + Send + Sync>;
+
 /// A title clip with its elementary streams ready to multiplex (nothing written yet).
 pub(crate) struct PreparedClip {
     number: u16,
     inputs: Vec<EsInput>,
-    /// The HD video's units, read from its cache as the clip is written (its input holds only their times).
-    video_reader: Option<crate::hd::HdReader>,
+    /// The units of the video and of each audio track, in the order of `inputs`, read from their files as the clip is
+    /// written (their inputs hold only times).
+    readers: Vec<Reader>,
     /// Audio and PG streams (the video stream is separate).
     streams: Vec<Stream>,
     video_stream: Stream,
@@ -45,7 +51,63 @@ pub(crate) struct PreparedClip {
     marks: Vec<u32>,
 }
 
+/// M6.1052: the stream of a clip that is not in the disc folder that was built: it is written where a disc image has it
+/// ([`crate::build_bdmv_for_image`]). All that the disc says of it is in the folder.
+pub struct ClipForImage {
+    path: String,
+    bytes: u64,
+    inputs: Vec<EsInput>,
+    readers: Vec<Reader>,
+    layout: M2tsLayout,
+}
+
+impl ClipForImage {
+    /// Its path on the disc (`BDMV/STREAM/00001.m2ts`).
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// How many bytes it has.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Writes it.
+    ///
+    /// # Errors
+    ///
+    /// When its streams cannot be read any more, or are not the ones it was planned with, it cannot be written, or the
+    /// build is stopped.
+    pub fn write(&self, out: &mut dyn Write) -> Result<(), BdError> {
+        let layout = muxed(disccraft_m2tsmux::mux_m2ts_stoppable(
+            &self.inputs,
+            &units_of(&self.readers),
+            &MuxConfig::default(),
+            disccraft_transcode::stop_requested,
+            out,
+        ))?;
+        if layout == self.layout {
+            Ok(())
+        } else {
+            let what = "its video or its sound changed while the disc was made";
+            Err(BdError::Mux(format!("{}: {what}", self.path)))
+        }
+    }
+}
+
 impl PreparedClip {
+    /// How many bytes its streams have together, about.
+    fn stream_bytes(&self) -> u64 {
+        let read = self.inputs.iter().zip(&self.readers);
+        read.map(|(input, reader)| {
+            let units = 0..input.units.len();
+            units.map(|unit| reader.len(unit) as u64).sum::<u64>()
+        })
+        .sum()
+    }
+
     /// The clip as a playlist would see it before it is written (play item, marks, duration; no bytes yet).
     pub(crate) fn planned(&self) -> Result<BuiltClip, BdError> {
         Ok(BuiltClip {
@@ -65,6 +127,12 @@ impl PreparedClip {
 
     /// The video's random access points in 45 kHz units, in order.
     fn entry_points(&self) -> Vec<u32> {
+        let entries = self.entries().into_iter();
+        entries.map(|(_, point)| point).collect()
+    }
+
+    /// The groups of pictures of the video ([`entries`]).
+    fn entries(&self) -> Vec<(u32, u32)> {
         let video = self.inputs.iter().find(|input| {
             matches!(
                 input.kind,
@@ -72,36 +140,54 @@ impl PreparedClip {
                     | disccraft_m2tsmux::StreamKind::H264Video
             )
         });
-        let mut points: Vec<u32> = video
-            .map(|input| {
+        video.map_or_else(Vec::new, |input| {
+            entries(
                 input
                     .units
                     .iter()
-                    .filter(|unit| unit.random_access)
-                    .filter_map(|unit| u32::try_from(unit.pts / 2).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        points.sort_unstable();
-        points
+                    .map(|unit| (unit.pts, unit.random_access)),
+            )
+        })
     }
 }
 
-/// Write one M2TS clip and its CLPI file (with `hd`, the title's HD video in place of its SD video).
+/// The groups of pictures of a video (`units`, in the order they are decoded: when each is shown, 90 kHz, and whether
+/// decoding can start there), in order: when the first of its pictures is shown, and when the one it starts with is, an I
+/// or IDR picture (45 kHz). An open group shows some before that one, which are decoded with the group before.
+fn entries(units: impl Iterator<Item = (u64, bool)>) -> Vec<(u32, u32)> {
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    for (shown, starts) in units {
+        let Ok(shown) = u32::try_from(shown / 2) else {
+            continue;
+        };
+        if starts {
+            entries.push((shown, shown));
+        } else if let Some((first, _)) = entries.last_mut() {
+            *first = shown.min(*first);
+        }
+    }
+    entries.sort_unstable_by_key(|(_, point)| *point);
+    entries
+}
+
+/// Write one M2TS clip and its CLPI file (with `hd`, the title's HD video in place of its SD video). The title's sound
+/// is taken from it. With `later`, the M2TS of a clip of so many bytes is put there and not written ([`ClipForImage`]).
 pub(crate) fn write_clip(
-    title: &TitleStreams,
+    title: &mut TitleStreams,
     hd: Option<&HdTitle>,
     number: u16,
     settings: &DiscSettings,
-    (stream_dir, clipinf_dir): (&Path, &Path),
+    (stream_dir, clipinf_dir, later): (&Path, &Path, Option<&mut (u64, Vec<ClipForImage>)>),
 ) -> Result<BuiltClip, BdError> {
     let prepared = prepare_clip(title, hd, number, settings)?;
-    write_prepared(prepared, stream_dir, clipinf_dir)
+    let bytes = prepared.stream_bytes();
+    let later = later.and_then(|(least, later)| (bytes >= *least).then_some(later));
+    write_prepared(prepared, (stream_dir, clipinf_dir), later)
 }
 
-/// Assembles a title's streams and timing without writing anything.
+/// Assembles a title's streams and timing without writing anything. The title's sound is taken from it.
 pub(crate) fn prepare_clip(
-    title: &TitleStreams,
+    title: &mut TitleStreams,
     hd: Option<&HdTitle>,
     number: u16,
     settings: &DiscSettings,
@@ -110,7 +196,7 @@ pub(crate) fn prepare_clip(
         Some(hd) => hd_presentation_times(title, hd)?,
         None => presentation_times(title)?,
     };
-    let (mut inputs, streams) = build_inputs(
+    let (mut inputs, streams, sound) = build_inputs(
         title,
         hd,
         number,
@@ -142,23 +228,29 @@ pub(crate) fn prepare_clip(
     };
     time_subtitles(&mut inputs, rate, u64::from(presentation_start) * 2);
     let marks = chapter_marks(presentation_start, &title.chapter_starts)?;
+    let mut readers: Vec<Reader> = vec![match hd {
+        Some(hd) => Box::new(hd.reader()?),
+        None => Box::new(picture_reader(title)?),
+    }];
+    readers.extend(sound);
     let mut prepared = PreparedClip {
         number,
         inputs,
-        video_reader: hd.map(HdTitle::reader).transpose()?,
+        readers,
         streams,
         video_stream,
         presentation_start,
         presentation_end,
         marks,
     };
-    prepared.marks = on_entry_points(&prepared.marks, &prepared.entry_points());
+    prepared.marks = on_entry_points(&prepared.marks, &prepared.entries());
     prepared.start_at_600()?;
     Ok(prepared)
 }
 
 /// M6.884: has a player decode the subtitles in `inputs` before they are shown ([`disccraft_pgs::time_display_sets`]),
-/// not before the video starts at `start` (90 kHz), and their compositions name its frame rate, of code `rate`.
+/// not before the video starts at `start` (90 kHz). Their compositions name its frame rate, of code `rate`, and are
+/// counted through the clip (M6.941).
 fn time_subtitles(inputs: &mut [EsInput], rate: u8, start: u64) {
     for input in inputs {
         if input.kind != StreamKind::Pgs {
@@ -172,7 +264,9 @@ fn time_subtitles(inputs: &mut [EsInput], rate: u8, start: u64) {
                 data: unit.data,
             })
             .collect();
-        input.units = disccraft_pgs::time_display_sets(segments, start)
+        let mut segments = disccraft_pgs::time_display_sets(segments, start);
+        disccraft_pgs::number_compositions(segments.iter_mut().map(|segment| &mut segment.data));
+        input.units = segments
             .into_iter()
             .map(|mut segment| {
                 disccraft_pgs::name_frame_rate(&mut segment.data, rate);
@@ -224,19 +318,38 @@ impl PreparedClip {
     }
 }
 
-/// Multiplexes a prepared clip and writes its M2TS and CLPI files.
+/// The units of a clip's first streams.
+fn units_of(readers: &[Reader]) -> Vec<Option<&dyn disccraft_m2tsmux::UnitData>> {
+    let units = readers.iter();
+    units
+        .map(|reader| Some(reader.as_ref() as &dyn disccraft_m2tsmux::UnitData))
+        .collect()
+}
+
+/// Multiplexes a prepared clip and writes its M2TS and CLPI files; with `later`, its M2TS is only planned, and put there.
 pub(crate) fn write_prepared(
     prepared: PreparedClip,
-    stream_dir: &Path,
-    clipinf_dir: &Path,
+    (stream_dir, clipinf_dir): (&Path, &Path),
+    later: Option<&mut Vec<ClipForImage>>,
 ) -> Result<BuiltClip, BdError> {
     let number = prepared.number;
-    let m2ts_path = stream_dir.join(format!("{number:05}.m2ts"));
-    let video: Option<&dyn disccraft_m2tsmux::UnitData> = prepared
-        .video_reader
-        .as_ref()
-        .map(|reader| reader as &dyn disccraft_m2tsmux::UnitData);
-    let (layout, m2ts_size) = write_m2ts_with(&m2ts_path, &prepared.inputs, video)?;
+    let name = format!("{number:05}.m2ts");
+    let readers = units_of(&prepared.readers);
+    let (layout, m2ts_size) = if later.is_some() {
+        let layout = muxed(disccraft_m2tsmux::plan_m2ts(
+            &prepared.inputs,
+            &readers,
+            &MuxConfig::default(),
+            disccraft_transcode::stop_requested,
+        ))?;
+        let packets = u64::from(layout.source_packets);
+        (
+            layout,
+            packets * disccraft_m2tsmux::SOURCE_PACKET_SIZE as u64,
+        )
+    } else {
+        write_m2ts_with(&stream_dir.join(&name), &prepared.inputs, &readers)?
+    };
 
     let clip_info = build_clip_info(
         &layout,
@@ -253,16 +366,25 @@ pub(crate) fn write_prepared(
     built.bytes = m2ts_size
         .checked_add(clpi_size)
         .ok_or_else(|| invalid("clip size overflow"))?;
+    if let Some(later) = later {
+        later.push(ClipForImage {
+            path: format!("BDMV/STREAM/{name}"),
+            bytes: m2ts_size,
+            inputs: prepared.inputs,
+            readers: prepared.readers,
+            layout,
+        });
+    }
     Ok(built)
 }
 
 fn build_inputs(
-    title: &TitleStreams,
+    title: &mut TitleStreams,
     hd: Option<&HdTitle>,
     number: u16,
     reject_audio_tail: bool,
     video_end: u64,
-) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
+) -> Result<(Vec<EsInput>, Vec<Stream>, Vec<Reader>), BdError> {
     let video = match hd {
         Some(hd) => EsInput {
             pid: VIDEO_PID,
@@ -272,10 +394,10 @@ fn build_inputs(
         None => EsInput {
             pid: VIDEO_PID,
             kind: StreamKind::Mpeg2Video,
-            units: video_units(title)?,
+            units: picture_units_of(&title.video, |_| Ok(Vec::new()))?,
         },
     };
-    let (mut audio_inputs, mut streams) = audio_inputs(title)?;
+    let (mut audio_inputs, mut streams, readers) = audio_inputs(title)?;
     // The title is as long as its video: sound that goes on past the last HD picture is left off (an SD title's
     // was cut when it was loaded).
     if let Some(hd) = hd
@@ -297,7 +419,7 @@ fn build_inputs(
     inputs.extend(audio_inputs);
     inputs.extend(pg_inputs);
     streams.extend(pg_streams);
-    Ok((inputs, streams))
+    Ok((inputs, streams, readers))
 }
 
 /// Preserve Encore's default behavior, but never silently remove a unit in strict mode.
@@ -475,8 +597,91 @@ fn segments_until(segments: &[PgSegment], end: i64) -> Vec<PgSegment> {
     kept
 }
 
-fn video_units(title: &TitleStreams) -> Result<Vec<EsUnit>, BdError> {
-    picture_units(&title.video, &title.video_data)
+/// The pictures of an SD title or the frames of a sound track, read one at a time as the multiplexer writes them.
+struct PartReader {
+    stream: Arc<dyn VideoBytes + Send + Sync>,
+    /// Where each is in the stream.
+    parts: Vec<std::ops::Range<usize>>,
+}
+
+impl PartReader {
+    /// A reader of the parts of `stream` at `places` (where each starts, and its length).
+    fn new(
+        stream: &Arc<dyn VideoBytes + Send + Sync>,
+        places: impl Iterator<Item = (usize, usize)>,
+    ) -> Result<Self, BdError> {
+        let parts = places
+            .map(|(start, len)| {
+                let end = start.checked_add(len).filter(|end| *end <= stream.len());
+                end.map(|end| start..end)
+                    .ok_or_else(|| invalid("picture or sound data out of range"))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            stream: Arc::clone(stream),
+            parts,
+        })
+    }
+}
+
+impl disccraft_m2tsmux::UnitData for PartReader {
+    fn read(&self, unit: usize) -> std::io::Result<Vec<u8>> {
+        let part = self.parts.get(unit).cloned().ok_or_else(|| no_unit(unit))?;
+        self.stream.bytes(part).map_err(unread)
+    }
+
+    fn len(&self, unit: usize) -> usize {
+        self.parts.get(unit).map_or(0, ExactSizeIterator::len)
+    }
+
+    fn size(&self, unit: usize) -> std::io::Result<usize> {
+        Ok(self.len(unit))
+    }
+}
+
+fn no_unit(unit: usize) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("no unit {unit}"))
+}
+
+fn unread(error: disccraft_psmux::mux::MuxError) -> std::io::Error {
+    std::io::Error::other(error.to_string())
+}
+
+/// The samples of a PCM track, made into a Blu-ray's LPCM units one at a time as the multiplexer writes them (M6.1051).
+struct LpcmReader {
+    samples: Arc<dyn VideoBytes + Send + Sync>,
+    units: disccraft_m2tsmux::LpcmUnits,
+}
+
+impl disccraft_m2tsmux::UnitData for LpcmReader {
+    fn read(&self, unit: usize) -> std::io::Result<Vec<u8>> {
+        let start = unit
+            .checked_mul(self.units.samples())
+            .filter(|start| *start < self.samples.len())
+            .ok_or_else(|| no_unit(unit))?;
+        let end = start
+            .saturating_add(self.units.samples())
+            .min(self.samples.len());
+        let samples = self.samples.bytes(start..end).map_err(unread)?;
+        Ok(self.units.unit(&samples))
+    }
+
+    fn len(&self, _unit: usize) -> usize {
+        self.units.unit_len()
+    }
+
+    fn size(&self, unit: usize) -> std::io::Result<usize> {
+        Ok(self.len(unit))
+    }
+}
+
+/// A reader of an SD title's pictures for the multiplexer.
+fn picture_reader(title: &TitleStreams) -> Result<PartReader, BdError> {
+    let pictures = title.video.pictures.iter();
+    PartReader::new(
+        &title.video_data,
+        pictures.map(|picture| (picture.offset, picture.len)),
+    )
 }
 
 /// The access units of a title's HD video, timed from the title's first picture (where its audio starts too). An
@@ -531,17 +736,27 @@ pub(crate) fn picture_units(
     video: &VideoStream,
     video_data: &[u8],
 ) -> Result<Vec<EsUnit>, BdError> {
-    let mut units = Vec::new();
+    picture_units_of(video, |range| {
+        video_data
+            .get(range)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| invalid("picture data out of range"))
+    })
+}
+
+/// [`picture_units`] with each picture's bytes as `data` gives them.
+fn picture_units_of(
+    video: &VideoStream,
+    data: impl Fn(std::ops::Range<usize>) -> Result<Vec<u8>, BdError>,
+) -> Result<Vec<EsUnit>, BdError> {
+    let mut units = Vec::with_capacity(video.pictures.len());
 
     for picture in video.pictures.iter() {
         let end = picture
             .offset
             .checked_add(picture.len)
             .ok_or_else(|| invalid("picture range overflow"))?;
-        let data = video_data
-            .get(picture.offset..end)
-            .ok_or_else(|| invalid("picture data out of range"))?
-            .to_vec();
+        let data = data(picture.offset..end)?;
         let pts = to_90k(picture.pts)?;
         let dts = to_90k(picture.dts)?;
         let random_access = matches!(picture.kind, PictureType::I) && picture.has_sequence_header;
@@ -557,38 +772,49 @@ pub(crate) fn picture_units(
     Ok(units)
 }
 
-fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdError> {
+/// The title's sound as the multiplexer takes it: the times of its units, and a reader of each track, which reads them
+/// from its file as the clip is written (M6.1051). It is taken from the title, whose files are closed as soon as the clip
+/// is written (M6.1014).
+#[expect(
+    clippy::type_complexity,
+    reason = "inputs, streams and readers, as build_inputs"
+)]
+fn audio_inputs(
+    title: &mut TitleStreams,
+) -> Result<(Vec<EsInput>, Vec<Stream>, Vec<Reader>), BdError> {
     let start_pts = to_90k(title.first_pts)?;
     let mut inputs = Vec::new();
     let mut streams = Vec::new();
+    let mut readers: Vec<Reader> = Vec::new();
 
-    for (index, audio) in title.audio.iter().enumerate() {
+    for (index, audio) in std::mem::take(&mut title.audio).into_iter().enumerate() {
         let pid = audio_pid(index)?;
 
-        match audio {
-            TitleAudio::Lpcm { stream, language } => {
+        match &audio {
+            TitleAudio::Lpcm {
+                stream,
+                samples,
+                language,
+            } => {
                 let coding = lpcm_coding(stream, *language)?;
-                // 24-bit samples come in a DVD's order: a Blu-ray's are one after another.
-                let plain;
-                let samples: &[u8] = if stream.bits == 24 {
-                    plain = plain_24(&stream.data, stream.channels);
-                    &plain
-                } else {
-                    &stream.data
-                };
-                let units = disccraft_m2tsmux::bd_lpcm_units_of(
-                    samples,
+                let units = disccraft_m2tsmux::LpcmUnits::new(
                     stream.channels,
                     stream.channel_mask,
                     (stream.bits, stream.sample_rate),
-                    start_pts,
                 )
                 .map_err(|error| BdError::Mux(error.to_string()))?;
+                let times = units
+                    .times(samples.len(), start_pts)
+                    .map_err(|error| BdError::Mux(error.to_string()))?;
                 inputs.push(EsInput {
                     pid,
                     kind: StreamKind::Lpcm,
-                    units,
+                    units: times.into_iter().map(sound_unit).collect(),
                 });
+                readers.push(Box::new(LpcmReader {
+                    samples: Arc::clone(samples),
+                    units,
+                }));
                 streams.push(Stream { pid, coding });
             }
             TitleAudio::Ac3 {
@@ -597,12 +823,12 @@ fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdE
                 language,
             } => {
                 let coding = ac3_coding(stream, *language);
-                let units = ac3_units(&stream.frames, data)?;
                 inputs.push(EsInput {
                     pid,
                     kind: StreamKind::Ac3,
-                    units,
+                    units: frame_units(&stream.frames)?,
                 });
+                readers.push(Box::new(frame_reader(&stream.frames, data)?));
                 streams.push(Stream { pid, coding });
             }
             // A DTS track goes on the disc as it is, frame by frame (M6.348).
@@ -612,12 +838,12 @@ fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdE
                 language,
             } => {
                 let coding = dts_coding(stream, *language)?;
-                let units = ac3_units(&stream.frames, data)?;
                 inputs.push(EsInput {
                     pid,
                     kind: StreamKind::Dts,
-                    units,
+                    units: frame_units(&stream.frames)?,
                 });
+                readers.push(Box::new(frame_reader(&stream.frames, data)?));
                 streams.push(Stream { pid, coding });
             }
             // MPEG audio is passed through only for a PAL DVD; a Blu-ray's is converted before it gets here.
@@ -629,7 +855,7 @@ fn audio_inputs(title: &TitleStreams) -> Result<(Vec<EsInput>, Vec<Stream>), BdE
         }
     }
 
-    Ok((inputs, streams))
+    Ok((inputs, streams, readers))
 }
 
 fn audio_pid(index: usize) -> Result<u16, BdError> {
@@ -643,44 +869,30 @@ fn audio_pid(index: usize) -> Result<u16, BdError> {
         .ok_or_else(|| invalid("audio PID overflow"))
 }
 
-fn ac3_units(frames: &[Ac3Frame], data: &[u8]) -> Result<Vec<EsUnit>, BdError> {
-    let mut units = Vec::new();
-
-    for frame in frames.iter() {
-        let end = frame
-            .offset
-            .checked_add(frame.len)
-            .ok_or_else(|| invalid("AC-3 frame range overflow"))?;
-        let frame_data = data
-            .get(frame.offset..end)
-            .ok_or_else(|| invalid("AC-3 frame data out of range"))?
-            .to_vec();
-        let pts = to_90k(frame.pts)?;
-
-        units.push(EsUnit {
-            pts,
-            dts: pts,
-            data: frame_data,
-            random_access: true,
-        });
+/// A unit of sound heard at `pts` (90 kHz), whose data a reader gives.
+fn sound_unit(pts: u64) -> EsUnit {
+    EsUnit {
+        pts,
+        dts: pts,
+        data: Vec::new(),
+        random_access: true,
     }
-
-    Ok(units)
 }
 
-/// 24-bit samples in a DVD's LPCM order (`LpcmStream::data`: for every two samples a channel, the two high bytes
-/// of each sample, then the low byte of each) as plain big-endian samples one after another.
-fn plain_24(data: &[u8], channels: u8) -> Vec<u8> {
-    let samples = usize::from(channels.max(1)) * 2;
-    let mut out = Vec::with_capacity(data.len());
-    for group in data.chunks_exact(samples * 3) {
-        let (high, low) = group.split_at(samples * 2);
-        for (pair, low) in high.as_chunks::<2>().0.iter().zip(low) {
-            out.extend_from_slice(pair);
-            out.push(*low);
-        }
-    }
-    out
+/// The units of the frames of an AC-3 or DTS track.
+fn frame_units(frames: &[Ac3Frame]) -> Result<Vec<EsUnit>, BdError> {
+    let units = frames
+        .iter()
+        .map(|frame| Ok(sound_unit(to_90k(frame.pts)?)));
+    units.collect()
+}
+
+/// A reader of the frames of an AC-3 or DTS track.
+fn frame_reader(
+    frames: &[Ac3Frame],
+    data: &Arc<dyn VideoBytes + Send + Sync>,
+) -> Result<PartReader, BdError> {
+    PartReader::new(data, frames.iter().map(|frame| (frame.offset, frame.len)))
 }
 
 pub(crate) fn lpcm_coding(
@@ -845,17 +1057,25 @@ const HALF_A_PICTURE_45K: u32 = 938;
 
 /// M6.802: the marks, each on the entry point (an I or IDR picture's time; sorted) at most half a picture from it. A
 /// chapter's or a slide's time lies between two pictures, and its GOP starts on the nearer one: a mark just before that
-/// made a player start at the GOP before, with the end of the other chapter or slide.
-fn on_entry_points(marks: &[u32], points: &[u32]) -> Vec<u32> {
+/// made a player start at the GOP before, with the end of the other chapter or slide. M6.992: and one on the pictures that
+/// an open group shows before its I picture, where a chapter in MPEG-2 that goes on the disc as it is is put, on that
+/// picture, for the same reason. `entries`: the groups of pictures ([`entries`]).
+fn on_entry_points(marks: &[u32], entries: &[(u32, u32)]) -> Vec<u32> {
     marks
         .iter()
         .map(|mark| {
-            let after = points.partition_point(|point| point < mark);
-            let before = after.checked_sub(1).and_then(|index| points.get(index));
+            let after = entries.partition_point(|(_, point)| point < mark);
+            if let Some((first, point)) = entries.get(after)
+                && first < point
+                && mark.saturating_add(HALF_A_PICTURE_45K) >= *first
+            {
+                return *point;
+            }
+            let before = after.checked_sub(1).and_then(|index| entries.get(index));
             before
                 .into_iter()
-                .chain(points.get(after))
-                .copied()
+                .chain(entries.get(after))
+                .map(|(_, point)| *point)
                 .min_by_key(|point| point.abs_diff(*mark))
                 .filter(|point| point.abs_diff(*mark) <= HALF_A_PICTURE_45K)
                 .unwrap_or(*mark)
@@ -864,46 +1084,56 @@ fn on_entry_points(marks: &[u32], points: &[u32]) -> Vec<u32> {
 }
 
 pub(crate) fn write_m2ts(path: &Path, inputs: &[EsInput]) -> Result<(M2tsLayout, u64), BdError> {
-    write_m2ts_with(path, inputs, None)
+    write_m2ts_with(path, inputs, &[])
 }
 
-/// [`write_m2ts`], the first input's (the video's) units read from `video` when given.
+/// [`write_m2ts`], the units of each input that has one in `readers` read from it.
 fn write_m2ts_with(
     path: &Path,
     inputs: &[EsInput],
-    video: Option<&dyn disccraft_m2tsmux::UnitData>,
+    readers: &[Option<&dyn disccraft_m2tsmux::UnitData>],
 ) -> Result<(M2tsLayout, u64), BdError> {
     let file = std::fs::File::create(path).map_err(|error| io_error(path, error))?;
-    let mut writer = BufWriter::new(file);
-    // Progress panel ▸ Stop also ends a clip's multiplexing before its next unit (M6.340).
-    let layout = disccraft_m2tsmux::mux_m2ts_stoppable(
+    // (M6.1010: a megabyte at a time. By 8 KiB, the buffer's own size, a full disc's clips took three million writes.)
+    let mut writer = BufWriter::with_capacity(1 << 20, file);
+    let layout = muxed(disccraft_m2tsmux::mux_m2ts_stoppable(
         inputs,
-        &[video],
+        readers,
         &MuxConfig::default(),
         disccraft_transcode::stop_requested,
         &mut writer,
-    )
-    .map_err(|error| {
-        if disccraft_transcode::stop_requested() {
-            BdError::Prepare(disccraft_transcode::STOPPED.to_string())
-        } else {
-            BdError::Mux(error.to_string())
-        }
-    })?;
+    ))?;
     writer.flush().map_err(|error| io_error(path, error))?;
-
-    if layout.late_packets > 0 {
-        return Err(BdError::Mux(format!(
-            "the video and the sound together are more than a Blu-ray's stream carries ({} late packets)",
-            layout.late_packets
-        )));
-    }
 
     drop(writer);
     let size = std::fs::metadata(path)
         .map_err(|error| io_error(path, error))?
         .len();
     Ok((layout, size))
+}
+
+/// What came of multiplexing a clip: its layout, unless it failed, was stopped (Progress panel ▸ Stop also ends it before
+/// its next unit, M6.340), or the clip is more than a Blu-ray's stream carries.
+fn muxed(layout: Result<M2tsLayout, disccraft_m2tsmux::M2tsError>) -> Result<M2tsLayout, BdError> {
+    let layout = layout.map_err(|error| {
+        if disccraft_transcode::stop_requested() {
+            BdError::Prepare(disccraft_transcode::STOPPED.to_string())
+        } else {
+            BdError::Mux(error.to_string())
+        }
+    })?;
+    if layout.late_packets > 0 {
+        // (M6.1031: where, as Encore says it; a title's clip starts at 600 s.)
+        let start = u64::from(CLIP_START_45K) * 2;
+        let late = layout.late_at.unwrap_or_default().saturating_sub(start);
+        return Err(BdError::Mux(format!(
+            "the video, the sound and the subtitles together are more than a Blu-ray's stream carries at {:.2} seconds ({} \
+             late packets); lower the video's bit rate, use Dolby Digital in place of LPCM, or fewer sounds",
+            late as f64 / 90_000.0,
+            layout.late_packets
+        )));
+    }
+    Ok(layout)
 }
 
 pub(crate) fn write_clpi(path: &Path, info: &ClipInfo) -> Result<u64, BdError> {
@@ -942,6 +1172,7 @@ pub(crate) fn ep_entries(entries: &[disccraft_m2tsmux::EpEntry]) -> Vec<clpi::Ep
         .map(|entry| clpi::EpEntry {
             pts: entry.pts,
             spn: entry.spn,
+            i_end: clpi::i_end_position(entry.picture_packets),
         })
         .collect()
 }
@@ -1077,15 +1308,280 @@ mod tests {
         assert!(to_45k(-1).is_err());
     }
 
+    /// A stream's bytes, and how many of them were asked for at once at the most.
+    #[derive(Debug)]
+    struct Asked(Vec<u8>, std::sync::atomic::AtomicUsize);
+
+    impl VideoBytes for Asked {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn bytes(
+            &self,
+            range: std::ops::Range<usize>,
+        ) -> Result<Vec<u8>, disccraft_psmux::mux::MuxError> {
+            self.1
+                .fetch_max(range.len(), std::sync::atomic::Ordering::Relaxed);
+            self.0.bytes(range)
+        }
+    }
+
+    /// M6.1014: an SD title's pictures are read one at a time as its clip is written (the whole disc's were in memory
+    /// before the first clip was), and the clip is the one they make from memory. M6.1051: so is its sound, a unit at a time.
+    #[test]
+    fn a_titles_pictures_are_read_one_at_a_time() {
+        use disccraft_psmux::es::{Picture, SequenceInfo};
+        let dir = disccraft_test_support::TempDir::new("bd-pictures").unwrap();
+        // (What is in the pictures does not matter to the multiplexer.)
+        let (mut stream, mut pictures) = (Vec::new(), Vec::new());
+        for number in 0..45_u16 {
+            let intra = number % 15 == 0;
+            let offset = stream.len();
+            let len = if intra { 30_000 } else { 4_000 } + usize::from(number);
+            stream.extend((0..len).map(|byte| (byte * 7 + usize::from(number)) as u8 | 1));
+            let dts = 8_100_000 + i64::from(number) * 900_900;
+            pictures.push(Picture {
+                offset,
+                len,
+                kind: if intra {
+                    PictureType::I
+                } else {
+                    PictureType::P
+                },
+                temporal_reference: number % 15,
+                gop_start: intra,
+                closed_gop: intra,
+                broken_link: false,
+                has_sequence_header: intra,
+                top_field_first: true,
+                repeat_first_field: false,
+                progressive_frame: false,
+                duration: 900_900,
+                pts: dts + 900_900,
+                dts,
+            });
+        }
+        let asked = |bytes: &[u8]| {
+            Arc::new(Asked(
+                bytes.to_vec(),
+                std::sync::atomic::AtomicUsize::new(0),
+            ))
+        };
+        let pictures_asked = asked(&stream);
+        // Three and a half units more than half the video's LPCM, and the AC-3 of all of it.
+        let samples: Vec<u8> = (0..291_360_u32).map(|byte| (byte * 3) as u8).collect();
+        let frames: Vec<u8> = (0..62 * 768_u32).map(|byte| (byte * 5) as u8).collect();
+        let (samples_asked, frames_asked) = (asked(&samples), asked(&frames));
+        let mut title = TitleStreams {
+            source: disccraft_dvd::TitleSource::Timeline(1),
+            video: VideoStream {
+                sequence: SequenceInfo {
+                    width: 720,
+                    height: 480,
+                    aspect_code: 2,
+                    frame_rate_code: 4,
+                    bit_rate_400: 20_000,
+                    vbv_buffer_size: 112,
+                    progressive_sequence: false,
+                    profile_level: 0x48,
+                },
+                pictures,
+                has_sequence_end: false,
+            },
+            video_data: pictures_asked.clone(),
+            audio: vec![
+                TitleAudio::Lpcm {
+                    stream: LpcmStream {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        bits: 16,
+                        data: Vec::new(),
+                        frame_bytes: 320,
+                        channel_mask: 0,
+                    },
+                    samples: samples_asked.clone(),
+                    language: None,
+                },
+                TitleAudio::Ac3 {
+                    stream: Ac3Stream {
+                        sample_rate: 48_000,
+                        bit_rate_kbps: 192,
+                        channels: 2,
+                        lfe: false,
+                        acmod: 2,
+                        frames: (0..62)
+                            .map(|frame| Ac3Frame {
+                                offset: frame * 768,
+                                len: 768,
+                                pts: 9_000_900 + i64::try_from(frame).unwrap() * 864_000,
+                            })
+                            .collect(),
+                    },
+                    data: frames_asked.clone(),
+                    language: None,
+                },
+            ],
+            chapter_starts: vec![0],
+            first_pts: 9_000_900,
+            wide: false,
+            subtitles: Vec::new(),
+        };
+        let prepared = prepare_clip(&mut title, None, 1, &DiscSettings::default()).unwrap();
+        assert!(title.audio.is_empty());
+
+        let mut in_memory = prepared.inputs.clone();
+        let units = picture_units(&title.video, &stream).unwrap();
+        for (input, unit) in in_memory[0].units.iter_mut().zip(units) {
+            input.data = unit.data;
+        }
+        let lpcm = disccraft_m2tsmux::bd_lpcm_units(&samples, 2, 0).unwrap();
+        assert_eq!(in_memory[1].units.len(), lpcm.len());
+        for (input, unit) in in_memory[1].units.iter_mut().zip(lpcm) {
+            assert!(input.data.is_empty(), "in memory");
+            input.data = unit.data;
+        }
+        assert_eq!(in_memory[2].units.len(), 62);
+        for (input, frame) in in_memory[2].units.iter_mut().zip(frames.chunks(768)) {
+            assert!(input.data.is_empty(), "in memory");
+            input.data = frame.to_vec();
+        }
+        let path = dir.path().join("memory.m2ts");
+        write_m2ts(&path, &in_memory).unwrap();
+
+        write_prepared(prepared, (dir.path(), dir.path()), None).unwrap();
+        assert!(
+            std::fs::read(dir.path().join("00001.m2ts")).unwrap() == std::fs::read(&path).unwrap()
+        );
+        let most = [pictures_asked, samples_asked, frames_asked]
+            .map(|asked| asked.1.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(most, [30_030, 960, 768], "the largest picture, one unit");
+    }
+
+    /// M6.1089 (GitHub PR #138): 24-bit sound of an odd number of samples, read from its file as the clip is written, has
+    /// its last one on the disc, with silence behind it. It was left out, and here the last unit with it.
+    #[test]
+    fn the_last_odd_sample_of_24_bit_sound_is_on_the_disc() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use disccraft_psmux::es::{SequenceInfo, open_wav};
+        let dir = disccraft_test_support::TempDir::new("bd-odd-sample")?;
+        for channels in [1_u8, 2, 6] {
+            // Two units of 240 samples a channel, and one sample.
+            let samples = [0x56, 0x34, 0x12].repeat(481 * usize::from(channels));
+            let length = u32::try_from(samples.len())?;
+            let mut wav = b"RIFF".to_vec();
+            wav.extend((36 + length).to_le_bytes());
+            wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+            wav.extend([channels, 0, 0x80, 0xBB, 0, 0]);
+            wav.extend((144_000 * u32::from(channels)).to_le_bytes());
+            wav.extend([channels * 3, 0, 24, 0]);
+            wav.extend([&b"data"[..], &length.to_le_bytes(), &samples].concat());
+            let path = dir.path().join("sound.wav");
+            std::fs::write(&path, wav)?;
+            let (stream, samples) = open_wav(disccraft_psmux::mux::FileBytes::open(&path)?, true)?;
+            let mut title = TitleStreams {
+                source: disccraft_dvd::TitleSource::Timeline(1),
+                video: VideoStream {
+                    sequence: SequenceInfo {
+                        width: 720,
+                        height: 480,
+                        aspect_code: 2,
+                        frame_rate_code: 4,
+                        bit_rate_400: 20_000,
+                        vbv_buffer_size: 112,
+                        progressive_sequence: false,
+                        profile_level: 0x48,
+                    },
+                    pictures: Vec::new(),
+                    has_sequence_end: false,
+                },
+                video_data: Arc::new(Vec::new()),
+                audio: vec![TitleAudio::Lpcm {
+                    stream,
+                    samples: Arc::new(samples),
+                    language: None,
+                }],
+                chapter_starts: vec![0],
+                first_pts: 0,
+                wide: false,
+                subtitles: Vec::new(),
+            };
+            let (inputs, _, readers) = audio_inputs(&mut title)?;
+            let times: Vec<u64> = inputs[0].units.iter().map(|unit| unit.pts).collect();
+            assert_eq!(times, [0, 450, 900], "{channels} channels");
+            let (first, last) = (readers[0].read(0)?, readers[0].read(2)?);
+            let heard = [0x12, 0x34, 0x56].repeat(usize::from(channels));
+            assert_eq!((first.len(), &first[..4]), (last.len(), &last[..4]));
+            assert_eq!(first[4..4 + heard.len()], heard);
+            assert_eq!(last[4..4 + heard.len()], heard, "{channels} channels");
+            assert!(last[4 + heard.len()..].iter().all(|byte| *byte == 0));
+        }
+        Ok(())
+    }
+
     /// M6.802: a mark within half a picture of a GOP's start is moved onto it, from either side; others stay.
     #[test]
     fn marks_go_onto_the_gops_they_are_next_to() {
-        let points = [13_500, 36_023, 58_545];
+        let entries = [13_500, 36_023, 58_545].map(|point| (point, point));
         assert_eq!(
-            on_entry_points(&[13_500, 36_000, 37_000, 58_546, 90_000], &points),
+            on_entry_points(&[13_500, 36_000, 37_000, 58_546, 90_000], &entries),
             [13_500, 36_023, 37_000, 58_545, 90_000]
         );
         assert_eq!(on_entry_points(&[1, 2_000], &[]), [1, 2_000]);
+    }
+
+    /// M6.992: a mark on the pictures that an open group shows before its I picture is moved onto that one: a player that
+    /// went there started at the group before, up to a second early.
+    #[test]
+    fn marks_go_past_the_pictures_shown_before_an_i_picture() {
+        // Frames of 3000 (90 kHz): I0 P3 B1 B2, then I6 B4 B5 P9 B7 B8 twice.
+        let frames = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 12, 10, 11];
+        let units = frames.map(|frame: u64| (frame * 3_000, frame.is_multiple_of(6)));
+        let entries = super::entries(units.into_iter());
+        assert_eq!(entries, [(0, 0), (6_000, 9_000), (15_000, 18_000)]);
+        let frame = |frame: u32| frame * 1_500;
+        assert_eq!(
+            on_entry_points(&[0, 3, 4, 5, 6, 7, 9, 10].map(frame), &entries),
+            [0, 3, 6, 6, 6, 7, 9, 12].map(frame)
+        );
+        // A little before the first of them, as times are rounded.
+        assert_eq!(on_entry_points(&[5_999, 4_500], &entries), [9_000, 4_500]);
+    }
+
+    /// M6.1031: a clip with more at once than the stream carries is refused with where that is, counted from the title's
+    /// start: six megabytes of subtitles to be decoded at its second 2 take the whole second before.
+    #[test]
+    fn what_is_too_much_is_told_with_its_time() -> std::io::Result<()> {
+        let dir = disccraft_test_support::TempDir::new("bd-late-packets")?;
+        let start = u64::from(CLIP_START_45K) * 2;
+        let unit = |at: u64, bytes: usize, random_access: bool| EsUnit {
+            pts: start + at,
+            dts: start + at,
+            data: vec![0x16; bytes],
+            random_access,
+        };
+        let clip = |sets: usize| {
+            let inputs = [
+                EsInput {
+                    pid: VIDEO_PID,
+                    kind: StreamKind::H264Video,
+                    units: (0..100).map(|at| unit(at * 3600, 5_000, true)).collect(),
+                },
+                EsInput {
+                    pid: PG_PID,
+                    kind: StreamKind::Pgs,
+                    units: (0..sets).map(|_| unit(180_000, 60_000, true)).collect(),
+                },
+            ];
+            write_m2ts(&dir.join("00001.m2ts"), &inputs).map_err(|error| error.to_string())
+        };
+        assert!(clip(1).is_ok());
+        let problem = clip(100).err().unwrap_or_default();
+        assert!(
+            problem.contains("more than a Blu-ray's stream carries at 1."),
+            "{problem}"
+        );
+        Ok(())
     }
 
     /// M6.806: subtitles end with the video, drawn ones and a PGS file's own display sets.
@@ -1197,6 +1693,48 @@ mod tests {
             ]
         );
         assert!(input.units.iter().all(|unit| unit.dts <= unit.pts));
+        Ok(())
+    }
+
+    /// M6.941: the subtitles of two files joined on a timeline, each with its own count, are counted through: the last set
+    /// of the first and the first one of the second had the same number, which says that nothing has changed.
+    #[test]
+    fn joined_subtitles_are_counted_through() -> Result<(), BdError> {
+        // Each composition's time, number, state and objects.
+        let set = |pts: u64, number: u8, state: u8, objects: u8| {
+            let mut data = vec![0x16, 0, 11, 2, 0xD0, 1, 0xE0, 0x10, 0, number];
+            data.extend([state, 0, 0, objects]);
+            data.extend([0, 0, 0, 0, 0, 10, 0, 10].repeat(usize::from(objects)));
+            EsUnit {
+                pts,
+                dts: pts,
+                data,
+                random_access: false,
+            }
+        };
+        let units = vec![
+            set(90_000, 0, 0x80, 1),
+            // What is shown again, for a player that starts here: the same number.
+            set(135_000, 0, 0x40, 1),
+            set(180_000, 1, 0x00, 0),
+            // The second file.
+            set(270_000, 1, 0x80, 1),
+            set(360_000, 2, 0x00, 0),
+        ];
+        let mut inputs = [super::EsInput {
+            pid: super::PG_PID,
+            kind: super::StreamKind::Pgs,
+            units,
+        }];
+        super::time_subtitles(&mut inputs, 4, 0);
+        let numbers: Vec<u8> = inputs[0].units.iter().map(|unit| unit.data[9]).collect();
+        assert_eq!(numbers, [0, 0, 1, 2, 3]);
+
+        // M6.805 had mended what the clip's own count did past 65,536 sets: it starts again.
+        let mut many: Vec<Vec<u8>> = (0..65_538).map(|_| set(0, 7, 0x80, 1).data).collect();
+        disccraft_pgs::number_compositions(&mut many);
+        assert_eq!(many[65_535][8..10], [0xFF, 0xFF]);
+        assert_eq!(many[65_537][8..10], [0, 1]);
         Ok(())
     }
 

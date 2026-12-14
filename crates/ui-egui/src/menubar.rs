@@ -45,6 +45,8 @@ impl DiscCraftApp {
         let pasted = pasted_text(&ctx);
         // While a menu is open or the keyboard is on the bar (Alt, F10), the keys drive the bar.
         let bar_has_keys = craft_menu::bar::is_open(&ctx) || craft_menu::bar::is_focused(&ctx);
+        // M6.1002: before Ctrl+N (New Project), which Shift+Ctrl+N would be too.
+        let new_folder = !bar_has_keys && crate::panel_keys::new_folder_key(&ctx);
         let mut pressed = if bar_has_keys {
             Vec::new()
         } else {
@@ -55,6 +57,31 @@ impl DiscCraftApp {
         }
         // M9.55: the shortcuts pressed in a panel's own OS window in the last frame.
         pressed.append(&mut self.queued_actions);
+        let modal = ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || craft_ui::runtime::overlay::any_open(
+                &ctx,
+                craft_ui::runtime::overlay::OpenFilter::Modal,
+            );
+        // M6.969: the window behind a dialog takes no shortcut, as its menus take no click: Ctrl+M made a menu there,
+        // also while a build ran. The start screen's own choices keep theirs.
+        if modal {
+            let start = self.welcome.open && self.welcome.new_project.is_none();
+            pressed.retain(|action| {
+                start
+                    && matches!(
+                        action,
+                        Action::NewProject | Action::OpenProject | Action::Exit
+                    )
+            });
+        }
+
+        if !modal && !bar_has_keys {
+            self.workspace_keys(&ctx);
+            if new_folder {
+                self.show_panel(Panel::Project);
+                self.create_folder(None);
+            }
+        }
 
         // The rows chosen in the menus the last frame showed come back from the UI runtime as fired commands (M9.54);
         // each names a row of the menus as that frame laid them out.
@@ -67,13 +94,7 @@ impl DiscCraftApp {
         let model = self.menu_model(&mut commands);
         let options = LayoutOptions::new("DiscCraft").label(&layout_label);
         let gate = Gate::default()
-            .modal(
-                ctx.memory(|memory| memory.top_modal_layer().is_some())
-                    || craft_ui::runtime::overlay::any_open(
-                        &ctx,
-                        craft_ui::runtime::overlay::OpenFilter::Modal,
-                    ),
-            )
+            .modal(modal)
             .text_editing(ctx.text_edit_focused());
         if let Some(native) = self.native_menu.as_mut() {
             // macOS: the system's menu bar, kept up to date with what the menus show.
@@ -428,7 +449,7 @@ impl DiscCraftApp {
         let selected = menu && !self.selected_buttons.is_empty();
         // With no menu buttons chosen, Copy / Paste / Duplicate act on the item chosen in the Project panel.
         let item = !selected && self.copyable_item(self.selection).is_some();
-        let paste_buttons = menu && !self.button_clipboard.is_empty();
+        let paste_buttons = menu && !self.button_clipboard.buttons.is_empty();
         let paste_item = self.copyable_item(self.project_clipboard).is_some();
         // A graphic layer chosen in the menu is cut or copied for Paste as Subpicture (Encore).
         let graphic = self
@@ -852,6 +873,14 @@ impl DiscCraftApp {
                         added = added
                     ),
                 };
+                // M6.1041: which of them were not taken, and why.
+                if let Some(words) = result.as_ref().and_then(crate::undecoded::subtitle_words) {
+                    self.status = if count("there") == Some(0) && (added, extended) == (0, 0) {
+                        words
+                    } else {
+                        format!("{} / {words}", self.status)
+                    };
+                }
             }
         }
     }
@@ -966,7 +995,7 @@ impl DiscCraftApp {
                     .is_some_and(|text| crate::button_edit::parse_clipboard(text).is_some());
                 let item = self.copyable_item(self.project_clipboard).is_some();
                 let buttons = self.edit_menu_target().is_some()
-                    && (!self.button_clipboard.is_empty() || (from_system && !item));
+                    && (!self.button_clipboard.buttons.is_empty() || (from_system && !item));
                 if buttons {
                     self.paste_buttons();
                 } else {
@@ -1658,6 +1687,48 @@ pub(crate) fn short_path(path: &std::path::Path) -> String {
 mod tests {
     use super::short_path;
     use std::path::Path;
+
+    /// M6.969: a shortcut does not reach the window behind a dialog, also not behind the Build Progress dialog (Ctrl+M
+    /// made a menu there); on the start screen, those of its own choices work.
+    #[test]
+    fn a_shortcut_does_nothing_behind_a_dialog() {
+        use egui::{Key, Modifiers};
+        let mut window = crate::ui_test::Window::new();
+        let menus = |window: &crate::ui_test::Window| window.app.session.project.menus.len();
+        let keys = [
+            (Key::M, Modifiers::COMMAND),
+            (Key::Z, Modifiers::COMMAND),
+            (Key::Delete, Modifiers::NONE),
+        ];
+        let _ = window.press(keys[0].0, keys[0].1);
+        assert_eq!(menus(&window), 1, "no dialog");
+
+        window.app.build_failure = Some("stopped".to_owned());
+        let _ = window.settle();
+        for (key, modifiers) in keys {
+            let _ = window.press(key, modifiers);
+            assert_eq!(menus(&window), 1, "{key:?}");
+        }
+        assert!(window.app.build_failure.is_some());
+        window.app.build_failure = None;
+        window.app.build_job.begin();
+        let _ = window.settle();
+        for (key, modifiers) in keys {
+            let _ = window.press(key, modifiers);
+            assert_eq!(menus(&window), 1, "{key:?}, while a build runs");
+        }
+        window.app.build_job.finish(Err("stopped".to_owned()));
+        window.app.build_failure = None;
+        let _ = window.settle();
+
+        window.app.session.dirty = false;
+        window.app.welcome.open = true;
+        let _ = window.settle();
+        let _ = window.press(Key::M, Modifiers::COMMAND);
+        assert_eq!(menus(&window), 1, "on the start screen");
+        let _ = window.press(Key::N, Modifiers::COMMAND);
+        assert!(window.app.welcome.new_project.is_some());
+    }
 
     /// M6.757: View ▸ Zoom In / Zoom Out / Fit in Window / Actual Size (Ctrl+1) change the Menu Viewer's zoom when it is
     /// in front (and was last clicked, when the Timeline Viewer is in front too), as Encore's do the viewer in front;

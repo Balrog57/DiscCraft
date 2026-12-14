@@ -4,7 +4,9 @@
 //! encoder knows ends on its target. M6.744: a scene whose pictures the look-ahead makes mostly P pictures is spent on
 //! evenly, not most at first.
 
-use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, GopStart, PictureStats, Scan};
+use disccraft_mpeg2venc::encoder::{
+    Encoder, EncoderConfig, GopStart, PictureStats, Scan, SceneCuts,
+};
 use disccraft_mpeg2venc::{Frame420, Standard};
 
 const WIDTH: usize = 720;
@@ -254,6 +256,78 @@ fn a_scan_that_misjudges_keeps_the_sequence_near_its_target() -> Result<(), Stri
     Ok(())
 }
 
+/// M6.920: a frame looked at once ([`SceneCuts::look`]) for the scenes, the scan and the encoder comes out as one each
+/// of them looks at: the same scan, the same pictures, over a new scene and open GOPs.
+#[test]
+fn a_frame_looked_at_once_is_coded_the_same() -> Result<(), String> {
+    // A texture on the move, then another one the other way.
+    let moving = |t: usize| -> Frame420 {
+        let (wide, high, step) = if t < 17 {
+            (13.0, 17.0, 2.0)
+        } else {
+            (7.0, 9.0, -3.0)
+        };
+        let texture = |row: usize, col: usize| {
+            let x = col as f64 - step * t as f64;
+            (128.0 + 60.0 * (x / wide).sin() * (row as f64 / high).cos()) as u8
+        };
+        Frame420 {
+            y: (0..WIDTH * HEIGHT)
+                .map(|at| texture(at / WIDTH, at % WIDTH))
+                .collect(),
+            ..picture(0, 0)
+        }
+    };
+    let frames: Vec<Frame420> = (0..40).map(moving).collect();
+    let encode = |once: bool| -> Result<(Option<Vec<u8>>, Vec<u8>), String> {
+        let start = |index: usize, new_scene: bool| match index {
+            _ if new_scene => GopStart::Closed,
+            12 | 24 | 36 => GopStart::Open,
+            _ => GopStart::Continue,
+        };
+        let mut encoder = Encoder::new(config(2_500_000)).map_err(|error| error.to_string())?;
+        encoder.set_b_frames(2);
+        encoder.set_open_gops(true);
+        encoder.set_frame_count(frames.len() as u64);
+        let (mut scan, mut cuts) = (Scan::new(), SceneCuts::new());
+        scan.set_open_gops(true);
+        let mut scenes = 0;
+        for (index, frame) in frames.iter().enumerate() {
+            let look = cuts.look(frame);
+            scenes += usize::from(look.new_scene);
+            let start = start(index, look.new_scene);
+            if once {
+                scan.push_look(&look, start);
+            } else {
+                scan.push(frame, start);
+            }
+        }
+        assert_eq!(scenes, 1);
+        let kept = scan.to_bytes();
+        encoder.set_scan(scan);
+        let mut data = Vec::new();
+        let mut cuts = SceneCuts::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let look = cuts.look(frame);
+            let start = start(index, look.new_scene);
+            let coded = if once {
+                encoder.push_look(frame, &look, start)
+            } else {
+                encoder.push(frame, start)
+            };
+            data.extend(coded.map_err(|error| error.to_string())?);
+        }
+        data.extend(encoder.flush().map_err(|error| error.to_string())?);
+        Ok((
+            kept,
+            data.into_iter().flat_map(|picture| picture.data).collect(),
+        ))
+    };
+    let (once, each) = (encode(true)?, encode(false)?);
+    assert!(once.0.is_some() && once == each);
+    Ok(())
+}
+
 /// M6.741: a scan changes nothing where one-pass VBR's forecast is not used: at a constant bit rate, in a first pass
 /// of two, or with a scan of no frames.
 #[test]
@@ -488,5 +562,45 @@ fn a_kept_scan_codes_the_same_stream() -> Result<(), String> {
         other[44..48].copy_from_slice(&cost.to_le_bytes());
         assert!(refused(&other), "a cost of {cost}");
     }
+    Ok(())
+}
+
+/// M6.1036: a sequence that starts where only a part of the buffer can have come ([`Encoder::set_buffer_start`]) keeps to
+/// it: no picture is larger than what has come by then at the highest rate.
+#[test]
+fn a_sequence_starts_with_the_buffer_that_is_left() -> Result<(), String> {
+    let frames: Vec<Frame420> = (0..24).map(|t| picture(t, 30)).collect();
+    let had = 300_000_u64;
+    let coded = |start: Option<u64>| -> Result<Vec<u64>, String> {
+        let mut encoder = Encoder::new(config(9_000_000)).map_err(|error| error.to_string())?;
+        encoder.set_b_frames(2);
+        if let Some(bits) = start {
+            encoder.set_buffer_start(bits);
+        }
+        let mut pictures = Vec::new();
+        for frame in &frames {
+            pictures.extend(
+                encoder
+                    .push_frame(frame, false)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        pictures.extend(encoder.flush().map_err(|error| error.to_string())?);
+        Ok(pictures.iter().map(|picture| picture.stats.bits).collect())
+    };
+    // The picture that comes later than it is decoded, from `had` bits on.
+    let late = |bits: &[u64]| {
+        let period = frame_bits(config(9_000_000).max_bitrate) as u64;
+        let mut left = had;
+        bits.iter().position(|bits| {
+            let fits = *bits <= left;
+            left = left.saturating_sub(*bits) + period;
+            !fits
+        })
+    };
+    assert_eq!(late(&coded(None)?), Some(0));
+    assert_eq!(late(&coded(Some(had))?), None);
+    // A buffer holds no more than it is large.
+    assert_eq!(coded(Some(u64::MAX))?, coded(None)?);
     Ok(())
 }

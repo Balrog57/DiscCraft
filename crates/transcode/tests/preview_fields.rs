@@ -2,8 +2,8 @@
 //! pixels a field (59.94 fields a second, interlaced by x264 as 1080i, as in M12.37's test): each field as DiscCraft
 //! gives it for the preview (`FrameReader::field_sized`) shows one bar, where that field's moment has it (the first
 //! field the even moment, the second the odd one), for the top field first and for the bottom field first (DV's
-//! order). `kept_fields` says which field is first, and only at the disc's frame rate. ffmpeg makes the footage
-//! (skipped without it).
+//! order). `kept_fields` says which field is first at the disc's frame rate; a disc of another one is given the top field
+//! first (M6.956, `tests/frame_a_field.rs`). ffmpeg makes the footage (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -82,8 +82,8 @@ fn each_field_shows_its_own_moment() {
             "{}",
             video.display()
         );
-        // Not at another rate: a disc of 25 frames a second converts it.
-        assert_eq!(kept_fields(&video, (25, 1)), None);
+        // M6.956: at another rate, the disc's own order.
+        assert_eq!(kept_fields(&video, (25, 1)), Some(true));
 
         let reader = FrameReader::open(&video).unwrap();
         // The footage's first frame starts at some moment `first` (ffmpeg's interleaving leaves the first out): its

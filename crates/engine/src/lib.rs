@@ -25,7 +25,9 @@ mod own_files;
 mod params;
 mod player;
 mod session;
+mod small_pictures;
 mod time_stretch;
+mod undecoded;
 pub mod waveform;
 pub mod xmp_schemas;
 
@@ -48,12 +50,15 @@ pub fn clear_media_cache() -> usize {
     disccraft_transcode::clear_probe_cache()
 }
 
+/// Reads a media file again that could not be opened while another program held it (M6.1062).
+pub use disccraft_transcode::open_again as open_media_again;
 pub use player::{
     AudioFeed, FrameLoader, FrameRequest, FrameSource, MAX_HEARD_SPEED, Player, PlayerAudio,
     PlayerAudioPart, PlayerFrame, PlayerStatus, audio_stream_count, audio_track_parts, kept_fields,
     remember_timeline_picture, remembered_timeline_picture,
 };
 pub use session::{Session, UNDO_LIMIT};
+pub use undecoded::{UndecodedMessage, is_dts_track, undecoded_file_message, undecoded_message};
 
 /// Result type returned by engine commands.
 pub type CommandResult = Result<Value, String>;
@@ -80,4 +85,4 @@ pub struct CommandSpec {
 }
 
 pub use commands::{NO_DOLBY_DIGITAL, NOT_IN_CLIP, commands, find_command, take_bluray_subtitle};
-pub use own_files::{menu_folder_of, subtitle_folder_of};
+pub use own_files::{clean_up as clean_up_left_files, subtitle_folder_of};

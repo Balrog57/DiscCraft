@@ -1,7 +1,7 @@
 //! Menu VOB muxer.
 
 use super::hli::{Hli, write_hli};
-use super::nav::SYSTEM_HEADER;
+use super::nav::{SP_SYNCA_HERE, SRI_NO_VIDEO, SRI_NONE, SYSTEM_HEADER};
 use super::pack;
 use super::{MuxError, invalid, u32_from_i64};
 use crate::es::{Picture, PictureType, VideoStream, to_90k};
@@ -69,7 +69,6 @@ const DSI_C_ELTM: usize = DSI_DATA + 0x1C;
 const DSI_VOB_S_PTM: usize = DSI_DATA + 0x2C;
 const DSI_VOB_E_PTM: usize = DSI_DATA + 0x30;
 const DSI_SRI: usize = DSI_DATA + 0xEA;
-const DSI_A_SYNCA: usize = DSI_DATA + 0x192;
 const DSI_SP_SYNCA: usize = DSI_DATA + 0x1A2;
 
 const PACK_NUM: i128 = 307_200;
@@ -88,11 +87,12 @@ const PES_FLAGS_NONE: u8 = 0x00;
 const PES_FLAGS_PTS: u8 = 0x80;
 const PES_FLAGS_PTS_DTS: u8 = 0xC0;
 
-const SRI_NONE: u32 = 0x3FFF_FFFF;
-const A_SYNCA_NONE: u16 = 0x3FFF;
-
-const NTSC_FRAME_90K: u32 = 3003;
-const PAL_FRAME_90K: u32 = 3600;
+pub(super) const NTSC_FRAME_90K: u32 = 3003;
+pub(super) const PAL_FRAME_90K: u32 = 3600;
+/// How long the menu's one VOBU presents, in frames (M6.915): 0.4 s, the least a VOBU does (US 5,870,523 A; Encore CS6
+/// writes 12 in NTSC).
+pub(super) const NTSC_FRAMES: u32 = 12;
+pub(super) const PAL_FRAMES: u32 = 10;
 
 /// Mux one menu VOB into `sink`.
 pub fn mux_menu_vob(
@@ -101,14 +101,19 @@ pub fn mux_menu_vob(
 ) -> Result<MenuVobLayout, MuxError> {
     let picture = validate_video(input)?;
     let pts = u32_from_i64(to_90k(picture.pts))?;
-    let frame = if input.ntsc {
-        NTSC_FRAME_90K
+    let (frame, frames) = if input.ntsc {
+        (NTSC_FRAME_90K, NTSC_FRAMES)
     } else {
-        PAL_FRAME_90K
+        (PAL_FRAME_90K, PAL_FRAMES)
     };
-    let e_ptm = pts
-        .checked_add(frame)
-        .ok_or_else(|| invalid("e_ptm overflow"))?;
+    let after = |frames: u32| {
+        frame
+            .checked_mul(frames)
+            .and_then(|ticks| pts.checked_add(ticks))
+            .ok_or_else(|| invalid("e_ptm overflow"))
+    };
+    // The picture, the last of its sequence, lasts a frame, and is held to the VOBU's end.
+    let (picture_end, e_ptm) = (after(1)?, after(frames)?);
 
     let video_packs = pack_count(input.video_data.len(), MAX_VIDEO_PAYLOAD)?;
     let spu_packs = pack_count(input.spu.len(), MAX_SPU_PAYLOAD)?;
@@ -149,12 +154,8 @@ pub fn mux_menu_vob(
         };
         write_spu_packs(&letterbox, picture.pts, sink)?;
     }
-    let synca = [
-        Some(first_spu),
-        input.letterbox_spu.map(|_| first_letterbox),
-    ];
 
-    let nav_sector = build_nav(input, pts, e_ptm, sectors, video_packs, synca)?;
+    let nav_sector = build_nav(input, pts, [picture_end, e_ptm], sectors, video_packs)?;
     sink.overwrite_sector(input.first_sector, &nav_sector)?;
     sink.finish()?;
 
@@ -332,6 +333,7 @@ fn write_video_first(
     } else {
         PES_FLAGS_PTS
     };
+    let (flags2, optional) = pack::with_buffer_size(VIDEO_STREAM_ID, flags2, optional);
     pack::write_pes_pack(
         sector,
         scr,
@@ -390,11 +392,13 @@ fn write_spu_packs(
         let mut sector = [0u8; SECTOR];
         if index == first_index {
             let optional = pack::pts_bytes(to_90k(pts), to_90k(pts), false)?;
+            let (flags2, optional) =
+                pack::with_buffer_size(PRIVATE_STREAM_ID, PES_FLAGS_PTS, optional);
             pack::write_pes_pack(
                 &mut sector,
                 scr,
                 PRIVATE_STREAM_ID,
-                PES_FLAGS_PTS,
+                flags2,
                 optional.len(),
                 &optional,
                 &payload,
@@ -430,10 +434,9 @@ fn write_spu_packs(
 fn build_nav(
     input: &MenuVobInput<'_>,
     s_ptm: u32,
-    e_ptm: u32,
+    [picture_end, e_ptm]: [u32; 2],
     sectors: u32,
     video_packs: u32,
-    synca: [Option<u32>; 2],
 ) -> Result<[u8; SECTOR], MuxError> {
     let mut sector = [0u8; SECTOR];
     pack::write_pack_header(&mut sector, 0)?;
@@ -441,16 +444,8 @@ fn build_nav(
     pack::put_slice(&mut sector, 38, PCI_HEADER)?;
     pack::put_slice(&mut sector, 1024, DSI_HEADER)?;
 
-    write_pci_gi(&mut sector, input, s_ptm, e_ptm)?;
-    write_dsi(
-        &mut sector,
-        input,
-        s_ptm,
-        e_ptm,
-        sectors,
-        video_packs,
-        synca,
-    )?;
+    write_pci_gi(&mut sector, input, s_ptm, [picture_end, e_ptm])?;
+    write_dsi(&mut sector, input, s_ptm, e_ptm, sectors, video_packs)?;
 
     Ok(sector)
 }
@@ -459,14 +454,14 @@ fn write_pci_gi(
     sector: &mut [u8; SECTOR],
     input: &MenuVobInput<'_>,
     s_ptm: u32,
-    e_ptm: u32,
+    [picture_end, e_ptm]: [u32; 2],
 ) -> Result<(), MuxError> {
     pack::put_u32_be(sector, PCI_LBN, input.first_sector)?;
     pack::put_u32_be(sector, PCI_S_PTM, s_ptm)?;
     pack::put_u32_be(sector, PCI_E_PTM, e_ptm)?;
 
     let se_e_ptm = if input.video.has_sequence_end {
-        e_ptm
+        picture_end
     } else {
         0
     };
@@ -500,7 +495,6 @@ fn write_dsi(
     e_ptm: u32,
     sectors: u32,
     video_packs: u32,
-    synca: [Option<u32>; 2],
 ) -> Result<(), MuxError> {
     pack::put_u32_be(sector, DSI_SCR, 0)?;
     pack::put_u32_be(sector, DSI_LBN, input.first_sector)?;
@@ -522,9 +516,9 @@ fn write_dsi(
     pack::put_u32_be(sector, DSI_VOB_S_PTM, s_ptm)?;
     pack::put_u32_be(sector, DSI_VOB_E_PTM, e_ptm)?;
 
+    // A_SYNCA stays 0: the menu has no sound.
     write_sri(sector)?;
-    write_a_synca(sector)?;
-    write_sp_synca(sector, synca)
+    write_sp_synca(sector, input.letterbox_spu.is_some())
 }
 
 fn write_sri(sector: &mut [u8; SECTOR]) -> Result<(), MuxError> {
@@ -535,34 +529,21 @@ fn write_sri(sector: &mut [u8; SECTOR]) -> Result<(), MuxError> {
         let offset = DSI_SRI
             .checked_add(delta)
             .ok_or_else(|| invalid("SRI offset overflow"))?;
-        pack::put_u32_be(sector, offset, SRI_NONE)?;
+        let none = if index == 0 || index == 41 {
+            SRI_NO_VIDEO
+        } else {
+            SRI_NONE
+        };
+        pack::put_u32_be(sector, offset, none)?;
     }
     Ok(())
 }
 
-fn write_a_synca(sector: &mut [u8; SECTOR]) -> Result<(), MuxError> {
-    for index in 0usize..8 {
-        let delta = index
-            .checked_mul(2)
-            .ok_or_else(|| invalid("A_SYNCA index overflow"))?;
-        let offset = DSI_A_SYNCA
-            .checked_add(delta)
-            .ok_or_else(|| invalid("A_SYNCA offset overflow"))?;
-        pack::put_u16_be(sector, offset, A_SYNCA_NONE)?;
-    }
-    Ok(())
-}
-
-/// SP_SYNCA of sub streams 0x20 and 0x21: the first pack of each one's unit, relative to the NAV pack.
-fn write_sp_synca(sector: &mut [u8; SECTOR], synca: [Option<u32>; 2]) -> Result<(), MuxError> {
-    for (index, first) in synca.into_iter().enumerate() {
-        if let Some(first) = first {
-            let offset = index
-                .checked_mul(4)
-                .and_then(|delta| DSI_SP_SYNCA.checked_add(delta))
-                .ok_or_else(|| invalid("SP_SYNCA offset overflow"))?;
-            pack::put_u32_be(sector, offset, first)?;
-        }
+/// SP_SYNCA of sub streams 0x20 and (with a letterbox subpicture) 0x21: their units are in this VOBU.
+fn write_sp_synca(sector: &mut [u8; SECTOR], letterbox: bool) -> Result<(), MuxError> {
+    pack::put_u32_be(sector, DSI_SP_SYNCA, SP_SYNCA_HERE)?;
+    if letterbox {
+        pack::put_u32_be(sector, DSI_SP_SYNCA + 4, SP_SYNCA_HERE)?;
     }
     Ok(())
 }
@@ -972,16 +953,71 @@ mod tests {
         let (boxed, boxed_first) = sub_stream(&sink, 0x21).unwrap_or_default();
         assert_eq!(wide, spu);
         assert_eq!(boxed, letterbox);
-        // SP_SYNCA of streams 0 and 1 point at each unit's first pack.
+        // M6.910: each stream's first packet tells the size of its buffer (H.222.0 2.7.7), and only the first.
+        for (index, sector) in sink.sectors.iter().enumerate().skip(1) {
+            let first = index == 1 || index == wide_first || index == boxed_first;
+            assert_eq!(sector[21] & 1 == 1, first, "pack {index}");
+            let at = 23 + usize::from(sector[22]) - 3;
+            match sector[17] {
+                0xE0 if first => assert_eq!(sector[at..at + 3], [0x1E, 0x60, 0xE8]),
+                // Filled up with stuffing bytes, or not: the extension follows the five bytes of the PTS.
+                0xBD if first => assert_eq!(sector[28..31], [0x1E, 0x60, 0x3A]),
+                _ => {}
+            }
+        }
+        // M6.913: SP_SYNCA of streams 0 and 1 say that their units are in this VOBU (the others do not exist: 0), A_SYNCA
+        // that there is no sound, VOBU_SRI that there is no other VOBU, with video or not.
         let nav = sink.sectors.first().map(|s| s.to_vec()).unwrap_or_default();
-        let synca = DSI_DATA + 0x1A2;
-        assert_eq!(read_u32(&nav, synca), u32::try_from(wide_first).ok());
-        assert_eq!(read_u32(&nav, synca + 4), u32::try_from(boxed_first).ok());
+        let word = |at: usize| read_u32(&nav, DSI_DATA + at);
+        let synca: Vec<_> = (0..32).map(|index| word(0x1A2 + 4 * index)).collect();
+        assert_eq!(synca[..2], [Some(0x7FFF_FFFF); 2]);
+        assert!(synca[2..].iter().all(|value| *value == Some(0)));
+        assert!((0..4).all(|index| word(0x192 + 4 * index) == Some(0)));
+        let search: Vec<_> = (0..42).map(|index| word(0xEA + 4 * index)).collect();
+        assert_eq!([search[0], search[41]], [Some(0xBFFF_FFFF); 2]);
+        assert!(
+            search[1..41]
+                .iter()
+                .all(|value| *value == Some(0x3FFF_FFFF))
+        );
         assert!(boxed_first > wide_first);
         let pci = nav
             .get(PCI_DATA..PCI_DATA + PCI_DATA_LEN)
             .unwrap_or_default();
         assert_eq!(read_hli(pci)?.map(|got| got.letterbox), Some(hli.letterbox));
+        Ok(())
+    }
+
+    /// M6.915: the menu's VOBU presents 0.4 s, as the format has it and Encore writes it: its end (and the VOB's) is 12
+    /// frames after its start (PAL: 10), that of the sequence's last picture one frame.
+    #[test]
+    fn the_menu_vobu_lasts_as_long_as_a_vobu_must() -> Result<(), MuxError> {
+        let video_data = build_menu_video();
+        let video = parse_menu_video(&video_data)?;
+        let hli = test_hli(0);
+        for (ntsc, length, frame) in [(true, 36_036, 3003), (false, 36_000, 3600)] {
+            let input = MenuVobInput {
+                video: &video,
+                video_data: &video_data,
+                spu: &[1; 100],
+                letterbox_spu: None,
+                hli: &hli,
+                vob_id: 1,
+                ntsc,
+                first_sector: 0,
+            };
+            let mut sink = MemorySink::default();
+            let layout = mux_menu_vob(&input, &mut sink)?;
+            assert_eq!(layout.e_ptm - layout.s_ptm, length);
+            let end = Some(layout.e_ptm);
+            let nav = &sink.sectors[0];
+            assert_eq!(read_u32(nav, PCI_DATA + 0x0C), Some(layout.s_ptm));
+            assert_eq!(read_u32(nav, PCI_DATA + 0x10), end);
+            let picture_end = Some(layout.s_ptm + frame);
+            assert_eq!(read_u32(nav, PCI_DATA + 0x14), picture_end);
+            assert_eq!(read_u32(nav, DSI_DATA + 0x2C), Some(layout.s_ptm));
+            assert_eq!(read_u32(nav, DSI_DATA + 0x30), end);
+        }
         Ok(())
     }
 

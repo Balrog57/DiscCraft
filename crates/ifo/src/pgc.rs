@@ -9,7 +9,9 @@ const SUBPICTURE_OFFSET: usize = 0x1C;
 const SUBPICTURE_ENTRIES: usize = 32;
 const PALETTE_OFFSET: usize = 0xA4;
 const PALETTE_ENTRIES: usize = 16;
-const MAX_COMMANDS: usize = 8191;
+/// The most commands a PGC may have: its pre, post and cell commands together (MPUCoder's pgc.html: "must be 128 or
+/// less").
+pub const MAX_PGC_COMMANDS: usize = 128;
 const DEFAULT_PALETTE_ENTRY: u32 = 0x0010_8080;
 /// C_CAT byte 0: the STC discontinuity flag.
 const CELL_STC_DISCONTINUITY: u8 = 0x02;
@@ -245,8 +247,11 @@ fn validate_pgc(pgc: &Pgc) -> Result<(), IfoError> {
         }
     }
 
-    if command_total(pgc)? > MAX_COMMANDS {
-        return Err(IfoError("too many VM commands".to_string()));
+    let commands = command_total(pgc)?;
+    if commands > MAX_PGC_COMMANDS {
+        return Err(IfoError(format!(
+            "a program chain has {commands} commands, more than {MAX_PGC_COMMANDS}"
+        )));
     }
     if pgc
         .cells
@@ -848,7 +853,7 @@ mod uop_tests {
 mod tests {
     use super::{Cell, Pgc, read_pgc, write_pgc};
     use crate::IfoError;
-    use crate::attr::BcdTime;
+    use crate::attr::{BcdTime, VmCommand};
 
     #[test]
     fn pgc_new_fields_round_trip() -> Result<(), IfoError> {
@@ -871,6 +876,25 @@ mod tests {
 
         let back = read_pgc(&data)?;
         assert_eq!(back, pgc);
+        Ok(())
+    }
+
+    /// M6.945: pre, post and cell commands together are 128 at the most.
+    #[test]
+    fn a_pgc_takes_128_commands() -> Result<(), IfoError> {
+        let of = |pre: usize, post: usize, cell: usize| Pgc {
+            pre: vec![VmCommand([0; 8]); pre],
+            post: vec![VmCommand([0; 8]); post],
+            cell_commands: vec![VmCommand([0; 8]); cell],
+            ..Pgc::default()
+        };
+        assert_eq!(read_pgc(&write_pgc(&of(100, 20, 8))?)?, of(100, 20, 8));
+        assert_eq!(
+            write_pgc(&of(100, 21, 8)),
+            Err(IfoError(
+                "a program chain has 129 commands, more than 128".to_string()
+            ))
+        );
         Ok(())
     }
 

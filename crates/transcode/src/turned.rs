@@ -1,7 +1,8 @@
 //! M6.847: whether a file has its pictures shown turned: an MP4 or QuickTime file by its track's matrix (a phone held
 //! upright), a Matroska file by its track's projection (RFC 9559: `ProjectionPoseRoll`, degrees
 //! counter-clockwise). The media reader turns them a quarter, a half or three quarters; mirrored pictures, and those
-//! turned by another angle, it shows as they are coded.
+//! turned by another angle, it shows as they are coded. M6.959: mirrored ones ([`Mirror`]) are mirrored behind it
+//! ([`crate::mirrored`]).
 
 use std::fs;
 use std::path::Path;
@@ -10,17 +11,65 @@ use craft_media::ReadSeekSource;
 use craft_media::isobmff::{self, TrackKind};
 use craft_media::matroska::{self, OpenOptions, VideoInfo, open_with};
 
-/// Whether the pictures of the video of `path` are shown turned a quarter, a half or three quarters: coded as they are
-/// on a disc, they would lie on their side or stand on their head. Read from the file's header; false for another kind
-/// of file and one that cannot be read.
+/// Whether the pictures of the video of `path` are shown turned a quarter, a half or three quarters, or (M6.959)
+/// mirrored: coded as they are on a disc, they would lie on their side, stand on their head or be the wrong way round.
+/// Read from the file's header; false for another kind of file and one that cannot be read.
 #[must_use]
 pub fn is_turned(path: &Path) -> bool {
-    mp4_is_turned(path).unwrap_or_else(|| matroska_is_turned(path))
+    match mp4_matrix(path) {
+        Some(matrix) => matrix_turns(&matrix) || matrix_mirrors(&matrix).is_some(),
+        None => matroska_video(path)
+            .is_some_and(|video| quarters_of(&video) != 0 || mirror_in(&video).is_some()),
+    }
 }
 
-/// [`is_turned`] of a Matroska file (false for the others).
-fn matroska_is_turned(path: &Path) -> bool {
-    matroska_video(path).is_some_and(|video| quarters_of(&video) != 0)
+/// M6.959: how pictures are shown mirrored, from how they are coded (as the media reader shows them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mirror {
+    /// Left and right change places.
+    Across,
+    /// Top and bottom change places.
+    Down,
+    /// Along the diagonal from the upper left corner: the top line becomes the left column.
+    Diagonal,
+    /// Along the other diagonal: the top line becomes the right column, its left end at the bottom.
+    OtherDiagonal,
+}
+
+impl Mirror {
+    /// Whether the pictures are as wide as they are coded high.
+    pub(crate) fn swaps_sides(self) -> bool {
+        matches!(self, Self::Diagonal | Self::OtherDiagonal)
+    }
+}
+
+/// M6.959: how the pictures of the video of `path` are mirrored; `None` when they are not, and for a file of another
+/// kind.
+pub(crate) fn mirror_of(path: &Path) -> Option<Mirror> {
+    match mp4_matrix(path) {
+        Some(matrix) => matrix_mirrors(&matrix),
+        None => mirror_in(&matroska_video(path)?),
+    }
+}
+
+/// M6.959: whether the pictures of the video of `path` are shown mirrored along a diagonal: as wide as they are coded
+/// high.
+pub(crate) fn is_mirrored_on_its_side(path: &Path) -> bool {
+    is_mirrored(path) && mirror_of(path).is_some_and(Mirror::swaps_sides)
+}
+
+/// M6.959: whether the pictures of the video of `path` are shown mirrored (a phone's front camera may say so): they had
+/// been shown, and converted, as they are coded (the conversions' caches make those again). Remembered with the file's
+/// other facts: it is asked for each picture of a timeline.
+#[must_use]
+pub fn is_mirrored(path: &Path) -> bool {
+    const FACT: &str = "mirrored";
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let mirrored = mirror_of(path).is_some();
+    crate::media_cache::remember(FACT, path, if mirrored { "1" } else { "0" });
+    mirrored
 }
 
 /// Whether the graphics card made the pictures of the Matroska file `path` as they are coded before M6.847: those turned
@@ -41,12 +90,12 @@ pub(crate) fn matroska_is_on_its_side(path: &Path) -> bool {
     matroska_video(path).is_some_and(|video| quarters_of(&video) % 2 == 1)
 }
 
-/// `None` for a file that is not an MP4 or QuickTime file with video.
-fn mp4_is_turned(path: &Path) -> Option<bool> {
+/// The matrix the video of an MP4 or QuickTime file is shown by; `None` for a file that is not one with video.
+fn mp4_matrix(path: &Path) -> Option<[i32; 9]> {
     let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
     let file = isobmff::open(&source).ok()?;
     let track = file.track_of_kind(TrackKind::Video)?;
-    Some(matrix_turns(&file.tracks.get(track)?.matrix))
+    Some(file.tracks.get(track)?.matrix)
 }
 
 /// What the Matroska file `path` says of its video, from its header.
@@ -71,6 +120,20 @@ pub(crate) fn quarters_of(video: &VideoInfo) -> u8 {
         .map_or(0, |projection| quarters_of_roll(projection.roll))
 }
 
+/// M6.959: how the pictures of a Matroska video track are mirrored: RFC 9559 5.1.4.1.28.44 turns them half a turn about
+/// the axis that points up (`ProjectionPoseYaw`), which mirrors them left to right, and then by the roll (which the media
+/// reader leaves out beside a yaw).
+pub(crate) fn mirror_in(video: &VideoInfo) -> Option<Mirror> {
+    let yaw = video.projection.as_ref()?.yaw;
+    let half = (yaw.rem_euclid(360.0) - 180.0).abs() < 1e-6;
+    half.then(|| match quarters_of(video) {
+        1 => Mirror::Diagonal,
+        2 => Mirror::Down,
+        3 => Mirror::OtherDiagonal,
+        _ => Mirror::Across,
+    })
+}
+
 fn quarters_of_roll(roll: f64) -> u8 {
     // (Not a number, or infinite: no angle is near it.)
     let angle = roll.rem_euclid(360.0);
@@ -84,13 +147,30 @@ fn quarters_of_roll(roll: f64) -> u8 {
 /// half or three quarters, at any scale and as near as a writer rounds it: not a mirror, nor an angle between them.
 fn matrix_turns(matrix: &[i32; 9]) -> bool {
     let [a, b, _, c, d, ..] = matrix.map(i64::from);
-    // Whether the two of `small` are next to nothing beside each of the two of `large`.
-    let far = |large: [i64; 2], small: [i64; 2]| {
-        let least = large.map(i64::abs).into_iter().min().unwrap_or(0);
-        let most = small.map(i64::abs).into_iter().max().unwrap_or(0);
-        least > most.saturating_mul(64)
-    };
     (far([b, c], [a, d]) && (b < 0) != (c < 0)) || (far([a, d], [b, c]) && a < 0 && d < 0)
+}
+
+/// M6.959: how a track header's matrix mirrors the pictures (a point x, y is shown at a x + c y, b x + d y).
+fn matrix_mirrors(matrix: &[i32; 9]) -> Option<Mirror> {
+    let [a, b, _, c, d, ..] = matrix.map(i64::from);
+    if far([a, d], [b, c]) && (a < 0) != (d < 0) {
+        Some(if a < 0 { Mirror::Across } else { Mirror::Down })
+    } else if far([b, c], [a, d]) && (b < 0) == (c < 0) {
+        Some(if b < 0 {
+            Mirror::OtherDiagonal
+        } else {
+            Mirror::Diagonal
+        })
+    } else {
+        None
+    }
+}
+
+/// Whether the two of `small` are next to nothing beside each of the two of `large`.
+fn far(large: [i64; 2], small: [i64; 2]) -> bool {
+    let least = large.map(i64::abs).into_iter().min().unwrap_or(0);
+    let most = small.map(i64::abs).into_iter().max().unwrap_or(0);
+    least > most.saturating_mul(64)
 }
 
 #[cfg(test)]
@@ -111,15 +191,22 @@ mod tests {
             of(-ONE, 3, -3, -ONE),
         ] {
             assert!(matrix_turns(&turned), "{turned:?}");
+            assert_eq!(matrix_mirrors(&turned), None, "{turned:?}");
+        }
+        for (mirrored, mirror) in [
+            (of(-ONE, 0, 0, ONE), Mirror::Across),
+            (of(ONE, 0, 0, -ONE), Mirror::Down),
+            (of(0, ONE, ONE, 0), Mirror::Diagonal),
+            (of(0, -ONE, -ONE, 0), Mirror::OtherDiagonal),
+            // Half as large, and rounded.
+            (of(-ONE / 2, 1, -1, ONE / 2), Mirror::Across),
+        ] {
+            assert!(!matrix_turns(&mirrored), "{mirrored:?}");
+            assert_eq!(matrix_mirrors(&mirrored), Some(mirror), "{mirrored:?}");
         }
         for coded in [
             of(ONE, 0, 0, ONE),
             of(2 * ONE, 0, 0, ONE),
-            // Mirrored, and mirrored along a diagonal.
-            of(-ONE, 0, 0, ONE),
-            of(ONE, 0, 0, -ONE),
-            of(0, ONE, ONE, 0),
-            of(0, -ONE, -ONE, 0),
             // An eighth of a turn, and nothing at all.
             of(46_341, 46_341, -46_341, 46_341),
             of(0, 0, 0, 0),
@@ -127,6 +214,7 @@ mod tests {
             of(0, ONE, 0, 0),
         ] {
             assert!(!matrix_turns(&coded), "{coded:?}");
+            assert_eq!(matrix_mirrors(&coded), None, "{coded:?}");
         }
     }
 
@@ -162,7 +250,7 @@ mod tests {
             &[0xFF; 64],
         ] {
             fs::write(&path, bytes).unwrap();
-            assert!(!is_turned(&path) && !card_left_it_unturned(&path));
+            assert!(!is_turned(&path) && !card_left_it_unturned(&path) && !is_mirrored(&path));
         }
     }
 }

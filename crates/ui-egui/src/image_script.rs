@@ -434,8 +434,9 @@ impl DiscCraftApp {
         let count = imported.get("cues").and_then(Value::as_u64).unwrap_or(0);
         self.subtitle_cache
             .remove(&crate::subtitles::CueSource::File(asset));
-        let language =
-            crate::subtitles::language_from_name(&dialog.path).unwrap_or_else(|| "ja".to_owned());
+        let language = crate::subtitles::language_from_name(&dialog.path).unwrap_or_else(|| {
+            self.default_track_language(crate::track_dialog::TrackKind::Subtitle)
+        });
         self.open_track_dialog_with(dialog.timeline, TrackKind::Subtitle, asset, language);
         self.status = tlf!("Read {n} subtitles", n = count);
     }

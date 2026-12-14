@@ -10,9 +10,9 @@
     clippy::indexing_slicing
 )]
 
-use disccraft_test_support::{TempDir, ffmpeg};
+use disccraft_test_support::{Effort, TempDir, ffmpeg};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use disccraft_h263::Decoder;
 
@@ -112,7 +112,7 @@ fn stream(dir: &TempDir, name: &str, size: &str, options: &[&str]) -> Option<Vec
 /// Decodes `picture` after `before` on a fresh decoder and checks the answer is a picture of a standard size whose
 /// planes fit it, or an error, in time.
 fn decode_safely(before: &[Vec<u8>], picture: &[u8]) {
-    let started = Instant::now();
+    let effort = Effort::start();
     let mut decoder = Decoder::new();
     for earlier in before {
         let _ = decoder.decode(earlier);
@@ -131,11 +131,9 @@ fn decode_safely(before: &[Vec<u8>], picture: &[u8]) {
                 && decoded.cr.len() <= pixels / 4 + 1
         );
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a damaged picture of {} bytes took {:?}",
-        picture.len(),
-        started.elapsed()
+    effort.assert_within(
+        Duration::from_secs(2),
+        &format!("a damaged picture of {} bytes", picture.len()),
     );
 }
 

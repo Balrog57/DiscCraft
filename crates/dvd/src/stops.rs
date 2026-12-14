@@ -4,15 +4,16 @@
 
 mod files;
 mod rate;
+mod room;
+pub use files::sound_left_out;
 pub use rate::barely_sent;
+pub(crate) use rate::sized_pictures;
 
-use crate::prepare::{self, FileGops};
+use crate::prepare::{self, file_gops};
 use disccraft_project::{
     AssetId, DiscKind, MenuId, Project, Tick, Timeline, TimelineId, format_time,
 };
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
 
 /// One thing that stops a build.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +87,8 @@ pub fn refusal(project: &Project) -> Option<String> {
 pub fn build_stops(project: &Project) -> Vec<BuildStop> {
     let mut stops = Vec::new();
     nothing_there(project, &mut stops);
+    // (The picture's reason first: a file may have one for its sound too.)
+    files::too_large(project, &mut stops);
     files::check(project, &mut stops);
     if let Err(text) = project.disc_rom_content() {
         stops.push(BuildStop {
@@ -95,24 +98,14 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
         });
     }
     rate::check(project, &mut stops);
+    room::check(project, &mut stops);
     for timeline in project.timelines.values() {
-        if project.settings.kind == DiscKind::BluRay && project.settings.bd_require_flac_lpcm {
-            for (index, track) in timeline.audio.iter().enumerate() {
-                if let Some(asset) = project.assets.get(&track.asset)
-                    && let Err(reason) = prepare::checked_flac(project, track, &asset.media_file())
-                {
-                    stops.push(BuildStop {
-                        code: "flacLpcm",
-                        item: StopItem::Timeline(timeline.id),
-                        text: format!("audio track {}: {reason}", index + 1),
-                    });
-                }
-            }
-        }
         let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
         if let Some(length) = length {
             past_the_end(project, timeline, length, &mut stops);
         }
+        files::parts_of_dts(project, timeline, &mut stops);
+        files::flac_not_lpcm(project, timeline, &mut stops);
         if project.settings.kind == DiscKind::Dvd {
             shared_gops(project, timeline, length, &mut stops);
         }
@@ -254,7 +247,7 @@ fn trims_in_gops(project: &Project, timeline: &Timeline, stops: &mut Vec<BuildSt
         let problem = || {
             let media = project.assets.get(&video)?.media_file().into_owned();
             let gops = prepare::passes_through(project, &media)
-                .then(|| file_gops(project, &media))
+                .then(|| file_gops(&media, project.settings.standard))
                 .flatten()?;
             let start = i64::from(trim.start);
             let (at, frame) = (0_usize..)
@@ -344,7 +337,7 @@ fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
         kept.push((begin, end));
         // Half a frame: the files' times and the timeline's are rounded each its own way.
         let half = seconds(1) / 2.0;
-        let gops = file_gops(project, path)?;
+        let gops = file_gops(path, project.settings.standard)?;
         starts.extend(
             gops.starts
                 .iter()
@@ -361,31 +354,6 @@ fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
     starts.sort_by(f64::total_cmp);
     starts.dedup_by(|a, b| (*a - *b).abs() < 0.001);
     Some(starts)
-}
-
-/// The GOPs of the MPEG-2 video at `path`, which goes on the disc as it is: a program or transport stream's index has
-/// them, an elementary stream is read through for them, once.
-fn file_gops(project: &Project, path: &Path) -> Option<Arc<FileGops>> {
-    type Known = Mutex<HashMap<(PathBuf, u64, Option<std::time::SystemTime>), Arc<FileGops>>>;
-    static KNOWN: OnceLock<Known> = OnceLock::new();
-    if !prepare::is_passthrough(path, project.settings.standard) {
-        let plan = prepare::container_video(path, project.settings.standard)?;
-        return Some(Arc::new(FileGops {
-            starts: plan.starts,
-            offsets: Vec::new(),
-            frames: plan.frames,
-            film: plan.pulldown,
-        }));
-    }
-    let metadata = std::fs::metadata(path).ok()?;
-    let key = (path.to_path_buf(), metadata.len(), metadata.modified().ok());
-    let known = KNOWN.get_or_init(Mutex::default);
-    if let Some(found) = known.lock().ok()?.get(&key) {
-        return Some(Arc::clone(found));
-    }
-    let found = Arc::new(prepare::elementary_gops(path)?);
-    let _ = known.lock().ok()?.insert(key, Arc::clone(&found));
-    Some(found)
 }
 
 #[cfg(test)]
@@ -427,28 +395,90 @@ mod tests {
         build_stops(project).iter().map(|stop| stop.code).collect()
     }
 
+    /// A FLAC file of 16-bit stereo at `rate`: one frame of silence (RFC 9639, 8.2 and 9).
+    fn silent_flac(rate: u32) -> Vec<u8> {
+        const FRAME: [u8; 14] = [
+            0xFF, 0xF8, 0xC0, 0x10, 0, 0x50, 0, 0, 0, 0, 0, 0, 0x70, 0x70,
+        ];
+        let mut file = b"fLaC\x80\0\0\x22".to_vec();
+        file.extend([0x10, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]);
+        // 20 bits of rate, 3 of channels less one, 5 of bits a sample less one, 36 of samples.
+        let form = u64::from(rate) << 44 | 1 << 41 | 15 << 36 | 4096;
+        file.extend(form.to_be_bytes());
+        file.extend([0; 16]);
+        file.extend(FRAME);
+        file
+    }
+
+    /// M6.1089 (GitHub PR #138): with Require LPCM for FLAC, every FLAC file that a Blu-ray's timeline would have made
+    /// Dolby Digital is found, whichever clip of the track it is; not one that goes on as LPCM, one that is not there (an
+    /// error of its own), nor any on a DVD.
     #[test]
-    fn strict_flac_checks_later_clips_only_on_blu_ray() -> Result<(), Box<dyn Error>> {
+    fn flac_that_would_be_converted_is_found_on_a_blu_ray_only() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("stops-flac")?;
+        let files = [
+            ("music.FLAC", 48_000),
+            ("old.flac", 44_100),
+            ("renamed.bin", 44_100),
+            ("lossless.bin", 48_000),
+        ];
+        for (name, rate) in files {
+            std::fs::write(dir.join(name), silent_flac(rate))?;
+        }
         let mut project = Project::default();
         let video = project.add_asset(&dir.join("video.m2v"))?;
-        let first = project.add_asset(&dir.join("intro.wav"))?;
-        let second = project.add_asset(&dir.join("music.FLAC"))?;
+        let wav = project.add_asset(&dir.join("intro.wav"))?;
+        let music = project.add_asset(&dir.join("music.FLAC"))?;
+        let old = project.add_asset(&dir.join("old.flac"))?;
+        let gone = project.add_asset(&dir.join("gone.flac"))?;
+        // By what is in them, as they are imported: their names do not tell.
+        let renamed = project.add_asset(&dir.join("renamed.bin"))?;
+        let lossless = project.add_asset(&dir.join("lossless.bin"))?;
         let timeline = project.add_timeline(video, None)?;
-        let mut track = AudioTrack::of(first);
-        track.more.push(AudioTrack::of(second).first_clip());
+        let mut joined = AudioTrack::of(wav);
+        joined.more.push(AudioTrack::of(music).first_clip());
+        let mut moved = AudioTrack::of(music);
+        moved.start = 10;
+        let mut tracks = [music, old, gone, wav].map(AudioTrack::of).to_vec();
+        tracks.extend([joined, moved, AudioTrack::of(renamed)]);
+        tracks.push(AudioTrack::of(lossless));
         project
             .timeline_mut(timeline)
             .ok_or("no timeline")?
             .audio
-            .push(track);
+            .extend(tracks);
+        let found = |project: &Project| -> Vec<String> {
+            let stops = build_stops(project).into_iter();
+            let stops = stops.filter(|stop| stop.code == "flacLpcm");
+            stops.map(|stop| stop.text).collect()
+        };
         project.settings.kind = DiscKind::BluRay;
         project.settings.bd_reject_audio_tail = true;
-        assert!(!codes(&project).contains(&"flacLpcm"));
+        assert_eq!(found(&project), [""; 0]);
         project.settings.bd_require_flac_lpcm = true;
-        assert!(codes(&project).contains(&"flacLpcm"));
+        let stops = found(&project);
+        let [form, second, late, renamed] = stops.as_slice() else {
+            return Err(format!("{stops:?}").into());
+        };
+        for (text, start) in [
+            (form, "audio track 2: \"old\""),
+            (renamed, "audio track 7: \"renamed\""),
+        ] {
+            assert!(
+                text.starts_with(start) && text.contains("16 or 24 bits"),
+                "{text}"
+            );
+        }
+        for (text, track) in [(second, "audio track 5: "), (late, "audio track 6: ")] {
+            assert!(
+                text.starts_with(track)
+                    && text.contains("\"music\"")
+                    && text.contains("used whole"),
+                "{text}"
+            );
+        }
         project.settings.kind = DiscKind::Dvd;
-        assert!(!codes(&project).contains(&"flacLpcm"));
+        assert_eq!(found(&project), [""; 0]);
         Ok(())
     }
 
@@ -640,6 +670,98 @@ mod tests {
         Ok(())
     }
 
+    /// M6.962: sound DiscCraft has no decoder for: a build stopped at it in the middle ("transcode audio"), and Project
+    /// Check said nothing. DTS goes on the disc as it is: not beside other sound on one track.
+    #[test]
+    fn sound_that_cannot_be_decoded_is_found() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-undecoded")?;
+        let mut project = Project::default();
+        let mut add = |name: &str, bytes: &[u8]| -> Result<AssetId, Box<dyn Error>> {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes)?;
+            Ok(project.add_asset(&path)?)
+        };
+        let video = add("a.m2v", &video(30)?)?;
+        // An access unit of Dolby TrueHD, as far as its sync word; and frames of DTS: 48 kHz, 512 samples, 2.0, 768 kbit/s.
+        let true_hd = add(
+            "a.wav",
+            &[0xC1, 8, 0, 0, 0xF8, 0x72, 0x6F, 0xBA, 0, 0, 0, 0],
+        )?;
+        let mut frame = vec![
+            0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x3E, 0xD0, 0xB5, 0xE0, 0x00,
+        ];
+        frame.resize(1006, 0);
+        let dts = add("a.dts", &frame.repeat(60))?;
+        // A second of 16-bit stereo silence.
+        let mut wav =
+            b"RIFF\x24\xEE\x02\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0".to_vec();
+        wav.extend_from_slice(b"\x04\0\x10\0data\0\xEE\x02\0");
+        wav.resize(44 + 192_000, 0);
+        let sound = add("b.wav", &wav)?;
+        // The same frames at a CD's 44.1 kHz, and as the samples of a WAV.
+        let _ = frame.splice(8..9, [0xA1]);
+        let frames = frame.repeat(60);
+        let swapped = frames.as_chunks::<2>().0.iter();
+        let swapped: Vec<u8> = swapped.flat_map(|[high, low]| [*low, *high]).collect();
+        let _ = wav.splice(44..44 + swapped.len(), swapped);
+        let of_cd = [add("c.dtshd", &frames)?, add("cd.wav", &wav)?];
+        let slide = add("a.png", &picture()?)?;
+        let timeline = project.add_timeline(video, None)?;
+        let slideshow = project.add_slideshow(None)?;
+        let _ = project.add_slide(slideshow, slide, Tick(508_032_000_000))?;
+        let menu = project.add_menu(None)?;
+        let _ = project.add_button(menu, "Play".to_owned(), None, Link::NotSet)?;
+        let set_track = |project: &mut Project, track: AudioTrack| {
+            if let Some(found) = project.timeline_mut(timeline) {
+                found.audio = vec![track];
+            }
+        };
+        set_track(&mut project, AudioTrack::of(dts));
+        assert_eq!(refusal(&project), None, "a whole DTS track is no matter");
+
+        // As a menu's and a slideshow's sound neither can be had.
+        for sound in [dts, true_hd] {
+            let mut project = project.clone();
+            project.menu_mut(menu).ok_or("no menu")?.audio = Some(sound);
+            let of_asset = [("undecodedSound", StopItem::Asset(sound))];
+            let found = |project: &Project| -> Vec<(&'static str, StopItem)> {
+                let stops = build_stops(project);
+                stops.iter().map(|stop| (stop.code, stop.item)).collect()
+            };
+            assert_eq!(found(&project), of_asset);
+            project.menu_mut(menu).ok_or("no menu")?.audio = None;
+            let _ = project.add_slideshow_audio(slideshow, sound)?;
+            assert_eq!(found(&project), of_asset);
+        }
+        let mut other = project.clone();
+        set_track(&mut other, AudioTrack::of(true_hd));
+        assert_eq!(codes(&other), ["undecodedSound"]);
+        // M6.1073: DTS that no disc takes is refused with the reason, also as DTS-HD and in a WAV.
+        for dts in of_cd {
+            set_track(&mut other, AudioTrack::of(dts));
+            assert_eq!(codes(&other), ["unreadableFile"]);
+            let said = refusal(&other).unwrap_or_default();
+            assert!(said.contains("its DTS is at 44100 Hz"), "{said}");
+        }
+        // M6.1040: a part of it, and two of them, are no matter.
+        let mut moved = AudioTrack::of(dts);
+        moved.start = 15;
+        moved.trim_end = Some(10);
+        let clip = |asset| disccraft_project::AudioClip {
+            asset,
+            start: 30,
+            trim_start: 0,
+            trim_end: None,
+        };
+        moved.more = vec![clip(dts)];
+        set_track(&mut project, moved.clone());
+        assert_eq!(refusal(&project), None);
+        moved.more = vec![clip(sound)];
+        set_track(&mut project, moved);
+        assert_eq!(codes(&project), ["partOfDts"]);
+        Ok(())
+    }
+
     /// M6.907: a disc's own subtitles (a `.sup`, a VobSub) that cannot be read: the build stopped at them after the
     /// conversions, and Project Check, which looked whether the files are there, said nothing.
     #[test]
@@ -772,6 +894,143 @@ mod tests {
             found.video_trims = vec![ClipTrim { start, end }];
             let found = project.assets.get_mut(&asset).ok_or("no asset")?;
             found.transcode_kbps = kbps;
+            let expected = vec!["trimNotAtGop"; stops];
+            assert_eq!(codes(&project), expected, "{start} {end:?}");
+        }
+        Ok(())
+    }
+
+    /// M6.946: the GOPs of a program stream are those of its video. Its packs' headers, and sound that looks like the
+    /// headers of GOPs and pictures, are no part of it: they were counted as such, so that trims of a `.mpg` or a `.vob`
+    /// were told not to start a GOP, which stopped the build.
+    #[test]
+    fn the_gops_of_a_program_stream_are_those_of_its_video() -> Result<(), Box<dyn Error>> {
+        use disccraft_psmux::mux::{AudioSource, MuxInput, mux_vobs};
+        let stream = video(90)?;
+        let parsed = disccraft_psmux::es::parse_video(&stream, crate::source::START_DTS)?;
+        let like_headers = [
+            0, 0, 1, 0xB8, 0, 8, 0, 0x40, 0, 0, 1, 0, 0, 0x0F, 0xFF, 0xF8,
+        ];
+        let sound = disccraft_psmux::es::LpcmStream {
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 16,
+            data: like_headers.repeat(20 * 1800),
+            frame_bytes: 320,
+            channel_mask: 0,
+        };
+        let mut sink = disccraft_psmux::sink::MemorySink::default();
+        let _ = mux_vobs(
+            &MuxInput {
+                video: &parsed,
+                video_data: &stream,
+                audio: vec![AudioSource::Lpcm(&sound)],
+                audio_start_pts: crate::source::START_DTS + 900_900,
+                subpictures: Vec::new(),
+                cell_starts: vec![0],
+                vob_id: 1,
+                ntsc: true,
+            },
+            &mut sink,
+        )?;
+        let dir = disccraft_test_support::TempDir::new("stops-packed")?;
+        let path = dir.path().join("a.vob");
+        std::fs::write(&path, sink.sectors.concat())?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&path)?;
+        let timeline = project.add_timeline(asset, None)?;
+        assert!(crate::asset_goes_as_is(&project, asset));
+        for (start, stops) in [(0, 0), (15, 0), (30, 0), (45, 0), (60, 0), (75, 0), (20, 1)] {
+            let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+            found.video_trims = vec![ClipTrim { start, end: None }];
+            assert_eq!(codes(&project), vec!["trimNotAtGop"; stops], "{start}");
+        }
+        let gops = super::file_gops(&path, project.settings.standard).ok_or("no GOPs")?;
+        assert_eq!(gops.fields, [30; 6]);
+        assert_eq!(gops.frames, 90);
+        let read = crate::prepare::read_through(&path).ok_or("not read")?;
+        assert_eq!((&read.starts, &read.fields), (&gops.starts, &gops.fields));
+        Ok(())
+    }
+
+    /// `video` in a program stream of packets of 2 KB, the last one up to byte `cut` shorter.
+    pub(super) fn packed(video: &[u8], cut: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut packed = Vec::new();
+        let (before, after) = video.split_at(cut);
+        for part in before.chunks(2000).chain(after.chunks(2000)) {
+            packed.extend_from_slice(&[0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 1, 0x89, 0xC3, 0xF8]);
+            packed.extend_from_slice(&[0, 0, 1, 0xE0]);
+            packed.extend_from_slice(&u16::try_from(3 + part.len())?.to_be_bytes());
+            packed.extend_from_slice(&[0x81, 0, 0]);
+            packed.extend_from_slice(part);
+        }
+        Ok(packed)
+    }
+
+    /// M6.986: M6.946 with open GOPs, a trim's end, and a GOP whose start code is cut in two by the packs.
+    #[test]
+    fn a_program_stream_is_trimmed_at_its_videos_gops() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("stops-program-stream")?;
+        let mut encoder = Encoder::new(EncoderConfig {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            gop_size: 15,
+            bitrate: 2_000_000,
+            max_bitrate: 8_000_000,
+            wide: false,
+            format: Format::Sd,
+            pulldown: false,
+        })?;
+        encoder.set_b_frames(2);
+        encoder.set_open_gops(true);
+        let mut coded = Vec::new();
+        for index in 0..60_u32 {
+            use disccraft_mpeg2venc::encoder::GopStart;
+            let start = match index {
+                0 => GopStart::Closed,
+                _ if index % 15 == 0 => GopStart::Open,
+                _ => GopStart::Continue,
+            };
+            let luma = |at: u32| u8::try_from(40 + (at / 5 + index * 3 + at / 720 * 7) % 150);
+            let picture = disccraft_mpeg2venc::Frame420 {
+                width: 720,
+                height: 480,
+                y: (0..720 * 480).map(luma).collect::<Result<_, _>>()?,
+                cb: vec![120; 360 * 240],
+                cr: vec![130; 360 * 240],
+            };
+            coded.extend(encoder.push(&picture, start)?);
+        }
+        coded.extend(encoder.flush()?);
+        let stream: Vec<u8> = coded.into_iter().flat_map(|picture| picture.data).collect();
+        let alone = dir.path().join("a.m2v");
+        std::fs::write(&alone, &stream)?;
+        let gops = crate::prepare::read_through(&alone).ok_or("no GOPs")?;
+        // (An open GOP starts with the two pictures shown before its I picture.)
+        assert_eq!(
+            (gops.starts.as_slice(), gops.frames),
+            (&[0, 13, 28, 43][..], 60)
+        );
+
+        // In packets of 2 KB, the first of which ends in the middle of the second GOP's start code.
+        let cut = usize::try_from(gops.offsets[1])? + 2;
+        let path = dir.path().join("a.mpg");
+        std::fs::write(&path, packed(&stream, cut)?)?;
+        let found = crate::prepare::read_through(&path).ok_or("no GOPs")?;
+        assert_eq!(found.starts, gops.starts);
+        assert_eq!(found.frames, gops.frames);
+
+        let mut project = Project::default();
+        let asset = project.add_asset(&path)?;
+        let timeline = project.add_timeline(asset, None)?;
+        for (start, end, stops) in [
+            (0, Some(13), 0),
+            (13, None, 0),
+            (43, None, 0),
+            (28, Some(43), 0),
+            (30, None, 1),
+        ] {
+            let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+            found.video_trims = vec![ClipTrim { start, end }];
             let expected = vec!["trimNotAtGop"; stops];
             assert_eq!(codes(&project), expected, "{start} {end:?}");
         }

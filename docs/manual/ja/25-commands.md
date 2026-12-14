@@ -17,13 +17,13 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.1 プロジェクト (`file`)
 
 - `file.new` — 新規プロジェクト（ファイル）。Ctrl+N（Mac は ⌘N）。取り消せない  
-  `{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal"}`
+  `{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal", "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.open` — プロジェクトを開く（ファイル）。Ctrl+O（Mac は ⌘O）。取り消せない  
-  `{"path": string}`
+  `{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.save` — 保存（ファイル）。Ctrl+S（Mac は ⌘S）。取り消せない  
-  `{"path"?: string}`
+  `{"path"?: string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 - `file.saveAs` — 名前を付けて保存（ファイル）。Ctrl+Shift+S（Mac は ⇧⌘S）。取り消せない  
-  `{"path": string}`
+  `{"path": string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 
 ## 25.2 プロジェクトパネルとチェック (`project`)
 
@@ -103,13 +103,13 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 ## 25.5 タイムライン (`timeline`)
 
 - `timeline.import` — タイムラインとして読み込み（ファイル ▸ 読み込み）  
-  `{"paths": [string]}`
+  `{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives)}`
 - `timeline.create` — タイムラインを作成（タイムライン）  
-  `{"asset"?: id (left out: an empty timeline), "name"?: string}`
+  `{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as DVB or ARIB, "nothing" for an empty or damaged one, "full" past 32)}`
 - `timeline.addChapter` — チャプターを追加（タイムライン）。C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — ビデオクリップを追加（タイムライン）  
-  `{"timeline": id, "asset": id}`
+  `{"timeline": id, "asset": id} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
 - `timeline.removeVideo` — ビデオクリップを削除（タイムライン）  
   `{"timeline": id, "clip": index (1 = the second clip), "ripple"?: bool (false: its place is left empty)}`
 - `timeline.trimVideo` — ビデオクリップをトリム（タイムライン）  
@@ -147,7 +147,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `timeline.importSourceChapters` — ソースのチャプターをチャプターポイントに（タイムライン）  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — ビデオ内の字幕を字幕トラックに（タイムライン）  
-  `{"timeline": id} → {"added", "extended", "there", "skipped"} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
+  `{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
 - `timeline.importFilmCraftMarkers` — FilmCraft のマーカーをチャプターに（タイムライン）  
   `{"timeline": id, "path": string (.fcproj), "sequence"?: string, "all"?: bool}`
 - `timeline.setSubtitleColors` — タイムラインのカラーセットを設定（タイムライン）  
@@ -584,7 +584,7 @@ DiscCraft のすべての操作はエンジンのコマンドで、画面から�
 - `preview.open` — プレビューを開く（プレビュー）。取り消せない  
   `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — リモコンのキー（プレビュー）。取り消せない  
-  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"}`
+  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
 - `preview.chapter` — チャプターへ移動（プレビュー）。取り消せない  
   `{"chapter": n}`
 - `preview.streams` — オーディオと字幕を選択（プレビュー）。取り消せない  

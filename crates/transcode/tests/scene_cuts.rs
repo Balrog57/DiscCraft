@@ -70,12 +70,15 @@ fn a_new_scene_starts_a_gop() {
     let two = transcoded(&ffmpeg, &ffprobe, &dir, "two", TWO_SCENES);
     assert!(!one.contains(&40), "one scene: {one:?}");
     assert!(two.contains(&40), "the new scene's first frame: {two:?}");
-    // The regular count starts again from it: one I picture fewer between 40 and the next regular start after it.
-    let between = |starts: &[usize]| starts.iter().filter(|&&at| at > 30 && at < 55).count();
-    assert_eq!(between(&two), 1, "{two:?} after {one:?}");
+    // The regular count starts again from it: the next regular start is a GOP's length after it.
+    assert!(
+        one.contains(&54) && !two.contains(&54),
+        "{two:?} after {one:?}"
+    );
+    assert!(two.contains(&58), "{two:?}");
 }
 
-/// M6.759: a Blu-ray's HD MPEG-2 (720p at 59.94, a closed GOP every 30 frames) starts one on a new scene's first frame
+/// M6.759: a Blu-ray's HD MPEG-2 (720p at 59.94, a closed GOP every 58 frames) starts one on a new scene's first frame
 /// too, the count starting again there, in the one pass that measures the clip first (its scan makes the same GOPs).
 #[test]
 fn a_new_scene_starts_an_hd_mpeg2_gop() {
@@ -108,6 +111,6 @@ fn a_new_scene_starts_an_hd_mpeg2_gop() {
         );
         intra_frames(&ffprobe, &video)
     };
-    assert_eq!(intra("one", ONE_SCENE), vec![0, 30, 60]);
-    assert_eq!(intra("two", TWO_SCENES), vec![0, 30, 40, 70]);
+    assert_eq!(intra("one", ONE_SCENE), vec![0, 58]);
+    assert_eq!(intra("two", TWO_SCENES), vec![0, 40]);
 }

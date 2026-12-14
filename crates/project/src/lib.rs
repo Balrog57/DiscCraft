@@ -41,6 +41,7 @@ mod located;
 mod menu;
 mod model;
 mod pages;
+pub use pages::{MAX_COMPOSED_BUTTONS, MAX_COMPOSED_PAGES};
 mod parental_bd;
 mod quantize;
 mod references;
@@ -51,6 +52,7 @@ mod rom;
 mod standard;
 mod subpicture;
 mod subtitle_span;
+mod temporary;
 mod text_span;
 mod thumbnail;
 mod timecode;
@@ -79,7 +81,7 @@ pub use hd_frame::{design_rect, hd_frame};
 pub use ids::{AssetId, MenuId, TimelineId};
 pub use io::{
     FORMAT, MAX_FILE_BYTES, MOST_NAME_UNITS, ProjectError, SCHEMA_VERSION, fitted_name, from_json,
-    load, save, to_json,
+    load, name_units, save, to_json,
 };
 pub use library::{
     ButtonSpec, LIBRARY, LibraryItem, LibraryKind, MenuSpec, PresetButton, library_item,
@@ -89,8 +91,8 @@ pub use library_layers::{LAYER_PRESETS, LayerPreset, PresetLayer, layer_preset};
 pub use link::Link;
 pub use lists::{
     DEFAULT_SLIDE_DURATION, DEFAULT_SLIDE_SECONDS, DEFAULT_TRANSITION_DURATION, Playlist,
-    PlaylistItem, Slide, SlideEffect, SlidePan, SlideScale, SlideStroke, SlideTransition,
-    SlideZoom, Slideshow, TransitionKind,
+    PlaylistItem, SHORTEST_FITTED, Slide, SlideEffect, SlidePan, SlideScale, SlideStroke,
+    SlideTransition, SlideZoom, Slideshow, TransitionKind,
 };
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};
 pub use menu::{
@@ -114,7 +116,8 @@ pub use menu::{
 };
 pub use menu::{MAX_MENU_LOOPS, MOTION_BUTTONS_SECONDS, MenuLoops};
 pub use menu::{
-    MAX_TEXT_BOX, MAX_TSUME, MIN_TEXT_BOX, TextKinsoku, TextKinsokuMethod, TextMojikumi,
+    MAX_RECT_SIDE, MAX_TEXT_BOX, MAX_TSUME, MIN_TEXT_BOX, TextKinsoku, TextKinsokuMethod,
+    TextMojikumi,
 };
 pub use menu::{MAX_TEXT_SCALE, MIN_TEXT_SCALE, TextAntialias, TextScript};
 pub use model::BdVideo;
@@ -141,6 +144,7 @@ pub use rom::{
 };
 pub use subpicture::{ColorLayer, MAX_LAYER_COLORS, MAX_SUBPICTURE_SIDE, Subpicture};
 pub use subtitle_span::{MAX_SUBTITLE_SPANS, SubtitleSpan};
+pub use temporary::temporary_folder;
 pub use text_span::{MAX_TEXT_SPANS, SpanStyle, TextSpan};
 pub use thumbnail::{ClipFrames, MenuThumbnail, THUMBNAIL_PARTS, ThumbnailArea, ThumbnailSource};
 pub use timecode::{format_frames, format_time, parse_time};

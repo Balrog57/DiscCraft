@@ -629,7 +629,7 @@ impl DiscCraftApp {
     pub(crate) fn copy_item(&mut self, ctx: &Context, selection: Selection) {
         self.project_clipboard = selection;
         // What was copied last is what Paste makes.
-        self.button_clipboard.clear();
+        self.button_clipboard.buttons.clear();
         let project = &self.session.project;
         let name = match selection {
             Selection::Timeline(id) => project.timeline(id).map(|item| item.name.clone()),
@@ -788,9 +788,7 @@ impl DiscCraftApp {
             .arg(path)
             .spawn();
         #[cfg(not(any(windows, target_os = "macos")))]
-        let result = std::process::Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(path))
-            .spawn();
+        let result = disccraft_platform::open_with_default_app(path.parent().unwrap_or(path));
         if let Err(error) = result {
             self.status = error.to_string();
         }
@@ -849,15 +847,23 @@ impl DiscCraftApp {
             })
             .unwrap_or_default();
 
+        // M6.992: what is said of a chapter that players start earlier stays to be read.
+        let mut early = None;
         for seconds in interval_times(state.duration, state.minutes) {
             let ticks = crate::timeline_view::seconds_to_ticks(seconds);
             if existing.contains(&ticks) {
                 continue;
             }
-            let _ = self.run_command(
+            let added = self.run_command(
                 "timeline.addChapter",
                 serde_json::json!({ "timeline": state.timeline.0, "time": ticks }),
             );
+            if added.is_some_and(|added| added.get("playsFrom").is_some()) {
+                early = Some(self.status.clone());
+            }
+        }
+        if let Some(early) = early {
+            self.status = early;
         }
     }
 }

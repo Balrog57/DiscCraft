@@ -16,6 +16,11 @@ const DRAW_RATE: u64 = 32_000_000;
 
 /// The composition state bits of a set that starts an epoch.
 const EPOCH_START: u8 = 0x80;
+/// The flag of a set that changes the palette alone.
+const PALETTE_UPDATE: u8 = 0x80;
+/// M6.943: how long before it is shown such a set is decoded: nothing is cleared, decoded or drawn for it, but the player
+/// has to have its palette by the picture from which it is used (a picture's time at 59.94 a second).
+const PALETTE_LEAD: u64 = 1502;
 /// The flag of an object's first fragment.
 const FIRST: u8 = 0x80;
 /// The flag of a composition object with a cropping rectangle (8 bytes more).
@@ -41,7 +46,11 @@ struct Set {
     shown: u64,
     /// Whether it says itself when its decoding starts.
     timed: bool,
+    /// Whether it is left out: what it takes off the screen stays there until the next one is shown.
+    gone: bool,
     epoch: bool,
+    /// Whether it changes the palette alone.
+    palette: bool,
     /// The pixels of the whole frame.
     frame: u64,
     /// The object and the window of each composition object.
@@ -68,6 +77,7 @@ impl Set {
         }
         Some(Self {
             epoch: body.get(7)? & EPOCH_START != 0,
+            palette: body.get(8)? & PALETTE_UPDATE != 0,
             frame: number(body, 0)?.saturating_mul(number(body, 2)?),
             objects,
             ..Self::default()
@@ -119,6 +129,9 @@ impl Set {
 
     /// How long before it is shown its decoding starts.
     fn lead(&self) -> u64 {
+        if self.palette && !self.epoch {
+            return PALETTE_LEAD;
+        }
         let decoded = self.decoded();
         let ready = |object: u64| {
             let found = decoded.iter().find(|(id, _)| *id == object);
@@ -151,13 +164,16 @@ impl Set {
 ///
 /// A set that starts an epoch clears the whole plane when its decoding starts, so the one before it has to be off the
 /// screen by then: a subtitle that ends less than that (about a tenth of a second on 1920 x 1080) before the next one
-/// starts ends a little sooner. One that the next one follows at once stays until then.
+/// starts ends a little sooner. One that the next one follows at once stays until then, and so does (M6.1088) one that ends
+/// so little before it that it would be off the screen for longer too soon than it is shown too long: a gap of a few
+/// milliseconds between two subtitles (a cut of the timeline leaves such) had the first end two pictures before its time.
 #[must_use]
 pub fn time_display_sets(mut segments: Vec<TimedSegment>, earliest: u64) -> Vec<TimedSegment> {
     let Some(mut sets) = sets_of(&segments) else {
         return segments;
     };
-    // The sets that take a subtitle off the screen too late for the next one.
+    // The sets that take a subtitle off the screen too late for the next one; those that are not needed go.
+    let mut gone = false;
     for at in 2..sets.len() {
         if let Some([shown, clear, next]) = sets.get_mut(at - 2..=at)
             && next.epoch
@@ -168,10 +184,20 @@ pub fn time_display_sets(mut segments: Vec<TimedSegment>, earliest: u64) -> Vec<
         {
             let start = next.shown.saturating_sub(next.lead());
             let soonest = shown.shown.saturating_add(clear.lead());
-            if start < clear.shown && start >= soonest {
+            let (sooner, longer) = (
+                clear.shown.saturating_sub(start),
+                next.shown.saturating_sub(clear.shown),
+            );
+            if longer < sooner {
+                clear.gone = true;
+                gone = true;
+            } else if sooner > 0 && start >= soonest {
                 clear.shown = start;
             }
         }
+    }
+    if gone {
+        segments = without_the_gone(&mut sets, segments);
     }
     // When the set before was shown, and when all of it was decoded.
     let mut before = (earliest, earliest);
@@ -227,6 +253,25 @@ impl Set {
             };
         }
     }
+}
+
+/// `segments` without those of the sets of `sets` that are [`Set::gone`], which go from it too.
+fn without_the_gone(sets: &mut Vec<Set>, segments: Vec<TimedSegment>) -> Vec<TimedSegment> {
+    let mut ends: Vec<usize> = sets.iter().skip(1).map(|set| set.from).collect();
+    ends.push(segments.len());
+    let mut kept = Vec::with_capacity(segments.len());
+    let mut segments = segments.into_iter();
+    for (set, end) in sets.iter_mut().zip(ends) {
+        let own = segments.by_ref().take(end.saturating_sub(set.from));
+        set.from = kept.len();
+        if set.gone {
+            own.for_each(drop);
+        } else {
+            kept.extend(own);
+        }
+    }
+    sets.retain(|set| !set.gone);
+    kept
 }
 
 /// The display sets of `segments`; `None` when they do not start with one or one of them cannot be read.
@@ -311,7 +356,7 @@ mod tests {
     }
 
     /// A subtitle that ends just before the next one ends when the next one's decoding clears the plane; one that the
-    /// next one takes the place of stays; and none is decoded before the video starts or before the set in front of it.
+    /// next one takes the place of stays, and (M6.1088) one that ends still nearer to it; and none is decoded before the video starts or before the set in front of it.
     #[test]
     fn subtitles_close_together_are_decoded_one_after_the_other() {
         let shown = |found: &[(u8, u64, u64)]| -> Vec<(u64, u64)> {
@@ -320,11 +365,30 @@ mod tests {
         };
         let lead = 5832 + 450;
         let apart = timed(
-            &[subtitle(900_000, 990_000), subtitle(993_000, 1_080_000)],
+            &[subtitle(900_000, 990_000), subtitle(993_600, 1_080_000)],
             0,
         );
-        let next = 993_000 - lead;
-        assert_eq!(shown(&apart)[1..3], [(next - 450, next), (next, 993_000)]);
+        let next = 993_600 - lead;
+        assert_eq!(shown(&apart)[1..3], [(next - 450, next), (next, 993_600)]);
+        // Nine milliseconds, 5472 ticks less than the next one's decoding takes.
+        let near = timed(
+            &[
+                subtitle(900_000, 990_000),
+                subtitle(990_810, 1_080_000),
+                subtitle(1_100_000, 1_110_000),
+            ],
+            0,
+        );
+        assert_eq!(
+            shown(&near),
+            [
+                (900_000 - lead, 900_000),
+                (990_810 - lead, 990_810),
+                (1_080_000 - 450, 1_080_000),
+                (1_100_000 - lead, 1_100_000),
+                (1_110_000 - 450, 1_110_000),
+            ]
+        );
         let close = timed(
             &[subtitle(900_000, 990_000), subtitle(990_000, 1_080_000)],
             0,
@@ -335,14 +399,14 @@ mod tests {
         );
         // Shown for 2000 ticks only.
         let short = timed(
-            &[subtitle(900_000, 902_000), subtitle(903_000, 990_000)],
+            &[subtitle(900_000, 902_000), subtitle(906_000, 990_000)],
             899_000,
         );
         assert_eq!(
             shown(&short)[..3],
-            [(899_000, 900_000), (901_550, 902_000), (902_000, 903_000)]
+            [(899_000, 900_000), (901_550, 902_000), (902_000, 906_000)]
         );
-        for found in [apart, close, short] {
+        for found in [apart, near, close, short] {
             assert!(found.iter().all(|(_, dts, pts)| dts <= pts), "{found:?}");
             assert!(found.windows(2).all(|pair| pair[0].1 <= pair[1].1));
         }

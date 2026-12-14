@@ -3,7 +3,7 @@
 
 use disccraft_dvd::build_video_ts_with;
 use disccraft_project::{Link, Project, Tick};
-use disccraft_test_support::{ffmpeg, ffprobe, fixtures};
+use disccraft_test_support::{ffmpeg, ffmpeg_dvd, ffprobe, fixtures};
 use disccraft_vm::{explore, load_video_ts};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -162,10 +162,16 @@ fn mp4_becomes_a_clean_menu_dvd() {
         "{streams}"
     );
 
-    // Full decode through ffmpeg's DVD navigation (libdvdnav) reports no errors.
-    let out = Command::new(&ffmpeg)
-        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
-        .arg(dir.join("out"))
+    // Full decode through ffmpeg's DVD navigation (libdvdnav) reports no errors. (An ffmpeg without it plays the VOB.)
+    let mut play = Command::new(&ffmpeg);
+    play.args(["-v", "error"]);
+    match ffmpeg_dvd() {
+        Some(_) => play
+            .args(["-f", "dvdvideo", "-title", "1", "-i"])
+            .arg(dir.join("out")),
+        None => play.arg("-i").arg(video_ts.join("VTS_01_1.VOB")),
+    };
+    let out = play
         .args(["-map", "0", "-f", "null", "-"])
         .output()
         .unwrap();
@@ -207,12 +213,11 @@ fn mp4_becomes_a_clean_menu_dvd() {
     assert_eq!(dec.errors(), 0, "{:?}", dec.last_error());
     // M6.883: six seconds of 24 pictures a second go on as film (they were made into 180).
     assert!((143..=145).contains(&pictures), "{pictures} pictures");
-    let started = std::time::Instant::now();
+    // (M6.1101: told by the files, which stay as they are, not by the time it takes.)
+    let written = || std::fs::metadata(&m2v).unwrap().modified().unwrap();
+    let first = written();
     build_video_ts_with(&project, &dir.join("out2"), &cache, &mut |_, _| {}).unwrap();
-    assert!(
-        started.elapsed().as_secs_f64() < 2.0,
-        "second build should reuse the cache"
-    );
+    assert_eq!(written(), first, "second build should reuse the cache");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -475,10 +480,15 @@ fn a_five_one_source_becomes_a_five_one_dvd() {
         "ac3,6,448000"
     );
 
-    // Through the DVD's navigation: no errors, and the surround left (the fifth channel) has its 1100 Hz alone.
-    let decoded = Command::new(&ffmpeg)
-        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
-        .arg(&out)
+    // Through the DVD's navigation: no errors, and the surround left (the fifth channel) has its 1100 Hz alone. (An
+    // ffmpeg that does not play DVDs takes the VOB.)
+    let mut play = Command::new(&ffmpeg);
+    play.args(["-v", "error"]);
+    match ffmpeg_dvd() {
+        Some(_) => play.args(["-f", "dvdvideo", "-title", "1", "-i"]).arg(&out),
+        None => play.arg("-i").arg(&vob),
+    };
+    let decoded = play
         .args(["-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", "-"])
         .output()
         .unwrap();

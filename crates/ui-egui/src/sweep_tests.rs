@@ -2347,6 +2347,13 @@ sweeps! {
     ui_sweep_chapter_playlist_selected_actions_2: Pick::ChapterPlaylist, SECOND_HALF;
 }
 
+/// The sweep's project, its main menu chosen, in an app of its own (files in `dir`) for other tests of the window.
+pub(crate) fn filled(dir: &Path) -> (egui::Context, DiscCraftApp) {
+    let mut world = World::new(dir, Depth::from_env(), Pick::Menu);
+    world.select(Pick::Menu);
+    (world.ctx, world.app)
+}
+
 /// M6.606: the sweep's project opens the project preview (unless the empty timeline is in it): the preview's code is
 /// in the sweep. (A chapter playlist with no entries and a timeline with no video had kept it shut.)
 #[test]

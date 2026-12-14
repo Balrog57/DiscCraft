@@ -12,7 +12,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "New Project",
         menu: &["File"],
         shortcut: Some("Ctrl+N"),
-        params: r#"{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal"}"#,
+        params: r#"{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal", "discardChanges"?: bool (in the open window: lose its unsaved changes)}"#,
         enabled: always_enabled,
         run: run_new,
         journal: false,
@@ -22,7 +22,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Open Project",
         menu: &["File"],
         shortcut: Some("Ctrl+O"),
-        params: r#"{"path": string}"#,
+        params: r#"{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}"#,
         enabled: always_enabled,
         run: run_open,
         journal: false,
@@ -32,7 +32,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save",
         menu: &["File"],
         shortcut: Some("Ctrl+S"),
-        params: r#"{"path"?: string}"#,
+        params: r#"{"path"?: string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save,
         journal: false,
@@ -42,7 +42,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save As",
         menu: &["File"],
         shortcut: Some("Ctrl+Shift+S"),
-        params: r#"{"path": string}"#,
+        params: r#"{"path": string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save_as,
         journal: false,
@@ -105,11 +105,20 @@ fn run_save(session: &mut Session, params: &Value) -> CommandResult {
     let saved = session
         .save(Some(&target))
         .map_err(|error| format!("file.save: {error}"))?;
+    Ok(saved_at(session, &saved))
+}
 
-    Ok(object(&[(
-        "path",
-        Value::String(saved.to_string_lossy().into_owned()),
-    )]))
+/// What saving answers: where the project is and, when there are such (M6.1059: the window says it too), the files it
+/// uses that could not be put beside it and are still in the temporary folder.
+fn saved_at(session: &Session, saved: &Path) -> Value {
+    let text = |path: &Path| Value::String(path.to_string_lossy().into_owned());
+    let left = session.left_behind();
+    let mut answer = vec![("path", text(saved))];
+    if !left.is_empty() {
+        let left = left.iter().map(|file| text(file)).collect();
+        answer.push(("leftBehind", Value::Array(left)));
+    }
+    object(&answer)
 }
 
 fn run_save_as(session: &mut Session, params: &Value) -> CommandResult {
@@ -117,9 +126,5 @@ fn run_save_as(session: &mut Session, params: &Value) -> CommandResult {
     let saved = session
         .save(Some(Path::new(&path)))
         .map_err(|error| format!("file.saveAs: {error}"))?;
-
-    Ok(object(&[(
-        "path",
-        Value::String(saved.to_string_lossy().into_owned()),
-    )]))
+    Ok(saved_at(session, &saved))
 }

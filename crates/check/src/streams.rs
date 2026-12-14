@@ -20,12 +20,38 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
                 .filter(|rate| rate.total() <= TimelineRate::LIMIT)
                 .map(|rate| too_high(&rate)),
         );
+        // (M6.1037: what is converted has no rate yet; some sound leaves it next to none.)
+        let small = disccraft_dvd::rooms_too_small(project).into_iter();
+        problems.extend(small.map(|(timeline, room)| {
+            let text = format!(
+                "timeline {} has sound whose packs leave its video only {room} bits per second",
+                timeline.0
+            );
+            warning("timelineBitrateTooHigh", text)
+        }));
+        let long = disccraft_dvd::long_gops(project).into_iter();
+        problems.extend(long.map(|(asset, misfit)| {
+            let text = format!("asset {} {misfit}, and is converted for it", asset.0);
+            warning("longGop", text)
+        }));
     }
+    let long = disccraft_dvd::bd_long_gops(project).into_iter();
+    problems.extend(long.map(|(asset, gop)| {
+        let place = disccraft_project::format_time(gop.start, &project.settings);
+        let text = format!(
+            "asset {} has a GOP of {} frames at {place} of the file, more than the {} of a Blu-ray, and goes on the disc as it is",
+            asset.0, gop.frames, gop.most
+        );
+        warning("bdLongGop", text)
+    }));
+    // (What cannot be in time stops the build: M6.1031.)
     let over = disccraft_dvd::clips_over_room(project).into_iter();
+    let over = over.filter(|over| over.over != disccraft_dvd::OverRoom::AsItIs);
     problems.extend(over.map(|over| {
+        let problem = over.problem(&project.settings);
         warning(
             "timelineBitrateTooHigh",
-            format!("timeline {} {}", over.timeline.0, over.problem()),
+            format!("timeline {} {problem}", over.timeline.0),
         )
     }));
     check_gaps(project, problems);
@@ -230,6 +256,7 @@ mod tests {
             timeline: 7,
             video,
             audio,
+            packed: audio,
         };
         assert!(rate_problem(&rate(8_000_000, 1_536_000)).is_none());
         assert!(rate_problem(&rate(9_608_000, 192_000)).is_none());
@@ -242,6 +269,41 @@ mod tests {
                     .to_owned()
             ))
         );
+    }
+
+    /// M6.1037: PCM whose packs leave a DVD's converted video next to nothing, as of eight channels, is reported; 5.1 is
+    /// not, nor either beside no video to convert.
+    #[test]
+    fn sound_that_leaves_a_video_no_room_is_reported() {
+        use disccraft_project::{AudioTrack, DiscKind};
+        let dir = disccraft_test_support::TempDir::new("check-small-room").unwrap();
+        let mut project = Project::default();
+        let movie = project.add_asset(&dir.join("movie.mp4")).unwrap();
+        let title = project.add_timeline(movie, None).unwrap();
+        let mut reported = |channels: u16, kind| {
+            // A second of it, 16 bits, 48 kHz.
+            let block = channels * 2;
+            let bytes = 48_000 * u32::from(block);
+            let mut wav = [b"RIFF", &[0xFF; 4][..], b"WAVEfmt ", &[16, 0, 0, 0, 1, 0]].concat();
+            wav.extend(channels.to_le_bytes());
+            wav.extend(48_000_u32.to_le_bytes());
+            wav.extend(bytes.to_le_bytes());
+            wav.extend([block, 16].map(u16::to_le_bytes).as_flattened());
+            wav.extend([b"data", &bytes.to_le_bytes()[..]].concat());
+            wav.resize(wav.len() + bytes as usize, 0);
+            let path = dir.join(format!("{channels}.wav"));
+            std::fs::write(&path, wav).unwrap();
+            let sound = project.add_asset(&path).unwrap();
+            project.settings.kind = kind;
+            project.timelines.get_mut(&title).unwrap().audio = vec![AudioTrack::of(sound)];
+            let mut problems = Vec::new();
+            super::check(&project, &mut problems);
+            problems.retain(|problem| problem.code == "timelineBitrateTooHigh");
+            problems.len()
+        };
+        assert_eq!(reported(6, DiscKind::Dvd), 0);
+        assert_eq!(reported(8, DiscKind::Dvd), 1);
+        assert_eq!(reported(8, DiscKind::BluRay), 0);
     }
 
     /// M6.909: a bit rate chosen for a clip of a Blu-ray that the stream has no room for beside the title's sound (5.1
@@ -292,8 +354,8 @@ mod tests {
         assert_eq!(
             reported(40_000),
             [format!(
-                "timeline {} cannot send movie at its bit rate of 40000 kbit/s beside 13824 kbit/s of sound: a \
-                 Blu-ray's stream has room for 31626 kbit/s",
+                "timeline {} may not send \"movie\" in time: its bit rate of 40000 kbit/s was chosen, and beside 13824 kbit/s \
+                 of sound a Blu-ray's stream has room for 31618 kbit/s; the build stops if the video takes that much",
                 title.0
             )]
         );

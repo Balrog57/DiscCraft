@@ -20,9 +20,11 @@ pub enum TaskbarProgress {
 }
 
 /// The steps of the button's bar (`SetProgressValue`'s total).
+#[cfg(any(windows, test))]
 const STEPS: u64 = 1000;
 
 /// `fraction` (clamped to 0 to 1) in [`STEPS`].
+#[cfg(any(windows, test))]
 fn steps(fraction: f32) -> u64 {
     let fraction = if fraction.is_finite() {
         fraction.clamp(0.0, 1.0)

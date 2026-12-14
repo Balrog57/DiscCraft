@@ -18,9 +18,21 @@
 	Media	メディア
 	Opened: {path}	開きました: {path}
 	Saved: {path}	保存しました: {path}
+	Project Not Opened	プロジェクトを開けませんでした
+	Could not open {path}: {reason}	{path} を開けませんでした: {reason}
+	The file is not there. It was moved, renamed or deleted, or its drive is not connected.	ファイルがありません。移されたか、名前が変わったか、消されたか、ドライブがつながっていません。
+	The project was saved by a newer DiscCraft. Update DiscCraft to open it.	もっと新しい DiscCraft で保存したプロジェクトです。DiscCraft を更新すると開けます。
+	The file is not a DiscCraft project, or it is damaged ({error}).	DiscCraft のプロジェクトではないか、壊れています ({error})。
+	Project Not Saved	プロジェクトを保存できませんでした
+	Could not save {path}: {reason}	{path} を保存できませんでした: {reason}
+	The changes are still in the window. File ▸ Save As… saves them under another name or in another folder.	変更は画面に残っています。ファイル ▸ 別名で保存… で、別の名前か別のフォルダーに保存できます。
+	Files Not Beside the Project	プロジェクトの横に置けなかったファイルがあります
+	The project is saved, but files made for it could not be put beside it. They are still in the temporary folder, which the system may empty: {names}	プロジェクトは保存しましたが、プロジェクトのために作ったファイルを横に置けませんでした。まだ一時フォルダーにあり、システムが空にすることがあります: {names}
+	Make room on the drive, or allow writing in the project's folder, and save again.	ドライブを空けるか、プロジェクトのフォルダーに書き込めるようにして、もう一度保存してください。
 	Save canceled	保存をキャンセルしました
 	Import canceled	読み込みをキャンセルしました
 	The file dialog could not be shown: {why}	ファイルのダイアログを出せませんでした: {why}
+	this desktop has none to offer; install zenity or xdg-desktop-portal	このデスクトップには、出せるものがありません。zenity か xdg-desktop-portal を入れてください
 	Created a new project	新規プロジェクトを作成しました
 	DiscCraft started	DiscCraft を起動しました
 
@@ -28,6 +40,7 @@
 	Undone	取り消しました
 	Redone	やり直しました
 	Command succeeded	コマンドが成功しました
+	Chapter at {time}: players start it at {start}, the last I-picture before it (the clip goes on the disc as it is)	{time} のチャプターは、プレーヤーではその前の最後の I ピクチャ {start} から始まります（クリップはそのままディスクに入ります）
 	The command parameters are invalid	コマンドのパラメーターが無効です
 	Cannot convert the ID to a number	ID を数値に変換できません
 
@@ -924,7 +937,14 @@
 	Vertical Text Tool	縦書きテキストツール
 	Buttons overlap: fix them before building a DVD (Check Project)	ボタンが重なっています。DVD をビルドする前に直してください (プロジェクトをチェック)
 	No files DiscCraft can import were dropped	DiscCraft で読み込めるファイルはドロップされませんでした
+	{name}: DiscCraft cannot decode {kind} sound	{name}: {kind} の音は、DiscCraft ではデコードできません
+	{name}: DTS sound goes on the disc as it is, so it cannot be on one track with other sound	{name}: DTS の音はそのままディスクに入るので、ほかの音と同じトラックには置けません
+	The video's {kinds} sound was left out: DiscCraft cannot decode it	ビデオの {kinds} の音は、DiscCraft ではデコードできないので入れませんでした
+	The video's {kinds} sound goes on the disc as it is; DiscCraft does not play it	ビデオの {kinds} の音は、そのままディスクに入ります。DiscCraft では再生しません
+	The clip's sound was left out: DTS and other sound cannot be on one track	クリップの音を入れませんでした。DTS とほかの音は、1 つのトラックに置けません
+	This track's DTS sound is not heard here: it goes on the disc as it is	このトラックの DTS の音は、ここでは聞けません。そのままディスクに入ります
 	Imported {count} files	{count} 個のファイルを読み込みました
+	Drop to open this project	ドロップするとこのプロジェクトを開きます
 	Drop to import {count} items into the project	ドロップすると {count} 個の項目をプロジェクトに読み込みます
 	Drop audio, a video with sound or subtitles onto a timeline	オーディオ、音声付きのビデオ、字幕をタイムラインにドロップします
 	Added an audio track	オーディオトラックを追加しました
@@ -997,8 +1017,17 @@
 	Chapter {n} is past the end of the video.	チャプター {n} がビデオの終わりより後にあります。
 	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。
 	Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.	クリップ {n} が、そのままディスクに入るビデオの GOP の途中でトリムされています。
+	The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.	ビデオを DVD のために変換します。{n} フレームの GOP があり、DVD の GOP は {most} フレームまでです。
+	The video goes on the disc as it is, with a GOP of {n} frames at {time}: a Blu-ray's has {most} at the most. A quality preset converts it.	ビデオはそのままディスクに入り、{time} に {n} フレームの GOP があります。Blu-ray の GOP は {most} フレームまでです。品質プリセットを選ぶと変換します。
 	The layer break is past the end of the video.	レイヤーブレークがビデオの終わりより後にあります。
 	The file cannot be read: {message}	ファイルを読めません: {message}
+	DiscCraft cannot decode its {kind} sound.	{kind} の音は、DiscCraft ではデコードできません。
+	The video is {size}: larger than a Blu-ray's 1920x1080, and Keep source video is on.	ビデオが {size} で、Blu-ray の 1920x1080 より大きく、「元の映像を維持」がオンになっています。
+	Audio track {n} has DTS sound beside sound of another kind: DTS goes on the disc as it is, so only clips of the same DTS can be on one track.	オーディオトラック {n} に、DTS の音とほかの種類の音が並んでいます。DTS はそのままディスクに入るので、1 つのトラックに置けるのは同じ DTS のクリップだけです。
+	Audio track {n}: “{file}” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes a FLAC file used whole: not cut, moved or joined to another clip.	オーディオトラック {n} の「{file}」は Dolby Digital に変換されますが、「FLAC は LPCM のみ許可」がオンになっています。LPCM で入れられるのは、切ったり動かしたりほかのクリップとつないだりせずに、丸ごと使う FLAC ファイルです。
+	Audio track {n}: “{file}” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes FLAC of 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout it has.	オーディオトラック {n} の「{file}」は Dolby Digital に変換されますが、「FLAC は LPCM のみ許可」がオンになっています。Blu-ray の LPCM に入る FLAC は、16 か 24 ビット、48・96・192 kHz で、LPCM にあるスピーカーの並びのものです。
+	Some videos of the title have DTS sound and others sound of another kind: DTS goes on the disc as it is, so it cannot play on with other sound. Give the timeline audio tracks.	タイトルのビデオに、DTS の音のものとほかの種類の音のものがあります。DTS はそのままディスクに入るので、ほかの音と続けて再生できません。タイムラインにオーディオトラックを作ってください。
+	The title plays without the {kinds} sound of its video, which DiscCraft cannot decode.	ビデオに入っている {kinds} の音は、DiscCraft ではデコードできないので、このタイトルでは鳴りません。
 	The ROM content cannot go on the disc: {message}	ROM コンテンツをディスクに入れられません: {message}
 	The slideshow has no slides.	スライドショーにスライドがありません。
 	The playlist has no items.	プレイリストに項目がありません。
@@ -1012,7 +1041,9 @@
 	Timeline Bitrate Too High	タイムラインのビットレートが高すぎます
 	Subtitle Text Overflow	字幕テキストのオーバーフロー
 	The timeline's bit rate is too high.	タイムラインのビットレートが高すぎます。
-	A clip's bit rate is too high for a Blu-ray beside the timeline's sound: {rate} Mbps at most.	クリップのビットレートが高く、タイムラインの音声と一緒には Blu-ray に入りません: 最大 {rate} Mbps。
+	“{clip}” goes on the disc as it is and cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Convert the clip or lower its bit rate, use Dolby Digital in place of LPCM, or use fewer audio tracks.	そのままディスクに入る「{clip}」は、{time} でタイムラインの音声と一緒には送りきれず、ビルドが止まります: 要るのは {needed} Mbps、Blu-ray に入るのは {rate} Mbps までです。クリップを変換するかビットレートを下げるか、LPCM の代わりにドルビーデジタルを使うか、オーディオトラックを減らしてください。
+	“{clip}” goes on the disc as it is and takes about as much as a Blu-ray has room for beside the timeline's sound ({rate} Mbps) at {time}: the build stops there if it cannot be sent in time.	そのままディスクに入る「{clip}」は、{time} で、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）のあたりです。送りきれなければ、ビルドはそこで止まります。
+	The bit rate chosen for “{clip}” is more than a Blu-ray has room for beside the timeline's sound ({rate} Mbps at most): the build stops if the video takes it.	「{clip}」に選んだビットレートは、Blu-ray にタイムラインの音声と一緒に入る上限（{rate} Mbps）を超えています。ビデオが実際にそれだけ使うと、ビルドは止まります。
 	Subtitle text does not fit.	字幕テキストが収まりません。
 	Subtitle overflow: subtitle track {n}, {a} to {b}	字幕のオーバーフロー: 字幕トラック {n}、{a}〜{b}
 	Subtitle overflow: slide {n}	字幕のオーバーフロー: スライド {n}
@@ -1185,6 +1216,10 @@
 	Import Subtitles	字幕を読み込み
 	Subtitles in the Video	ビデオ内の字幕
 	The video has no subtitles to take	ビデオに取り出せる字幕がありません
+	Subtitles of the video left out: {tracks}. DiscCraft cannot read them	ビデオの字幕 {tracks} を入れませんでした。DiscCraft では読めない形式です
+	Subtitles of the video left out: {tracks}. They are empty or damaged	ビデオの字幕 {tracks} を入れませんでした。中身が空か、壊れています
+	{n} subtitle tracks of the video left out: a timeline has at most 32	ビデオの字幕を {n} 本、入れませんでした。1 つのタイムラインの字幕トラックは 32 本までです
+	text	テキスト
 	The subtitles in the video are on the timeline already	ビデオ内の字幕はもうタイムラインにあります
 	Added {n} subtitle tracks from the video	ビデオから {n} 個の字幕トラックを追加しました
 	Subtitles of the other clips: {extended} tracks extended, {added} added	ほかのクリップの字幕: {extended} 個のトラックに足し、{added} 個を追加しました
@@ -1350,6 +1385,11 @@
 	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
 	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
 	Shown turned (a phone held upright): turned as it is transcoded	回して表示するビデオ (縦に持って撮ったスマートフォンなど): トランスコードで回します
+	Shown mirrored (a phone's front camera): mirrored as it is transcoded	左右を反転して表示するビデオ (スマートフォンの前面カメラなど): トランスコードで反転します
+	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
+	Another shape (4:3 or 16:9) than its timeline's: black bars keep it	タイムラインと縦横比 (4:3 か 16:9) が違います: 黒い帯を付けて形を保ちます
+	Trimmed inside a GOP: with its clips cut at GOPs, it would go on the DVD as it is	GOP の途中でトリムされています: クリップを GOP の境目で切れば、そのまま DVD に入ります
+	The pictures change their size, shape, frame rate or scanning on the way	途中でビデオの大きさ、縦横比、フレームレート、走査のどれかが変わります
 	Changed in Transcode Settings…	変更する場所: トランスコード設定…
 	Characters:	文字:
 	{start} to {end} (selected in the text)	{start}〜{end} (テキストで選択中)
@@ -1374,7 +1414,7 @@
 	The project's Blu-ray format and codec, at the rate that fits the disc	ディスクに収まるレートでの、プロジェクトの Blu-ray の形式とコーデック
 	Use the hardware encoder for HD H.264	HD の H.264 にハードウェアエンコーダーを使う
 	This computer has no hardware H.264 encoder	このコンピューターにはハードウェア H.264 エンコーダーがありません
-	{name}: the Blu-ray's 1080p and 720p H.264 in one pass (VBR or CBR), several times as fast. 1080i, standard definition and two-pass encodes stay on the processor, as does a video the encoder fails on.	{name}: Blu-ray の 1080p と 720p の H.264 を 1 パス (VBR か CBR) で、何倍も速く作ります。1080i、標準画質、2 パスのエンコードはプロセッサーで行い、エンコーダーが失敗したビデオもプロセッサーで作ります。
+	{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.	{name}: Blu-ray の 1080p と 720p の H.264 を、何倍も速く作ります。インターレースの H.264 (1080i と標準画質) も、グラフィックスカードがフィールドを符号化できるなら作ります。MPEG-2 と、エンコーダーが失敗したビデオは、プロセッサーで作ります。
 	No hardware H.264 encoder was found.	ハードウェア H.264 エンコーダーが見つかりませんでした。
 	Rejected	不採用
 	Separate several with ;	; で区切って複数を指定します
@@ -1748,18 +1788,19 @@ xmp:tiff	Copyright	著作権
 	The image's first layer ({wanted} sectors) is larger than the disc's ({disc} sectors).	イメージの 1 層目 ({wanted} セクター) がディスクの 1 層目 ({disc} セクター) より大きくなっています。
 	The written disc's first layer ends after {written} sectors, not at the image's layer break ({wanted}).	書き込んだディスクの 1 層目は {written} セクターで終わっていて、イメージのレイヤーブレーク ({wanted}) ではありません。
 	Make the disc's menu a menu too	ディスクのメニューからもメニューを作る
-	The first menu the disc shows becomes a motion menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further.	ディスクが最初に出すメニューを、モーションメニューにします。何かを再生するボタンごとに同じ位置にボタンを置き、それが再生するもののタイムラインにリンクします。さらに整えるための下書きです。
+	The first menu the disc shows becomes a menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further.	ディスクが最初に出すメニューから、メニューを作ります。何かを再生するボタンごとに同じ位置にボタンを置き、それが再生するもののタイムラインにリンクします。さらに整えるための下書きです。
 	The disc's menu was not made: {reason}	ディスクのメニューを作成できませんでした: {reason}
 	Its menu: {buttons} buttons.	そのメニュー: ボタン {buttons} 個。
 	Cancelling…	キャンセル中…
 	Stops the build; what is already transcoded is kept for the next build	ビルドを止めます。トランスコードが済んだ分は次のビルドのために残ります
 	More comes before the layer break than layer 0 holds.	レイヤーブレークまでの分がレイヤー 0 に入りきりません。
 	More comes after the layer break than before it (layer 1 holds no more than layer 0).	レイヤーブレークのあとの分が前の分より多くなっています (レイヤー 1 はレイヤー 0 以下)。
-	Video and sound {streams}, multiplexing {mux}, ROM content {rom}	ビデオと音声 {streams}、多重化 {mux}、ROM コンテンツ {rom}
+	Video and sound {streams}, menus {menus}, subtitles {subtitles}, multiplexing {mux}, ROM content {rom}	ビデオと音声 {streams}、メニュー {menus}、字幕 {subtitles}、多重化 {mux}、ROM コンテンツ {rom}
 	Layer 0 (up to the layer break): about {layer0} of {most}. Layer 1: about {layer1}, at most as much as layer 0.	レイヤー 0 (レイヤーブレークまで): 約 {layer0} / {most}。レイヤー 1: 約 {layer1} (レイヤー 0 以下)。
 	Room left: {room0} on layer 0, {room1} on layer 1.	空き: レイヤー 0 に {room0}、レイヤー 1 に {room1}。
 	{size} used for multiplexing.	多重化に {size} を使います。
 	What the disc adds to the video and sound: the headers of its packs and a navigation pack every half second	ディスクがビデオと音声に足すもの: パックのヘッダーと、0.5 秒ごとのナビゲーションパック
+	What the disc adds to the video and sound: the headers of its packets, its tables and its clock	ディスクがビデオと音声に足すもの: パケットのヘッダー、テーブル、時計
 	Arrows and Enter of the remote	リモコンの矢印と決定
 	Last built image: {name}	最後にビルドしたイメージ: {name}
 	No matches	一致するものはありません
@@ -2048,3 +2089,14 @@ xmp:tiff	Copyright	著作権
 	The link chooses a button the menu does not have: the menu opens on its default button.	メニューにないボタンを選ぶリンクです。メニューは既定のボタンで開きます。
 	Opened: {path}. Files not found: {count} ({name} first). Choose Replace Asset… for one, and the others that moved with it are found too.	開きました: {path}。見つからないファイル: {count} 個（{name} など）。1 つを「アセットを置換…」で指定すると、一緒に移ったほかのファイルも見つけます。
 	Other files found that had moved with it: {count}	一緒に移ったほかのファイルも見つけました: {count} 個
+	Pasted from another project: the links to its items are not set here.	別のプロジェクトから貼り付けました: 元のプロジェクトの項目へのリンクは、ここでは未設定です。
+	Files not found any more: {count} ({name} first). Connect their drive again, or choose Replace Asset… for one: the others that moved with it are found too.	見つからなくなったファイル: {count} 個（{name} など）。ドライブをつなぎ直すか、1 つを「アセットを置換…」で指定してください。一緒に移ったほかのファイルも見つけます。
+	Files that cannot be opened now: {count} ({name} first). Another program has them open, or they may not be read. They are read as soon as they can be.	いまは開けないファイル: {count} 個（{name} など）。ほかのプログラムが開いているか、読む権限がありません。開けるようになったらすぐに読みます。
+	Files found again: {count} ({name} first).	また使えるようになったファイル: {count} 個（{name} など）。
+	Files saved by another app, read again: {count} ({name} first).	ほかのアプリで保存し直されたファイルを読み直しました: {count} 個（{name} など）。
+	Files that cannot be read: {count} ({name} first). They are damaged, or of a kind DiscCraft does not know.	読めないファイル: {count} 個（{name} など）。壊れているか、DiscCraft の知らない種類です。
+	Imported {count} files. Not imported: {left} ({name} first).	{count} 個のファイルを読み込みました。読み込めなかったもの: {left} 個（{name} など）。
+	“{name}” cannot be read: it is damaged, of a kind DiscCraft does not know, or open in another program.	「{name}」を読めません。壊れているか、DiscCraft の知らない種類か、ほかのプログラムが開いています。
+	“{name}” cannot be opened: {reason}	「{name}」を開けません: {reason}
+	Not Enough Free Space	空き容量が足りません
+	The build needs about {needed}, and there is {free} free where it writes ({folder}). It would stop when the drive is full.	ビルドには約 {needed} 必要ですが、書き込み先（{folder}）の空きは {free} です。ドライブがいっぱいになると、途中で止まります。

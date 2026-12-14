@@ -6,11 +6,12 @@ use filmcraft_codecs::{openers, reader_openers};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::reader::{FileReader, open_reader};
 use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedReader};
-use filmcraft_time::Tick;
+use filmcraft_time::{FrameRate, Tick};
 
 use crate::file_start::CutStart;
 use crate::frame_grid::Shown;
 use crate::pulldown::{self, Timeline};
+use crate::same_times::SameTimes;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 
 /// Opened FilmCraft media source with DVD-oriented validation. Cheap to clone: one opened file is shared by
@@ -33,6 +34,8 @@ pub(crate) struct Source {
     /// M6.859: the length of the file with the sound after its picture's end, for one whose length was cut to that
     /// ([`to_its_picture_end`]).
     with_the_sound: Option<Tick>,
+    /// M6.1071: where two pictures are shown at the same time, for a conversion ([`Source::with_same_times`]).
+    same_times: Option<Arc<SameTimes>>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -50,10 +53,26 @@ struct Timing {
     lead: Tick,
     /// M6.814: the stream does not say the times of all of its film's pictures ([`pulldown::film_between_times`]).
     film_between: bool,
+    /// M6.1019: the timeline is that of clips joined by copying ([`Timeline::of_joined`]), or M6.1086 of pictures that are
+    /// out of order ([`crate::lost_pictures::in_order`]).
+    joined_apart: bool,
 }
 
 /// A time this near (in 256ths of a frame) to a frame shows that frame alone when frames are blended.
 const BLEND_EDGE: u32 = 32;
+
+/// Where `time` falls between two pictures of `rate` a second: the time of the one after it and how near it is to that
+/// one, in 256ths; `None` within [`BLEND_EDGE`] of one.
+pub(crate) fn nearness(rate: FrameRate, time: Tick) -> Option<(Tick, u32)> {
+    let index = rate.frame_at(time);
+    let (before, after) = (rate.tick_of(index), rate.tick_of(index.checked_add(1)?));
+    let span = after.0.checked_sub(before.0).filter(|span| *span > 0)?;
+    let into = time.0.checked_sub(before.0)?;
+    let weight = u32::try_from(i128::from(into) * 256 / i128::from(span)).ok()?;
+    (BLEND_EDGE..=256 - BLEND_EDGE)
+        .contains(&weight)
+        .then_some((after, weight))
+}
 
 impl Source {
     /// Open a media file and require a bounded-duration video stream.
@@ -61,9 +80,10 @@ impl Source {
         let source = Self::open_media(path)?;
 
         if source.media.info().video.is_none() {
-            return Err(TranscodeError::Unsupported(
-                "input has no video stream".to_string(),
-            ));
+            return Err(TranscodeError::Unsupported(format!(
+                "{}: the file has no video",
+                path.display()
+            )));
         }
 
         Ok(source)
@@ -86,11 +106,21 @@ impl Source {
         }
         let source = Self::open_file(path)?;
         if source.media.info().video.is_none() {
-            return Err(TranscodeError::Unsupported(
-                "input has no video stream".to_string(),
-            ));
+            return Err(TranscodeError::Unsupported(format!(
+                "{}: the file has no video",
+                path.display()
+            )));
         }
         Ok(source)
+    }
+
+    /// M6.1050: this source with a reader of its own ([`Source::open_own`]): the same pictures at the same times, read by
+    /// another thread somewhere else in the file.
+    pub(crate) fn again(&self) -> Result<Self, TranscodeError> {
+        Ok(Self {
+            media: Self::open_own(&self.path)?.media,
+            ..self.clone()
+        })
     }
 
     /// Open a media file and require a bounded-duration audio stream.
@@ -98,9 +128,10 @@ impl Source {
         let source = Self::open_media(path)?;
 
         if source.media.info().audio_streams.is_empty() {
-            return Err(TranscodeError::Unsupported(
-                "input has no audio stream".to_string(),
-            ));
+            return Err(TranscodeError::Unsupported(format!(
+                "{}: the file has no sound",
+                path.display()
+            )));
         }
 
         Ok(source)
@@ -121,6 +152,7 @@ impl Source {
                     shown: None,
                     cut: None,
                     with_the_sound: None,
+                    same_times: None,
                 }),
                 None => Err(error),
             },
@@ -147,6 +179,26 @@ impl Source {
             .is_some_and(|timing| timing.timeline.is_some())
     }
 
+    /// M6.1019: whether its pictures are those of clips joined by copying, up to a frame apart or over one another
+    /// ([`Timeline::of_joined`]), or M6.1056 interlaced ones that are not evenly spaced (and no film).
+    pub(crate) fn is_joined_apart(&self) -> bool {
+        self.timing.as_ref().is_some_and(|timing| {
+            let mut timeline = timing.timeline.iter();
+            timing.joined_apart
+                || timeline.any(|timeline| timeline.as_film().is_none())
+                    && crate::deinterlace::field_order(self).is_some()
+        })
+    }
+
+    /// M6.1071: the same file for a conversion, which has to come out the same each time: of two pictures that the file
+    /// shows at the same time always the same one ([`SameTimes`]). The whole of a Matroska file is gone through for it once.
+    pub(crate) fn with_same_times(mut self) -> Self {
+        if self.timing.is_none() {
+            self.same_times = SameTimes::of(&self.path).map(Arc::new);
+        }
+        self
+    }
+
     /// How much later than the source's start FilmCraft's is (M6.769, [`Timing::lead`]), 0 for most sources.
     fn lead(&self) -> Tick {
         self.timing.as_ref().map_or(Tick(0), |timing| timing.lead)
@@ -171,9 +223,11 @@ impl Source {
         crate::speakers::of(&self.path, self.stream, self.audio_channels())
     }
 
-    /// This source reading sound stream `stream` (0: the first) instead.
+    /// This source reading sound stream `stream` (0: the first) instead; a file with fewer streams plays its first
+    /// (M6.1043: a logo in front of a film in two languages, on the track of the second).
     pub(crate) fn with_stream(mut self, stream: usize) -> Self {
-        self.stream = stream;
+        let has_it = stream < self.audio_streams();
+        self.stream = if has_it { stream } else { 0 };
         self
     }
 
@@ -194,6 +248,7 @@ impl Source {
                         info: timing.info.clone(),
                         lead: timing.lead,
                         film_between: timing.film_between,
+                        joined_apart: timing.joined_apart,
                     }));
                 }
             }
@@ -224,6 +279,24 @@ impl Source {
         self.media.info().audio_streams.len()
     }
 
+    /// M6.955: how much later than its time the picture of a field is asked for: [`crate::stream_fields::SLACK`], but none
+    /// of a source that looks that little later by itself, its file's times being rounded ([`Shown::asked`],
+    /// [`CutStart::asked`]): a picture was shown for a field up to 2.3 ms before its time.
+    pub(crate) fn field_slack(&self) -> i64 {
+        let of_its_own = self.shown.is_some() || self.cut.is_some_and(|cut| cut.looks_later());
+        if of_its_own {
+            0
+        } else {
+            crate::stream_fields::SLACK
+        }
+    }
+
+    /// The number of the frame shown at `time`, when it starts and when the next one does, in a source whose frames are
+    /// not evenly spaced ([`Timeline::shown_at`]); `None` for others.
+    pub(crate) fn shown_at(&self, time: Tick) -> Option<(usize, Tick, Tick)> {
+        self.timing.as_ref()?.timeline.as_ref()?.shown_at(time)
+    }
+
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
         let time = self.shown.as_ref().map_or(time, |shown| shown.asked(time));
@@ -241,10 +314,17 @@ impl Source {
             },
             _ => time,
         };
-        let frame = self
-            .media
-            .video_frame(FrameRequest::full(time))
-            .map_err(|error| TranscodeError::Decode(error.to_string()))?;
+        let read = |media: &dyn MediaSource, time| {
+            media
+                .video_frame(FrameRequest::full(time))
+                .map_err(|error| TranscodeError::Decode(error.to_string()))
+        };
+        let twice = self.same_times.as_ref().and_then(|same| {
+            same.picture(time, |time| {
+                read(&*Self::open_file(&self.path)?.media, time)
+            })
+        });
+        let frame = twice.unwrap_or_else(|| read(&*self.media, time))?;
         // Interpret Footage: the pixels are as wide as the project says, not as the file does. M6.729: else as the file
         // says when the picture itself says nothing: a codec with no shape of its own in its pictures (VP8, VP9, AV1,
         // ProRes, DNxHD, Motion JPEG, PNG, FFV1, uncompressed) is decoded with square pixels, though a MOV's `pasp` or
@@ -285,18 +365,9 @@ impl Source {
         let lead = self.lead();
         let time = Tick(time.0.checked_sub(lead.0).filter(|time| *time >= 0)?);
         let rate = self.media.info().video.as_ref()?.frame_rate;
-        let index = rate.frame_at(time);
-        let (before, after) = (rate.tick_of(index), rate.tick_of(index.checked_add(1)?));
-        let span = after.0.checked_sub(before.0).filter(|span| *span > 0)?;
+        let (after, weight) = nearness(rate, time)?;
         let after = Tick(after.0.checked_add(lead.0)?);
-        if after.0 >= self.info().duration.0 {
-            return None;
-        }
-        let into = time.0.checked_sub(before.0)?;
-        let weight = u32::try_from(i128::from(into) * 256 / i128::from(span)).ok()?;
-        (BLEND_EDGE..=256 - BLEND_EDGE)
-            .contains(&weight)
-            .then_some((after, weight))
+        (after.0 < self.info().duration.0).then_some((after, weight))
     }
 
     /// Request decoded audio starting at `start` sample frames.
@@ -449,10 +520,23 @@ impl Source {
         Ok(source)
     }
 
+    /// M6.999: a damaged file that a reader panics on (an AIFF file of 0 samples a second, in the media reader's own
+    /// reader) is one that cannot be read, told with its name like the others.
     fn open_file(path: &Path) -> Result<Self, TranscodeError> {
-        let mut source = Self::open_as_read(path)?;
-        source.media = to_the_last_picture(path, source.media);
-        Ok(source)
+        std::panic::catch_unwind(|| {
+            let mut source = Self::open_as_read(path)?;
+            source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
+            source.media = crate::listed::listed(path, source.media);
+            source.media = crate::mono_pairs::joined(path, source.media);
+            Ok(source)
+        })
+        .map(|opened| opened.map_err(|error| with_the_name(path, error)))
+        .unwrap_or_else(|_| {
+            Err(TranscodeError::Decode(format!(
+                "{}: cannot be read as media, the file is damaged",
+                path.display()
+            )))
+        })
     }
 
     /// [`Source::open_file`] as long as the media reader gives it (M6.827).
@@ -470,6 +554,17 @@ impl Source {
         let reader: SharedReader = Arc::new(reader);
         let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
             .map_err(|error| io_error(path, error))?;
+        // M6.1074: an FLV file is read as the MP4 file of its samples.
+        let (name, reader, head) = if head.starts_with(crate::flv::SIGNATURE) {
+            let refuse =
+                |problem| TranscodeError::Unsupported(format!("{}: {problem}", path.display()));
+            let reader = crate::flv::as_mp4(&reader).map_err(refuse)?;
+            let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
+                .map_err(|error| io_error(path, error))?;
+            ("input.mp4", reader, head)
+        } else {
+            (name, reader, head)
+        };
 
         // MPEG program, transport and video elementary streams: opened as FilmCraft's reader opener does, keeping
         // the source's own type for its timestamps. DV (a raw DV file, or an AVI of DV) is decoded here (M6.410).
@@ -485,6 +580,9 @@ impl Source {
                 // video elementary stream, read a picture at a time (M6.580) and timed by its pulldown as before.
                 let timing = es_timing(&*es, path);
                 (es, timing)
+            } else if let Some(sound) = crate::coded_words::open(name, path, &reader)? {
+                // Dolby Digital in a WAV that says it is PCM (M6.1073).
+                (sound, None)
             } else if let Some(sound) = crate::own_sound::alone(&reader, &head, name) {
                 // G.711 or ADPCM in a WAV file, and CAF files (M6.825).
                 (sound, None)
@@ -507,10 +605,15 @@ impl Source {
                         let media = crate::own_source::with_own_video(&reader, &head, media)?;
                         // M6.825: sound the media reader has no decoder for, or reads at a wrong rate.
                         let media = crate::own_sound::with_own_sound(&reader, &head, media);
+                        // M6.991: sound whose channels change.
+                        let media =
+                            crate::changing_sound::with_changing_sound(path, &reader, &head, media);
                         crate::still::in_srgb(path, media)
                     }
                     // An Ogg file of Theora video and no sound, which the media reader does not open (M6.567).
+                    // M6.1046: a picture that only the menus' reader takes.
                     Err(error) => crate::own_source::alone(&reader, &head, name)?
+                        .or_else(|| crate::still::as_in_a_menu(name, path))
                         .ok_or_else(|| TranscodeError::Decode(error.to_string()))?,
                 };
                 // M6.732: an MP4 / QuickTime file cut short, as long as the samples it holds.
@@ -535,8 +638,11 @@ impl Source {
             shown: None,
             cut: CutStart::of(path),
             with_the_sound,
+            same_times: None,
         };
         validate_duration(source.info().duration)?;
+        let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
+        validate_sound(path, bytes, source.info())?;
         Ok(source)
     }
 }
@@ -553,7 +659,7 @@ fn opened_mpeg(
         Err(error) => {
             let ((media, presented), file) = crate::open_gops::open(name, path)
                 .ok_or_else(|| TranscodeError::Decode(error.to_string()))?;
-            let timing = container_timing(media.info(), &file, &presented);
+            let timing = container_timing(media.info(), &file, &presented, true);
             return Ok((media, timing));
         }
     };
@@ -569,25 +675,27 @@ fn opened_mpeg(
         && crate::ts_clock::is_set_anew(file)
         && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
     {
-        let timing = container_timing(media.info(), &file, &presented);
+        let timing = container_timing(media.info(), &file, &presented, true);
         return Ok((media, timing));
     }
     // M6.783: H.264 and HEVC cut in the middle of a picture end with the last whole one.
     if crate::cut_ends::is_cut_for_readers(path, file)
         && let Some(((media, presented), file)) = crate::open_gops::open(name, path)
     {
-        let timing = container_timing(media.info(), &file, &presented);
+        let timing = container_timing(media.info(), &file, &presented, true);
         return Ok((media, timing));
     }
     let presented = mpeg.video_pts();
     // M6.774: H.264 with IDR pictures far apart is read from the I pictures between them; M6.772: H.264 coded as
     // fields is counted in frames.
-    let (media, presented) = crate::open_gops::with_open_gops(name, &mpeg, path)
+    let placed = crate::open_gops::with_open_gops(name, &mpeg, path);
+    let is_placed = placed.is_some();
+    let (media, presented) = placed
         .or_else(|| crate::field_pairs::read_as_frames(&media, file, &presented, path))
         .unwrap_or((media, presented));
     let sounds = crate::ts_audio::misplayed(path, file, presented.first().copied().flatten());
     let media = crate::placed_sound::steadied(media, sounds);
-    let timing = container_timing(media.info(), file, &presented);
+    let timing = container_timing(media.info(), file, &presented, is_placed);
     Ok((media, timing))
 }
 
@@ -831,16 +939,19 @@ fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<Timing> {
         info,
         lead: Tick(0),
         film_between: false,
+        joined_apart: false,
     })
 }
 
 /// The real timeline of the video of a program or transport stream, and its media info (`info`) with the real length:
 /// from the presentation timestamps of the frames shown (`presented`; `file` is the stream's index), when pictures at
-/// its head are not shown (M6.769), or its MPEG-2 frames are spaced unevenly (soft pulldown).
+/// its head are not shown (M6.769), or its frames are spaced unevenly (MPEG-2's soft pulldown; M6.1019: clips joined by
+/// copying, unless each frame of H.264 or HEVC `is_placed` at its time already, [`crate::open_gops`]).
 fn container_timing(
     info: &MediaInfo,
     file: &craft_media::mpegts::File,
     presented: &[Option<i64>],
+    is_placed: bool,
 ) -> Option<Timing> {
     let video = info.video.as_ref()?;
     // M6.814: and film whose pictures' times the stream does not all say.
@@ -855,6 +966,10 @@ fn container_timing(
     let film = film.flatten();
     let film_between = film.is_some();
     let presented = film.as_deref().unwrap_or(presented);
+    // M6.1086: (in a file with a gap, each was put a frame after the one before it, so all the rest were late.)
+    let is_mpeg2 = video.codec.contains("MPEG");
+    let ordered = crate::lost_pictures::in_order(presented).filter(|_| is_mpeg2);
+    let presented = ordered.as_deref().unwrap_or(presented);
     // M6.777: the media reader counts the pictures over the time missing ones leave too. Those after a gap that is no
     // whole number of frames long are put at the nearest frame, as H.264's are.
     let mut rate = video.frame_rate;
@@ -877,12 +992,22 @@ fn container_timing(
         (Some(first), Some(start)) => lead_of(first, start, rate),
         _ => 0,
     };
-    // Soft pulldown (MPEG-2): whether the frames shown are spaced unevenly, then timed from FilmCraft's start.
-    let timeline = first
-        .filter(|_| video.codec.contains("MPEG"))
-        .and_then(|first| Timeline::from_pts_since(presented, first))
-        .filter(|timeline| timeline.is_uneven(rate))
-        .and_then(|_| Timeline::from_pts_since(presented, first? - lead));
+    // Soft pulldown (MPEG-2): whether the frames shown are spaced unevenly, then timed from FilmCraft's start. M6.1019:
+    // and clips joined by copying: where one's sound ends a little after its picture, the next one's first frame is up to
+    // a frame late, which is no picture missing ([`crate::lost_pictures`]); where it ends before it, that frame has the
+    // time of the last one. FilmCraft spreads all frames of H.264 and HEVC evenly over the file, and those of MPEG-2 too
+    // when two have one time: they were up to seconds beside their sound after many short clips.
+    let timed = |origin: i64| {
+        let apart = is_mpeg2.then(|| Timeline::from_pts_since(presented, origin));
+        let joined = || Timeline::of_joined(presented, origin).filter(|_| !is_placed || is_mpeg2);
+        let apart = apart.flatten().map(|timeline| (timeline, false));
+        apart.or_else(|| Some((joined()?, true)))
+    };
+    let (timeline, joined_apart) = first
+        .and_then(timed)
+        .filter(|(timeline, _)| timeline.is_uneven(rate))
+        .and_then(|_| timed(first? - lead))
+        .unzip();
     if timeline.is_none() && lead == 0 {
         return None;
     }
@@ -900,6 +1025,7 @@ fn container_timing(
         info,
         lead,
         film_between,
+        joined_apart: joined_apart.is_some_and(|apart| apart || ordered.is_some()),
     })
 }
 
@@ -939,11 +1065,349 @@ fn validate_duration(duration: Tick) -> Result<(), TranscodeError> {
     Ok(())
 }
 
+/// `error` with the name of the file it is about, unless it has it: the media reader's own errors have none, and the
+/// user was told "no suitable format reader found" of any file of the project (M6.999).
+pub(crate) fn with_the_name(path: &Path, error: TranscodeError) -> TranscodeError {
+    let path = path.display().to_string();
+    let named = |text: String| {
+        if text.contains(&path) {
+            text
+        } else {
+            format!("{path}: {text}")
+        }
+    };
+    match error {
+        TranscodeError::Decode(text) => TranscodeError::Decode(named(text)),
+        TranscodeError::Unsupported(text) => TranscodeError::Unsupported(named(text)),
+        other => other,
+    }
+}
+
+/// The lowest sample rate sound is taken at: no file of sound has fewer than some 4,000 samples a second.
+const LOWEST_RATE: u32 = 1_000;
+
+/// The fewest bytes a second of sound is taken with: silence takes some 20 even in FLAC, Ogg and AAC files of the
+/// lowest rates.
+const FEWEST_BYTES: f64 = 4.0;
+
+/// M6.999: a sound file of `bytes` bytes whose header says next to no samples a second, or hours of sound in some
+/// kilobytes, is damaged. With 1 sample a second, 96 KB of it were taken for 7 hours of sound, 5 GB as the disc's.
+fn validate_sound(path: &Path, bytes: u64, info: &MediaInfo) -> Result<(), TranscodeError> {
+    let Some(sound) = info.audio_streams.first() else {
+        return Ok(());
+    };
+    if info.video.is_some() {
+        return Ok(());
+    }
+    let says = if sound.sample_rate < LOWEST_RATE {
+        format!("{} samples a second", sound.sample_rate)
+    } else if info.duration.seconds() * FEWEST_BYTES > bytes as f64 && bytes > 0 {
+        format!(
+            "a length of {} minutes in {bytes} bytes",
+            (info.duration.seconds() / 60.0).round()
+        )
+    } else {
+        return Ok(());
+    };
+    Err(TranscodeError::Unsupported(format!(
+        "{}: the file says its sound has {says}, so it is damaged",
+        path.display()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{later, lead_of};
-    use filmcraft_frame::AudioBuffer;
-    use filmcraft_time::{FrameRate, Tick};
+    use super::{LOWEST_RATE, Source, later, lead_of, validate_sound};
+    use crate::test_mkv;
+    use disccraft_test_support::hostile::{for_each_damage, riff_cuts};
+    use filmcraft_frame::{AudioBuffer, VideoFrame};
+    use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
+    use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A reader that gives, every second time it is asked for what is shown from second 0.8 to 0.84, the next picture.
+    struct TakingTurns(Arc<dyn MediaSource>, AtomicUsize);
+
+    impl MediaSource for TakingTurns {
+        fn info(&self) -> &MediaInfo {
+            self.0.info()
+        }
+
+        fn video_frame(&self, mut asked: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
+            let from = TICKS_PER_SECOND / 5 * 4;
+            if (from..from + TICKS_PER_SECOND / 25).contains(&asked.time.0)
+                && self.1.fetch_add(1, Ordering::Relaxed) % 2 == 1
+            {
+                asked.time.0 += TICKS_PER_SECOND / 25;
+            }
+            self.0.video_frame(asked)
+        }
+
+        fn audio(&self, start: i64, frames: usize, rate: u32) -> Result<AudioBuffer, MediaError> {
+            self.0.audio(start, frames, rate)
+        }
+    }
+
+    /// M6.1071: the media reader keeps the pictures of a Matroska file by their times and decodes ahead: of two that have
+    /// the same time it gave now the one, now the other, so that a title converted again was not the same video.
+    #[test]
+    fn two_pictures_of_one_time_do_not_take_turns() {
+        let dir = disccraft_test_support::TempDir::new("taking-turns").unwrap();
+        let path = dir.join("joined.mkv");
+        let frames = (0..50u8).map(|at| test_mkv::png(&[at * 5; 6])).collect();
+        let bytes = test_mkv::file(&test_mkv::Spec {
+            frames,
+            // (The second clip starts on the last picture of the first.)
+            shown: |at| test_mkv::every_40_ms(if at > 20 { at - 1 } else { at }),
+            sound_ms: 2000,
+            cluster_ms: 0,
+            duration_ms: 1960.0,
+            tail: Vec::new(),
+        });
+        std::fs::write(&path, bytes).unwrap();
+        let mut source = Source::open(&path).unwrap().with_same_times();
+        source.media = Arc::new(TakingTurns(source.media, AtomicUsize::new(0)));
+        let shown = |at: i64| {
+            let time = Tick(TICKS_PER_SECOND / 50 * (2 * at + 1));
+            crate::picture::rgb_frame_at(&source, time).unwrap()
+        };
+        let first = shown(20);
+        for _ in 0..5 {
+            assert!(shown(20) == first);
+        }
+        assert!(shown(19) != first && shown(21) != first);
+
+        // So it is with a moving thumbnail of a menu.
+        let reader = crate::FrameReader::open(&path).unwrap();
+        let mut reader = reader.on_a_disc_of((25, 1)).with_same_times();
+        reader.source.media = Arc::new(TakingTurns(reader.source.media, AtomicUsize::new(0)));
+        let shown = |at: i64| {
+            let time = (2 * at + 1) as f64 / 50.0;
+            reader.pictures(&[time], (2, 1)).remove(0).unwrap()
+        };
+        let first = shown(20);
+        for _ in 0..5 {
+            assert!(shown(20) == first);
+        }
+        assert!(shown(19) != first && shown(21) != first);
+    }
+
+    /// A WAV file of 800 mono 16-bit samples, `rate` a second.
+    fn wav(rate: u32) -> Vec<u8> {
+        let sound: Vec<u8> = (0..800i16).flat_map(|at| (at * 40).to_le_bytes()).collect();
+        let mut file = b"RIFF".to_vec();
+        file.extend(1_636u32.to_le_bytes());
+        file.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        file.extend(rate.to_le_bytes());
+        file.extend((rate * 2).to_le_bytes());
+        file.extend(b"\x02\0\x10\0data");
+        file.extend(1_600u32.to_le_bytes());
+        file.extend(sound);
+        file
+    }
+
+    /// The same sound in an AIFF file, 8,000 a second (its rate an 80-bit floating-point number).
+    fn aiff() -> Vec<u8> {
+        let sound: Vec<u8> = (0..800i16).flat_map(|at| (at * 40).to_be_bytes()).collect();
+        let mut file = b"FORM\0\0\x06\x6EAIFFCOMM\0\0\0\x12\0\x01\0\0\x03\x20\0\x10".to_vec();
+        file.extend([0x40, 0x0B, 0xFA, 0, 0, 0, 0, 0, 0, 0]);
+        file.extend(b"SSND\0\0\x06\x48\0\0\0\0\0\0\0\0");
+        file.extend(sound);
+        file
+    }
+
+    /// A file put together of `parts`, and where each starts.
+    fn of_parts(parts: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+        let mut file = Vec::new();
+        let mut starts = Vec::new();
+        for part in parts {
+            starts.push(file.len());
+            file.extend_from_slice(part);
+        }
+        (file, starts)
+    }
+
+    /// The same sound (but for the coarser IMA ADPCM) in the other containers of sound: the file, its name and where its
+    /// parts start.
+    fn other_sounds() -> Vec<(&'static str, (Vec<u8>, Vec<usize>))> {
+        let samples = || (0..800i16).map(|at| at * 40);
+        let little: Vec<u8> = samples().flat_map(i16::to_le_bytes).collect();
+        let big: Vec<u8> = samples().flat_map(i16::to_be_bytes).collect();
+        let format = b"\x01\0\x01\0\x40\x1F\0\0\x80\x3E\0\0\x02\0\x10\0";
+        let long = |size: u64| size.to_le_bytes();
+        // Wave64: every chunk a GUID, and its size with its head.
+        let end = [
+            0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A,
+        ];
+        let riff = [
+            0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0, 0,
+        ];
+        let riff = [&b"riff"[..], &riff, &long(1_704), b"wave", &end].concat();
+        let chunk = |name: &[u8; 4], body: &[u8]| {
+            let size = long(24 + body.len() as u64);
+            [&name[..], &end, &size, body].concat()
+        };
+        let wave64 = of_parts(&[&riff, &chunk(b"fmt ", format), &chunk(b"data", &little)]);
+        // BW64: the sizes are in its first chunk.
+        let sizes = [long(1_672), long(1_600), long(800)].concat();
+        let bw64 = of_parts(&[
+            b"BW64\xFF\xFF\xFF\xFFWAVE",
+            &[&b"ds64\x1C\0\0\0"[..], &sizes, &[0; 4]].concat(),
+            &[&b"fmt \x10\0\0\0"[..], format].concat(),
+            &[&b"data\xFF\xFF\xFF\xFF"[..], &little].concat(),
+        ]);
+        let au = of_parts(&[
+            b".snd\0\0\0\x18\0\0\x06\x40\0\0\0\x03\0\0\x1F\x40\0\0\0\x01",
+            &big,
+        ]);
+        let rate = [0x40, 0x0B, 0xFA, 0, 0, 0, 0, 0, 0, 0];
+        let aiff_c = |frames: u32, coding: &[u8; 4], sound: &[u8]| {
+            let common = [
+                &b"COMM\0\0\0\x18\0\x01"[..],
+                &frames.to_be_bytes(),
+                b"\0\x10",
+                &rate,
+                coding,
+                b"\0\0",
+            ]
+            .concat();
+            let size = (sound.len() as u32 + 8).to_be_bytes();
+            let sound = [&b"SSND"[..], &size, &[0; 8], sound].concat();
+            let length = (4 + 12 + common.len() + sound.len()) as u32;
+            of_parts(&[
+                &[&b"FORM"[..], &length.to_be_bytes(), b"AIFC"].concat(),
+                b"FVER\0\0\0\x04\xA2\x80\x51\x40",
+                &common,
+                &sound,
+            ])
+        };
+        // Packets of 64 samples: silence but for how each starts.
+        let packets: Vec<u8> = (0..13u8)
+            .flat_map(|at| [&[at, 0x80][..], &[0; 32]].concat())
+            .collect();
+        let description = [
+            &8_000f64.to_be_bytes()[..],
+            b"lpcm\0\0\0\0\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x10",
+        ]
+        .concat();
+        let caf = of_parts(&[
+            b"caff\0\x01\0\0",
+            &[&b"desc\0\0\0\0\0\0\0\x20"[..], &description].concat(),
+            &[&b"data\0\0\0\0\0\0\x06\x44\0\0\0\0"[..], &big].concat(),
+        ]);
+        vec![
+            ("a.w64", wave64),
+            ("b.wav", bw64),
+            ("a.au", au),
+            ("a.aifc", aiff_c(800, b"NONE", &big)),
+            ("b.aifc", aiff_c(13, b"ima4", &packets)),
+            ("a.caf", caf),
+        ]
+    }
+
+    /// M6.999: a sound file whose header is damaged to 1 sample a second is refused, with its name and what is
+    /// wrong: its 800 samples were 13 minutes of sound (96 KB of them 7 hours, 5 GB on the disc). The lowest real
+    /// rates are taken.
+    #[test]
+    fn sound_of_next_to_no_samples_a_second_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = disccraft_test_support::TempDir::new("sound-rate")?;
+        let opened = |rate: u32| {
+            let path = folder.path().join(format!("at {rate}.wav"));
+            std::fs::write(&path, wav(rate)).unwrap();
+            Source::open_audio(&path).map(|source| source.info().duration.seconds())
+        };
+        for rate in [1, 256, LOWEST_RATE - 1] {
+            let error = opened(rate).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("at {rate}.wav"))
+                    && error.contains(&format!("{rate} samples a second")),
+                "{error}"
+            );
+        }
+        for rate in [4_000, 8_000, 48_000] {
+            let seconds = opened(rate)?;
+            assert!(
+                (seconds - 800.0 / f64::from(rate)).abs() < 0.001,
+                "{seconds}"
+            );
+        }
+
+        // An M4A file of 9 KB whose movie clock is damaged to 1 tick a second: 400 minutes. Silence is many bytes
+        // more, also in the formats that pack it best.
+        let path = folder.path().join("at 8000.wav");
+        let mut info = Source::open_audio(&path)?.info().clone();
+        info.duration = Tick(24_000 * crate::TICKS_PER_SECOND);
+        let error = validate_sound(&path, 9_312, &info).unwrap_err().to_string();
+        assert!(
+            error.contains("at 8000.wav") && error.contains("400 minutes in 9312 bytes"),
+            "{error}"
+        );
+        assert!(validate_sound(&path, 24_000 * 20, &info).is_ok());
+        Ok(())
+    }
+
+    /// M6.999: a damaged WAV or AIFF file opens or is refused with its name, and is never longer than its bytes can
+    /// be at the lowest rate. (An AIFF file of 0 samples a second was a panic.) M6.1042: so are the other containers of
+    /// sound, and what opens is read without a panic.
+    #[test]
+    fn damaged_sound_files_are_refused_or_as_long_as_their_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder = disccraft_test_support::TempDir::new("damaged-sound")?;
+        let plain = [("a.wav", wav(8_000)), ("a.aiff", aiff())];
+        let plain = plain.map(|(name, file)| {
+            let cuts = riff_cuts(&file);
+            (name, (file, cuts))
+        });
+        for (name, (file, cuts)) in plain.into_iter().chain(other_sounds()) {
+            let path = folder.path().join(name);
+            std::fs::write(&path, &file)?;
+            let whole = Source::open_file(&path)?;
+            let seconds = whole.info().duration.seconds();
+            assert!((seconds - 0.1).abs() < 0.005, "{name}: {seconds} s");
+            // Each fifth of some 1,000 cases.
+            let mut seen = 0usize;
+            for_each_damage(&file, &cuts, 24, |what, damaged| {
+                seen += 1;
+                if !seen.is_multiple_of(5) {
+                    return;
+                }
+                std::fs::write(&path, damaged).unwrap();
+                match Source::open_file(&path) {
+                    Ok(source) => {
+                        let seconds = source.info().duration.seconds();
+                        let most = damaged.len() as f64 * 8.0 / f64::from(LOWEST_RATE);
+                        assert!(seconds <= most, "{name}, {what}: {seconds} s");
+                        for start in [0, 700] {
+                            let _ = source.media().audio(start, 200, 48_000);
+                        }
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        assert!(error.contains(name), "{name}, {what}: {error}");
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// M6.1043: the track of a file's second sound plays the first of a file that has one only, which was refused.
+    #[test]
+    fn a_file_with_fewer_sounds_plays_its_first() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = disccraft_test_support::TempDir::new("fewer-sounds")?;
+        let path = folder.path().join("a.wav");
+        std::fs::write(&path, wav(8_000))?;
+        let made = |stream: usize| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let out = folder.path().join(format!("{stream}.wav"));
+            let fold = crate::Fold::Stereo;
+            let _ = crate::transcode_audio_stream(&path, stream, &out, None, fold)?;
+            Ok(std::fs::read(&out)?)
+        };
+        assert_eq!(made(1)?, made(0)?);
+        assert!(crate::AudioReader::open_stream(&path, 2).is_ok());
+        Ok(())
+    }
 
     /// M6.774: ten samples (1 to 10, at ten a second) heard half a second later, half a second earlier, and as they
     /// are.

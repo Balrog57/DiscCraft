@@ -345,6 +345,22 @@ impl DiscCraftApp {
     /// A still dropped on a replacement layer (Encore): it takes the layer's place, scaled to fit the layer with its
     /// own shape and centred there; the layer's opacity, shadow and turn stay.
     pub(crate) fn replace_layer_image(&mut self, menu: MenuId, index: usize, asset: AssetId) {
+        self.after_reading(self.still_file(asset), move |app| {
+            app.replace_layer_image_read(menu, index, asset);
+        });
+    }
+
+    /// The file of the still `asset`, for [`Self::after_reading`].
+    fn still_file(&self, asset: AssetId) -> Vec<std::path::PathBuf> {
+        let found = self.session.project.assets.get(&asset);
+        found
+            .map(|found| found.media_file().into_owned())
+            .into_iter()
+            .collect()
+    }
+
+    /// [`Self::replace_layer_image`] once the still is read.
+    fn replace_layer_image_read(&mut self, menu: MenuId, index: usize, asset: AssetId) {
         let Some(rect) = self
             .session
             .project
@@ -354,15 +370,7 @@ impl DiscCraftApp {
         else {
             return;
         };
-        // The still's own size, from the picture (a still has no media probe).
-        let dimensions = self
-            .session
-            .project
-            .assets
-            .get(&asset)
-            .and_then(|found| disccraft_menu::subtitle::load_picture(&found.media_file()).ok())
-            .map(|(width, height, _)| (width, height));
-        let fitted = replacement_rect(rect, dimensions);
+        let fitted = replacement_rect(rect, self.size_on_menu(menu, asset));
         self.set_graphic_field(
             menu,
             index,
@@ -589,28 +597,50 @@ impl DiscCraftApp {
         }
     }
 
+    /// The size of the still `asset` in pixels of `menu`'s frame, at its own lines and as wide as it is seen: M6.1049: a
+    /// DVD menu's pixels are not square (a fifth wider than high on an NTSC 16:9 one, two fifths on a PAL one, a ninth
+    /// narrower on an NTSC 4:3 one), and a photo put on it pixel by pixel was shown out of shape by as much. `None` when it
+    /// cannot be read. (A still has no media probe: its size is the picture's.)
+    pub(crate) fn size_on_menu(&mut self, menu: MenuId, asset: AssetId) -> Option<(f64, f64)> {
+        let frame = disccraft_project::frame_size(&self.session.project.settings);
+        let shown = self
+            .session
+            .project
+            .menu(menu)
+            .map(|menu| f64::from(crate::menu_editor::menu_aspect(menu, frame)))?;
+        let path = self.still_file(asset).into_iter().next()?;
+        let (width, height) = if disccraft_photo::is_svg(&path) {
+            // A drawing has no pixels of its own: as large as the frame.
+            let (wide, high) = (u32::from(frame.0), u32::from(frame.1));
+            let drawn = disccraft_photo::render_svg_fit(&path, wide, high).ok()?;
+            (drawn.width, drawn.height)
+        } else {
+            disccraft_photo::picture_size(&path).ok()?
+        };
+        let pixel = f64::from(self.slide_pixel(asset).unwrap_or(1.0));
+        let frame_pixel = shown * f64::from(frame.1) / f64::from(frame.0.max(1));
+        (width > 0 && height > 0 && frame_pixel > 0.0)
+            .then(|| (f64::from(width) * pixel / frame_pixel, f64::from(height)))
+    }
+
     /// Places an image asset on the menu: at `top_left`, or centred when `None`; at its own size, shrunk to fit
-    /// half the frame.
+    /// half the frame, in the shape it is seen in ([`Self::size_on_menu`]), once it is read.
     pub(crate) fn place_image_at(
         &mut self,
         menu: MenuId,
         asset: AssetId,
         top_left: Option<(u16, u16)>,
     ) {
+        self.after_reading(self.still_file(asset), move |app| {
+            app.place_read_image_at(menu, asset, top_left);
+        });
+    }
+
+    /// [`Self::place_image_at`] once the picture is read.
+    fn place_read_image_at(&mut self, menu: MenuId, asset: AssetId, top_left: Option<(u16, u16)>) {
         let (frame_w, frame_h) = disccraft_project::frame_size(&self.session.project.settings);
-        let (image_w, image_h) = self
-            .asset_probe(asset)
-            .dimensions
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .unwrap_or((u32::from(frame_w) / 3, u32::from(frame_h) / 3));
-        // Fit within half the frame, keeping the image's shape.
-        let max_w = f64::from(frame_w) / 2.0;
-        let max_h = f64::from(frame_h) / 2.0;
-        let scale = (max_w / f64::from(image_w))
-            .min(max_h / f64::from(image_h))
-            .min(1.0);
-        let w = ((f64::from(image_w) * scale).round() as u16).max(1);
-        let h = ((f64::from(image_h) * scale).round() as u16).max(1);
+        let size = self.size_on_menu(menu, asset);
+        let (w, h) = within_half((frame_w, frame_h), size);
         let (x, y) = match top_left {
             Some((x, y)) => (
                 x.min(frame_w.saturating_sub(w)),
@@ -837,16 +867,30 @@ fn replacement_layer_at(menu: &Menu, (x, y): (u16, u16)) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-/// Where a still of `dimensions` (width, height) goes in a replacement layer at `layer`: as large as fits with its
-/// own shape, centred. Without dimensions it fills the layer.
-fn replacement_rect(layer: Rect, dimensions: Option<(u32, u32)>) -> Rect {
-    let Some((width, height)) = dimensions.filter(|(w, h)| *w > 0 && *h > 0) else {
+/// The size a still of `size` (in the frame's pixels: [`DiscCraftApp::size_on_menu`]) is placed at on a menu of `frame`
+/// pixels: its own, made smaller to fit half the frame. One whose size is not known takes a third of the frame.
+pub(crate) fn within_half(frame: (u16, u16), size: Option<(f64, f64)>) -> (u16, u16) {
+    let Some((width, height)) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
+        return ((frame.0 / 3).max(1), (frame.1 / 3).max(1));
+    };
+    let scale = (f64::from(frame.0) / 2.0 / width)
+        .min(f64::from(frame.1) / 2.0 / height)
+        .min(1.0);
+    // `as` saturates.
+    let side = |length: f64, most: u16| ((length * scale).round() as u16).clamp(1, most.max(1));
+    (side(width, frame.0), side(height, frame.1))
+}
+
+/// Where a still of `size` (in the frame's pixels: [`DiscCraftApp::size_on_menu`]) goes in a replacement layer at `layer`:
+/// as large as fits with its own shape, centred. Without a size it fills the layer.
+fn replacement_rect(layer: Rect, size: Option<(f64, f64)>) -> Rect {
+    let Some((width, height)) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0) else {
         return layer;
     };
-    let scale = (f64::from(layer.w) / f64::from(width)).min(f64::from(layer.h) / f64::from(height));
+    let scale = (f64::from(layer.w) / width).min(f64::from(layer.h) / height);
     // `as` saturates; the sizes are at most the layer's.
-    let w = ((f64::from(width) * scale).round() as u16).clamp(1, layer.w.max(1));
-    let h = ((f64::from(height) * scale).round() as u16).clamp(1, layer.h.max(1));
+    let w = ((width * scale).round() as u16).clamp(1, layer.w.max(1));
+    let h = ((height * scale).round() as u16).clamp(1, layer.h.max(1));
     Rect {
         x: layer.x.saturating_add((layer.w - w) / 2),
         y: layer.y.saturating_add((layer.h - h) / 2),
@@ -870,7 +914,7 @@ mod replacement_tests {
         };
         // A wide still: as wide as the layer, centred up and down.
         assert_eq!(
-            replacement_rect(layer, Some((400, 100))),
+            replacement_rect(layer, Some((400.0, 100.0))),
             Rect {
                 x: 100,
                 y: 125,
@@ -880,7 +924,7 @@ mod replacement_tests {
         );
         // A tall one: as high as the layer, centred across.
         assert_eq!(
-            replacement_rect(layer, Some((100, 400))),
+            replacement_rect(layer, Some((100.0, 400.0))),
             Rect {
                 x: 175,
                 y: 50,
@@ -963,4 +1007,90 @@ mod drop_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// M6.1049: a photo placed on a menu, from the Project panel or the Library, or dropped on a replacement layer, has the
+/// shape it is seen in, whatever shape the menu's pixels are. It had the frame's shape, or its own counted in pixels that
+/// are not square (an NTSC 16:9 menu's are a fifth wider than high).
+#[cfg(test)]
+#[test]
+fn a_photo_on_a_menu_keeps_its_shape() {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use disccraft_project::{DiscKind, VideoStandard};
+    use serde_json::json;
+    let dir = disccraft_test_support::TempDir::new("photo-on-menu").unwrap();
+    let picture = |name: &str, width: u32, height: u32| {
+        let path = dir.path().join(name);
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        let data = vec![90; (width * height * 3) as usize];
+        writer.write_image_data(&data).unwrap();
+        path
+    };
+    let photos = [
+        (picture("wide.png", 3000, 2000), 1.5),
+        (picture("tall.png", 1500, 2000), 0.75),
+        (picture("small.png", 200, 100), 2.0),
+        (picture("long.png", 3000, 400), 7.5),
+    ];
+    let cases = [
+        (VideoStandard::Ntsc, DiscKind::Dvd, "16:9", 16.0 / 9.0),
+        (VideoStandard::Ntsc, DiscKind::Dvd, "4:3", 4.0 / 3.0),
+        (VideoStandard::Pal, DiscKind::Dvd, "16:9", 16.0 / 9.0),
+        (VideoStandard::Pal, DiscKind::Dvd, "4:3", 4.0 / 3.0),
+        (VideoStandard::Ntsc, DiscKind::BluRay, "16:9", 16.0 / 9.0),
+    ];
+    for (standard, kind, aspect, shown) in cases {
+        let mut window = crate::ui_test::Window::new();
+        window.app.session.project.settings.standard = standard;
+        window.app.session.project.settings.kind = kind;
+        window.app.session.project.settings.bd_video = disccraft_project::BdVideo::Hd1080p23;
+        let frame = disccraft_project::frame_size(&window.app.session.project.settings);
+        let menu = window.app.session.project.add_menu(None).unwrap();
+        if kind == DiscKind::Dvd {
+            let set = json!({ "menu": menu.0, "aspect": aspect });
+            let _ = window.run("menu.setAspect", set);
+        }
+        let seen = |rect: Rect| {
+            let part = |length: u16, whole: u16| f64::from(length) / f64::from(whole);
+            part(rect.w, frame.0) * shown / part(rect.h, frame.1)
+        };
+        for (path, own) in &photos {
+            let imported = window.run("asset.import", json!({ "path": path }));
+            let asset = AssetId(imported["asset"].as_u64().unwrap());
+            window.app.place_image_at(menu, asset, None);
+            let found = window.app.session.project.menu(menu).unwrap();
+            let (index, rect) = (
+                found.graphics.len() - 1,
+                found.graphics.last().unwrap().rect,
+            );
+            let what = format!("{path:?} {standard:?} {kind:?} {aspect}: {rect:?}");
+            assert!(rect.w <= frame.0 / 2 && rect.h <= frame.1 / 2, "{what}");
+            assert!((seen(rect) / own - 1.0).abs() < 0.02, "{what}");
+            // As large as it fits, or at its own lines.
+            let small = own.to_bits() == 2f64.to_bits();
+            let fits = rect.w == frame.0 / 2 || rect.h == frame.1 / 2;
+            assert!(if small { rect.h == 100 } else { fits }, "{what}");
+
+            // In a replacement layer: as large as fits there.
+            let found = window.app.session.project.menus.get_mut(&menu).unwrap();
+            let layer = Rect {
+                x: 20,
+                y: 30,
+                w: 300,
+                h: 200,
+            };
+            found.graphics[index].rect = layer;
+            found.graphics[index].replacement = true;
+            window.app.replace_layer_image(menu, index, asset);
+            let rect = window.app.session.project.menu(menu).unwrap().graphics[index].rect;
+            let what = format!("{path:?} {standard:?} {kind:?} {aspect}: {rect:?}");
+            assert!(rect.w == layer.w || rect.h == layer.h, "{what}");
+            assert!(rect.x >= layer.x && rect.y >= layer.y, "{what}");
+            assert!((seen(rect) / own - 1.0).abs() < 0.02, "{what}");
+        }
+    }
+    // One whose file is gone takes a third of the frame, as before.
+    assert_eq!(within_half((720, 480), None), (240, 160));
 }

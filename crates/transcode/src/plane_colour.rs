@@ -243,16 +243,13 @@ impl Deep {
 
     /// `plane`'s samples, of a plane whose 8-bit black or middle is `middle`.
     fn around(self, plane: &[u16], middle: f32) -> Vec<u8> {
-        let samples = plane.par_iter();
         match self {
-            Self::Limited(shift) => samples
-                .map(|sample| narrow(u32::from(*sample), shift))
-                .collect(),
+            Self::Limited(shift) => each_sample(plane, |sample| narrow(u32::from(sample), shift)),
             Self::Full(_) => {
                 let (codes, own) = (self.codes(), self.own(middle));
-                samples
-                    .map(|sample| rounded(middle + (f32::from(*sample) - own) / codes))
-                    .collect()
+                each_sample(plane, |sample| {
+                    rounded(middle + (f32::from(sample) - own) / codes)
+                })
             }
         }
     }
@@ -286,10 +283,28 @@ pub(crate) fn rounded(value: f32) -> u8 {
     (value + 0.5) as u8
 }
 
-/// `value` with its lowest `shift` bits rounded away, at most 255.
+/// `value` (a sample of 16 bits, or the sum of two) with its lowest `shift` bits rounded away, at most 255.
+#[inline(always)]
 fn narrow(value: u32, shift: u32) -> u8 {
     let half = (1_u32 << shift) >> 1;
-    u8::try_from((value.saturating_add(half) >> shift).min(255)).unwrap_or(u8::MAX)
+    (value.wrapping_add(half) >> shift).min(255) as u8
+}
+
+/// The samples a thread takes at a time where a plane is gone through without regard to its lines: M6.921, whole runs, so
+/// that the loop over one is the compiler's to make eight or sixteen at a time of.
+const RUN: usize = 1 << 14;
+
+/// Each sample of `plane` made one of 8 bits by `make`.
+fn each_sample<T: Copy + Sync>(plane: &[T], make: impl Fn(T) -> u8 + Sync) -> Vec<u8> {
+    let mut out = vec![0_u8; plane.len()];
+    out.par_chunks_mut(RUN)
+        .zip(plane.par_chunks(RUN))
+        .for_each(|(out, samples)| {
+            for (out, sample) in out.iter_mut().zip(samples) {
+                *out = make(*sample);
+            }
+        });
+    out
 }
 
 /// A 4:2:2 chroma plane (`width` samples a row) as 4:2:0: each two lines made one by `pair`.
@@ -429,9 +444,10 @@ fn chroma_lines_of(row: usize, lines: usize, fields: bool) -> [(usize, i32); 2] 
     [(in_frame(own), near), (in_frame(other), far)]
 }
 
-/// A fixed-point value rounded to a sample.
+/// A fixed-point value rounded to a sample. (A sample times a few coefficients near 1 is far from an `i32`'s end.)
+#[inline(always)]
 fn sample(value: i32) -> u8 {
-    u8::try_from((value.saturating_add(HALF) >> 16).clamp(0, 255)).unwrap_or(u8::MAX)
+    (value.wrapping_add(HALF) >> 16).clamp(0, 255) as u8
 }
 
 impl ColourMap {
@@ -450,6 +466,15 @@ impl ColourMap {
             [self.luma, cb, cr].map(of),
             [self.cb.map(of), self.cr.map(of)],
         )
+    }
+
+    /// Moves a run of the two chromas.
+    fn move_chroma(&self, u: &mut [u8], v: &mut [u8]) {
+        for (cb, cr) in u.iter_mut().zip(v.iter_mut()) {
+            let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
+            *cb = sample(self.cb[0] * b + self.cb[1] * r + (128 << 16));
+            *cr = sample(self.cr[0] * b + self.cr[1] * r + (128 << 16));
+        }
     }
 
     /// Moves 4:2:0 planes of `width` x `height` (even) from the picture's colours to BT.709 at 16–235, in place: a
@@ -490,45 +515,46 @@ impl ColourMap {
                     }
                 });
         } else {
-            chroma_rows.for_each(|(u, v)| {
-                for (cb, cr) in u.iter_mut().zip(v.iter_mut()) {
-                    let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
-                    *cb = sample(self.cb[0] * b + self.cb[1] * r + (128 << 16));
-                    *cr = sample(self.cr[0] * b + self.cr[1] * r + (128 << 16));
-                }
-            });
+            chroma_rows.for_each(|(u, v)| self.move_chroma(u, v));
         }
         let black = i32::from(self.black);
+        let own = |value: u8| (i32::from(value) - black) * self.luma + (16 << 16);
         let part = &part;
         y.get_mut(..pixels)?
             .par_chunks_mut(width)
             .enumerate()
-            .for_each(|(row, luma)| {
-                let [(own, near_part), (other, far_part)] = chroma_lines_of(row, ch, fields);
+            .for_each_init(Vec::new, |between: &mut Vec<i32>, (row, luma)| {
+                let [(near, near_part), (far, far_part)] = chroma_lines_of(row, ch, fields);
                 let line = |index: usize| part.get(index * cw..(index + 1) * cw);
                 let lines = if mixes {
-                    line(own).zip(line(other))
+                    line(near).zip(line(far))
                 } else {
                     None
                 };
-                for (x, value) in luma.iter_mut().enumerate() {
-                    let mut out = (i32::from(*value) - black) * self.luma + (16 << 16);
-                    if let Some((near, far)) = lines {
-                        // Across, a chroma sample lies on every second pixel (M6.795); the pixel between two has half
-                        // of each.
-                        let own = (x / 2).min(cw - 1);
-                        let beside = if x % 2 == 0 {
-                            own
-                        } else {
-                            (own + 1).min(cw - 1)
-                        };
-                        let at = |line: &[i32]| -> i32 {
-                            let sample = |index: usize| line.get(index).copied().unwrap_or(0);
-                            sample(own) + sample(beside)
-                        };
-                        out += (near_part * at(near) + far_part * at(far)) / 16;
+                let Some((near, far)) = lines else {
+                    for value in luma.iter_mut() {
+                        *value = sample(own(*value));
                     }
-                    *value = sample(out);
+                    return;
+                };
+                // What this line takes of each chroma sample across, the last once more. Across, a chroma sample lies on
+                // every second pixel (M6.795); the pixel between two has half of each.
+                between.clear();
+                between.extend(
+                    near.iter()
+                        .zip(far)
+                        .map(|(near, far)| near_part * near + far_part * far),
+                );
+                between.extend(between.last().copied());
+                let beside = between.get(1..).unwrap_or_default();
+                let pairs = luma
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(between.iter().zip(beside));
+                for ([first, second], (here, next)) in pairs {
+                    *first = sample(own(*first) + (here + here) / 16);
+                    *second = sample(own(*second) + (here + next) / 16);
                 }
             });
         Some(())
@@ -539,14 +565,17 @@ impl ColourMap {
     /// luma is, it stands in for the chroma at the luma's resolution, which the RGB route has (each pixel's own
     /// colour) and the picture made smaller does not.
     pub(crate) fn luma_part(&self, u: &[u8], v: &[u8]) -> Vec<u8> {
-        u.par_iter()
-            .zip(v.par_iter())
-            .map(|(cb, cr)| {
-                let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
-                let part = (self.luma_chroma[0] * b + self.luma_chroma[1] * r + HALF) >> 16;
-                u8::try_from((part + 128).clamp(0, 255)).unwrap_or(128)
-            })
-            .collect()
+        let mut out = vec![0_u8; u.len().min(v.len())];
+        out.par_chunks_mut(RUN)
+            .zip(u.par_chunks(RUN).zip(v.par_chunks(RUN)))
+            .for_each(|(out, (u, v))| {
+                for (out, (cb, cr)) in out.iter_mut().zip(u.iter().zip(v)) {
+                    let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
+                    let part = (self.luma_chroma[0] * b + self.luma_chroma[1] * r + HALF) >> 16;
+                    *out = (part + 128).clamp(0, 255) as u8;
+                }
+            });
+        out
     }
 
     /// [`ColourMap::apply`] with the luma's part of the chroma given for each luma sample (`part`, from
@@ -563,20 +592,20 @@ impl ColourMap {
             return None;
         }
         let (u, v) = (u.get_mut(..quarter)?, v.get_mut(..quarter)?);
-        u.par_iter_mut().zip(v.par_iter_mut()).for_each(|(cb, cr)| {
-            let (b, r) = (i32::from(*cb) - 128, i32::from(*cr) - 128);
-            *cb = sample(self.cb[0] * b + self.cb[1] * r + (128 << 16));
-            *cr = sample(self.cr[0] * b + self.cr[1] * r + (128 << 16));
-        });
+        u.par_chunks_mut(RUN)
+            .zip(v.par_chunks_mut(RUN))
+            .for_each(|(u, v)| self.move_chroma(u, v));
         let black = i32::from(self.black);
         y.get_mut(..pixels)?
-            .par_iter_mut()
-            .zip(part.get(..pixels)?.par_iter())
-            .for_each(|(value, part)| {
-                let out = (i32::from(*value) - black) * self.luma
-                    + (16 << 16)
-                    + ((i32::from(*part) - 128) << 16);
-                *value = sample(out);
+            .par_chunks_mut(RUN)
+            .zip(part.get(..pixels)?.par_chunks(RUN))
+            .for_each(|(luma, part)| {
+                for (value, part) in luma.iter_mut().zip(part) {
+                    let out = (i32::from(*value) - black) * self.luma
+                        + (16 << 16)
+                        + ((i32::from(*part) - 128) << 16);
+                    *value = sample(out);
+                }
             });
         Some(())
     }
@@ -737,6 +766,52 @@ mod tests {
                 line.iter().all(|value| near(*value, expected)),
                 "line {y}: {line:?}"
             );
+        }
+    }
+
+    /// M6.921: the picture is moved a row at a time: the same samples as one by one, each luma sample from the chroma
+    /// samples beside it on its two lines.
+    #[test]
+    fn a_row_moved_at_once_is_its_pixels() {
+        let (w, h) = (38usize, 24usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let noise = |seed: usize| (seed.wrapping_mul(2_654_435_761) >> 13) as u8;
+        let full = ColorInfo {
+            range: Range::Full,
+            ..ColorInfo::default()
+        };
+        for color in [ColorInfo::default(), full] {
+            let map = colour_map_to(color, Matrix::Bt601).unwrap().unwrap();
+            for fields in [false, true] {
+                let y: Vec<u8> = (0..w * h).map(|at| noise(at + 1)).collect();
+                let u: Vec<u8> = (0..cw * ch).map(|at| noise(at + 7_000)).collect();
+                let v: Vec<u8> = (0..cw * ch).map(|at| noise(at + 90_000)).collect();
+                let (mut luma, mut cb, mut cr) = (y.clone(), u.clone(), v.clone());
+                map.apply((&mut luma, &mut cb, &mut cr), (w, h), fields)
+                    .unwrap();
+                let chroma = |at: usize| (i32::from(u[at]) - 128, i32::from(v[at]) - 128);
+                for at in 0..cw * ch {
+                    let (b, r) = chroma(at);
+                    let moved = |[of_b, of_r]: [i32; 2]| sample(of_b * b + of_r * r + (128 << 16));
+                    assert_eq!((cb[at], cr[at]), (moved(map.cb), moved(map.cr)), "{at}");
+                }
+                for (at, value) in luma.iter().enumerate() {
+                    let (x, row) = (at % w, at / w);
+                    let part = |line: usize, x: usize| {
+                        let (b, r) = chroma(line * cw + x.min(cw - 1));
+                        map.luma_chroma[0] * b + map.luma_chroma[1] * r
+                    };
+                    let lines = chroma_lines_of(row, ch, fields);
+                    let sum: i32 = lines
+                        .iter()
+                        .map(|(line, share)| {
+                            share * (part(*line, x / 2) + part(*line, x.div_ceil(2)))
+                        })
+                        .sum();
+                    let own = (i32::from(y[at]) - i32::from(map.black)) * map.luma;
+                    assert_eq!(*value, sample(own + (16 << 16) + sum / 16), "{x}, {row}");
+                }
+            }
         }
     }
 

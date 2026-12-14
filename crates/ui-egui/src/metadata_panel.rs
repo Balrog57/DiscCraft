@@ -145,7 +145,13 @@ impl DiscCraftApp {
         let mut reload = false;
         ui.horizontal(|ui| {
             if let Some((_, name, _)) = &found {
-                ui.strong(name);
+                // M6.1004: a long name leaves the button beside it in sight.
+                let beside = crate::theme::button_room(ui, tl!("Reload"))
+                    + crate::theme::button_room(ui, "XMP");
+                let room = (ui.available_width() - beside).max(0.0);
+                ui.allocate_ui(vec2(room, ui.spacing().interact_size.y), |ui| {
+                    ui.add(egui::Label::new(RichText::new(name).strong()).truncate())
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak("XMP");

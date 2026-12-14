@@ -35,7 +35,7 @@ impl DiscCraftApp {
         }
 
         // Encore: the name field runs to the panel's right edge (M6.464).
-        let width = (ui.available_width() - 8.0).max(200.0);
+        let width = crate::properties::field_width(ui, 0.0);
         let response = crate::widgets::Text::singleline(&mut self.rename_value)
             .label(tl!("Name:"))
             .desired_width(width)

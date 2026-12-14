@@ -8,7 +8,7 @@ use std::path::Path;
 use disccraft_project::{Project, Timeline, TimelineId, VideoStandard};
 
 use super::{
-    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, SoundRate, asset_path, capacity_bits,
+    AC3_STEREO_BITRATE, BD_STREAMS_BITRATE, DvdError, Extras, SoundRate, asset_path, capacity_bits,
     positive_seconds, slideshow_seconds, title_sound,
 };
 
@@ -18,6 +18,8 @@ const H264_KBPS: (u32, u32) = (12_000, 24_000);
 /// The usual target and peak bitrate of MPEG-2 HD video (1080i; I and P pictures), kilobits per second: MPEG-2
 /// needs about twice H.264's rate. A BD-25 holds a little over two hours at the target.
 const MPEG2_KBPS: (u32, u32) = (25_000, 35_000);
+/// The target and the peak of an H.264 HD motion menu, kilobits per second.
+const MENU_H264_KBPS: (u32, u32) = (15_000, 30_000);
 /// The lowest target an HD title is encoded at, kilobits per second: below it the titles are too long for the
 /// disc.
 const H264_FLOOR_KBPS: u32 = 3_000;
@@ -25,7 +27,7 @@ const H264_FLOOR_KBPS: u32 = 3_000;
 const MPEG2_FLOOR_KBPS: u32 = 8_000;
 /// What a transport stream adds to its elementary streams (the 192-byte source packets, PES headers, tables),
 /// as parts in a thousand.
-const MUX_OVERHEAD_PER_MILLE: f64 = 1040.0;
+pub(crate) const MUX_OVERHEAD_PER_MILLE: f64 = 1040.0;
 /// Targets are whole multiples of this, kilobits per second, so a small change of a title's length keeps the
 /// cached encodes.
 const STEP_KBPS: u32 = 500;
@@ -81,6 +83,8 @@ pub struct HdBudget {
     pub audio_bits: f64,
     /// The video that goes on the disc as it is, bits (its files' sizes).
     pub passthrough_bits: f64,
+    /// What the menus and the subtitles take of the disc (M6.930), multiplexed, bytes.
+    pub(crate) extras: Extras,
     /// Each timeline's encoded seconds and its other bits (sound, video kept as it is), in timeline order.
     pub timelines: Vec<(TimelineId, f64, f64)>,
     /// What the transport stream leaves the video beside the sound of the title with the most, kilobits per
@@ -111,10 +115,13 @@ impl HdBudget {
         (target, peak_for(mpeg2, target, self.room_kbps))
     }
 
-    /// The bytes the titles take on the disc at the target bitrate (video and sound, multiplexed).
+    /// The bytes the titles take on the disc at the target bitrate (video and sound, multiplexed), with the menus and the
+    /// subtitles.
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
         multiplexed_bytes(self.video_seconds, self.audio_bits, self.target_kbps)
+            .saturating_add(self.extras.menu_bytes)
+            .saturating_add(self.extras.subtitle_bytes)
     }
 
     /// The bytes one timeline of `seconds` and `audio_bits` takes.
@@ -139,6 +146,13 @@ fn multiplexed_bytes(seconds: f64, audio_bits: f64, target_kbps: u32) -> u64 {
 #[must_use]
 pub fn hd_default_kbps(mpeg2: bool) -> (u32, u32) {
     if mpeg2 { MPEG2_KBPS } else { H264_KBPS }
+}
+
+/// The target and peak bitrate (kilobits per second) of an HD motion menu: MPEG-2's usual ones, less for H.264 than a
+/// title's (menus are short and have text).
+#[must_use]
+pub fn hd_menu_kbps(mpeg2: bool) -> (u32, u32) {
+    if mpeg2 { MPEG2_KBPS } else { MENU_H264_KBPS }
 }
 
 /// The bitrates of `project`'s HD video: the format's usual ones, or a lower target when the titles would not fit
@@ -166,12 +180,17 @@ pub(crate) fn hd_budget_with_probe(
     // A file whose H.264 goes on the disc as it is (in its title's format): its size (one a Blu-ray preset of its
     // own transcodes is not).
     let kept = |path: &Path| {
-        let format = crate::BdVideoFormat::of_path(project, path).unwrap_or(format);
-        (crate::video_fits_bd(path, format) && !super::transcode_forced(project, path))
+        goes_as_it_is(project, format, path)
             .then(|| std::fs::metadata(path).ok().map(|metadata| metadata.len()))
             .flatten()
     };
     hd_budget_with(project, probe, &kept)
+}
+
+/// Whether the video of `path` goes as it is on a title in its own format, or else `format`.
+pub(super) fn goes_as_it_is(project: &Project, format: crate::BdVideoFormat, path: &Path) -> bool {
+    let format = crate::BdVideoFormat::of_path(project, path).unwrap_or(format);
+    crate::video_fits_bd(path, format) && !super::transcode_forced(project, path)
 }
 
 /// [`hd_budget_with_probe`] with the size of a file whose video goes on the disc as it is from `kept`.
@@ -198,8 +217,7 @@ fn hd_budget_with(
         let title_mpeg2 = project.asset_bd_mpeg2(timeline.video);
         let weight =
             f64::from(hd_default_kbps(title_mpeg2).0) / f64::from(hd_default_kbps(mpeg2).0);
-        let (seconds, encoded, kept_bytes) =
-            timeline_seconds(project, timeline, probe, kept, title_mpeg2)?;
+        let (seconds, encoded, kept_bytes) = timeline_seconds(project, timeline, probe, kept)?;
         let encoded = encoded * weight;
         let kept_bits = kept_bytes as f64 * 8.0;
         let sound = title_sound(project, timeline, seconds)?;
@@ -235,8 +253,9 @@ fn hd_budget_with(
         )));
     }
     let usual = usual.min(room_kbps / STEP_KBPS * STEP_KBPS).max(floor);
+    let extras = Extras::of(project, probe);
     let target_kbps = if video_seconds > 0.0 {
-        let capacity = capacity_bits(project)? as f64;
+        let capacity = capacity_bits(project, extras)? as f64;
         // What is left for the video once the sound is on the disc, both multiplexed.
         let fit_kbps =
             (capacity * 1000.0 / MUX_OVERHEAD_PER_MILLE - audio_bits) / video_seconds / 1000.0;
@@ -270,13 +289,14 @@ fn hd_budget_with(
         video_seconds,
         audio_bits,
         passthrough_bits,
+        extras,
         timelines,
         room_kbps,
     }))
 }
 
 /// What the `sound` of `timeline` takes of a Blu-ray's stream with the room its packets leave empty, bits a second.
-fn sound_in_stream(timeline: &Timeline, sound: SoundRate) -> u32 {
+pub(super) fn sound_in_stream(timeline: &Timeline, sound: SoundRate) -> u32 {
     let sounds = u32::try_from(timeline.audio.len().max(1)).unwrap_or(u32::MAX);
     sound
         .playing
@@ -284,102 +304,77 @@ fn sound_in_stream(timeline: &Timeline, sound: SoundRate) -> u32 {
 }
 
 /// What sound that takes `sound` bits a second of a Blu-ray's stream leaves the video, kilobits a second.
-fn video_room_kbps(sound: u32) -> u32 {
+pub(super) fn video_room_kbps(sound: u32) -> u32 {
     BD_STREAMS_BITRATE
         .saturating_sub(TABLES_BITRATE)
         .saturating_sub(sound)
         / 1000
 }
 
-/// A title of a Blu-ray with a clip whose own bit rate (its asset's transcode setting) is more than its sound leaves the
-/// video of the stream (M6.909). The rates DiscCraft works out stay under it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipOverRoom {
-    /// The title.
-    pub timeline: TimelineId,
-    /// The clip's name.
-    pub clip: String,
-    /// The target bit rate chosen for it, kilobits a second.
-    pub video_kbps: u32,
-    /// The title's sound, kilobits a second.
-    pub sound_kbps: u32,
-    /// What that leaves the video, kilobits a second.
-    pub room_kbps: u32,
+/// What decides whether a title's clips stay as they are, when they may ([`goes_as_it_is`]).
+pub(super) struct Title {
+    /// Its encoded video is MPEG-2.
+    mpeg2: bool,
+    /// M6.388 / M6.393: one made at HDV's 1440 keeps its 1440 clips (and encodes the others).
+    narrow: Option<u32>,
+    /// It has one clip (M6.990: one cut in two is one), and nothing else.
+    alone: bool,
 }
 
-impl ClipOverRoom {
-    /// What is wrong with it, for the Project Check.
-    #[must_use]
-    pub fn problem(&self) -> String {
-        format!(
-            "cannot send {} at its bit rate of {} kbit/s beside {} kbit/s of sound: a Blu-ray's stream has room for {} \
-             kbit/s",
-            self.clip, self.video_kbps, self.sound_kbps, self.room_kbps
-        )
+impl Title {
+    pub(super) fn of(project: &Project, timeline: &Timeline) -> Self {
+        let mpeg2 = project.asset_bd_mpeg2(timeline.video);
+        let format = crate::BdVideoFormat::of(project).filter(|_| mpeg2);
+        Self {
+            mpeg2,
+            narrow: format.and_then(|format| crate::narrow_mpeg2_width(project, timeline, format)),
+            alone: timeline.video_stretch(0).0 == timeline.videos().len()
+                && timeline.video_gap(0) == 0,
+        }
+    }
+
+    /// Whether the title has the video of `path` as it is.
+    pub(super) fn keeps(&self, project: &Project, path: &Path) -> bool {
+        // HD MPEG-2 kept as it is (M10.22) is its title's only clip, as H.264 is on a disc that encodes MPEG-2.
+        let format = crate::BdVideoFormat::of_path(project, path);
+        let own_mpeg2 = format.is_some_and(|format| crate::mpeg2_fits_bd(path, format));
+        if !(self.mpeg2 || own_mpeg2) || self.alone {
+            return true;
+        }
+        // M6.385: HD MPEG-2 of the disc's size is kept beside the other clips of an MPEG-2 title.
+        self.mpeg2
+            && own_mpeg2
+            && format.is_some_and(|format| {
+                disccraft_transcode::probe_video(path)
+                    .is_ok_and(|probe| probe.width == self.narrow.unwrap_or(format.width))
+            })
     }
 }
 
-/// The titles of a Blu-ray that have a clip over the room its sound leaves, each with its clip of the highest rate. One
-/// whose sound cannot be read is left out.
-#[must_use]
-pub fn clips_over_room(project: &Project) -> Vec<ClipOverRoom> {
-    let own_rates = |project: &Project| {
-        let mut assets = project.assets.values();
-        assets.any(|asset| asset.bluray_transcode.is_some())
-    };
-    if !(project.settings.bd_encodes_titles() && own_rates(project)) {
-        return Vec::new();
+/// A frame of the disc's standard rate, in seconds.
+pub(super) fn frame_seconds(project: &Project) -> f64 {
+    if project.settings.standard == VideoStandard::Ntsc {
+        1001.0 / 30_000.0
+    } else {
+        1.0 / 25.0
     }
-    // (With the clips' own sounds, which the build joins.)
-    let project = &super::with_clip_sounds(project);
-    let over = project.timelines.values().filter_map(|timeline| {
-        let videos = timeline.videos().into_iter();
-        let (video, rate) = videos
-            .filter_map(|id| Some((id, super::fixed_video_bitrate(project, id)?)))
-            .max_by_key(|(_, rate)| *rate)?;
-        // (At its own rate, however long it plays: that of a title without end.)
-        let sound = title_sound(project, timeline, f64::INFINITY).ok()?;
-        let found = ClipOverRoom {
-            timeline: timeline.id,
-            clip: project.assets.get(&video)?.name.clone(),
-            video_kbps: rate / 1000,
-            sound_kbps: sound.playing / 1000,
-            room_kbps: video_room_kbps(sound_in_stream(timeline, sound)),
-        };
-        (found.video_kbps > found.room_kbps).then_some(found)
-    });
-    over.collect()
 }
 
 /// How long `timeline` plays (its clips, each with its trim in frames of the disc's standard rate, and the empty
 /// stretches in front of them), how much of that is encoded, and the bytes of the clips whose video goes on the
-/// disc as it is: a clip used whole that `kept` knows, on a disc whose encoded video is MPEG-2 (`mpeg2`) only
-/// when it is the whole title.
+/// disc as it is: a clip that `kept` knows and its title keeps ([`Title::keeps`]).
 fn timeline_seconds(
     project: &Project,
     timeline: &Timeline,
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
     kept: &dyn Fn(&Path) -> Option<u64>,
-    mpeg2: bool,
 ) -> Result<(f64, f64, u64), DvdError> {
-    let frame = if project.settings.standard == VideoStandard::Ntsc {
-        1001.0 / 30_000.0
-    } else {
-        1.0 / 25.0
-    };
+    let frame = frame_seconds(project);
     let mut seconds = 0.0_f64;
     let mut encoded = 0.0_f64;
     let mut kept_bytes = 0u64;
-    let videos = timeline.videos();
-    let count = videos.len();
-    // M6.388 / M6.393: a title made at HDV's 1440 keeps its 1440 clips (and encodes the others).
-    let narrow = if mpeg2 {
-        crate::BdVideoFormat::of(project)
-            .and_then(|format| crate::narrow_mpeg2_width(project, timeline, format))
-    } else {
-        None
-    };
-    for (clip, video) in videos.into_iter().enumerate() {
+    let title = Title::of(project, timeline);
+    for (clip, video) in timeline.videos().into_iter().enumerate() {
         let path = asset_path(project, video)?;
         let path: &Path = &path;
         let whole = positive_seconds(probe(path)?)?;
@@ -390,23 +385,9 @@ fn timeline_seconds(
             .map_or(whole, |end| (f64::from(end) * frame).clamp(start, whole));
         let gap = f64::from(timeline.video_gap(clip)) * frame;
         seconds += end - start + gap;
-        let alone = count == 1 && timeline.video_gap(clip) == 0;
         // A clip encoded at a bit rate of its own (M6.251) takes that much, whatever is left for the others.
         let fixed = super::fixed_video_bitrate(project, video);
-        // HD MPEG-2 kept as it is (M10.22) is its title's only clip, as H.264 is on a disc that encodes MPEG-2.
-        let own_mpeg2 = crate::BdVideoFormat::of_path(project, path)
-            .is_some_and(|format| crate::mpeg2_fits_bd(path, format));
-        // M6.385: HD MPEG-2 of the disc's size is kept beside the other clips of an MPEG-2 title.
-        let joins = mpeg2
-            && own_mpeg2
-            && crate::BdVideoFormat::of_path(project, path).is_some_and(|format| {
-                disccraft_transcode::probe_video(path)
-                    .is_ok_and(|probe| probe.width == narrow.unwrap_or(format.width))
-            });
-        match (
-            kept(path).filter(|_| !(mpeg2 || own_mpeg2) || alone || joins),
-            fixed,
-        ) {
+        match (kept(path).filter(|_| title.keeps(project, path)), fixed) {
             (None, Some(rate)) => {
                 // `as` saturates; the bytes of a clip.
                 let bytes = ((end - start) * f64::from(rate) / 8.0).round() as u64;
@@ -428,8 +409,9 @@ fn timeline_seconds(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{HdBudget, clips_over_room, hd_budget_with_probe};
+pub(super) mod tests {
+    use super::super::clips_over_room;
+    use super::{HdBudget, hd_budget_with_probe};
     use crate::DvdError;
     use disccraft_project::{BdVideo, Capacity, ClipTrim, DiscKind, Project};
     use std::path::Path;
@@ -477,6 +459,28 @@ mod tests {
             (budget.passthrough_bits - 60e9).abs() < 60e9 * 1e-4,
             "{budget:?}"
         );
+        // M6.990: cut in two it is still all the title has, and both parts are kept; with a minute left out between
+        // them they are two clips, and H.264 does not join the MPEG-2 of a 1080i title.
+        let timeline = project.timelines.get_mut(&second).ok_or("no timeline")?;
+        timeline.more_video = vec![kept];
+        for (from, bits) in [(53_946, 120e9), (55_744, 0.0)] {
+            let timeline = project.timelines.get_mut(&second).ok_or("no timeline")?;
+            timeline.video_trims = vec![
+                ClipTrim {
+                    start: 0,
+                    end: Some(53_946),
+                },
+                ClipTrim {
+                    start: from,
+                    end: None,
+                },
+            ];
+            let budget = super::hd_budget_with(&project, &probe, &size)?.ok_or("no budget")?;
+            assert!(
+                (budget.passthrough_bits - bits).abs() < 1e6,
+                "{from}: {budget:?}"
+            );
+        }
         Ok(())
     }
 
@@ -650,36 +654,52 @@ mod tests {
         Ok(())
     }
 
+    /// `seconds` of silence at `path`: LPCM of 24 bits.
+    pub(in crate::prepare) fn wav(
+        path: &Path,
+        (channels, rate): (u16, u32),
+        seconds: u32,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let block = channels * 3;
+        let mut head = [b"RIFF", &[0xFF; 4][..], b"WAVEfmt "].concat();
+        head.extend(40_u32.to_le_bytes());
+        head.extend([0xFFFE, channels].map(u16::to_le_bytes).as_flattened());
+        head.extend(
+            [rate, rate * u32::from(block)]
+                .map(u32::to_le_bytes)
+                .as_flattened(),
+        );
+        head.extend([block, 24, 22, 24].map(u16::to_le_bytes).as_flattened());
+        head.extend(if channels == 6 { 0x3F_u32 } else { 3 }.to_le_bytes());
+        head.extend([
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+        ]);
+        head.extend(
+            [
+                b"data",
+                &(u32::from(block) * rate * seconds).to_le_bytes()[..],
+            ]
+            .concat(),
+        );
+        head.resize(
+            head.len() + usize::from(block) * (rate * seconds) as usize,
+            0,
+        );
+        std::fs::write(path, head)?;
+        Ok(path.to_path_buf())
+    }
+
     /// M6.857: the video's peak and the sound go into the transport stream with what their packets leave empty: 5.1 at 96
     /// kHz and 24 bits took the stream's whole rate with a peak of 32.2 Mbit/s, and the build stopped at late packets.
     #[test]
     fn much_sound_leaves_the_video_what_its_packets_do() -> Result<(), Box<dyn std::error::Error>> {
         let dir = disccraft_test_support::TempDir::new("hd-budget-sound")?;
-        let wav = |channels: u16, rate: u32, name: &str| -> std::io::Result<std::path::PathBuf> {
-            let block = channels * 3;
-            let mut head = [b"RIFF", &[0xFF; 4][..], b"WAVEfmt "].concat();
-            head.extend(40_u32.to_le_bytes());
-            head.extend([0xFFFE, channels].map(u16::to_le_bytes).as_flattened());
-            head.extend(
-                [rate, rate * u32::from(block)]
-                    .map(u32::to_le_bytes)
-                    .as_flattened(),
-            );
-            head.extend([block, 24, 22, 24].map(u16::to_le_bytes).as_flattened());
-            head.extend(if channels == 6 { 0x3F_u32 } else { 3 }.to_le_bytes());
-            head.extend([
-                1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
-            ]);
-            head.extend([b"data", &(u32::from(block) * rate).to_le_bytes()[..]].concat());
-            head.resize(head.len() + usize::from(block) * rate as usize, 0);
-            let path = dir.join(name);
-            std::fs::write(&path, head)?;
-            Ok(path)
-        };
-        for (channels, rate, peak) in [
-            (6, 96_000, 31_626),
-            (6, 192_000, 17_802),
-            (2, 48_000, 40_000),
+        let wav = |channels: u16, rate: u32, name: &str| wav(&dir.join(name), (channels, rate), 1);
+        // (What is said to have room is what the multiplexer counts with: here 8 kbit/s less, and 4 more.)
+        for (channels, rate, peak, room) in [
+            (6, 96_000, 31_626, Some(31_618)),
+            (6, 192_000, 17_802, Some(17_806)),
+            (2, 48_000, 40_000, None),
         ] {
             let mut project = project(BdVideo::Hd1080i59)?;
             let sound =
@@ -693,7 +713,8 @@ mod tests {
             assert!(budget.target_kbps <= peak, "{budget:?}");
             // M6.909: a bit rate chosen for the clip is not lowered, so one over that room is said.
             assert_eq!(clips_over_room(&project), []);
-            for (kbps, over) in [(peak, false), (40_000, peak < 40_000)] {
+            let most = peak.max(room.unwrap_or(0));
+            for (kbps, over) in [(peak, None), (most, None), (most + 1, room)] {
                 let movie = project.assets.get_mut(&movie).ok_or("no movie")?;
                 movie.bluray_transcode = Some(disccraft_project::BlurayTranscode {
                     kbps,
@@ -704,7 +725,7 @@ mod tests {
                 });
                 let found = clips_over_room(&project);
                 let rooms: Vec<u32> = found.iter().map(|found| found.room_kbps).collect();
-                assert_eq!(rooms, if over { vec![peak] } else { vec![] }, "{kbps}");
+                assert_eq!(rooms, Vec::from_iter(over), "{kbps}");
             }
         }
         Ok(())

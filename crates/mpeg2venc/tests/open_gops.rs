@@ -8,7 +8,10 @@ use craft_video::mpeg2::{Decoder, Picture};
 use disccraft_mpeg2venc::encoder::{
     CodedPicture, Encoder, EncoderConfig, Format, GopStart, pulldown_flags,
 };
-use disccraft_mpeg2venc::{Frame420, Standard, close_start, hold_start};
+use disccraft_mpeg2venc::{
+    Frame420, Standard, close_start, hold_end, hold_start, hold_still, without_last,
+    without_leading,
+};
 
 /// A textured scene panning by (2.5, 1.25) px a frame, its grain moving with it.
 fn panning(w: usize, h: usize, t: usize) -> Frame420 {
@@ -140,6 +143,75 @@ fn temporal_reference(data: &[u8]) -> Option<u32> {
     let at = data.windows(4).position(|w| w == [0, 0, 1, 0])? + 4;
     let (high, low) = (*data.get(at)?, *data.get(at + 1)?);
     Some((u32::from(high) << 2) | u32::from(low >> 6))
+}
+
+/// M6.889: regular starts as far apart as the longest GOP a DVD allows (18 pictures of NTSC video, 15 of PAL) make GOPs
+/// of at most that many pictures, the leading B pictures counted, however many B pictures the look-ahead puts between the
+/// others, at the sequence's end too; and no start is put in between.
+#[test]
+fn regular_starts_as_far_apart_as_the_longest_gop_make_gops_of_it() {
+    for (standard, height, most) in [(Standard::Ntsc, 480, 18), (Standard::Pal, 576, 15)] {
+        // Pans that stop and start: the look-ahead codes two, one or no B pictures there.
+        let speed = |t: usize| [0, 1, 5, 9, 2, 14, 0, 3][t / 7 % 8];
+        let mut at = 0;
+        let sources: Vec<Frame420> = (0..5 * most + 17)
+            .map(|t| {
+                at += speed(t);
+                panning(720, height, at)
+            })
+            .collect();
+        for frames in 4 * most..=sources.len() {
+            // Every length of the last GOP for one standard is enough; the encodes take a while.
+            if standard == Standard::Pal && frames % 5 != 0 {
+                continue;
+            }
+            let mut encoder = Encoder::new(EncoderConfig {
+                standard,
+                gop_size: most as u16,
+                bitrate: 5_000_000,
+                max_bitrate: 9_000_000,
+                wide: false,
+                format: Format::Sd,
+                pulldown: false,
+            })
+            .unwrap();
+            encoder.set_b_frames(2);
+            encoder.set_open_gops(true);
+            encoder.set_quality(1);
+            let mut pictures = Vec::new();
+            for (index, frame) in sources.iter().take(frames).enumerate() {
+                let start = match index {
+                    0 => GopStart::Closed,
+                    _ if index % most == 0 => GopStart::Open,
+                    _ => GopStart::Continue,
+                };
+                pictures.extend(encoder.push(frame, start).unwrap());
+            }
+            pictures.extend(encoder.flush().unwrap());
+            assert_eq!(pictures.len(), frames);
+            let starts: Vec<usize> = (0..frames).filter(|&at| pictures[at].gop_start).collect();
+            for (index, start) in starts.iter().enumerate() {
+                let end = starts.get(index + 1).copied().unwrap_or(frames);
+                assert!(end - start <= most, "{frames} frames: {starts:?}");
+                // Where it was asked for, but for one the frames left at the end take.
+                let shown = pictures[*start].display as usize;
+                assert!(
+                    shown.is_multiple_of(most) || shown + 1 == frames,
+                    "{frames} frames: {shown}"
+                );
+            }
+            // The pictures of a GOP count from its first shown.
+            for (index, start) in starts.iter().enumerate() {
+                let end = starts.get(index + 1).copied().unwrap_or(frames);
+                let mut places: Vec<u32> = pictures[*start..end]
+                    .iter()
+                    .map(|picture| temporal_reference(&picture.data).unwrap())
+                    .collect();
+                places.sort_unstable();
+                assert!(places.iter().copied().eq(0..(end - start) as u32));
+            }
+        }
+    }
 }
 
 #[test]
@@ -414,14 +486,22 @@ fn a_stream_cut_in_a_gop_shows_its_first_whole_picture_until_it_starts() {
                 }
                 *lengths.last_mut().unwrap() += 1;
             }
+            // (M6.1033: in fields, which are more than two a picture of film.)
+            let mut shown = decoded
+                .iter()
+                .map(|picture| 2 + usize::from(picture.repeat_first_field));
+            let fields: Vec<usize> = lengths
+                .iter()
+                .map(|length| shown.by_ref().take(*length).sum())
+                .collect();
             assert!(
-                lengths.iter().all(|length| *length <= LONGEST),
-                "{lengths:?}, {at}"
+                fields.iter().all(|fields| *fields <= 2 * LONGEST),
+                "{fields:?}, {at}"
             );
             assert_eq!(
-                lengths.len() == 1,
-                held + count <= LONGEST,
-                "{lengths:?}, {at}"
+                fields.len() == 1,
+                held == 0 || fields.iter().sum::<usize>() <= 2 * LONGEST,
+                "{fields:?}, {at}"
             );
         }
         assert_eq!(hold_start(&gop, count, 200, LONGEST), None);
@@ -431,4 +511,167 @@ fn a_stream_cut_in_a_gop_shows_its_first_whole_picture_until_it_starts() {
     }
     assert_eq!(hold_start(&[], 0, 0, LONGEST), None);
     assert_eq!(hold_start(&[&[]], 1, 1, LONGEST), None);
+}
+
+/// M6.1036: a GOP without the pictures shown before its I picture ([`without_leading`]) is a closed one whose others are the
+/// same to the bit, with the pulldown they had; a closed one stays as it is.
+#[test]
+fn a_gop_starts_with_its_first_whole_picture() {
+    for film in [false, true] {
+        let sources: Vec<Frame420> = (0..48).map(|t| panning(720, 480, t)).collect();
+        let (es, pictures) = encode(&sources, (true, film), &[], 5_000_000);
+        let whole = decode(&es);
+        let starts: Vec<usize> = (0..pictures.len())
+            .filter(|&index| pictures[index].gop_start)
+            .collect();
+        let bytes = |pictures: &[CodedPicture]| -> Vec<u8> {
+            let data = pictures.iter().flat_map(|picture| picture.data.clone());
+            data.collect()
+        };
+        let first = bytes(&pictures[..starts[1]]);
+        assert_eq!(without_leading(&first), Some(first));
+
+        let gop = &pictures[starts[1]..starts[2]];
+        let lead = temporal_reference(&gop[0].data).unwrap() as usize;
+        assert!((1..=2).contains(&lead), "{lead} (film: {film})");
+        let made = without_leading(&bytes(gop)).unwrap();
+        let left_out: usize = gop[1..=lead].iter().map(|left| left.data.len()).sum();
+        assert_eq!(made.len() + left_out, bytes(gop).len());
+        assert_eq!(
+            gop_header(&made).map(|gop| (gop.1, gop.2)),
+            Some((true, false))
+        );
+        assert_eq!(temporal_reference(&made), Some(0));
+        let mut stream = made;
+        stream.extend(bytes(&pictures[starts[2]..]));
+        let decoded = decode(&stream);
+        assert_eq!(decoded.len(), 48 - starts[1] - lead);
+        for (picture, same) in decoded.iter().zip(&whole[starts[1] + lead..]) {
+            let flags = |picture: &Picture| (picture.top_field_first, picture.repeat_first_field);
+            assert!(picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr);
+            assert_eq!(flags(picture), flags(same));
+        }
+
+        // Not one cut off in front, two, or nothing.
+        assert_eq!(without_leading(&bytes(&gop[1..])), None);
+        assert_eq!(without_leading(&bytes(&pictures[..starts[2]])), None);
+        assert_eq!(without_leading(&[]), None);
+    }
+}
+
+/// M6.1082: the last picture of a GOP is shown for longer: by P pictures behind it ([`hold_end`]), and by GOPs of a still
+/// ([`hold_still`]). Every picture of the stream is the same to the bit, those behind the still too, whose quantiser
+/// matrices are others; each is shown from the field after the one before.
+#[test]
+fn the_last_picture_of_a_gop_is_shown_for_longer() {
+    /// A GOP is at most 36 fields long on a DVD.
+    const LONGEST: usize = 18;
+    const MOST: usize = 56 * 1024;
+    for film in [false, true] {
+        let sources: Vec<Frame420> = (0..33).map(|t| panning(720, 480, t)).collect();
+        let (es, pictures) = encode(&sources, (false, film), &[], 5_000_000);
+        let whole = decode(&es);
+        let shown = 1 + pictures[1..].iter().position(|one| one.gop_start).unwrap();
+        let gop: Vec<&[u8]> = pictures[..shown]
+            .iter()
+            .map(|one| one.data.as_slice())
+            .collect();
+        let next = pictures[shown].data.as_slice();
+        let length: usize = gop.iter().map(|data| data.len()).sum();
+        let still = panning(720, 480, 90);
+        for (count, alone) in [0, 1, 2, 3]
+            .into_iter()
+            .flat_map(|count| [0, 1, 6, 18, 19, 40, 100].map(move |alone| (count, alone)))
+        {
+            let at = format!("{count} and {alone} pictures (film: {film})");
+            let mut held = hold_end(&gop, next, count).unwrap();
+            assert!(
+                held.iter()
+                    .all(|one| !one.starts_gop && one.data.len() < 1000)
+            );
+            held.extend(hold_still(&gop, next, &still, (alone, LONGEST), MOST).unwrap());
+            assert_eq!(held.len(), count + alone, "{at}");
+            assert!(held.iter().all(|one| one.data.len() <= MOST), "{at}");
+            let groups: Vec<usize> = held[count..]
+                .chunk_by(|_, next| !next.starts_gop)
+                .map(<[_]>::len)
+                .collect();
+            assert_eq!(groups.len(), alone.div_ceil(LONGEST), "{at}");
+            assert!(groups.iter().all(|group| *group <= LONGEST), "{at}");
+
+            let mut stream = es[..length].to_vec();
+            stream.extend(held.iter().flat_map(|one| one.data.iter().copied()));
+            stream.extend_from_slice(&es[length..]);
+            let decoded = decode(&stream);
+            assert_eq!(decoded.len(), whole.len() + held.len(), "{at}");
+            let mut top = decoded[0].top_field_first;
+            for (index, picture) in decoded.iter().enumerate() {
+                let own = match index.checked_sub(shown) {
+                    None => Some(index),
+                    Some(after) if after < count => Some(shown - 1),
+                    Some(after) if after < held.len() => None,
+                    Some(_) => Some(index - held.len()),
+                };
+                match own.map(|own| &whole[own]) {
+                    Some(same) => assert!(
+                        picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr,
+                        "picture {index}, {at}"
+                    ),
+                    None => assert!(psnr(&picture.y, &still.y) > 28.0, "picture {index}, {at}"),
+                }
+                assert_eq!(picture.top_field_first, top, "picture {index}, {at}");
+                top ^= picture.repeat_first_field;
+            }
+        }
+        // Not a still of another size, nor behind a GOP whose last picture is not one that others refer to.
+        let small = panning(352, 480, 0);
+        assert!(hold_still(&gop, next, &small, (6, LONGEST), MOST).is_none());
+        assert!(hold_still(&gop, next, &still, (6, LONGEST), 1000).is_none());
+        assert!(hold_end(&gop[..2], next, 1).is_some());
+        assert!(hold_end(&gop, &next[40..], 1).is_none());
+    }
+    assert!(hold_end(&[], &[], 1).is_none());
+    assert!(hold_still(&[], &[], &panning(720, 480, 0), (1, LONGEST), MOST).is_none());
+}
+
+/// M6.1082: a GOP without the picture decoded last ([`without_last`]): the others are the same to the bit.
+#[test]
+fn a_gop_is_shown_without_its_last_picture() {
+    let sources: Vec<Frame420> = (0..33).map(|t| panning(720, 480, t)).collect();
+    let (es, pictures) = encode(&sources, (false, false), &[], 5_000_000);
+    let whole = decode(&es);
+    let starts: Vec<usize> = (0..pictures.len())
+        .filter(|&index| pictures[index].gop_start)
+        .collect();
+    let gop: Vec<&[u8]> = pictures[..starts[1]]
+        .iter()
+        .map(|one| one.data.as_slice())
+        .collect();
+    let left_out = temporal_reference(gop[gop.len() - 1]).unwrap() as usize;
+    let mut data: Vec<Vec<u8>> = pictures.iter().map(|one| one.data.clone()).collect();
+    for (number, unit) in without_last(&gop, true).unwrap() {
+        assert_eq!(unit.len(), data[number].len());
+        data[number] = unit;
+    }
+    let _ = data.remove(gop.len() - 1);
+    let numbers = data[..gop.len() - 1]
+        .iter()
+        .map(|unit| temporal_reference(unit).unwrap());
+    let mut numbers: Vec<u32> = numbers.collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (0..gop.len() as u32 - 1).collect::<Vec<_>>());
+    let decoded = decode(&data.concat());
+    let expected = whole.iter().enumerate().filter(|(at, _)| *at != left_out);
+    assert_eq!(decoded.len(), whole.len() - 1);
+    for (picture, (at, same)) in decoded.iter().zip(expected) {
+        assert!(
+            picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr,
+            "picture {at}"
+        );
+    }
+    // A P picture at the end is one the next GOP may refer to; the I picture all others do.
+    assert!(without_last(&gop[..2], false).is_none());
+    assert!(without_last(&gop[..2], true).is_some());
+    assert!(without_last(&gop[..1], true).is_none());
+    assert!(without_last(&[], true).is_none());
 }

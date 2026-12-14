@@ -4,7 +4,8 @@
 //! command shell is involved, so a file name with `&`, `|`, `^` or `%` is only a name (an earlier `cmd /C start`
 //! ran what followed a `&` in a name without spaces). Files whose type Windows marks as dangerous (programs,
 //! scripts, shortcuts: `AssocIsDangerous`, shlwapi) are refused: DiscCraft opens media, pictures and labels this
-//! way, never programs. macOS: `open`. Others: `xdg-open`. Both take the path as one argument, without a shell.
+//! way, never programs. macOS: `open`. Others: `xdg-open`. Both take the path as one argument, without a shell, and
+//! say by their exit code when no app opened it (M6.1067).
 
 use std::io;
 use std::path::Path;
@@ -22,6 +23,15 @@ pub fn open_with_default_app(path: &Path) -> io::Result<()> {
         ));
     }
     imp::open(path)
+}
+
+/// Opens the web page `address` in the system's browser (M6.1067; on Windows the window has its own way).
+///
+/// # Errors
+/// Nothing opened it, or ([`io::ErrorKind::NotFound`]) the system has no program to open it with.
+#[cfg(not(windows))]
+pub fn open_address(address: &str) -> io::Result<()> {
+    open_through(imp::OPENER, Path::new(address))
 }
 
 #[cfg(windows)]
@@ -118,6 +128,11 @@ mod imp {
     use std::io;
     use std::path::Path;
 
+    #[cfg(target_os = "macos")]
+    pub(super) const OPENER: &str = "open";
+    #[cfg(not(target_os = "macos"))]
+    pub(super) const OPENER: &str = "xdg-open";
+
     pub(super) fn open(path: &Path) -> io::Result<()> {
         // A relative path that starts with `-` would read as an option; DiscCraft passes absolute paths, and a
         // relative one is made explicit.
@@ -126,12 +141,47 @@ mod imp {
         } else {
             Path::new(".").join(path)
         };
-        #[cfg(target_os = "macos")]
-        let child = std::process::Command::new("open").arg(&path).spawn();
-        #[cfg(not(target_os = "macos"))]
-        let child = std::process::Command::new("xdg-open").arg(&path).spawn();
-        child.map(|_| ())
+        super::open_through(OPENER, &path)
     }
+}
+
+/// Opens `path` through the program `opener`, which ends once an app has taken the file, or with a code of its own when
+/// none did.
+#[cfg(any(not(windows), test))]
+fn open_through(opener: &str, path: &Path) -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    /// How long its answer is waited for. (On some desktops `xdg-open` is the app itself, and runs as long as that.)
+    const WAIT: Duration = Duration::from_millis(700);
+
+    let mut child = Command::new(opener)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        // ("No such file or directory" alone read as if the file to open was not there.)
+        .map_err(|error| io::Error::new(error.kind(), format!("{opener}: {error}")))?;
+    let begun = Instant::now();
+    while begun.elapsed() < WAIT {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "no app opened {} ({opener}: {status})",
+                    path.display()
+                )))
+            };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Its end is taken when it comes (else it stays in the system's list until DiscCraft ends).
+    let _ = std::thread::Builder::new()
+        .name("opened-app".to_owned())
+        .spawn(move || child.wait());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -142,6 +192,32 @@ mod tests {
     #[test]
     fn an_empty_path_is_refused() {
         assert!(open_with_default_app(Path::new("")).is_err());
+    }
+
+    /// M6.1067: a system without the program that opens files says which one is missing, and a file that no app opens
+    /// says so. One that an app took, at once or while it runs, is opened.
+    #[test]
+    fn a_file_no_app_opens_says_so() {
+        use super::open_through;
+        let missing = open_through("disccraft-no-such-opener", Path::new("menu.psd"));
+        let missing = missing.expect_err("no opener").to_string();
+        assert!(
+            missing.starts_with("disccraft-no-such-opener: "),
+            "{missing}"
+        );
+        if cfg!(windows) {
+            return;
+        }
+        let refused = open_through("false", Path::new("/nowhere/menu.psd"));
+        let refused = refused.expect_err("refused").to_string();
+        assert!(
+            refused.contains("no app opened /nowhere/menu.psd"),
+            "{refused}"
+        );
+        assert!(open_through("true", Path::new("menu.psd")).is_ok());
+        let begun = std::time::Instant::now();
+        assert!(open_through("sleep", Path::new("10")).is_ok());
+        assert!(begun.elapsed() < std::time::Duration::from_secs(10));
     }
 
     /// The name that once ran a command through `cmd /C start`: now a program's type is refused before anything

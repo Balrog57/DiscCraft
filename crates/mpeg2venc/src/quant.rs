@@ -1,11 +1,7 @@
 //! MPEG-2 quantisation, dequantisation, and inverse DCT helpers.
 #![allow(dead_code)]
 
-use std::sync::OnceLock;
-
-const INV_SQRT2: f64 = 1.0 / std::f64::consts::SQRT_2;
-
-static COS_TABLE: OnceLock<[[f64; 8]; 8]> = OnceLock::new();
+use crate::dct::idct8x8;
 
 /// Default MPEG-2 intra quantiser matrix in row-major order.
 pub(crate) const DEFAULT_INTRA_MATRIX: [u8; 64] = [
@@ -34,14 +30,7 @@ const fn non_intra_matrix() -> [u8; 64] {
 /// [`NON_INTRA_MATRIX`] in the order a sequence header carries it: the zig-zag scan (13818-2 6.3.11), whatever
 /// scan the pictures use.
 pub(crate) fn non_intra_matrix_zigzag() -> [u8; 64] {
-    let mut zigzag = [16u8; 64];
-    for (slot, &pos) in zigzag.iter_mut().zip(ZIGZAG.iter()) {
-        *slot = NON_INTRA_MATRIX
-            .get(usize::from(pos))
-            .copied()
-            .unwrap_or(16);
-    }
-    zigzag
+    NON_INTRA_WEIGHTS
 }
 
 /// Zig-zag scan table: scan index to row-major coefficient position.
@@ -50,6 +39,32 @@ pub(crate) const ZIGZAG: [u8; 64] = [
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+/// [`DEFAULT_INTRA_MATRIX`] and [`NON_INTRA_MATRIX`] in the order the levels are in, the zig-zag scan's.
+pub(crate) const INTRA_WEIGHTS: [u8; 64] = scanned(&DEFAULT_INTRA_MATRIX);
+pub(crate) const NON_INTRA_WEIGHTS: [u8; 64] = scanned(&NON_INTRA_MATRIX);
+
+const fn scanned(matrix: &[u8; 64]) -> [u8; 64] {
+    let mut weights = [0u8; 64];
+    let mut scan = 0;
+    while scan < 64 {
+        weights[scan] = matrix[ZIGZAG[scan] as usize];
+        scan += 1;
+    }
+    weights
+}
+
+/// The coarsest quantiser scale there is (13818-2 table 7-6, quantiser_scale_code 31 with q_scale_type 1). M6.950: a
+/// scale past it is coded with this one's steps ([`step`]), its levels chosen with its own price of a bit
+/// ([`crate::trellis::lambda`]): what matters least is left out until about as few bits are left as steps that coarse
+/// would take.
+pub(crate) const COARSEST_SCALE: u16 = 112;
+
+/// M6.950: the quantiser scale a picture of scale `qs` is written and read with.
+#[inline(always)]
+pub(crate) fn step(qs: u16) -> u16 {
+    qs.min(COARSEST_SCALE)
+}
 
 /// M6.761: the coarsest quantiser scale whose pictures code the intra DC with 10 bits ([`dc_shift`]).
 const DC_TEN_BITS_SCALE: u16 = 2;
@@ -78,10 +93,8 @@ pub(crate) fn dc_shift(qs: u16) -> u32 {
 pub(crate) fn quantise_intra(coef: &[f64; 64], qs: u16) -> [i16; 64] {
     let mut levels = [0i16; 64];
 
-    let dc = coef.first().copied().unwrap_or(0.0);
     if let Some(slot) = levels.get_mut(0) {
-        let shift = dc_shift(qs);
-        *slot = clamp_round_i16(dc / f64::from(8u32 >> shift), 0, (256 << shift) - 1);
+        *slot = intra_dc(coef, qs);
     }
 
     if qs == 0 {
@@ -97,6 +110,13 @@ pub(crate) fn quantise_intra(coef: &[f64; 64], qs: u16) -> [i16; 64] {
     }
 
     levels
+}
+
+/// The level of an intra block's DC coefficient, in steps of [`dc_shift`] (M6.761).
+pub(crate) fn intra_dc(coef: &[f64; 64], qs: u16) -> i16 {
+    let dc = coef.first().copied().unwrap_or(0.0);
+    let shift = dc_shift(qs);
+    clamp_round_i16(dc / f64::from(8u32 >> shift), 0, (256 << shift) - 1)
 }
 
 /// Quantise non-intra coefficients. Output levels are in zig-zag scan order.
@@ -122,20 +142,19 @@ pub(crate) fn quantise_non_intra(coef: &[f64; 64], qs: u16) -> [i16; 64] {
 /// [`dc_shift`] (M6.761).
 pub(crate) fn dequantise_intra(levels: &[i16; 64], qs: u16) -> [i32; 64] {
     let mut f = [0i32; 64];
-
+    for ((&level, &pos), &weight) in levels.iter().zip(&ZIGZAG).zip(&INTRA_WEIGHTS).skip(1) {
+        // Most levels are zero, and so is what they stand for.
+        if level != 0
+            && let Some(slot) = f.get_mut(usize::from(pos))
+        {
+            let numerator = 2 * i64::from(level) * i64::from(weight) * i64::from(step(qs));
+            *slot = saturate_i32(numerator / 32);
+        }
+    }
     let dc = levels.first().copied().unwrap_or(0);
     if let Some(slot) = f.get_mut(0) {
         *slot = saturate_i32(i64::from(dc) * i64::from(8u32 >> dc_shift(qs)));
     }
-
-    for scan in 1usize..64 {
-        if let Some((pos, value)) = dequantise_intra_slot(levels, qs, scan)
-            && let Some(slot) = f.get_mut(pos)
-        {
-            *slot = value;
-        }
-    }
-
     apply_mismatch_control(&mut f);
     f
 }
@@ -143,23 +162,17 @@ pub(crate) fn dequantise_intra(levels: &[i16; 64], qs: u16) -> [i32; 64] {
 /// Dequantise non-intra levels from zig-zag scan order to row-major frequency coefficients.
 pub(crate) fn dequantise_non_intra(levels: &[i16; 64], qs: u16) -> [i32; 64] {
     let mut f = [0i32; 64];
-
-    for scan in 0usize..64 {
-        if let Some((pos, value)) = dequantise_non_intra_slot(levels, qs, scan)
-            && let Some(slot) = f.get_mut(pos)
+    for ((&level, &pos), &weight) in levels.iter().zip(&ZIGZAG).zip(&NON_INTRA_WEIGHTS) {
+        if level != 0
+            && let Some(slot) = f.get_mut(usize::from(pos))
         {
-            *slot = value;
+            let sign = i64::from(level.signum());
+            let numerator = (2 * i64::from(level) + sign) * i64::from(weight) * i64::from(step(qs));
+            *slot = saturate_i32(numerator / 32);
         }
     }
-
     apply_mismatch_control(&mut f);
     f
-}
-
-/// Separable orthonormal inverse 8x8 DCT. Input and output are row-major.
-pub(crate) fn idct8x8(coef: &[i32; 64]) -> [i32; 64] {
-    let temp = idct_horizontal(coef);
-    idct_vertical(&temp)
 }
 
 /// Reconstruct an intra block from zig-zag levels.
@@ -189,7 +202,7 @@ fn quantise_intra_ac(coef: &[f64; 64], qs: u16, scan: usize) -> Option<i16> {
     let pos = usize::from(ZIGZAG.get(scan).copied()?);
     let coeff = coef.get(pos).copied()?;
     let weight = f64::from(DEFAULT_INTRA_MATRIX.get(pos).copied().unwrap_or(1));
-    let denominator = weight * f64::from(qs);
+    let denominator = weight * f64::from(step(qs));
 
     if denominator == 0.0 {
         return Some(0);
@@ -202,7 +215,7 @@ fn quantise_non_intra_level(coef: &[f64; 64], qs: u16, scan: usize) -> Option<i1
     let pos = usize::from(ZIGZAG.get(scan).copied()?);
     let coeff = coef.get(pos).copied()?;
     let weight = f64::from(NON_INTRA_MATRIX.get(pos).copied().unwrap_or(1));
-    let denominator = weight * f64::from(qs);
+    let denominator = weight * f64::from(step(qs));
 
     if denominator == 0.0 {
         return Some(0);
@@ -211,34 +224,9 @@ fn quantise_non_intra_level(coef: &[f64; 64], qs: u16, scan: usize) -> Option<i1
     Some(clamp_trunc_i16(16.0 * coeff / denominator, -2047, 2047))
 }
 
-fn dequantise_intra_slot(levels: &[i16; 64], qs: u16, scan: usize) -> Option<(usize, i32)> {
-    let pos = usize::from(ZIGZAG.get(scan).copied()?);
-    let level = levels.get(scan).copied()?;
-    let weight = i64::from(DEFAULT_INTRA_MATRIX.get(pos).copied().unwrap_or(1));
-    let numerator = 2 * i64::from(level) * weight * i64::from(qs);
-
-    Some((pos, saturate_i32(numerator / 32)))
-}
-
-fn dequantise_non_intra_slot(levels: &[i16; 64], qs: u16, scan: usize) -> Option<(usize, i32)> {
-    let pos = usize::from(ZIGZAG.get(scan).copied()?);
-    let level = levels.get(scan).copied()?;
-
-    if level == 0 {
-        return Some((pos, 0));
-    }
-
-    let weight = i64::from(NON_INTRA_MATRIX.get(pos).copied().unwrap_or(1));
-    let sign = if level > 0 { 1i64 } else { -1i64 };
-    let numerator = (2 * i64::from(level) + sign) * weight * i64::from(qs);
-
-    Some((pos, saturate_i32(numerator / 32)))
-}
-
 fn apply_mismatch_control(f: &mut [i32; 64]) {
-    let sum = f.iter().fold(0i64, |acc, &value| acc + i64::from(value));
-
-    if sum % 2 != 0 {
+    // The sum is odd when the number of odd coefficients is.
+    if f.iter().fold(0, |all, value| all ^ value) & 1 != 0 {
         return;
     }
 
@@ -293,120 +281,13 @@ fn to_i16(value: i32) -> i16 {
     i16::try_from(value).unwrap_or(0)
 }
 
-fn idct_horizontal(coef: &[i32; 64]) -> [f64; 64] {
-    let cos = cos_table();
-    let mut temp = [0.0f64; 64];
-
-    for row in 0usize..8 {
-        for sample in 0usize..8 {
-            let sum = inverse_row_sum(cos, coef, row, sample);
-            if let Some(slot) = temp.get_mut(row * 8 + sample) {
-                *slot = sum;
-            }
-        }
-    }
-
-    temp
-}
-
-fn idct_vertical(temp: &[f64; 64]) -> [i32; 64] {
-    let cos = cos_table();
-    let mut out = [0i32; 64];
-
-    for sample_row in 0usize..8 {
-        for sample_col in 0usize..8 {
-            let sum = inverse_column_sum(cos, temp, sample_row, sample_col);
-            if let Some(slot) = out.get_mut(sample_row * 8 + sample_col) {
-                *slot = clamp_idct(sum);
-            }
-        }
-    }
-
-    out
-}
-
-fn inverse_row_sum(cos: &[[f64; 8]; 8], coef: &[i32; 64], row: usize, sample: usize) -> f64 {
-    let mut sum = 0.0f64;
-
-    for freq in 0usize..8 {
-        let value = f64::from(coef.get(row * 8 + freq).copied().unwrap_or(0));
-        if let Some(term) = inverse_term(cos, freq, sample, value) {
-            sum += term;
-        }
-    }
-
-    sum
-}
-
-fn inverse_column_sum(
-    cos: &[[f64; 8]; 8],
-    temp: &[f64; 64],
-    sample_row: usize,
-    sample_col: usize,
-) -> f64 {
-    let mut sum = 0.0f64;
-
-    for freq in 0usize..8 {
-        let value = temp.get(freq * 8 + sample_col).copied().unwrap_or(0.0);
-        if let Some(term) = inverse_term(cos, freq, sample_row, value) {
-            sum += term;
-        }
-    }
-
-    sum
-}
-
-fn inverse_term(cos: &[[f64; 8]; 8], freq: usize, sample: usize, value: f64) -> Option<f64> {
-    let c = cos.get(freq).and_then(|row| row.get(sample)).copied()?;
-    let scale = if freq == 0 { 0.5 * INV_SQRT2 } else { 0.5 };
-
-    Some(value * scale * c)
-}
-
-fn clamp_idct(value: f64) -> i32 {
-    if !value.is_finite() {
-        return 0;
-    }
-
-    let rounded = value.round();
-
-    if rounded <= -256.0 {
-        -256
-    } else if rounded >= 255.0 {
-        255
-    } else {
-        rounded as i32
-    }
-}
-
-fn build_cos_table() -> [[f64; 8]; 8] {
-    let mut table = [[0.0f64; 8]; 8];
-
-    for freq in 0usize..8 {
-        for sample in 0usize..8 {
-            let angle = (2 * sample + 1) as f64 * freq as f64 * std::f64::consts::PI / 16.0;
-            if let Some(row) = table.get_mut(freq)
-                && let Some(cell) = row.get_mut(sample)
-            {
-                *cell = angle.cos();
-            }
-        }
-    }
-
-    table
-}
-
-fn cos_table() -> &'static [[f64; 8]; 8] {
-    COS_TABLE.get_or_init(build_cos_table)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        dc_shift, dequantise_intra, dequantise_non_intra, idct8x8, quantise_intra,
-        quantise_non_intra, reconstruct_intra, reconstruct_residual,
+        dc_shift, dequantise_intra, dequantise_non_intra, quantise_intra, quantise_non_intra,
+        reconstruct_intra, reconstruct_residual,
     };
-    use crate::dct::forward_dct8x8;
+    use crate::dct::{forward_dct8x8, idct8x8};
 
     #[test]
     fn intra_mismatch_toggles_even_sum() {

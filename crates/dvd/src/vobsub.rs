@@ -338,47 +338,83 @@ fn pgs_of(
     idx: &Path,
     (width, height): (u16, u16),
 ) -> Result<Vec<crate::PgSegment>, DvdError> {
-    let decoded: Vec<(i64, disccraft_spu::DecodedSpu)> = vobsub
+    // Each unit's time, what it is and what it shows one after another.
+    let decoded: Vec<(i64, disccraft_spu::DecodedSpu, Vec<disccraft_spu::Look>)> = vobsub
         .units
         .iter()
-        .filter_map(|(ms, spu)| Some((ms.saturating_mul(90), disccraft_spu::decode_spu(spu).ok()?)))
+        .filter_map(|(ms, unit)| {
+            let spu = disccraft_spu::decode_spu(unit).ok()?;
+            let looks = disccraft_spu::decode_looks(unit).ok()?;
+            Some((ms.saturating_mul(90), spu, looks))
+        })
         .collect();
     let (source_width, source_height) = frame_of(
         vobsub.size,
-        &decoded.iter().map(|(_, spu)| spu).collect::<Vec<_>>(),
+        &decoded.iter().map(|(_, spu, _)| spu).collect::<Vec<_>>(),
     );
     if source_width == 0 || source_height == 0 {
         return Err(invalid(idx, "bad size"));
     }
     let sx = f64::from(width) / f64::from(source_width);
     let sy = f64::from(height) / f64::from(source_height);
+    let scale = (sx, sy);
     let mut subtitles = Vec::with_capacity(decoded.len());
-    for (at, (start, spu)) in decoded.iter().enumerate() {
+    for (at, (start, spu, looks)) in decoded.iter().enumerate() {
         let Ok(start_90k) = u64::try_from(*start) else {
             continue;
         };
         let next = decoded
             .get(at + 1)
-            .and_then(|(next, _)| u64::try_from(*next).ok());
+            .and_then(|(next, _, _)| u64::try_from(*next).ok());
         let shown = spu
             .params
             .stop_delay
             .map_or(5 * 90_000, |delay| u64::from(delay) * 1024);
         let end = next.map_or(start_90k + shown, |next| next.min(start_90k + shown));
-        if end <= start_90k {
+        // Its first look is there from its start on, which need not be the unit's time.
+        let times: Vec<u64> = looks
+            .iter()
+            .map(|look| start_90k + u64::from(look.delay) * 1024)
+            .collect();
+        let begins = times.first().copied().unwrap_or(start_90k);
+        if end <= begins {
             continue;
         }
-        let Some(subtitle) = scaled_subtitle(spu, &vobsub.palette, (sx, sy), (width, height))
-        else {
-            continue;
+        let until = next.map_or(end, |next| end.min(next.saturating_sub(NEXT_DECODED)));
+        let steps = palette_steps(&times, until);
+        // One that has no time to show what it shows the longest (the next one cuts its fade short) is that from its start.
+        let has_time = steps.iter().any(|(_, look)| {
+            looks.get(*look).is_some_and(|look| {
+                (look.colors, look.alpha) == (spu.params.colors, spu.params.alpha)
+                    && look.changes == spu.changes
+            })
+        });
+        let changing = (steps.len() > 1 && has_time)
+            .then(|| changing_subtitle(spu, looks, &vobsub.palette, scale, (width, height)))
+            .flatten();
+        let (subtitle, palettes) = match changing {
+            Some(changing) => changing,
+            None => match scaled_subtitle(spu, &vobsub.palette, scale, (width, height)) {
+                Some(subtitle) => (subtitle, Vec::new()),
+                None => continue,
+            },
         };
-        subtitles.push(disccraft_pgs::Subtitle {
-            start: start_90k,
+        let steps = steps
+            .into_iter()
+            .skip(1)
+            .filter_map(|(at, look)| {
+                let palette = palettes.get(look)?.clone();
+                Some(disccraft_pgs::PaletteStep { at, palette })
+            })
+            .collect::<Vec<_>>();
+        let subtitle = disccraft_pgs::Subtitle {
+            start: begins,
             end,
             ..subtitle
-        });
+        };
+        subtitles.push((subtitle, steps));
     }
-    let segments = disccraft_pgs::encode_subtitles(&subtitles, width, height)
+    let segments = disccraft_pgs::encode_changing_subtitles(&subtitles, width, height)
         .map_err(|error| invalid(idx, &error.to_string()))?;
     Ok(segments
         .into_iter()
@@ -390,6 +426,114 @@ fn pgs_of(
             })
         })
         .collect())
+}
+
+/// The least time (90 kHz) between two palettes of a subtitle: a picture's at 23.976 a second, the slowest video.
+const PALETTE_STEP: u64 = 3754;
+/// How long before a subtitle starts (90 kHz) the one before it stays as it is: a player clears the screen and decodes
+/// the next one then ([`disccraft_pgs::time_display_sets`]).
+const NEXT_DECODED: u64 = 9000;
+
+/// M6.943: when a subtitle's looks, which begin at `times` (in their order), are shown: the time and the number of each,
+/// at least [`PALETTE_STEP`] apart. One that comes too soon waits, and is left out when the one after it begins by
+/// then; none but the first begins at `until` or later.
+fn palette_steps(times: &[u64], until: u64) -> Vec<(u64, usize)> {
+    let mut steps: Vec<(u64, usize)> = Vec::new();
+    for (look, time) in times.iter().enumerate() {
+        match steps.last_mut() {
+            Some((begins, waiting)) if *time < *begins => *waiting = look,
+            Some((begins, _)) => {
+                let at = begins.saturating_add(PALETTE_STEP).max(*time);
+                steps.push((at, look));
+            }
+            None => steps.push((*time, look)),
+        }
+    }
+    let late = steps.iter().skip(1).position(|(at, _)| *at >= until);
+    steps.truncate(late.map_or(steps.len(), |late| late.saturating_add(1)));
+    steps
+}
+
+/// M6.943: a unit that changes its colours while it is up, as a PGS subtitle (no times yet) with the palette of each of
+/// its `looks`: what shows the same in all of them is one entry. `None` when that takes more entries than a palette has.
+fn changing_subtitle(
+    spu: &disccraft_spu::DecodedSpu,
+    looks: &[disccraft_spu::Look],
+    palette: &[[u8; 3]; 16],
+    scale: (f64, f64),
+    frame: (u16, u16),
+) -> Option<(
+    disccraft_pgs::Subtitle,
+    Vec<Vec<disccraft_pgs::PaletteEntry>>,
+)> {
+    /// The last entry is kept free, as a whole palette's usual transparent one.
+    const MOST: usize = 255;
+    // What each entry shows in the looks so far. The first one is nothing at all (around the picture), the second one
+    // the picture's, until its pixels are told apart.
+    let mut entries: Vec<Vec<u8>> = vec![Vec::new(); 2];
+    let mut pixels = vec![1_u8; spu.bitmap.pixels.len()];
+    let mut now = spu.clone();
+    for look in looks {
+        (now.params.colors, now.params.alpha) = (look.colors, look.alpha);
+        now.changes.clone_from(&look.changes);
+        let mut found: Vec<Option<u8>> = vec![None; 1 << 16];
+        let mut next = vec![[entries.first()?.as_slice(), &[0]].concat()];
+        for (pixel, shown) in pixels.iter_mut().zip(now.shown()) {
+            // What has no contrast is nothing, whatever its colour.
+            let shown = if shown & 15 == 0 { 0 } else { shown };
+            let same = found.get_mut(usize::from(*pixel) << 8 | usize::from(shown))?;
+            let entry = match *same {
+                Some(entry) => entry,
+                None => {
+                    let entry = u8::try_from(next.len())
+                        .ok()
+                        .filter(|_| next.len() < MOST)?;
+                    next.push([entries.get(usize::from(*pixel))?.as_slice(), &[shown]].concat());
+                    *same.insert(entry)
+                }
+            };
+            *pixel = entry;
+        }
+        entries = next;
+    }
+    let picture = scaled_picture(spu, &pixels, scale, frame)?;
+    let palettes = (0..looks.len())
+        .map(|look| {
+            (0u8..)
+                .zip(&entries)
+                .filter_map(|(id, shown)| {
+                    Some(palette_entry(palette, id, *shown.get(look)?, frame))
+                })
+                .collect()
+        })
+        .collect::<Vec<Vec<_>>>();
+    let subtitle = disccraft_pgs::Subtitle {
+        forced: spu.params.forced,
+        start: 0,
+        end: 0,
+        x: picture.x,
+        y: picture.y,
+        width: picture.width,
+        height: picture.height,
+        pixels: picture.pixels,
+        palette: palettes.first()?.clone(),
+    };
+    Some((subtitle, palettes))
+}
+
+/// The palette entry `id` on a Blu-ray's `frame` of what a pixel shows ([`disccraft_spu::DecodedSpu::shown`]): its colour
+/// in the VobSub's `palette`, its contrast as the alpha.
+fn palette_entry(
+    palette: &[[u8; 3]; 16],
+    id: u8,
+    shown: u8,
+    frame: (u16, u16),
+) -> disccraft_pgs::PaletteEntry {
+    let [r, g, b] = palette
+        .get(usize::from(shown >> 4))
+        .copied()
+        .unwrap_or([0, 0, 0]);
+    disccraft_pgs::rgba_to_entry(id, [r, g, b, (shown & 15) * 17], frame.1)
 }
 
 /// A subpicture's picture for another frame.
@@ -510,11 +654,7 @@ fn scaled_subtitle(
     };
     let entries = (0u8..)
         .zip(shown)
-        .map(|(value, shown)| {
-            let index = usize::from(shown >> 4);
-            let [r, g, b] = palette.get(index).copied().unwrap_or([0, 0, 0]);
-            disccraft_pgs::rgba_to_entry(value, [r, g, b, (shown & 15) * 17], frame.1)
-        })
+        .map(|(value, shown)| palette_entry(palette, value, shown, frame))
         .collect();
     Some(disccraft_pgs::Subtitle {
         forced: spu.params.forced,
@@ -1284,6 +1424,141 @@ mod tests {
         assert_eq!(shown, [(90_000, 0x40), (270_000, 0x00)]);
     }
 
+    /// `unit` with more control sequences, each a time and its commands (without their end), in front of the last one: the
+    /// one that stops it.
+    fn with_sequences(unit: &[u8], more: &[(u16, &[u8])]) -> Vec<u8> {
+        let number = |at: usize| usize::from(u16::from_be_bytes([unit[at], unit[at + 1]]));
+        let first = number(2);
+        let last = number(first + 2);
+        let mut bytes = unit[..last].to_vec();
+        let mut before = first;
+        let stop = (
+            u16::from_be_bytes([unit[last], unit[last + 1]]),
+            &[2_u8][..],
+        );
+        for (delay, commands) in more.iter().copied().chain([stop]) {
+            let at = bytes.len();
+            let at_bytes = u16::try_from(at).unwrap().to_be_bytes();
+            bytes[before + 2..before + 4].copy_from_slice(&at_bytes);
+            bytes.extend(delay.to_be_bytes());
+            bytes.extend(at_bytes);
+            bytes.extend(commands);
+            bytes.push(0xFF);
+            before = at;
+        }
+        let size = u16::try_from(bytes.len()).unwrap().to_be_bytes();
+        bytes[..2].copy_from_slice(&size);
+        bytes
+    }
+
+    /// The compositions of PGS segments: the time, whether the palette alone changes, the count of objects and the
+    /// contrasts of the palette that comes with each (by their entries' numbers).
+    fn compositions(segments: &[crate::PgSegment]) -> Vec<(i64, bool, u8, Vec<u8>)> {
+        let mut found: Vec<(i64, bool, u8, Vec<u8>)> = Vec::new();
+        for segment in segments {
+            match segment.data[0] {
+                0x16 => found.push((
+                    segment.pts,
+                    segment.data[11] == 0x80,
+                    segment.data[13],
+                    Vec::new(),
+                )),
+                0x14 => {
+                    found.last_mut().unwrap().3 =
+                        segment.data[5..].chunks(5).map(|entry| entry[4]).collect();
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// M6.943: a unit that fades in and out keeps its steps on a Blu-ray, as palettes of the one picture: at their times,
+    /// a picture apart at least, and none so close to the next subtitle that it would still be there when that one is
+    /// decoded. It was shown at once, in the contrast it had the longest, and gone at once.
+    #[test]
+    fn a_unit_that_fades_keeps_its_steps_as_pgs() {
+        let bitmap = disccraft_spu::Bitmap {
+            width: 40,
+            height: 10,
+            pixels: (0..400)
+                .map(|at| if at % 40 < 20 { 1 } else { 2 })
+                .collect(),
+        };
+        let params = disccraft_spu::SpuParams {
+            x: 100,
+            y: 400,
+            colors: [0, 1, 2, 3],
+            alpha: [0, 0, 0, 0],
+            forced: false,
+            stop_delay: Some(90),
+        };
+        let unit = disccraft_spu::encode_spu(&bitmap, &params).unwrap();
+        // SET_CONTR's arguments: the two emphasis values, the pattern's (1) and the background's contrast. The outline
+        // (value 2) is half as strong.
+        let fading = with_sequences(
+            &unit,
+            &[
+                (4, &[4, 0x02, 0x50]),
+                (8, &[4, 0x05, 0xA0]),
+                (12, &[4, 0x07, 0xF0]),
+                // Two within a picture's time: the first one is left out.
+                (80, &[4, 0x05, 0xA0]),
+                (82, &[4, 0x02, 0x50]),
+                (83, &[4, 0x01, 0x20]),
+            ],
+        );
+        let vobsub = |times: &[i64]| super::VobSub {
+            size: Some((720, 480)),
+            palette: std::array::from_fn(|at| if at == 1 { [255; 3] } else { [0; 3] }),
+            language: None,
+            units: times.iter().map(|ms| (*ms, fading.clone())).collect(),
+        };
+        let path = std::path::Path::new("movie.idx");
+        let segments = super::pgs_of(&vobsub(&[2000]), path, (1920, 1080)).unwrap();
+        let (one, step) = (180_000_i64, 1024_i64);
+        // The entries: nothing, the letters, their outline.
+        assert_eq!(
+            compositions(&segments),
+            [
+                (one, false, 1, vec![0, 0, 0]),
+                (one + 4 * step, true, 1, vec![0, 5 * 17, 2 * 17]),
+                (one + 8 * step, true, 1, vec![0, 10 * 17, 5 * 17]),
+                (one + 12 * step, true, 1, vec![0, 15 * 17, 7 * 17]),
+                (one + 80 * step, true, 1, vec![0, 10 * 17, 5 * 17]),
+                (one + 80 * step + 3754, true, 1, vec![0, 2 * 17, 17]),
+                (one + 90 * step, false, 0, vec![]),
+            ]
+        );
+        // One picture, however many steps.
+        let pictures = segments.iter().filter(|one| one.data[0] == 0x15);
+        assert_eq!(pictures.count(), 1);
+        // The next one starts when it stops: the fade ends a tenth of a second before.
+        let next = 2000 + 90 * 1024 / 90;
+        let segments = super::pgs_of(&vobsub(&[2000, next]), path, (1920, 1080)).unwrap();
+        let shown = compositions(&segments);
+        assert_eq!((shown[3].0, shown[4].0), (one + 12 * step, one + 80 * step));
+        assert_eq!((shown[5].0, shown[5].1), (next * 90, false));
+        // It starts before this one has faded in: what it shows the longest is there from its start.
+        let segments = super::pgs_of(&vobsub(&[2000, 2150]), path, (1920, 1080)).unwrap();
+        let shown = compositions(&segments);
+        assert_eq!(shown[0].3[1..3], [15 * 17, 7 * 17]);
+        assert_eq!((shown[1].0, shown[1].1), (2150 * 90, false));
+    }
+
+    /// M6.943: the looks of a unit that would be up for less than a picture are passed over, its last one is not.
+    #[test]
+    fn palettes_are_a_picture_apart() {
+        let steps = |times: &[u64], until| super::palette_steps(times, until);
+        assert_eq!(steps(&[], 100), []);
+        assert_eq!(steps(&[7], 0), [(7, 0)]);
+        assert_eq!(
+            steps(&[0, 1024, 2048, 3072, 4096, 90_000], 100_000),
+            [(0, 0), (3754, 3), (7508, 4), (90_000, 5)]
+        );
+        assert_eq!(steps(&[0, 5000, 10_000], 10_000), [(0, 0), (5000, 1)]);
+    }
+
     /// M6.546: a VobSub on a Blu-ray: each unit a PGS display set at its time (and one that clears it at its stop
     /// time), its picture scaled from 720 x 480 to 1920 x 1080 at its place, its colours and contrasts the palette.
     #[test]
@@ -1479,14 +1754,10 @@ id: en, index: {index}
     #[test]
     fn timestamps_do_not_each_read_the_whole_sub() {
         let (text, sub) = files("0", 3_000, 4 * 1024 * 1024);
-        let start = std::time::Instant::now();
+        let effort = disccraft_test_support::Effort::start();
         let read = super::parse_vobsub(&text, &sub, (std::path::Path::new("long.idx"), 0));
         assert!(read.is_err());
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            start.elapsed()
-        );
+        effort.assert_within(std::time::Duration::from_secs(2), "looking for the units");
     }
 
     /// A 2,048-byte pack: an MPEG-2 pack header, a private stream 1 PES packet for each (substream, PTS_DTS_flags,

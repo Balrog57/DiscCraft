@@ -64,6 +64,8 @@ pub(crate) struct Pcm {
     pub(crate) bytes: usize,
     pub(crate) is_big_endian: bool,
     pub(crate) is_float: bool,
+    /// A WAV file's 8-bit samples: 128 is silence.
+    pub(crate) is_unsigned: bool,
 }
 
 /// A coded sound's format.
@@ -179,6 +181,36 @@ impl Format {
             _ => None,
         }
         .filter(|format| format.block > 0 && format.block <= MOST_BLOCK)
+    }
+
+    /// The PCM a WAVEFORMATEX describes (M6.961): for a container the media reader does not open. A sample has its bits at
+    /// the top of its bytes, so a size that is not whole bytes needs no care.
+    pub(crate) fn of_wave_pcm(header: &[u8]) -> Option<Self> {
+        let word = |at: usize| {
+            let bytes = header.get(at..at + 2)?.first_chunk::<2>()?;
+            Some(u16::from_le_bytes(*bytes))
+        };
+        let rate = u32::from_le_bytes(*header.get(4..8)?.first_chunk::<4>()?);
+        let is_float = match word(0)? {
+            0xFFFE => word(24)?,
+            tag => tag,
+        };
+        let is_float = match is_float {
+            1 => false,
+            3 => true,
+            _ => return None,
+        };
+        let channels = usize::from(word(2)?);
+        let bytes = usize::from(word(12)?).checked_div(channels)?;
+        let pcm = Pcm {
+            bytes,
+            is_big_endian: false,
+            is_float,
+            is_unsigned: bytes == 1,
+        };
+        (bytes * channels == usize::from(word(12)?))
+            .then(|| Self::plain(Coding::Pcm(pcm), channels, rate))
+            .flatten()
     }
 
     /// What it is called.
@@ -389,6 +421,11 @@ fn pcm_sample(sample: &[u8], pcm: Pcm) -> f32 {
             *to = *from;
         }
     }
+    if pcm.is_unsigned
+        && let Some(top) = bytes.first_mut()
+    {
+        *top ^= 0x80;
+    }
     let [a, b, c, d, ..] = bytes;
     let value = match (pcm.is_float, pcm.bytes) {
         (true, 8) => f64::from_be_bytes(bytes) as f32,
@@ -466,6 +503,7 @@ mod tests {
             bytes,
             is_big_endian,
             is_float,
+            is_unsigned: false,
         };
         assert_eq!(pcm_sample(&[0xC0, 0x00], pcm(2, true, false)), -0.5);
         assert_eq!(pcm_sample(&[0x00, 0x00, 0x40], pcm(3, false, false)), 0.5);

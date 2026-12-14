@@ -60,7 +60,7 @@ pub(crate) struct ProjectPreview {
     /// チャプター番号の欄。
     chapter_text: String,
     /// 映像の拡大率。
-    zoom: MonitorZoom,
+    pub(crate) zoom: MonitorZoom,
     /// M6.571: the display (from 1, as the system lists them) the picture fills, in a window of its own without a
     /// frame; the preview's window then holds the bar alone. `None`: the picture is in the preview's window.
     fullscreen: Option<u32>,
@@ -198,21 +198,6 @@ fn display_place(
 /// M6.571: the preview window's height while the picture fills a display: the bar and a line saying where it is.
 const BAR_WINDOW_HEIGHT: f32 = 150.0;
 
-/// Where display `number` (from 1) is, in points: its top left and size; `None` when it is not there (unplugged).
-fn display_cover(ctx: &Context) -> impl Fn(u32) -> Option<(egui::Pos2, egui::Vec2)> + '_ {
-    move |number| {
-        let display = usize::try_from(number)
-            .ok()
-            .and_then(|number| number.checked_sub(1))
-            .and_then(|index| disccraft_platform::displays().get(index).copied())?;
-        let scale = ctx.pixels_per_point().max(0.1);
-        Some((
-            egui::pos2(display.x as f32 / scale, display.y as f32 / scale),
-            egui::vec2(display.width as f32 / scale, display.height as f32 / scale),
-        ))
-    }
-}
-
 impl DiscCraftApp {
     /// ファイル ▸ プレビュー: ビルドせずに、プロジェクトのディスクをファーストプレイから（`start` があれば
     /// そのメニュー / タイトルから）別の窓でプレビューする。
@@ -266,7 +251,7 @@ impl DiscCraftApp {
             .project_preview
             .as_ref()
             .and_then(|open| open.fullscreen)
-            .and_then(display_cover(ctx));
+            .and_then(crate::video_out::display);
         // M6.582: as Encore's, the window is as large as the picture at its magnification and its size is not the
         // user's to change (no maximising): the picture fills it.
         let bar_size_id = egui::Id::unique("disccraft_project_preview_bar_size");
@@ -382,8 +367,8 @@ impl DiscCraftApp {
                 exit
             },
         );
-        if let Some((position, size)) = fullscreen {
-            self.project_preview_fullscreen(ctx, position, size);
+        if let Some(display) = fullscreen {
+            self.project_preview_fullscreen(ctx, display);
         }
         if let Some(exit) = exit {
             self.exit_project_preview(ctx, exit);
@@ -391,20 +376,16 @@ impl DiscCraftApp {
     }
 
     /// M6.571: the preview's picture filling a display (Encore's preview can be shown on another monitor): a window
-    /// without a frame that covers the display at `position` of `size` (in points), above the other windows and the
-    /// taskbar, with the bar in the preview's own window. The arrow keys and Enter there are the remote's as in the
-    /// preview's window; Esc (or the window closing) brings the picture back into the preview's window.
-    fn project_preview_fullscreen(
-        &mut self,
-        ctx: &Context,
-        position: egui::Pos2,
-        size: egui::Vec2,
-    ) {
+    /// without a frame that covers `display`, above the other windows and the taskbar, with the bar in the preview's own
+    /// window. The arrow keys and Enter there are the remote's as in the preview's window; Esc (or the window closing)
+    /// brings the picture back into the preview's window.
+    fn project_preview_fullscreen(&mut self, ctx: &Context, display: disccraft_platform::Display) {
         let title = tl!("Project Preview (Full Screen)");
+        let place = crate::video_out::in_points(display, ctx.pixels_per_point());
         let builder = ViewportBuilder::default()
             .with_title(title)
-            .with_position(position)
-            .with_inner_size(size)
+            .with_position(place.min)
+            .with_inner_size(place.size())
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop);
         let back = ctx.show_viewport_immediate(
@@ -415,17 +396,7 @@ impl DiscCraftApp {
                     crate::framework::host_window(ui);
                     crate::framework::give_back_escape(ui.ctx());
                 }
-                // A display that moved or changed size: placed again.
-                let rect = ui.ctx().input(|input| input.viewport().inner_rect);
-                let placed = rect.is_some_and(|rect| {
-                    (rect.min - position).length() < 2.0 && (rect.size() - size).length() < 2.0
-                });
-                if !placed {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                }
+                crate::video_out::cover(ui.ctx(), display);
                 let back = ui.ctx().input(|input| {
                     input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
                 });
@@ -1092,13 +1063,7 @@ impl DiscCraftApp {
             });
         });
         match action {
-            Some("previous" | "next") => {
-                self.preview_paused = false;
-                let key = action.unwrap_or("next");
-                if let Some(state) = self.run_query("preview.key", json!({ "key": key })) {
-                    self.preview = parse_preview_state(&state);
-                }
-            }
+            Some(key @ ("previous" | "next")) => self.press_preview_key(key),
             Some("chapter") => {
                 let text = self
                     .project_preview
@@ -1144,22 +1109,70 @@ impl DiscCraftApp {
         !self.preview.open || (self.preview.menu.is_none() && self.preview.title.is_none())
     }
 
-    /// プレビューの窓でのキー: 矢印と Enter はリモコン、Space は一時停止 / 再生（文字の入力中は奪わない）。
+    /// プレビューの窓でのキー: 矢印と Enter はリモコン、Space は一時停止 / 再生（文字の入力中は奪わない）。M6.1002:
+    /// Encore のヘルプのほかのキーも。Home / Insert / End は タイトル / メニュー / エンドアクションのボタン、
+    /// Ctrl+← / Ctrl+→ は前 / 次のチャプター、1〜9 はその番号のボタン、Ctrl+= / Ctrl+-（テンキーは + / -）は拡大率。
     fn preview_keyboard(&mut self, ui: &mut Ui) {
-        if !self.preview.open || ui.ctx().memory(|memory| memory.focused().is_some()) {
+        if ui.ctx().memory(|memory| memory.focused().is_some()) {
             return;
         }
-        let pressed = |key| ui.input(|input| input.key_pressed(key));
+        if let Some(larger) = preview_zoom_key(ui)
+            && let Some(open) = self.project_preview.as_mut()
+        {
+            open.zoom = stepped_zoom(open.zoom, larger);
+        }
+        if !self.preview.open {
+            return;
+        }
+        let command = egui::Modifiers::COMMAND;
+        let chapter = [
+            (egui::Key::ArrowLeft, "previous"),
+            (egui::Key::ArrowRight, "next"),
+        ]
+        .into_iter()
+        .find(|(key, _)| ui.input_mut(|input| input.consume_key(command, *key)))
+        .map(|(_, key)| key);
+        if let Some(key) = chapter.filter(|_| self.preview.title.is_some()) {
+            self.press_preview_key(key);
+        }
+        let pressed = |key| ui.input(|input| !input.modifiers.command && input.key_pressed(key));
+        let digit = [
+            (egui::Key::Num1, "1"),
+            (egui::Key::Num2, "2"),
+            (egui::Key::Num3, "3"),
+            (egui::Key::Num4, "4"),
+            (egui::Key::Num5, "5"),
+            (egui::Key::Num6, "6"),
+            (egui::Key::Num7, "7"),
+            (egui::Key::Num8, "8"),
+            (egui::Key::Num9, "9"),
+        ]
+        .into_iter()
+        .find(|(key, _)| pressed(*key))
+        .map(|(_, digit)| digit);
+        let menu = self.preview.menu.is_some() || self.preview.popup.is_some();
+        if let Some(digit) = digit.filter(|_| menu) {
+            self.press_preview_key(digit);
+        }
         let remote = [
             (egui::Key::ArrowUp, RemoteKey::Up),
             (egui::Key::ArrowDown, RemoteKey::Down),
             (egui::Key::ArrowLeft, RemoteKey::Left),
             (egui::Key::ArrowRight, RemoteKey::Right),
             (egui::Key::Enter, RemoteKey::Enter),
+            (egui::Key::Home, RemoteKey::Title),
+            (egui::Key::Insert, RemoteKey::Menu),
+            (egui::Key::End, RemoteKey::Finish),
         ]
         .into_iter()
         .find(|(key, _)| pressed(*key))
-        .map(|(_, remote)| remote);
+        .map(|(_, remote)| remote)
+        // As the buttons of the bar can be pressed: Menu and the end action belong to a title.
+        .filter(|remote| match remote {
+            RemoteKey::Menu => self.preview.menu.is_none(),
+            RemoteKey::Finish => self.preview.title.is_some(),
+            _ => true,
+        });
         let space = pressed(egui::Key::Space);
         if let Some(key) = remote {
             self.preview_paused = false;
@@ -1172,6 +1185,14 @@ impl DiscCraftApp {
             } else {
                 self.preview_paused = true;
             }
+        }
+    }
+
+    /// A key of the player's remote that has no button of its own in [`RemoteKey`]: the chapters, the digits.
+    fn press_preview_key(&mut self, key: &str) {
+        self.preview_paused = false;
+        if let Some(state) = self.run_query("preview.key", json!({ "key": key })) {
+            self.preview = parse_preview_state(&state);
         }
     }
 
@@ -1230,6 +1251,44 @@ impl DiscCraftApp {
             .nth(index)
             .map(|id| (Selection::ChapterPlaylist(*id), None))
     }
+}
+
+/// Whether a key that makes the preview's picture larger (`Some(true)`) or smaller was pressed: Ctrl+= and Ctrl+-, or
+/// + and - alone (the numeric keypad's, as egui tells no keypad from the main keys).
+fn preview_zoom_key(ui: &Ui) -> Option<bool> {
+    let (command, none) = (egui::Modifiers::COMMAND, egui::Modifiers::NONE);
+    [
+        (command, egui::Key::Equals, true),
+        (command, egui::Key::Plus, true),
+        (none, egui::Key::Plus, true),
+        (command, egui::Key::Minus, false),
+        (none, egui::Key::Minus, false),
+    ]
+    .into_iter()
+    .find(|(modifiers, key, _)| ui.input_mut(|input| input.consume_key(*modifiers, *key)))
+    .map(|(_, _, larger)| larger)
+}
+
+/// The magnification of [`PREVIEW_ZOOMS`] next to `zoom`, larger or smaller.
+fn stepped_zoom(zoom: MonitorZoom, larger: bool) -> MonitorZoom {
+    let percent = |zoom: MonitorZoom| match zoom {
+        MonitorZoom::Percent(percent) => percent,
+        MonitorZoom::Fit => 100,
+    };
+    let now = percent(zoom);
+    let beyond = PREVIEW_ZOOMS.into_iter().filter(|choice| {
+        if larger {
+            percent(*choice) > now
+        } else {
+            percent(*choice) < now
+        }
+    });
+    let next = if larger {
+        beyond.min_by_key(|choice| percent(*choice))
+    } else {
+        beyond.max_by_key(|choice| percent(*choice))
+    };
+    next.unwrap_or(zoom)
 }
 
 /// The item box's ground and edge (M6.514).

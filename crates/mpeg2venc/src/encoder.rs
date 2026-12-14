@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use crate::bitwriter::BitWriter;
 use crate::dct;
 use crate::lookahead;
@@ -8,7 +10,6 @@ use crate::quant;
 use crate::trellis;
 use crate::vlc;
 use crate::{EncodeError, Frame420, Standard};
-use std::sync::OnceLock;
 
 /// What depends on the picture format: MP@ML at a DVD's size, or MP@HL at 1920 x 1080.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +198,6 @@ impl Format {
     }
 }
 
-const INV_SQRT2: f64 = 1.0 / std::f64::consts::SQRT_2;
-
 /// The longest GOP a DVD allows, in frames: 18 for NTSC (36 fields), 15 for PAL (30 fields).
 pub fn max_gop_frames(standard: Standard) -> u64 {
     match standard {
@@ -222,8 +221,6 @@ pub fn pulldown_flags(index: u64) -> (bool, bool) {
         _ => (true, false),
     }
 }
-
-static COS_TABLE: OnceLock<[[f64; 8]; 8]> = OnceLock::new();
 
 /// Encoder configuration for an I/P MPEG-2 sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,16 +257,41 @@ struct Predictors {
     y: u16,
     cb: u16,
     cr: u16,
+    /// M6.952: the quantiser_scale_code the slice has at this point: its header's, or the last one a macroblock turned
+    /// to.
+    code: u8,
 }
 
 impl Predictors {
-    fn new(qs: u16) -> Self {
+    /// As a slice of `coding` starts.
+    fn new(coding: Coding) -> Self {
+        let mut made = Self {
+            y: 0,
+            cb: 0,
+            cr: 0,
+            code: coding.code.min(COARSEST_CODE),
+        };
+        made.reset(coding.qs);
+        made
+    }
+
+    /// Where an intra macroblock's DC is predicted from after one that is not.
+    fn reset(&mut self, qs: u16) {
         let reset = 128u16 << crate::quant::dc_shift(qs);
-        Self {
-            y: reset,
-            cb: reset,
-            cr: reset,
-        }
+        (self.y, self.cb, self.cr) = (reset, reset, reset);
+    }
+
+    /// M6.952: the quantiser_scale_code a macroblock coded at `code` is written with, when the slice has another so far.
+    fn turn(&mut self, code: u8) -> Option<u8> {
+        let code = code.min(COARSEST_CODE);
+        (std::mem::replace(&mut self.code, code) != code).then_some(code)
+    }
+}
+
+/// Writes a macroblock's quantiser_scale_code ([`Predictors::turn`]), after its modes (13818-2 6.2.5).
+fn write_turn(writer: &mut BitWriter, turn: Option<u8>) {
+    if let Some(code) = turn {
+        writer.write_bits(u32::from(code), 5);
     }
 }
 
@@ -280,11 +302,15 @@ pub struct Encoder {
     frames_encoded: u64,
     /// Frames encoded since the current GOP started.
     frames_in_gop: u64,
-    reference: Option<Frame420>,
-    reconstruction: Option<Frame420>,
+    reference: Option<Arc<Frame420>>,
+    reconstruction: Option<Arc<Frame420>>,
+    /// M6.920: whether B pictures are reconstructed as well ([`Encoder::set_reconstruct_all`]).
+    reconstruct_all: bool,
     quant_i: u8,
     quant_p: u8,
-    vbv_fullness: u64,
+    /// What the VBV buffer holds, its pictures timed as the multiplexer does and as a decoder does
+    /// ([`Encoder::fill_bits`]).
+    vbv_fullness: [u64; 2],
     rate: RateControl,
     /// A second pass's plan (VBR 2 pass): each picture's bits from what the first pass measured.
     plan: Option<TwoPassPlan>,
@@ -307,7 +333,7 @@ pub struct Encoder {
     /// the next picture's macroblock at the same place also starts (M6.394).
     vectors: Vec<(i32, i32)>,
     /// The reference picture before [`Encoder::reference`]: the past reference of the B pictures between them.
-    older_reference: Option<Frame420>,
+    older_reference: Option<Arc<Frame420>>,
     /// B pictures between reference pictures ([`Encoder::set_b_frames`]; 0: I and P pictures only).
     b_frames: u8,
     /// Frames given to [`Encoder::push_frame`] that wait for the reference picture after them, with their display
@@ -316,6 +342,14 @@ pub struct Encoder {
     /// M6.647: small copies of the last reference picture's source and of the [`Encoder::pending`] frames', which
     /// decide how many B pictures the next P picture comes after ([`lookahead`]); `None` keeps `b_frames` always.
     lookahead: Option<Lookahead>,
+    /// M6.952: whether frames wait until [`lookahead::FOLLOWED`] more are given ([`Encoder::set_look_ahead`]).
+    looks_ahead: bool,
+    /// M6.952: the frames that wait for those after them, in display order.
+    ahead: std::collections::VecDeque<(Frame420, Look, GopStart)>,
+    /// M6.952: what the frames given without a look are looked at with.
+    seen: SceneCuts,
+    /// M6.952: how the I or P picture being coded weighs its macroblocks.
+    weights: Option<lookahead::Weights>,
     /// How many frames the P picture being coded is from its reference (B pictures: at most one fewer).
     span: u8,
     /// Frames given to [`Encoder::push_frame`] so far.
@@ -360,15 +394,15 @@ const MAX_SCAN_FRAMES: usize = 10 * 60 * 60 * 60;
 #[derive(Debug, Clone, Default)]
 pub struct Scan {
     costs: Vec<(f32, f32)>,
-    previous: Option<lookahead::Small>,
+    previous: Option<Arc<lookahead::Small>>,
     /// More frames than [`MAX_SCAN_FRAMES`] were given: the scan is not used.
     too_long: bool,
     /// M6.744: how many of the frames are to be coded as I, P and B pictures (not yet the ones in `waiting`).
     pictures: [u64; 3],
     /// M6.744: the small copies of the last reference picture's frame and of the frames that wait for the next
     /// reference picture, as the encoder's look-ahead has them ([`Lookahead`]).
-    reference: Option<lookahead::Small>,
-    waiting: Vec<lookahead::Small>,
+    reference: Option<Arc<lookahead::Small>>,
+    waiting: Vec<Arc<lookahead::Small>>,
     /// M6.744: regular GOPs open, as the encoder's ([`Scan::set_open_gops`]).
     open_gops: bool,
 }
@@ -386,6 +420,17 @@ impl Scan {
     /// as the encoder's look-ahead will ([`lookahead::plan`], with [`MAX_B_FRAMES`] B pictures), so that it foretells
     /// which pictures the frames are coded as.
     pub fn push(&mut self, frame: &Frame420, start: GopStart) {
+        let small = lookahead::Small::after(self.previous.as_deref(), frame);
+        self.measure(&Arc::new(small), start);
+    }
+
+    /// M6.920: [`Scan::push`] of a frame already looked at ([`SceneCuts::look`], of all the frames in turn): it is not
+    /// looked at again.
+    pub fn push_look(&mut self, look: &Look, start: GopStart) {
+        self.measure(&look.small, start);
+    }
+
+    fn measure(&mut self, small: &Arc<lookahead::Small>, start: GopStart) {
         if self.too_long {
             return;
         }
@@ -396,7 +441,6 @@ impl Scan {
             };
             return;
         }
-        let small = lookahead::Small::of(frame);
         let intra = small.intra_cost();
         let inter = self
             .previous
@@ -404,29 +448,30 @@ impl Scan {
             .map_or(intra, |previous| small.inter_cost(previous));
         // `as` keeps a cost's first digits, all the forecast needs.
         self.costs.push((intra as f32, inter as f32));
-        self.decide(&small, start);
-        self.previous = Some(small);
+        self.decide(small, start);
+        self.previous = Some(Arc::clone(small));
     }
 
     /// M6.744: the pictures the frames up to `small`'s are coded as, as [`Encoder::push`] and its look-ahead decide
     /// them: a frame that starts a GOP an I picture, after the frames that wait (an open GOP's leading B pictures, or
     /// the end of the GOP before: B pictures and a P picture); else, once more than [`MAX_B_FRAMES`] frames wait, a P
     /// picture after as many B pictures as [`lookahead::plan`] finds cheapest.
-    fn decide(&mut self, small: &lookahead::Small, start: GopStart) {
+    fn decide(&mut self, small: &Arc<lookahead::Small>, start: GopStart) {
         let [count_i, count_p, count_b] = &mut self.pictures;
         let start = match &self.reference {
             None => GopStart::Closed,
             Some(_) => start,
         };
         if start == GopStart::Continue {
-            self.waiting.push(small.clone());
+            self.waiting.push(Arc::clone(small));
             if self.waiting.len() <= usize::from(MAX_B_FRAMES) {
                 return;
             }
             let count = match &self.reference {
                 Some(reference) => {
-                    let waiting: Vec<&lookahead::Small> = self.waiting.iter().collect();
-                    lookahead::plan(reference, &waiting).0
+                    let waiting: Vec<&lookahead::Small> =
+                        self.waiting.iter().map(AsRef::as_ref).collect();
+                    lookahead::plan(reference, &waiting, waiting.len()).0
                 }
                 None => self.waiting.len().saturating_sub(1),
             };
@@ -448,7 +493,7 @@ impl Scan {
         }
         *count_i = count_i.saturating_add(1);
         self.waiting.clear();
-        self.reference = Some(small.clone());
+        self.reference = Some(Arc::clone(small));
     }
 
     /// M6.744: makes regular GOPs ([`GopStart::Open`]) open, as [`Encoder::set_open_gops`] does the encoder's.
@@ -536,8 +581,8 @@ impl Scan {
 }
 
 /// M6.756: what a kept [`Scan`] starts with (its format's version in the last two bytes). M6.758: 02, the picture counts
-/// with the GOPs new scenes start ([`SceneCuts`]): a scan kept before is made again.
-const SCAN_MAGIC: &[u8; 8] = b"DCSCAN02";
+/// with the GOPs new scenes start ([`SceneCuts`]): a scan kept before is made again. M6.889: 03, with the longer GOPs.
+const SCAN_MAGIC: &[u8; 8] = b"DCSCAN03";
 /// M6.756: a kept [`Scan`]'s bytes before its frames: [`SCAN_MAGIC`], the number of frames and the three picture counts.
 const SCAN_HEADER: usize = 8 + 8 + 3 * 8;
 /// M6.756: a kept [`Scan`]'s bytes for one frame: its two costs.
@@ -548,7 +593,16 @@ const SCAN_FRAME_BYTES: usize = 8;
 /// predicted from it until the next I picture.
 #[derive(Debug, Clone, Default)]
 pub struct SceneCuts {
-    previous: Option<lookahead::Small>,
+    previous: Option<Arc<lookahead::Small>>,
+}
+
+/// M6.920: what [`SceneCuts::look`] saw of a frame: whether it starts a new scene, and its small copy with its motion
+/// from the frame before, for [`Scan::push_look`] and [`Encoder::push_look`], which each made them again.
+#[derive(Debug, Clone)]
+pub struct Look {
+    small: Arc<lookahead::Small>,
+    /// Whether the frame starts a new scene.
+    pub new_scene: bool,
 }
 
 impl SceneCuts {
@@ -560,13 +614,19 @@ impl SceneCuts {
 
     /// Whether the next frame (in display order) starts a new scene; the first frame does not.
     pub fn push(&mut self, frame: &Frame420) -> bool {
-        let small = lookahead::Small::of(frame);
-        let cut = self
+        self.look(frame).new_scene
+    }
+
+    /// [`SceneCuts::push`], with the rest of what it saw.
+    pub fn look(&mut self, frame: &Frame420) -> Look {
+        let small = lookahead::Small::after(self.previous.as_deref(), frame);
+        let new_scene = self
             .previous
             .as_ref()
             .is_some_and(|previous| small.starts_scene(previous));
-        self.previous = Some(small);
-        cut
+        let small = Arc::new(small);
+        self.previous = Some(Arc::clone(&small));
+        Look { small, new_scene }
     }
 }
 
@@ -574,9 +634,9 @@ impl SceneCuts {
 #[derive(Debug, Clone, Default)]
 struct Lookahead {
     /// The last reference picture's (in display order).
-    reference: Option<lookahead::Small>,
+    reference: Option<Arc<lookahead::Small>>,
     /// The frames' that wait, as [`Encoder::pending`].
-    pending: Vec<lookahead::Small>,
+    pending: Vec<Arc<lookahead::Small>>,
     /// M6.740: what the frames about to be coded cost on the small copies, as the pictures they are coded as (their
     /// display numbers): how much harder or easier a picture is than the last ones of its type, before it is coded.
     costs: Vec<(u64, f64)>,
@@ -633,21 +693,43 @@ const NON_LINEAR_SCALE: [u16; 31] = [
     80, 88, 96, 104, 112,
 ];
 
+/// The quantiser_scale_code of the coarsest scale there is.
+const COARSEST_CODE: u8 = 31;
+
+/// M6.950: the scales past the coarsest, a quarter of a doubling apart, as codes 32 to 55: the picture is written at
+/// quantiser_scale_code 31, its levels chosen by what a bit is worth at the scale ([`quant::step`]). White noise at the
+/// coarsest scale takes 6 to 8 Mbit/s of a DVD's video; where there were fewer (a low maximum rate, the buffer empty)
+/// the encode had stopped with "VBV underflow". At the last one no residual is worth a bit, an intra block keeps its
+/// mean and a predicted macroblock its prediction: a P or B picture takes about 3,000 bits of a DVD's, an I picture 50
+/// to 80,000.
+const PAST_COARSEST_SCALE: [u16; 24] = [
+    133, 158, 188, 224, 266, 317, 377, 448, 533, 634, 753, 896, 1065, 1267, 1507, 1792, 2131, 2534,
+    3014, 3584, 4262, 5069, 6028, 7168,
+];
+
+/// The last code of them.
+const LAST_CODE: u8 = COARSEST_CODE + PAST_COARSEST_SCALE.len() as u8;
+
 /// M6.816: the quantiser scale a still starts at ([`Encoder::encode_still`]): a photograph's luma comes back at 48 dB and
 /// its 720 x 480 picture takes 120 to 140 KB of the 224 a DVD's buffer holds (39 dB and 50 to 60 KB at the 8 of before).
 const STILL_SCALE: f64 = 2.0;
 
-/// The finest and the coarsest quantiser scale.
-const SCALE_RANGE: (f64, f64) = (1.0, 112.0);
+/// The finest and the coarsest quantiser scale (M6.950: of those past the coarsest).
+const SCALE_RANGE: (f64, f64) = (1.0, 7168.0);
 
-/// The quantiser scale of quantiser_scale_code `code` (1 to 31; out of range, the nearest) on the non-linear scale the
-/// video pictures use.
+/// The quantiser scale of quantiser_scale_code `code` (1 to 31, on the non-linear scale the video pictures use) or of a
+/// code past it (M6.950: 32 to 55, coarser than there is, see [`PictureStats::code`]); out of range, the nearest.
 pub fn scale_of(code: u8) -> u16 {
-    let index = usize::from(code.clamp(1, 31)) - 1;
-    NON_LINEAR_SCALE.get(index).copied().unwrap_or(112)
+    let index = usize::from(code.clamp(1, LAST_CODE)) - 1;
+    NON_LINEAR_SCALE
+        .iter()
+        .chain(&PAST_COARSEST_SCALE)
+        .nth(index)
+        .copied()
+        .unwrap_or(quant::COARSEST_SCALE)
 }
 
-/// The quantiser_scale_code whose scale is nearest `scale` (by ratio).
+/// The code whose scale ([`scale_of`]) is nearest `scale` (by ratio).
 pub(crate) fn code_of_scale(scale: f64) -> u8 {
     let scale = if scale.is_finite() {
         scale.clamp(SCALE_RANGE.0, SCALE_RANGE.1)
@@ -655,10 +737,11 @@ pub(crate) fn code_of_scale(scale: f64) -> u8 {
         SCALE_RANGE.1
     };
     let mut best = (1_u8, f64::MAX);
-    for (index, entry) in NON_LINEAR_SCALE.iter().enumerate() {
+    let scales = NON_LINEAR_SCALE.iter().chain(&PAST_COARSEST_SCALE);
+    for (index, entry) in scales.enumerate() {
         let distance = (f64::from(*entry) / scale).ln().abs();
         if distance < best.1 {
-            best = (u8::try_from(index + 1).unwrap_or(31), distance);
+            best = (u8::try_from(index + 1).unwrap_or(LAST_CODE), distance);
         }
     }
     best.0
@@ -670,7 +753,8 @@ pub(crate) fn code_of_scale(scale: f64) -> u8 {
 pub struct PictureStats {
     /// The picture's bits.
     pub bits: u64,
-    /// Its quantiser_scale_code (1–31, on the non-linear scale: [`scale_of`]).
+    /// Its quantiser_scale_code (1–31, on the non-linear scale: [`scale_of`]). M6.950: 32 to 55 where the coarsest took
+    /// more bits than there were: coded at 31, with less and less of what it would have kept.
     pub code: u8,
     /// An I picture.
     pub intra: bool,
@@ -1023,7 +1107,7 @@ const FIRST_CODE: u8 = 10;
 const P_TO_I_COMPLEXITY: f64 = 0.35;
 /// How far the quantiser scale of a picture type may fall from the last one of its type, as a share of it (it may rise
 /// any amount), so one nearly empty picture (a still, a repeated frame) does not make the next real one far too
-/// large.
+/// large. (M6.950: past the coarsest scale it falls from that one.)
 const MAX_SCALE_FALL: f64 = 0.6;
 /// How much coarser a P picture is quantised than an I picture (Test Model 5's K_p): the I picture is the
 /// reference the GOP's P pictures are predicted from, so its quality carries.
@@ -1199,7 +1283,7 @@ impl RateControl {
         };
         let scale = scale
             .max(complexity / room)
-            .max(f64::from(scale_of(last)) * MAX_SCALE_FALL)
+            .max(f64::from(quant::step(scale_of(last))) * MAX_SCALE_FALL)
             .max(floor);
         code_of_scale(scale)
     }
@@ -1317,7 +1401,7 @@ impl RateControl {
         let room = (available - VBV_MARGIN * budget.vbv_bits).max(available / 2.0);
         let target = target.min(room).max(1.0);
         let scale = (complexity / target)
-            .max(f64::from(scale_of(last)) * MAX_SCALE_FALL)
+            .max(f64::from(quant::step(scale_of(last))) * MAX_SCALE_FALL)
             .max(floor);
         code_of_scale(scale)
     }
@@ -1426,9 +1510,10 @@ impl Encoder {
             frames_in_gop: 0,
             reference: None,
             reconstruction: None,
+            reconstruct_all: false,
             quant_i: FIRST_CODE,
             quant_p: FIRST_CODE,
-            vbv_fullness: params.vbv_bits,
+            vbv_fullness: [params.vbv_bits; 2],
             rate: RateControl::default(),
             plan: None,
             last: None,
@@ -1442,6 +1527,10 @@ impl Encoder {
             b_frames: 0,
             pending: Vec::new(),
             lookahead: Some(Lookahead::default()),
+            looks_ahead: false,
+            ahead: std::collections::VecDeque::new(),
+            seen: SceneCuts::new(),
+            weights: None,
             span: 1,
             pushed: 0,
             gop_first: 0,
@@ -1487,6 +1576,17 @@ impl Encoder {
     /// pictures at most.
     pub fn set_frame_count(&mut self, frames: u64) {
         self.frame_count = Some(frames);
+    }
+
+    /// Has the sequence start where only `bits` of it can have come when its first picture is decoded (M6.1036): what is
+    /// shown before it took the rest of the time, or of the buffer. An encoder takes the buffer for full otherwise. It
+    /// changes nothing once a picture is coded.
+    pub fn set_buffer_start(&mut self, bits: u64) {
+        if self.frames_encoded == 0 {
+            let bits = bits.min(self.params.vbv_bits);
+            // (The first picture's own period fills it as any other's.)
+            self.vbv_fullness = self.fill_bits().map(|fill| bits.saturating_sub(fill));
+        }
     }
 
     /// Makes this the first pass of two (M6.740): its quantisers come from Test Model 5's rate control (CBR's), as
@@ -1662,6 +1762,15 @@ impl Encoder {
         self.b_frames = count.min(MAX_B_FRAMES);
     }
 
+    /// M6.952: looks at the 12 frames after each before it is coded, and quantises the parts of an I or P picture that
+    /// the pictures after it are predicted from finer than those that are soon gone ([`lookahead::Weights`]). The
+    /// pictures come back that many frames later ([`Encoder::flush`] codes all that wait). Measured on the DVDs of seven
+    /// clips: VMAF 0.2 up at 4 Mbit/s and 0.1 at 7, 0.5 to 0.6 where much stands still or the camera pans over it. For
+    /// frames given with [`Encoder::push`] and its kin, with B pictures, not as field pictures.
+    pub fn set_look_ahead(&mut self, on: bool) {
+        self.looks_ahead = on;
+    }
+
     /// Gives the next frame in display order and returns the pictures that can be coded now, in decoding order:
     /// with B pictures ([`Encoder::set_b_frames`]) a frame waits until the reference picture after it is coded, so
     /// a call returns none, or a P picture followed by the B pictures before it. `start_gop` starts a new closed
@@ -1698,7 +1807,91 @@ impl Encoder {
         frame: &Frame420,
         start: GopStart,
     ) -> Result<Vec<CodedPicture>, EncodeError> {
+        self.push_seen(frame, None, start)
+    }
+
+    /// M6.920: [`Encoder::push`] of a frame already looked at ([`SceneCuts::look`], of all the frames in turn): its small
+    /// copy is not made again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Encoder::encode_frame_gop`].
+    pub fn push_look(
+        &mut self,
+        frame: &Frame420,
+        look: &Look,
+        start: GopStart,
+    ) -> Result<Vec<CodedPicture>, EncodeError> {
+        self.push_seen(frame, Some(look), start)
+    }
+
+    fn push_seen(
+        &mut self,
+        frame: &Frame420,
+        look: Option<&Look>,
+        start: GopStart,
+    ) -> Result<Vec<CodedPicture>, EncodeError> {
         validate_frame(frame, self.params.coded)?;
+        if !self.looks_ahead || self.b_frames == 0 || self.field_pictures {
+            return self.take(frame, look, start);
+        }
+        let look = match look {
+            Some(look) => look.clone(),
+            None => self.seen.look(frame),
+        };
+        self.ahead.push_back((frame.clone(), look, start));
+        if self.ahead.len() > lookahead::FOLLOWED {
+            self.take_next()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// M6.952: takes the first of the frames that wait for those after them, if any.
+    fn take_next(&mut self) -> Result<Vec<CodedPicture>, EncodeError> {
+        match self.ahead.pop_front() {
+            Some((frame, look, start)) => self.take(&frame, Some(&look), start),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// M6.952: how `picture`, an I or P picture, weighs its macroblocks by the frames after it in its GOP: those of
+    /// [`Lookahead::pending`] with `pending` (they are shown after it), then the ones that wait behind them.
+    fn weigh(
+        &self,
+        picture: Option<&Arc<lookahead::Small>>,
+        pending: bool,
+    ) -> Option<lookahead::Weights> {
+        if self.ahead.is_empty() {
+            return None;
+        }
+        let waiting = self.lookahead.as_ref().filter(|_| pending);
+        let after: Vec<&lookahead::Small> = waiting
+            .iter()
+            .flat_map(|lookahead| &lookahead.pending)
+            .chain(
+                self.ahead
+                    .iter()
+                    .take_while(|(_, _, start)| *start == GopStart::Continue)
+                    .map(|(_, look, _)| &look.small),
+            )
+            .take(lookahead::FOLLOWED)
+            .map(AsRef::as_ref)
+            .collect();
+        lookahead::Weights::of(picture?, &after)
+    }
+
+    /// Codes what can be coded now with `frame`, the next one.
+    fn take(
+        &mut self,
+        frame: &Frame420,
+        look: Option<&Look>,
+        start: GopStart,
+    ) -> Result<Vec<CodedPicture>, EncodeError> {
+        let small = || match look {
+            Some(look) => Arc::clone(&look.small),
+            None => Arc::new(lookahead::Small::of(frame)),
+        };
         let display = self.pushed;
         self.pushed = self.pushed.saturating_add(1);
         if self.b_frames == 0 {
@@ -1720,11 +1913,21 @@ impl Encoder {
                 reference: true,
             }]);
         }
-        // The GOP so far, from its first picture shown.
-        let in_gop = display.saturating_sub(self.gop_first);
+        // M6.889: the GOP's pictures so far are the ones coded; an open GOP takes the frames that wait as its leading B
+        // pictures. (They had counted as this GOP's, which ended one of the longest length early, by up to two
+        // pictures, and the regular start after it began another.)
+        let most = self.max_gop();
+        let takes_waiting = self.open_gops && !self.field_pictures && self.reference.is_some();
+        let waiting = u64::try_from(self.pending.len()).unwrap_or(u64::MAX);
+        let mut in_gop = display.saturating_sub(self.gop_first);
+        if takes_waiting {
+            in_gop = in_gop.saturating_sub(waiting);
+        }
+        // Nothing more fits in the GOP, and no more frames can wait for the next one.
+        let full = in_gop >= most && (!takes_waiting || waiting >= u64::from(self.b_frames));
         let start = match start {
             _ if display == 0 => GopStart::Closed,
-            GopStart::Continue if in_gop >= self.max_gop() => GopStart::Open,
+            GopStart::Continue if full => GopStart::Open,
             start => start,
         };
         let open = start == GopStart::Open
@@ -1733,18 +1936,19 @@ impl Encoder {
             && !self.pending.is_empty()
             && self.reference.is_some();
         if open {
-            return self.open_gop(frame, display);
+            return self.open_gop(frame, &small, display);
         }
         if start != GopStart::Continue {
-            let mut out = self.flush()?;
+            let mut out = self.code_waiting()?;
             self.gop_first = display;
             self.frames_in_gop = 0;
             self.gop_header = (true, display);
             let small = self.lookahead.as_mut().map(|lookahead| {
-                let small = lookahead::Small::of(frame);
+                let small = small();
                 lookahead.costs.push((display, small.intra_cost()));
                 small
             });
+            self.weights = self.weigh(small.as_ref(), false);
             let data = self.code_picture(frame, PictureType::I, true, 0, display)?;
             out.push(self.coded(data, display, PictureType::I, true));
             if let Some(lookahead) = &mut self.lookahead {
@@ -1755,7 +1959,7 @@ impl Encoder {
         }
         self.pending.push((frame.clone(), display));
         if let Some(lookahead) = &mut self.lookahead {
-            lookahead.pending.push(lookahead::Small::of(frame));
+            lookahead.pending.push(small());
         }
         if self.pending.len() > usize::from(self.b_frames) {
             let count = self.group_frames();
@@ -1764,28 +1968,31 @@ impl Encoder {
         Ok(Vec::new())
     }
 
-    /// Starts an open GOP with `frame`, display number `display` (M6.658): its I picture first, then the frames that
+    /// Starts an open GOP with `frame` (its small copy `small`), display number `display` (M6.658): its I picture first, then the frames that
     /// wait as its leading B pictures, between the last reference picture (the GOP before's) and the I picture. The
     /// temporal references count from the first of them, which the GOP header's time code is of.
     fn open_gop(
         &mut self,
         frame: &Frame420,
+        small: &dyn Fn() -> Arc<lookahead::Small>,
         display: u64,
     ) -> Result<Vec<CodedPicture>, EncodeError> {
         let leading = std::mem::take(&mut self.pending);
         let first = leading.first().map_or(display, |(_, shown)| *shown);
         self.gop_first = first;
         self.frames_in_gop = 0;
-        self.gop_header = (false, first);
+        // Closed when nothing leads it (M6.889).
+        self.gop_header = (leading.is_empty(), first);
         // M6.740: the I picture's cost on its own, and its leading B pictures' between the reference before them and
         // it.
         let small = self.lookahead.as_mut().map(|lookahead| {
-            let small = lookahead::Small::of(frame);
+            let small = small();
             lookahead.costs.push((display, small.intra_cost()));
             if let Some(past) = &lookahead.reference
                 && lookahead.pending.len() == leading.len()
             {
-                let between: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
+                let between: Vec<&lookahead::Small> =
+                    lookahead.pending.iter().map(AsRef::as_ref).collect();
                 let costs = lookahead::b_costs(past, &small, &between);
                 lookahead
                     .costs
@@ -1796,6 +2003,7 @@ impl Encoder {
         // At most `max_gop_frames` after the GOP's first picture, so it fits the 10-bit field.
         let temporal = |shown: u64| u32::try_from(shown.saturating_sub(first)).unwrap_or(0);
         let mut out = Vec::with_capacity(leading.len().saturating_add(1));
+        self.weights = self.weigh(small.as_ref(), false);
         let data = self.code_picture(frame, PictureType::I, true, temporal(display), display)?;
         out.push(self.coded(data, display, PictureType::I, true));
         // The B pictures span from the reference picture before them to the I picture.
@@ -1824,9 +2032,17 @@ impl Encoder {
 
     /// How many of the frames that wait to code now (M6.647): a P picture after as many B pictures as
     /// [`lookahead::plan`] finds cheapest, or all of them. M6.740: notes what those pictures cost on the small copies,
-    /// for the rate control.
+    /// for the rate control. M6.889: no more of them than the GOP still holds ([`Encoder::max_gop`]); the others become
+    /// the next GOP's leading B pictures.
     fn group_frames(&mut self) -> usize {
         let all = self.pending.len();
+        let first = self.pending.first().map_or(0, |(_, shown)| *shown);
+        let room = self
+            .max_gop()
+            .saturating_sub(first.saturating_sub(self.gop_first));
+        let room = usize::try_from(room)
+            .unwrap_or(usize::MAX)
+            .clamp(1, all.max(1));
         let Some(lookahead) = &mut self.lookahead else {
             return all;
         };
@@ -1836,8 +2052,8 @@ impl Encoder {
         if lookahead.pending.len() != all {
             return all;
         }
-        let waiting: Vec<&lookahead::Small> = lookahead.pending.iter().collect();
-        let (count, costs) = lookahead::plan(reference, &waiting);
+        let waiting: Vec<&lookahead::Small> = lookahead.pending.iter().map(AsRef::as_ref).collect();
+        let (count, costs) = lookahead::plan(reference, &waiting, room);
         // M6.740: what the group's pictures cost as they are coded, by their display numbers.
         lookahead
             .costs
@@ -1847,13 +2063,38 @@ impl Encoder {
 
     /// Codes the frames that wait for a reference picture ([`Encoder::push_frame`]): the last of them as a P
     /// picture, then the ones before it as B pictures between the reference before them and it. Call it after the
-    /// last frame.
+    /// last frame. M6.889: when they are more than the GOP still holds (a regular GOP that started as late as it may,
+    /// with leading B pictures), they are an open GOP of their own, the last of them its I picture.
     ///
     /// # Errors
     ///
     /// As [`Encoder::encode_frame_gop`].
     pub fn flush(&mut self) -> Result<Vec<CodedPicture>, EncodeError> {
+        let mut out = Vec::new();
+        while !self.ahead.is_empty() {
+            out.extend(self.take_next()?);
+        }
+        out.extend(self.code_waiting()?);
+        Ok(out)
+    }
+
+    /// [`Encoder::flush`] of the frames taken.
+    fn code_waiting(&mut self) -> Result<Vec<CodedPicture>, EncodeError> {
         let count = self.pending.len();
+        if let Some((_, last)) = self.pending.last()
+            && last.saturating_sub(self.gop_first) >= self.max_gop()
+            && self.open_gops
+            && !self.field_pictures
+            && self.reference.is_some()
+            && let Some((frame, display)) = self.pending.pop()
+        {
+            let small = match &mut self.lookahead {
+                Some(lookahead) if lookahead.pending.len() == count => lookahead.pending.pop(),
+                _ => None,
+            };
+            let small = small.unwrap_or_else(|| Arc::new(lookahead::Small::of(&frame)));
+            return self.open_gop(&frame, &|| Arc::clone(&small), display);
+        }
         self.code_group(count)
     }
 
@@ -1882,6 +2123,11 @@ impl Encoder {
         // At most `max_gop_frames` after the GOP's I picture, so it fits the 10-bit field.
         let temporal = |display: u64| u32::try_from(display.saturating_sub(first)).unwrap_or(0);
         let mut out = Vec::with_capacity(pending.len().saturating_add(1));
+        let anchor = self
+            .lookahead
+            .as_ref()
+            .and_then(|lookahead| lookahead.reference.as_ref());
+        self.weights = self.weigh(anchor, true);
         let data = self.code_picture(
             &last,
             PictureType::P,
@@ -1931,11 +2177,11 @@ impl Encoder {
         display: u64,
     ) -> Result<Vec<u8>, EncodeError> {
         self.coding_display = display;
-        let fill = self.fill_bits();
-        let fullness = self
-            .vbv_fullness
-            .saturating_add(fill)
-            .min(self.params.vbv_bits);
+        let mut held = self.vbv_fullness;
+        for (held, fill) in held.iter_mut().zip(self.fill_bits()) {
+            *held = held.saturating_add(fill).min(self.params.vbv_bits);
+        }
+        let fullness = held.iter().copied().min().unwrap_or(0);
         let budget = self.budget();
         let codes = (self.quant_i, self.quant_p, self.quant_b);
         let index = usize::try_from(self.frames_encoded).unwrap_or(usize::MAX);
@@ -2000,18 +2246,24 @@ impl Encoder {
                 break encoded;
             }
 
-            // Coarser and coarser, up to the coarsest quantiser: only a picture that does not fit even there fails.
-            if code >= 31 {
+            // Coarser and coarser, up to the coarsest quantiser and (M6.950) past it: only a picture that does not fit
+            // with next to nothing coded fails.
+            if code >= LAST_CODE {
                 return Err(EncodeError(format!(
-                    "VBV underflow: {bits} bits at quantiser 31 after {attempts} retries, {fullness} available"
+                    "VBV underflow: {bits} bits with every residual left out after {attempts} retries, {fullness} available"
                 )));
             }
 
             attempts += 1;
-            code = code.saturating_add(4).min(31);
+            let most = if code < COARSEST_CODE {
+                COARSEST_CODE
+            } else {
+                LAST_CODE
+            };
+            code = code.saturating_add(4).min(most);
         };
 
-        self.vbv_fullness = fullness.saturating_sub(bits);
+        self.vbv_fullness = held.map(|held| held.saturating_sub(bits));
 
         // M6.741: the frame's costs in the scan. A picture past it ends the forecast by the scan (the frames left by it
         // are no longer the ones ahead).
@@ -2047,14 +2299,17 @@ impl Encoder {
             (PictureType::B, Some(share)) => self.field_share[1] = Some(share),
             _ => {}
         }
+        let recon = Arc::new(recon);
         if picture_type != PictureType::B {
             // A reference picture: the B pictures after it in decoding order look back to the one before it.
-            self.older_reference = self.reference.replace(recon.clone());
+            self.older_reference = self.reference.replace(Arc::clone(&recon));
             self.older_reference_display = self.reference_display;
             self.reference_display = display;
             self.vectors = vectors;
         }
-        self.reconstruction = Some(recon);
+        if picture_type != PictureType::B || self.reconstruct_all {
+            self.reconstruction = Some(recon);
+        }
 
         Ok(data)
     }
@@ -2066,9 +2321,16 @@ impl Encoder {
         writer.finish()
     }
 
-    /// Last reconstructed frame, if any.
+    /// Last reconstructed frame, if any: the last I or P picture's, or of every type with
+    /// [`Encoder::set_reconstruct_all`].
     pub fn reconstruction(&self) -> Option<&Frame420> {
-        self.reconstruction.as_ref()
+        self.reconstruction.as_deref()
+    }
+
+    /// Reconstructs B pictures too, for [`Encoder::reconstruction`]: nothing is predicted from them, so the encoder
+    /// itself does not need them (M6.920).
+    pub fn set_reconstruct_all(&mut self, all: bool) {
+        self.reconstruct_all = all;
     }
 
     /// The quantiser_scale_codes (1–31 on the non-linear scale; larger is coarser) of the last I and P pictures.
@@ -2091,10 +2353,15 @@ impl Encoder {
         }
     }
 
-    /// The longest GOP, in pictures: a progressive sequence's a second.
+    /// The longest GOP, in pictures: a progressive sequence's a second, and (M6.889) an HD picture's.
     fn max_gop(&self) -> u64 {
         if let Some(rate) = self.progressive {
             u64::from(rate.nominal())
+        } else if self.config.format != Format::Sd {
+            match self.config.standard {
+                Standard::Ntsc => 30,
+                Standard::Pal => 25,
+            }
         } else if self.config.pulldown {
             MAX_FILM_GOP_FRAMES
         } else {
@@ -2159,17 +2426,23 @@ impl Encoder {
         }
     }
 
-    /// The bits the VBV buffer gains in one picture period, filling at the maximum bitrate: film's picture coded
-    /// before this one was shown for two or three fields (decoding goes on at the pace the pictures are coded in,
-    /// each taking its own fields, as the multiplexer times them).
-    fn fill_bits(&self) -> u64 {
-        let seconds = if self.config.pulldown {
-            let before = self.coded_display.unwrap_or(0);
-            self.picture_fields(before) as f64 * 1001.0 / 60000.0
+    /// The bits the VBV buffer gains in one picture period, filling at the maximum bitrate, by the two ways film's
+    /// pictures are timed: at the pace they are coded in, each taking the two or three fields it is shown for, as the
+    /// multiplexer times them; and (M6.954) as a decoder takes them out (13818-2 annex C), where a reference picture
+    /// makes way for the next when the one before it has been shown, so it takes that one's fields. The two differ by
+    /// a field now and then, and a picture has to be there in time for both.
+    fn fill_bits(&self) -> [u64; 2] {
+        let bits = |seconds: f64| ((f64::from(self.config.max_bitrate) * seconds) as u64).max(1);
+        if !self.config.pulldown {
+            return [bits(self.frame_seconds()); 2];
+        }
+        let before = self.coded_display.unwrap_or(0);
+        let shown = if self.last.is_some_and(|last| last.bidirectional) {
+            before
         } else {
-            self.frame_seconds()
+            self.older_reference_display
         };
-        ((f64::from(self.config.max_bitrate) * seconds) as u64).max(1)
+        [before, shown].map(|picture| bits(self.picture_fields(picture) as f64 * 1001.0 / 60000.0))
     }
 
     fn encode_picture(
@@ -2181,7 +2454,6 @@ impl Encoder {
         code: u8,
     ) -> Result<(Vec<u8>, Frame420, Vec<(i32, i32)>, FieldUse), EncodeError> {
         let mut writer = BitWriter::new();
-        let mut recon = empty_frame(frame.width, frame.height);
 
         if is_gop_start {
             self.write_sequence_headers(&mut writer);
@@ -2247,8 +2519,8 @@ impl Encoder {
         let field_set = (picture_type != PictureType::I && field_tools)
             .then(|| {
                 let (past, future) = match picture_type {
-                    PictureType::B => (self.older_reference.as_ref(), self.reference.as_ref()),
-                    _ => (self.reference.as_ref(), None),
+                    PictureType::B => (self.older_reference.as_deref(), self.reference.as_deref()),
+                    _ => (self.reference.as_deref(), None),
                 };
                 past.map(|past| FieldSet {
                     current: fields_of(frame),
@@ -2260,12 +2532,12 @@ impl Encoder {
         let refs = match picture_type {
             PictureType::I => Refs::None,
             PictureType::P => Refs::Forward(
-                self.reference.as_ref().ok_or_else(missing)?,
+                self.reference.as_deref().ok_or_else(missing)?,
                 field_set.as_ref(),
             ),
             PictureType::B => Refs::Both(
-                self.older_reference.as_ref().ok_or_else(missing)?,
-                self.reference.as_ref().ok_or_else(missing)?,
+                self.older_reference.as_deref().ok_or_else(missing)?,
+                self.reference.as_deref().ok_or_else(missing)?,
                 field_set.as_ref(),
             ),
         };
@@ -2273,7 +2545,6 @@ impl Encoder {
         // scaled to its place between the two.
         let previous: &[(i32, i32)] = &self.vectors;
         let mut data = writer.finish();
-        let workers = slice_workers(usize::from(frame.height) / 16);
         let (search, half_pel) = self.search();
         let (f_code, search) = self.reach(picture_type, search);
         let coding = Coding {
@@ -2296,13 +2567,23 @@ impl Encoder {
                 .unwrap_or(0),
             ),
         };
+        // M6.952: an I or P picture's macroblocks finer or coarser by what is predicted from them.
+        let weights = self
+            .weights
+            .as_ref()
+            .filter(|_| picture_type != PictureType::B);
+        let mut recon = if picture_type != PictureType::B || self.reconstruct_all {
+            empty_frame(frame.width, frame.height)
+        } else {
+            empty_frame(0, 0)
+        };
         let (vectors, uses) = encode_slices(
             frame,
             (refs, previous),
             &mut recon,
-            (coding, workers),
+            (coding, weights, several_threads()),
             &mut data,
-        )?;
+        );
         Ok((data, recon, vectors, uses))
     }
 
@@ -2322,14 +2603,14 @@ impl Encoder {
         let (past, future) = match picture_type {
             PictureType::I => (None, None),
             PictureType::P => (
-                Some(fields_of(self.reference.as_ref().ok_or_else(missing)?)),
+                Some(fields_of(self.reference.as_deref().ok_or_else(missing)?)),
                 None,
             ),
             PictureType::B => (
                 Some(fields_of(
-                    self.older_reference.as_ref().ok_or_else(missing)?,
+                    self.older_reference.as_deref().ok_or_else(missing)?,
                 )),
-                Some(fields_of(self.reference.as_ref().ok_or_else(missing)?)),
+                Some(fields_of(self.reference.as_deref().ok_or_else(missing)?)),
             ),
         };
         let first = usize::from(!top_first);
@@ -2383,13 +2664,12 @@ impl Encoder {
                 between: (0, 0),
             };
             let mut recon = empty_frame(cur.width, cur.height);
-            let rows = usize::from(cur.height) / 16;
-            for row in 0..rows {
+            for (row, mut lines) in macroblock_rows(cur, &mut recon).into_iter().enumerate() {
                 encode_field_row(
                     &mut writer,
                     cur,
                     (field_type, forward, backward),
-                    &mut recon,
+                    &mut lines,
                     (row, parity),
                     coding,
                 );
@@ -2431,6 +2711,12 @@ impl Encoder {
         if hd {
             write_sequence_display_extension(writer, self.params.display);
         }
+    }
+
+    /// M6.1082: the encoder takes pictures of `size` (whole macroblocks), another of a DVD's than 720 x 480 or 576.
+    pub(crate) fn set_size(&mut self, size: (u16, u16)) {
+        self.params.coded = size;
+        self.params.display = size;
     }
 
     /// Encodes `frame` as a sequence of one I picture, ended by a sequence end code: a menu's still. It is coded at
@@ -2486,9 +2772,9 @@ enum Refs<'a> {
 /// How a picture's macroblocks are coded.
 #[derive(Debug, Clone, Copy)]
 struct Coding {
-    /// quantiser_scale_code.
+    /// quantiser_scale_code (M6.950: 31 is written for the codes past it).
     code: u8,
-    /// The quantiser scale ([`scale_of`] the code: the non-linear scale).
+    /// The quantiser scale ([`scale_of`] the code: the non-linear scale and those past it).
     qs: u16,
     /// f_code of the forward vectors.
     f_code: u8,
@@ -2508,113 +2794,178 @@ struct Coding {
 /// pictures at 4 and 7 Mbit/s (0.25 to 1 alike, best at 0.5 and 0.75; 0 coded more vectors for little).
 const VECTOR_COST_PER_SCALE: f64 = 0.5;
 
+/// How much closer (in SAD) than its best prediction an intra macroblock must be to be taken.
+const INTRA_HANDICAP: u32 = 512;
+
+/// M6.950: the fewest bits an intra macroblock takes more than a predicted one with nothing coded: its six blocks' means
+/// and ends of block. Past the coarsest scale they weigh against it as a vector's bits do.
+const INTRA_BITS: u32 = 40;
+
+/// M6.950: the bits a B picture's macroblock takes when its prediction is of another kind than the last one's, so that it
+/// cannot be skipped; weighed past the coarsest scale.
+const TURN_BITS: u32 = 6;
+
 /// M6.659: rounds of the B macroblocks' joint refinement of their two vectors ([`motion::refine_bidirectional`]);
 /// more rounds measured no better than one.
 const BIDIRECTIONAL_ROUNDS: usize = 1;
 
+/// M6.952: a macroblock keeps the quantiser the slice has when its own would be nearer than this (in doublings of the
+/// scale): another takes 9 or 10 bits.
+const LEAST_TURN: f64 = 0.2;
+
 impl Coding {
+    /// M6.952: the picture's coding at the quantiser of its macroblock at `(x, y)` by its `weights`, in a slice that has
+    /// `slice`'s so far. The DC's precision is the picture's ([`quant::dc_shift`]), so the scale stays among those of
+    /// the same one; a picture past the coarsest scale has one quantiser.
+    fn of_macroblock(
+        self,
+        weights: Option<&lookahead::Weights>,
+        at: (usize, usize),
+        slice: u8,
+    ) -> Self {
+        let Some(weights) = weights.filter(|_| self.code <= COARSEST_CODE) else {
+            return self;
+        };
+        let scale = f64::from(self.qs) * weights.of_macroblock(at);
+        let mut code = if (scale / f64::from(scale_of(slice))).log2().abs() < LEAST_TURN {
+            slice
+        } else {
+            code_of_scale(scale).min(COARSEST_CODE)
+        };
+        let precision = quant::dc_shift(self.qs);
+        while code != self.code && quant::dc_shift(scale_of(code)) != precision {
+            code = if code < self.code { code + 1 } else { code - 1 };
+        }
+        Self {
+            code,
+            qs: scale_of(code),
+            ..self
+        }
+    }
+
     /// What a vector's bits weigh against the prediction's error in the motion searches (M6.659), from the
     /// predictor `pmv` (half pixels).
     fn vector_cost(&self, pmv: (i32, i32)) -> motion::VectorCost {
         motion::VectorCost {
             pmv,
-            // `as` saturates; the quantiser scale is at most 112.
-            lambda: (VECTOR_COST_PER_SCALE * f64::from(self.qs)).round() as u32,
+            lambda: self.bit_cost(),
             f_code: self.f_code,
             zero_free: false,
         }
     }
+
+    /// What a bit weighs against an error in SAD.
+    fn bit_cost(&self) -> u32 {
+        // `as` saturates; the quantiser scale is at most 7,168.
+        (VECTOR_COST_PER_SCALE * f64::from(self.qs)).round() as u32
+    }
+
+    /// M6.950: what `bits` weigh against an error in SAD past the coarsest scale, where there are none to spare; nothing
+    /// up to it.
+    fn scarce_bits(&self, bits: u32) -> u32 {
+        if self.qs > quant::COARSEST_SCALE {
+            self.bit_cost().saturating_mul(bits)
+        } else {
+            0
+        }
+    }
+
+    /// What an intra macroblock's error is weighed with against a prediction's.
+    fn intra_handicap(&self) -> u32 {
+        INTRA_HANDICAP.saturating_add(self.scarce_bits(INTRA_BITS))
+    }
 }
 
-/// Encodes the picture's slices (one per macroblock row) into `out` and `recon`, the rows in bands on the shared pool
-/// of worker threads. Every slice is independent (its predictors start afresh; it reads the picture and the reference and
-/// writes only its own rows of the reconstruction), and a slice starts byte-aligned with a start code, so the
-/// bands' bytes joined in order are the same as encoding the rows one after another. `previous`: the last picture's
-/// vector of each macroblock (M6.394). Returns this picture's.
+/// The lines of one macroblock row of a picture: 16 of its luma, 8 of each chroma plane; none for a picture that is
+/// not reconstructed.
+struct Lines<'a> {
+    /// The luma's width.
+    width: usize,
+    y: &'a mut [u8],
+    cb: &'a mut [u8],
+    cr: &'a mut [u8],
+}
+
+impl Lines<'_> {
+    /// Whether the picture is reconstructed.
+    fn kept(&self) -> bool {
+        !self.y.is_empty()
+    }
+}
+
+/// `recon`, the reconstruction of a picture of the size of `frame`, cut into its macroblock rows, top to bottom; as
+/// many rows without lines when it has none (a picture that is not reconstructed).
+fn macroblock_rows<'a>(frame: &Frame420, recon: &'a mut Frame420) -> Vec<Lines<'a>> {
+    let width = usize::from(frame.width);
+    if recon.y.is_empty() {
+        return (0..usize::from(frame.height) / 16)
+            .map(|_| Lines {
+                width,
+                y: &mut [],
+                cb: &mut [],
+                cr: &mut [],
+            })
+            .collect();
+    }
+    // At least one sample, as slices are cut by no less.
+    let (luma, chroma) = ((width * 16).max(1), (width / 2 * 8).max(1));
+    recon
+        .y
+        .chunks_exact_mut(luma)
+        .zip(recon.cb.chunks_exact_mut(chroma))
+        .zip(recon.cr.chunks_exact_mut(chroma))
+        .map(|((y, cb), cr)| Lines { width, y, cb, cr })
+        .collect()
+}
+
+/// Encodes the picture's slices (one per macroblock row) into `out` and `recon`, with `several` each a task of the
+/// shared pool of worker threads (M6.499). Every slice is independent (its predictors start afresh; it reads the
+/// picture and the reference and writes only its own rows of the reconstruction), and a slice starts byte-aligned with
+/// a start code, so the slices' bytes joined in order are the same as encoding the rows one after another. M6.920:
+/// row by row, not in bands of rows of which the slowest was waited for, and into the picture itself, not into one of
+/// its own for each band. `previous`: the last picture's vector of each macroblock (M6.394). Returns this picture's.
 fn encode_slices(
     frame: &Frame420,
     (reference, previous): (Refs<'_>, &[(i32, i32)]),
     recon: &mut Frame420,
-    (coding, workers): (Coding, usize),
+    (coding, weights, several): (Coding, Option<&lookahead::Weights>, bool),
     out: &mut Vec<u8>,
-) -> Result<(Vec<(i32, i32)>, FieldUse), EncodeError> {
+) -> (Vec<(i32, i32)>, FieldUse) {
+    use rayon::prelude::*;
     let mb_rows = usize::from(frame.height) / 16;
     let mb_cols = usize::from(frame.width) / 16;
-    let workers = workers.min(mb_rows).max(1);
     let mut vectors = vec![(0, 0); mb_rows * mb_cols];
-    let mut uses = FieldUse::default();
-    if workers == 1 {
+    let rows: Vec<_> = macroblock_rows(frame, recon)
+        .into_iter()
+        .zip(vectors.chunks_mut(mb_cols.max(1)))
+        .enumerate()
+        .collect();
+    let encode = |(row, (mut lines, row_vectors)): (usize, (Lines<'_>, &mut [(i32, i32)]))| {
         let mut writer = BitWriter::new();
-        for (row, row_vectors) in vectors.chunks_mut(mb_cols.max(1)).enumerate() {
-            encode_row(
-                (&mut writer, &mut uses),
-                frame,
-                (reference, previous),
-                recon,
-                (row, row_vectors),
-                coding,
-            );
-        }
-        out.extend_from_slice(&writer.finish());
-        return Ok((vectors, uses));
-    }
-    let per_band = mb_rows.div_ceil(workers);
-    let bands: Vec<std::ops::Range<usize>> = (0..workers)
-        .map(|band| (band * per_band).min(mb_rows)..((band + 1) * per_band).min(mb_rows))
-        .filter(|rows| !rows.is_empty())
-        .collect();
-    // M6.499: the bands on the shared pool of worker threads, not threads started for each picture.
-    use rayon::prelude::*;
-    let encoded: Vec<(Vec<u8>, Frame420, Vec<(i32, i32)>, FieldUse)> = bands
-        .par_iter()
-        .map(|rows| {
-            let rows = rows.clone();
-            let mut writer = BitWriter::new();
-            let mut band_recon = empty_frame(frame.width, frame.height);
-            let mut band_vectors = vec![(0, 0); rows.len() * mb_cols];
-            let mut band_uses = FieldUse::default();
-            for (row, row_vectors) in rows.zip(band_vectors.chunks_mut(mb_cols.max(1))) {
-                encode_row(
-                    (&mut writer, &mut band_uses),
-                    frame,
-                    (reference, previous),
-                    &mut band_recon,
-                    (row, row_vectors),
-                    coding,
-                );
-            }
-            (writer.finish(), band_recon, band_vectors, band_uses)
-        })
-        .collect();
-    let (width, chroma_width) = (usize::from(frame.width), usize::from(frame.width) / 2);
-    for (rows, band) in bands.iter().zip(encoded) {
-        let (bytes, band_recon, band_vectors, band_uses) = band;
+        let mut uses = FieldUse::default();
+        encode_row(
+            (&mut writer, &mut uses),
+            frame,
+            (reference, previous),
+            &mut lines,
+            (row, row_vectors),
+            (coding, weights),
+        );
+        (writer.finish(), uses)
+    };
+    let slices: Vec<(Vec<u8>, FieldUse)> = if several {
+        rows.into_par_iter().with_max_len(1).map(encode).collect()
+    } else {
+        rows.into_iter().map(encode).collect()
+    };
+    let mut uses = FieldUse::default();
+    out.reserve(slices.iter().map(|(bytes, _)| bytes.len()).sum());
+    for (bytes, slice_uses) in slices {
         out.extend_from_slice(&bytes);
-        uses.coded = uses.coded.saturating_add(band_uses.coded);
-        uses.field = uses.field.saturating_add(band_uses.field);
-        if let Some(slot) = vectors.get_mut(rows.start * mb_cols..rows.end * mb_cols) {
-            slot.copy_from_slice(band_vectors.get(..slot.len()).unwrap_or_default());
-        }
-        copy_rows(
-            &band_recon.y,
-            &mut recon.y,
-            width,
-            rows.start * 16..rows.end * 16,
-        );
-        copy_rows(
-            &band_recon.cb,
-            &mut recon.cb,
-            chroma_width,
-            rows.start * 8..rows.end * 8,
-        );
-        copy_rows(
-            &band_recon.cr,
-            &mut recon.cr,
-            chroma_width,
-            rows.start * 8..rows.end * 8,
-        );
+        uses.coded = uses.coded.saturating_add(slice_uses.coded);
+        uses.field = uses.field.saturating_add(slice_uses.field);
     }
-    Ok((vectors, uses))
+    (vectors, uses)
 }
 
 /// How many of a picture's coded macroblocks carried the field tools' modes, and how many of them took a field
@@ -2638,24 +2989,9 @@ impl FieldUse {
     }
 }
 
-/// Most threads one picture's slices use.
-const MAX_SLICE_THREADS: usize = 16;
-
-/// How many threads encode a picture of `mb_rows` macroblock rows: the CPU's cores, at most 16.
-fn slice_workers(mb_rows: usize) -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(MAX_SLICE_THREADS)
-        .min(mb_rows)
-        .max(1)
-}
-
-/// Copies lines `lines` of a plane `width` wide.
-fn copy_rows(from: &[u8], to: &mut [u8], width: usize, lines: std::ops::Range<usize>) {
-    let range = lines.start.saturating_mul(width)..lines.end.saturating_mul(width);
-    if let (Some(source), Some(target)) = (from.get(range.clone()), to.get_mut(range)) {
-        target.copy_from_slice(source);
-    }
+/// Whether a picture's slices are encoded on several threads: when the computer has more than one.
+fn several_threads() -> bool {
+    std::thread::available_parallelism().is_ok_and(|threads| threads.get() > 1)
 }
 
 /// Encodes macroblock row `row` as one slice: intra without a reference, else P (`previous`: the last picture's
@@ -2664,14 +3000,13 @@ fn encode_row(
     (writer, uses): (&mut BitWriter, &mut FieldUse),
     frame: &Frame420,
     (reference, previous): (Refs<'_>, &[(i32, i32)]),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (row, vectors): (usize, &mut [(i32, i32)]),
-    coding: Coding,
+    (coding, weights): (Coding, Option<&lookahead::Weights>),
 ) {
     let mb_cols = usize::from(frame.width) / 16;
-    let qs = coding.qs;
     write_slice_header(writer, row, coding.code);
-    let mut predictors = Predictors::new(qs);
+    let mut predictors = Predictors::new(coding);
     let y = row * 16;
     match reference {
         Refs::None => {
@@ -2681,7 +3016,7 @@ fn encode_row(
                     frame,
                     recon,
                     (col * 16, y),
-                    (qs, coding.field),
+                    coding.of_macroblock(weights, (col * 16, y), predictors.code),
                     &mut predictors,
                 );
             }
@@ -2731,7 +3066,7 @@ fn encode_row(
                     recon,
                     col * 16,
                     y,
-                    coding,
+                    coding.of_macroblock(weights, (col * 16, y), predictors.code),
                     &mut predictors,
                     &mut prev_intra,
                     &mut pmv,
@@ -3031,13 +3366,13 @@ fn encode_field_row(
         [Option<&Frame420>; 2],
         [Option<&Frame420>; 2],
     ),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (row, parity): (usize, usize),
     coding: Coding,
 ) {
     let mb_cols = usize::from(cur.width) / 16;
     write_slice_header(writer, row, coding.code);
-    let mut predictors = Predictors::new(coding.qs);
+    let mut predictors = Predictors::new(coding);
     let mut slice = FieldSlice::default();
     for col in 0..mb_cols {
         let place = (col * 16, row * 16);
@@ -3045,14 +3380,7 @@ fn encode_field_row(
         let can_skip = col > 0 && col + 1 < mb_cols;
         match picture_type {
             PictureType::I => {
-                encode_intra_macroblock(
-                    writer,
-                    cur,
-                    recon,
-                    place,
-                    (coding.qs, false),
-                    &mut predictors,
-                );
+                encode_intra_macroblock(writer, cur, recon, place, coding, &mut predictors);
             }
             PictureType::P => encode_field_p_macroblock(
                 writer,
@@ -3112,7 +3440,7 @@ fn search_field_refs(
 /// reset.
 fn encode_field_intra(
     writer: &mut BitWriter,
-    (cur, recon): (&Frame420, &mut Frame420),
+    (cur, recon): (&Frame420, &mut Lines<'_>),
     (x, y): (usize, usize),
     (qs, bidirectional): (u16, bool),
     (predictors, slice): (&mut Predictors, &mut FieldSlice),
@@ -3122,12 +3450,13 @@ fn encode_field_intra(
     if bidirectional {
         vlc::write_b_macroblock_type(writer, vlc::BType::Intra);
     } else {
-        vlc::write_p_macroblock_type(writer, vlc::PType::Intra);
+        vlc::write_p_macroblock_type(writer, vlc::PType::Intra, false);
     }
     if !slice.prev_intra {
-        *predictors = Predictors::new(qs);
+        predictors.reset(qs);
     }
-    encode_intra_blocks(writer, cur, recon, x, y, qs, false, predictors);
+    let luma = intra_luma(cur, (x, y), (qs, false));
+    encode_intra_blocks(writer, cur, recon, (x, y), (qs, &luma), predictors);
     slice.prev_intra = true;
     slice.pmv = [(0, 0); 2];
 }
@@ -3160,14 +3489,14 @@ fn write_field_picture_vector(
 fn encode_field_p_macroblock(
     writer: &mut BitWriter,
     (cur, refs, parity): (&Frame420, [Option<&Frame420>; 2], usize),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (x, y): (usize, usize),
     coding: Coding,
     (predictors, slice, can_skip): (&mut Predictors, &mut FieldSlice, bool),
 ) {
     let [pmv, _] = slice.pmv;
     let best = search_field_refs(cur, &refs, (x, y), coding, pmv);
-    let intra = motion::intra_cost(cur, x, y).saturating_add(512);
+    let intra = motion::intra_cost(cur, x, y).saturating_add(coding.intra_handicap());
     let chosen = best
         .filter(|(_, _, sad)| intra >= *sad)
         .and_then(|(select, vector, _)| {
@@ -3198,6 +3527,7 @@ fn encode_field_p_macroblock(
             } else {
                 vlc::PType::McNotCoded
             },
+            false,
         );
         writer.write_bits(1, 2); // field_motion_type: field-based (13818-2 table 6-18)
         if let Some(predictor) = slice.pmv.first_mut() {
@@ -3207,7 +3537,7 @@ fn encode_field_p_macroblock(
             vlc::write_coded_block_pattern(writer, reverse_cbp(levels.cbp));
         }
     }
-    write_inter_blocks(writer, recon, (x, y), &prediction, &levels, coding.qs);
+    write_inter_blocks(writer, recon, x, &prediction, &levels, coding.qs);
     slice.prev_intra = false;
 }
 
@@ -3217,7 +3547,7 @@ fn encode_field_p_macroblock(
 fn encode_field_b_macroblock(
     writer: &mut BitWriter,
     (cur, forward, backward): (&Frame420, [Option<&Frame420>; 2], [Option<&Frame420>; 2]),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (x, y): (usize, usize),
     coding: Coding,
     (predictors, slice): (&mut Predictors, &mut FieldSlice),
@@ -3263,7 +3593,7 @@ fn encode_field_b_macroblock(
     .into_iter()
     .min_by_key(|(_, sad)| *sad)
     .unwrap_or((BPrediction::Forward, sad_f));
-    if motion::intra_cost(cur, x, y).saturating_add(512) < sad {
+    if motion::intra_cost(cur, x, y).saturating_add(coding.intra_handicap()) < sad {
         encode_field_intra(
             writer,
             (cur, recon),
@@ -3293,32 +3623,35 @@ fn encode_field_b_macroblock(
     if levels.cbp != 0 {
         vlc::write_coded_block_pattern(writer, reverse_cbp(levels.cbp));
     }
-    write_inter_blocks(writer, recon, (x, y), &prediction, &levels, coding.qs);
+    write_inter_blocks(writer, recon, x, &prediction, &levels, coding.qs);
     slice.prev_intra = false;
 }
 
 fn write_slice_header(writer: &mut BitWriter, row: usize, code: u8) {
     let slice_code = u8::try_from(row + 1).unwrap_or(1);
     writer.write_start_code(slice_code);
-    writer.write_bits(u32::from(code), 5);
+    writer.write_bits(u32::from(code.min(COARSEST_CODE)), 5);
     writer.write_bits(0, 1);
 }
 
 fn encode_intra_macroblock(
     writer: &mut BitWriter,
     frame: &Frame420,
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (x, y): (usize, usize),
-    (qs, field): (u16, bool),
+    coding: Coding,
     predictors: &mut Predictors,
 ) {
-    writer.write_bits(1, 1);
-    writer.write_bits(1, 1);
-    let field_dct = field && intra_field_dct(frame, x, y, qs);
+    let (qs, field) = (coding.qs, coding.field);
+    let turn = predictors.turn(coding.code);
+    vlc::write_macroblock_address_increment(writer, 1);
+    vlc::write_i_macroblock_type(writer, turn.is_some());
+    let luma = intra_luma(frame, (x, y), (qs, field));
     if field {
-        writer.write_bits(u32::from(field_dct), 1); // dct_type
+        writer.write_bits(u32::from(luma.field_dct), 1); // dct_type
     }
-    encode_intra_blocks(writer, frame, recon, x, y, qs, field_dct, predictors);
+    write_turn(writer, turn);
+    encode_intra_blocks(writer, frame, recon, (x, y), (qs, &luma), predictors);
 }
 
 /// Where the four luma blocks of the macroblock at `(x, y)` of a plane `w` wide are (the plane's width as read,
@@ -3379,43 +3712,57 @@ fn field_vectors_cost(
     cost.lambda.saturating_mul(bits)
 }
 
-/// M6.663: a macroblock's four luma residual blocks against `pred_y` (16 x 16) for a frame (`field` false) or field
-/// DCT, quantised, with their cost by the trellis's measure ([`trellis::block_cost`]).
+/// A macroblock's four luma residual blocks against `pred_y` (16 x 16) for a frame (`field` false) or field DCT,
+/// quantised, with their cost by the trellis's measure ([`trellis::block_cost`], M6.663) when it is asked for
+/// (`weigh`; 0 otherwise).
 fn luma_residual(
     cur: &Frame420,
     pred_y: &[u8],
     (x, y): (usize, usize),
-    field: bool,
+    (field, weigh): (bool, bool),
     qs: u16,
 ) -> ([[i16; 64]; 4], f64) {
     let w = usize::from(cur.width);
     let mut cost = 0.0;
     let levels = luma_layout(field, w, (x, y)).map(|((pw, bx, by), (ps, px, py))| {
         let residual = residual_block(&cur.y, pw, bx, by, pred_y, ps, px, py);
-        let coeffs = forward_dct8x8_i16(&residual);
-        let levels = trellis::quantise_non_intra(&coeffs, qs);
-        cost += trellis::block_cost(&coeffs, &levels, qs, false);
+        let (levels, block) = quantise_weighed(&residual, qs, weigh);
+        cost += block;
         levels
     });
     (levels, cost)
 }
 
+/// A residual block's levels, with their cost by the trellis's measure when it is asked for (`weigh`; 0 otherwise).
+fn quantise_weighed(residual: &[i16; 64], qs: u16, weigh: bool) -> ([i16; 64], f64) {
+    let coeffs = dct::forward_dct8x8(residual);
+    let levels = trellis::quantise_non_intra(&coeffs, qs);
+    let cost = if weigh {
+        trellis::block_cost(&coeffs, &levels, qs, false)
+    } else {
+        0.0
+    };
+    (levels, cost)
+}
+
 /// The luma levels of a predicted macroblock and whether they are of a field DCT (only when `field`: an interlaced
-/// picture with the field tools), with their cost: the frame or field DCT whose levels cost less by the trellis's
-/// measure, their squared error plus lambda times their bits (M6.663; before, the fewer bits alone, which took the
-/// DCT that threw away more of the picture as readily as the one that coded it better).
+/// picture with the field tools), with their cost when it is asked for (`weigh`; 0 otherwise): the frame or field DCT
+/// whose levels cost less by the trellis's measure, their squared error plus lambda times their bits (M6.663; before,
+/// the fewer bits alone, which took the DCT that threw away more of the picture as readily as the one that coded it
+/// better).
 fn choose_luma(
     cur: &Frame420,
     pred_y: &[u8],
     (x, y): (usize, usize),
-    field: bool,
+    (field, weigh): (bool, bool),
     qs: u16,
 ) -> (bool, [[i16; 64]; 4], f64) {
-    let (frame_levels, frame_cost) = luma_residual(cur, pred_y, (x, y), false, qs);
+    let of = |field_dct: bool| luma_residual(cur, pred_y, (x, y), (field_dct, weigh || field), qs);
+    let (frame_levels, frame_cost) = of(false);
     if !field {
         return (false, frame_levels, frame_cost);
     }
-    let (field_levels, field_cost) = luma_residual(cur, pred_y, (x, y), true, qs);
+    let (field_levels, field_cost) = of(true);
     if field_cost < frame_cost {
         (true, field_levels, field_cost)
     } else {
@@ -3423,140 +3770,122 @@ fn choose_luma(
     }
 }
 
-/// M6.663: the two chroma residual blocks' cost by the trellis's measure.
-fn chroma_cost(cur: &Frame420, (x, y): (usize, usize), pred: &Prediction, qs: u16) -> f64 {
-    let cw = usize::from(cur.width) / 2;
-    [(&cur.cb, &pred.1), (&cur.cr, &pred.2)]
-        .iter()
-        .map(|(plane, pred)| {
-            let residual = residual_block(plane, cw, x / 2, y / 2, &pred[..], 8, 0, 0);
-            let coeffs = forward_dct8x8_i16(&residual);
-            let levels = trellis::quantise_non_intra(&coeffs, qs);
-            trellis::block_cost(&coeffs, &levels, qs, false)
-        })
-        .sum()
-}
-
-/// M6.663: what coding a macroblock from `pred` with vectors of `vector_bits` bits costs by the trellis's measure:
-/// its luma (the cheaper DCT when `field`) and chroma residuals plus lambda times the vectors' bits. Frame and field
-/// predictions are chosen between by it.
-fn prediction_cost(
+/// M6.663: a macroblock's levels from `pred` (as [`quantise_inter`]) and what coding it with vectors of `vector_bits`
+/// bits costs by the trellis's measure: its luma (the cheaper DCT when `field`) and chroma residuals plus lambda times
+/// the vectors' bits. Frame and field predictions are chosen between by it. M6.920: with the levels, so that the
+/// chosen prediction's are not made again.
+fn weigh_inter(
     cur: &Frame420,
     (x, y): (usize, usize),
     pred: &Prediction,
     vector_bits: u32,
     (field, qs): (bool, u16),
-) -> f64 {
-    let (_, _, luma) = choose_luma(cur, &pred.0, (x, y), field, qs);
-    luma + chroma_cost(cur, (x, y), pred, qs) + trellis::lambda(qs) * f64::from(vector_bits)
+) -> (InterLevels, f64) {
+    let (levels, cost) = inter_levels(cur, (x, y), pred, qs, (field, true));
+    let cost = cost + trellis::lambda(qs) * f64::from(vector_bits);
+    (levels, cost)
 }
 
-/// Whether the intra macroblock at `(x, y)` is cheaper transformed as two fields than as a frame (M6.371), by the
-/// trellis's measure (M6.663; before, by the bits of its levels alone).
-fn intra_field_dct(frame: &Frame420, x: usize, y: usize, qs: u16) -> bool {
+/// An intra macroblock's four luma blocks' levels, and whether they are of a field DCT.
+struct IntraLuma {
+    field_dct: bool,
+    levels: [[i16; 64]; 4],
+}
+
+/// The luma levels of the intra macroblock at `(x, y)`: with `field` (an interlaced picture with the field tools) as
+/// two fields when it is cheaper transformed so than as a frame (M6.371), by the trellis's measure (M6.663; before, by
+/// the bits of its levels alone).
+fn intra_luma(frame: &Frame420, (x, y): (usize, usize), (qs, field): (u16, bool)) -> IntraLuma {
     let w = usize::from(frame.width);
-    let cost = |field: bool| -> f64 {
-        luma_layout(field, w, (x, y))
-            .iter()
-            .map(|((pw, bx, by), _)| {
-                let coeffs = dct::forward_dct8x8(&block8x8(&frame.y, *pw, *bx, *by));
-                let levels = trellis::quantise_intra(&coeffs, qs);
-                trellis::block_cost(&coeffs, &levels, qs, true)
-            })
-            .sum()
+    let of = |field_dct: bool| -> ([[i16; 64]; 4], f64) {
+        let mut cost = 0.0;
+        let levels = luma_layout(field_dct, w, (x, y)).map(|((pw, bx, by), _)| {
+            let coeffs = dct::forward_dct8x8(&block8x8(&frame.y, pw, bx, by));
+            let levels = trellis::quantise_intra(&coeffs, qs);
+            if field {
+                cost += trellis::block_cost(&coeffs, &levels, qs, true);
+            }
+            levels
+        });
+        (levels, cost)
     };
-    cost(true) < cost(false)
+    let (levels, cost) = of(false);
+    if field {
+        let (by_fields, field_cost) = of(true);
+        if field_cost < cost {
+            return IntraLuma {
+                field_dct: true,
+                levels: by_fields,
+            };
+        }
+    }
+    IntraLuma {
+        field_dct: false,
+        levels,
+    }
 }
 
-#[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
+/// Writes the six blocks of the intra macroblock at `(x, y)`, its luma's levels `luma`, and reconstructs them into
+/// `recon`, its macroblock row's lines.
 fn encode_intra_blocks(
     writer: &mut BitWriter,
     frame: &Frame420,
-    recon: &mut Frame420,
-    x: usize,
-    y: usize,
-    qs: u16,
-    field_dct: bool,
+    recon: &mut Lines<'_>,
+    (x, y): (usize, usize),
+    (qs, luma): (u16, &IntraLuma),
     predictors: &mut Predictors,
 ) {
     let w = usize::from(frame.width);
     let cw = w / 2;
 
-    for ((plane_width, bx, by), _) in luma_layout(field_dct, w, (x, y)) {
+    for (((width, bx, by), _), levels) in luma_layout(luma.field_dct, w, (x, 0))
+        .into_iter()
+        .zip(&luma.levels)
+    {
         encode_intra_block(
             writer,
-            &frame.y,
-            plane_width,
-            bx,
-            by,
-            qs,
-            true,
+            levels,
+            (qs, true),
             &mut predictors.y,
-            &mut recon.y,
-            plane_width,
-            bx,
-            by,
+            (&mut *recon.y, width, bx, by),
         );
     }
-
-    encode_intra_block(
-        writer,
-        &frame.cb,
-        cw,
-        x / 2,
-        y / 2,
-        qs,
-        false,
-        &mut predictors.cb,
-        &mut recon.cb,
-        cw,
-        x / 2,
-        y / 2,
-    );
-    encode_intra_block(
-        writer,
-        &frame.cr,
-        cw,
-        x / 2,
-        y / 2,
-        qs,
-        false,
-        &mut predictors.cr,
-        &mut recon.cr,
-        cw,
-        x / 2,
-        y / 2,
-    );
+    for (plane, predictor, lines) in [
+        (&frame.cb, &mut predictors.cb, &mut *recon.cb),
+        (&frame.cr, &mut predictors.cr, &mut *recon.cr),
+    ] {
+        let coeffs = dct::forward_dct8x8(&block8x8(plane, cw, x / 2, y / 2));
+        let levels = trellis::quantise_intra(&coeffs, qs);
+        encode_intra_block(
+            writer,
+            &levels,
+            (qs, false),
+            predictor,
+            (lines, cw, x / 2, 0),
+        );
+    }
 }
 
-#[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
+/// Writes an intra block's `levels`, its DC from `predictor`, which becomes it, and reconstructs it at `(x, y)` of a
+/// plane `width` wide.
 fn encode_intra_block(
     writer: &mut BitWriter,
-    plane: &[u8],
-    width: usize,
-    x: usize,
-    y: usize,
-    qs: u16,
-    is_luma: bool,
+    levels: &[i16; 64],
+    (qs, is_luma): (u16, bool),
     predictor: &mut u16,
-    recon_plane: &mut [u8],
-    recon_width: usize,
-    recon_x: usize,
-    recon_y: usize,
+    (plane, width, x, y): (&mut [u8], usize, usize, usize),
 ) {
-    let samples = block8x8(plane, width, x, y);
-    let coeffs = dct::forward_dct8x8(&samples);
-    let levels = trellis::quantise_intra(&coeffs, qs);
-
     let dc = levels.first().copied().unwrap_or(0);
     let diff = i32::from(dc) - i32::from(*predictor);
     *predictor = u16::try_from(dc).unwrap_or(0);
 
     write_dc_diff(writer, diff, is_luma);
-    write_intra_ac(writer, &levels);
+    write_intra_ac(writer, levels);
 
-    let recon_block = quant::reconstruct_intra(&levels, qs);
-    copy_block8x8(recon_plane, recon_width, recon_x, recon_y, &recon_block);
+    // None of a picture that is not reconstructed.
+    if !plane.is_empty() {
+        copy_block8x8(plane, width, x, y, &quant::reconstruct_intra(levels, qs));
+    }
 }
 
 /// Map the internal block mask (bit i = block i) to the bitstream order (block 0 = bit 5).
@@ -3588,22 +3917,26 @@ fn search_fields(
         sad: 0,
     };
     let (whole_x, whole_y) = (frame.0 >> 1, frame.1 >> 1);
+    // M6.954: the vertical part stays in half the f_code's range (13818-2 7.6.3): it is kept doubled as the predictor
+    // of the vectors after it, which must lie in the whole range.
+    let down = coding.search.min((4i32 << (coding.f_code - 1)) - 1);
     for (parity, current) in current_fields.iter().enumerate() {
         let mut best: Option<(usize, (i32, i32, u32))> = None;
         for (select, reference) in reference_fields.iter().enumerate() {
             // A frame line `whole_y` away, from a line of this field to one of that field.
             let lines =
                 i32::try_from(parity).unwrap_or(0) + whole_y - i32::try_from(select).unwrap_or(0);
-            let start = (whole_x, lines.div_euclid(2));
+            let start = (whole_x, lines.div_euclid(2).clamp(-down, down));
             let found = motion::search_fast_rows(
                 current,
                 reference,
                 (x, y / 2, 8),
-                coding.search,
+                (coding.search, down),
                 &[start],
             );
             let found = if coding.half_pel {
-                motion::refine_half_rows(current, reference, (x, y / 2, 8), found, coding.search)
+                let range = (coding.search, down);
+                motion::refine_half_rows(current, reference, (x, y / 2, 8), found, range)
             } else {
                 (
                     found.0.saturating_mul(2),
@@ -3669,7 +4002,7 @@ fn encode_p_macroblock(
     writer: &mut BitWriter,
     cur: &Frame420,
     (reference, fields, temporal): (&Frame420, Option<&FieldSet>, (i32, i32)),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     x: usize,
     y: usize,
     coding: Coding,
@@ -3701,8 +4034,9 @@ fn encode_p_macroblock(
         },
     );
     // M12.36: each field predicted on its own when that codes better (it takes two vectors and their fields).
-    // M6.663: chosen by what each prediction costs to code ([`prediction_cost`]: the residual's error and bits and
+    // M6.663: chosen by what each prediction costs to code ([`weigh_inter`]: the residual's error and bits and
     // the vectors' bits), not by their SAD with a fixed allowance for the second vector.
+    let mut weighed = None;
     let field_motion = fields
         .map(|set| {
             let motion = search_fields((&set.current, &set.past), (x, y), coding, (mv_x, mv_y));
@@ -3719,66 +4053,48 @@ fn encode_p_macroblock(
             let frame = motion::predict(reference, x, y, mv_x, mv_y);
             let field = predict_fields(&set.past, (x, y), motion);
             let tools = (coding.field, qs);
-            prediction_cost(cur, (x, y), &field, field_bits, tools)
-                < prediction_cost(cur, (x, y), &frame, frame_bits, tools)
+            let (field_levels, field_cost) = weigh_inter(cur, (x, y), &field, field_bits, tools);
+            let (frame_levels, frame_cost) = weigh_inter(cur, (x, y), &frame, frame_bits, tools);
+            let by_fields = field_cost < frame_cost;
+            weighed = Some(if by_fields {
+                (field, field_levels)
+            } else {
+                (frame, frame_levels)
+            });
+            by_fields
         });
     let sad = field_motion.map_or(sad, |(_, motion)| motion.sad);
     let intra = motion::intra_cost(cur, x, y);
 
-    if intra.saturating_add(512) < sad {
+    if intra.saturating_add(coding.intra_handicap()) < sad {
         vlc::write_macroblock_address_increment_after(writer, *skipped);
         *skipped = 0;
-        vlc::write_p_macroblock_type(writer, vlc::PType::Intra);
-        let field_dct = coding.field && intra_field_dct(cur, x, y, qs);
+        let turn = predictors.turn(coding.code);
+        vlc::write_p_macroblock_type(writer, vlc::PType::Intra, turn.is_some());
+        let luma = intra_luma(cur, (x, y), (qs, coding.field));
         if coding.field {
-            writer.write_bits(u32::from(field_dct), 1); // dct_type
+            writer.write_bits(u32::from(luma.field_dct), 1); // dct_type
         }
+        write_turn(writer, turn);
 
         if !*prev_intra {
-            *predictors = Predictors::new(qs);
+            predictors.reset(qs);
         }
 
-        encode_intra_blocks(writer, cur, recon, x, y, qs, field_dct, predictors);
+        encode_intra_blocks(writer, cur, recon, (x, y), (qs, &luma), predictors);
 
         *prev_intra = true;
         *pmv = [(0, 0); 2];
         return (0, 0);
     }
 
-    let (pred_y, pred_cb, pred_cr) = match &field_motion {
-        Some((set, motion)) => predict_fields(&set.past, (x, y), motion),
-        None => motion::predict(reference, x, y, mv_x, mv_y),
-    };
-
-    let w = usize::from(cur.width);
-    let cw = w / 2;
-
     // An interlaced picture's macroblock transforms its residual as two fields when they are closer (M6.371).
-    let (field_dct, luma_levels, _) = choose_luma(cur, &pred_y, (x, y), coding.field, qs);
-    let layout = luma_layout(field_dct, w, (x, y));
-    let [levels0, levels1, levels2, levels3] = luma_levels;
-    let levels4 = quantise_residual_block(&cur.cb, cw, x / 2, y / 2, &pred_cb, 8, 0, 0, qs);
-    let levels5 = quantise_residual_block(&cur.cr, cw, x / 2, y / 2, &pred_cr, 8, 0, 0, qs);
-
-    let mut cbp = 0u8;
-    if levels0.iter().any(|&level| level != 0) {
-        cbp |= 1;
-    }
-    if levels1.iter().any(|&level| level != 0) {
-        cbp |= 2;
-    }
-    if levels2.iter().any(|&level| level != 0) {
-        cbp |= 4;
-    }
-    if levels3.iter().any(|&level| level != 0) {
-        cbp |= 8;
-    }
-    if levels4.iter().any(|&level| level != 0) {
-        cbp |= 16;
-    }
-    if levels5.iter().any(|&level| level != 0) {
-        cbp |= 32;
-    }
+    let (prediction, levels) = weighed.unwrap_or_else(|| {
+        let prediction = motion::predict(reference, x, y, mv_x, mv_y);
+        let levels = quantise_inter(cur, (x, y), &prediction, qs, coding.field);
+        (prediction, levels)
+    });
+    let (cbp, field_dct) = (levels.cbp, levels.field_dct);
 
     // A skipped macroblock (P picture): no motion and no coefficients, so the decoder copies the reference at the same
     // place, resets the motion vector predictors to zero (13818-2 7.6.6.2) and the DC predictors (7.2.1); the
@@ -3790,23 +4106,37 @@ fn encode_p_macroblock(
         vlc::write_macroblock_address_increment_after(writer, *skipped);
         *skipped = 0;
 
-        // Syntax order (13818-2 §6.2.5): macroblock_modes, motion_vectors, coded_block_pattern, blocks.
-        if cbp != 0 {
-            vlc::write_p_macroblock_type(writer, vlc::PType::McCoded);
+        // M6.952: coded without motion, a macroblock has a type of its own, which leaves its vector out; the predictors
+        // become zero, as after the zero vector (13818-2 7.6.3.4).
+        let still = cbp != 0 && field_motion.is_none() && (mv_x, mv_y) == (0, 0);
+        let kind = match (still, cbp) {
+            (true, _) => vlc::PType::NoMcCoded,
+            (false, 0) => vlc::PType::McNotCoded,
+            (false, _) => vlc::PType::McCoded,
+        };
+        let turn = if cbp != 0 {
+            predictors.turn(coding.code)
         } else {
-            vlc::write_p_macroblock_type(writer, vlc::PType::McNotCoded);
-        }
+            None
+        };
+        // Syntax order (13818-2 §6.2.5): macroblock_modes, quantiser_scale_code, motion_vectors, coded_block_pattern,
+        // blocks.
+        vlc::write_p_macroblock_type(writer, kind, turn.is_some());
         if coding.field {
             // frame_motion_type: field-based (01) or frame-based (10) prediction (13818-2 table 6-17); then dct_type
             // when coded.
-            writer.write_bits(if field_motion.is_some() { 1 } else { 2 }, 2);
+            if !still {
+                writer.write_bits(if field_motion.is_some() { 1 } else { 2 }, 2);
+            }
             if cbp != 0 {
                 writer.write_bits(u32::from(field_dct), 1);
             }
             uses.note(field_motion.is_some() || (cbp != 0 && field_dct));
         }
+        write_turn(writer, turn);
 
         match &field_motion {
+            None if still => *pmv = [(0, 0); 2],
             // Two field vectors, each after its field select bit; a vertical component is predicted from half its
             // predictor and kept doubled (13818-2 7.6.3.1).
             Some((_, motion)) => write_field_vectors(writer, motion, pmv, f_code),
@@ -3826,64 +4156,7 @@ fn encode_p_macroblock(
         }
     }
 
-    for (index, (((pw, bx, by), (ps, px, py)), levels)) in layout
-        .iter()
-        .zip([&levels0, &levels1, &levels2, &levels3])
-        .enumerate()
-    {
-        let coded = cbp & (1 << index) != 0;
-        if coded {
-            write_non_intra_block(writer, levels);
-        }
-        reconstruct_inter_block(
-            &mut recon.y,
-            *pw,
-            *bx,
-            *by,
-            &pred_y,
-            *ps,
-            *px,
-            *py,
-            coded.then_some(levels),
-            qs,
-        );
-    }
-
-    if cbp & 16 != 0 {
-        write_non_intra_block(writer, &levels4);
-        reconstruct_inter_block(
-            &mut recon.cb,
-            cw,
-            x / 2,
-            y / 2,
-            &pred_cb,
-            8,
-            0,
-            0,
-            Some(&levels4),
-            qs,
-        );
-    } else {
-        reconstruct_inter_block(&mut recon.cb, cw, x / 2, y / 2, &pred_cb, 8, 0, 0, None, qs);
-    }
-
-    if cbp & 32 != 0 {
-        write_non_intra_block(writer, &levels5);
-        reconstruct_inter_block(
-            &mut recon.cr,
-            cw,
-            x / 2,
-            y / 2,
-            &pred_cr,
-            8,
-            0,
-            0,
-            Some(&levels5),
-            qs,
-        );
-    } else {
-        reconstruct_inter_block(&mut recon.cr, cw, x / 2, y / 2, &pred_cr, 8, 0, 0, None, qs);
-    }
+    write_inter_blocks(writer, recon, x, &prediction, &levels, qs);
 
     *prev_intra = false;
     // The next picture's searches start from a frame vector: a field-predicted macroblock's top field's.
@@ -3936,7 +4209,7 @@ fn encode_b_macroblock(
         Option<&FieldSet>,
         ((i32, i32), (i32, i32)),
     ),
-    recon: &mut Frame420,
+    recon: &mut Lines<'_>,
     (x, y): (usize, usize),
     coding: Coding,
     predictors: &mut Predictors,
@@ -4001,17 +4274,34 @@ fn encode_b_macroblock(
     let sad_interpolated = sad_both
         .saturating_add(forward_cost.of(both_forward))
         .saturating_add(backward_cost.of(both_backward));
+    // M6.950: and, where bits are scarce, what a prediction of another kind than the last macroblock's costs.
+    let last_mode = state.last.map(|(mode, _, _)| mode);
+    let turn = |mode: BPrediction| {
+        if last_mode == Some(mode) {
+            0
+        } else {
+            coding.scarce_bits(TURN_BITS)
+        }
+    };
     let mut candidates = vec![
-        (BPrediction::Interpolated, false, sad_interpolated),
+        (
+            BPrediction::Interpolated,
+            false,
+            sad_interpolated.saturating_add(turn(BPrediction::Interpolated)),
+        ),
         (
             BPrediction::Forward,
             false,
-            sad_forward.saturating_add(forward_cost.of((fx, fy))),
+            sad_forward
+                .saturating_add(forward_cost.of((fx, fy)))
+                .saturating_add(turn(BPrediction::Forward)),
         ),
         (
             BPrediction::Backward,
             false,
-            sad_backward.saturating_add(backward_cost.of((bx, by))),
+            sad_backward
+                .saturating_add(backward_cost.of((bx, by)))
+                .saturating_add(turn(BPrediction::Backward)),
         ),
     ];
     // M12.36: the same three as field predictions, each field of the macroblock from either field of a reference.
@@ -4063,7 +4353,8 @@ fn encode_b_macroblock(
             .min_by_key(|candidate| candidate.2)
     };
     // M6.663: the closest frame prediction and the closest field prediction by their SAD and vectors, then the one
-    // that costs less to code ([`prediction_cost`]).
+    // that costs less to code ([`weigh_inter`]).
+    let mut weighed = None;
     let (mode, by_fields, sad) = match (best_of(false), best_of(true), &field) {
         (Some(frame_best), Some(field_best), Some((forward_field, backward_field, (both, _)))) => {
             let delta = |vector: (i32, i32), pmv: (i32, i32)| {
@@ -4093,11 +4384,14 @@ fn encode_b_macroblock(
                 BPrediction::Backward => (backward_field.1, backward_bits),
             };
             let tools = (coding.field, qs);
-            if prediction_cost(cur, (x, y), &fields_prediction, field_bits, tools)
-                < prediction_cost(cur, (x, y), &frame, frame_bits, tools)
-            {
+            let (field_levels, field_cost) =
+                weigh_inter(cur, (x, y), &fields_prediction, field_bits, tools);
+            let (frame_levels, frame_cost) = weigh_inter(cur, (x, y), &frame, frame_bits, tools);
+            if field_cost < frame_cost {
+                weighed = Some(field_levels);
                 field_best
             } else {
+                weighed = Some(frame_levels);
                 frame_best
             }
         }
@@ -4105,18 +4399,18 @@ fn encode_b_macroblock(
         _ => (BPrediction::Forward, false, sad_forward),
     };
 
-    if motion::intra_cost(cur, x, y).saturating_add(512) < sad {
+    if motion::intra_cost(cur, x, y).saturating_add(coding.intra_handicap()) < sad {
         vlc::write_macroblock_address_increment_after(writer, state.skipped);
         state.skipped = 0;
         vlc::write_b_macroblock_type(writer, vlc::BType::Intra);
-        let field_dct = coding.field && intra_field_dct(cur, x, y, qs);
+        let luma = intra_luma(cur, (x, y), (qs, coding.field));
         if coding.field {
-            writer.write_bits(u32::from(field_dct), 1); // dct_type
+            writer.write_bits(u32::from(luma.field_dct), 1); // dct_type
         }
         if !state.prev_intra {
-            *predictors = Predictors::new(qs);
+            predictors.reset(qs);
         }
-        encode_intra_blocks(writer, cur, recon, x, y, qs, field_dct, predictors);
+        encode_intra_blocks(writer, cur, recon, (x, y), (qs, &luma), predictors);
         state.prev_intra = true;
         state.pmv_forward = [(0, 0); 2];
         state.pmv_backward = [(0, 0); 2];
@@ -4142,7 +4436,8 @@ fn encode_b_macroblock(
         (None, BPrediction::Backward) => backward,
         (None, BPrediction::Interpolated) => interpolated,
     };
-    let levels = quantise_inter(cur, (x, y), &prediction, qs, coding.field);
+    let levels =
+        weighed.unwrap_or_else(|| quantise_inter(cur, (x, y), &prediction, qs, coding.field));
 
     // Only a frame prediction is repeated by a skipped macroblock here: one after a field-predicted macroblock is coded.
     let repeats = field.is_none() && state.last == Some((mode, vector_forward, vector_backward));
@@ -4199,7 +4494,7 @@ fn encode_b_macroblock(
             vlc::write_coded_block_pattern(writer, reverse_cbp(levels.cbp));
         }
     }
-    write_inter_blocks(writer, recon, (x, y), &prediction, &levels, qs);
+    write_inter_blocks(writer, recon, x, &prediction, &levels, qs);
     state.prev_intra = false;
     state.last = field
         .is_none()
@@ -4247,38 +4542,54 @@ fn quantise_inter(
     qs: u16,
     field: bool,
 ) -> InterLevels {
-    let w = usize::from(cur.width);
-    let cw = w / 2;
-    let (field_dct, luma, _) = choose_luma(cur, &prediction.0, (x, y), field, qs);
-    let cb = quantise_residual_block(&cur.cb, cw, x / 2, y / 2, &prediction.1, 8, 0, 0, qs);
-    let cr = quantise_residual_block(&cur.cr, cw, x / 2, y / 2, &prediction.2, 8, 0, 0, qs);
+    inter_levels(cur, (x, y), prediction, qs, (field, false)).0
+}
+
+/// [`quantise_inter`] with the levels' cost by the trellis's measure when it is asked for (`weigh`).
+fn inter_levels(
+    cur: &Frame420,
+    (x, y): (usize, usize),
+    prediction: &Prediction,
+    qs: u16,
+    (field, weigh): (bool, bool),
+) -> (InterLevels, f64) {
+    let cw = usize::from(cur.width) / 2;
+    let (field_dct, luma, luma_cost) = choose_luma(cur, &prediction.0, (x, y), (field, weigh), qs);
+    let chroma = |plane: &[u8], prediction: &[u8; 64]| {
+        let residual = residual_block(plane, cw, x / 2, y / 2, prediction, 8, 0, 0);
+        quantise_weighed(&residual, qs, weigh)
+    };
+    let (cb, cb_cost) = chroma(&cur.cb, &prediction.1);
+    let (cr, cr_cost) = chroma(&cur.cr, &prediction.2);
     let mut cbp = 0u8;
     for (index, block) in luma.iter().chain([&cb, &cr]).enumerate() {
         if block.iter().any(|&level| level != 0) {
             cbp |= 1 << index;
         }
     }
-    InterLevels {
+    let levels = InterLevels {
         field_dct,
         luma,
         cb,
         cr,
         cbp,
-    }
+    };
+    (levels, luma_cost + (cb_cost + cr_cost))
 }
 
-/// Writes the coded blocks of a non-intra macroblock and reconstructs it from `prediction` into `recon`.
+/// Writes the coded blocks of a non-intra macroblock `x` samples from the left and reconstructs it from `prediction`
+/// into `recon`, its macroblock row's lines.
 fn write_inter_blocks(
     writer: &mut BitWriter,
-    recon: &mut Frame420,
-    (x, y): (usize, usize),
+    recon: &mut Lines<'_>,
+    x: usize,
     prediction: &Prediction,
     levels: &InterLevels,
     qs: u16,
 ) {
-    let w = usize::from(recon.width);
+    let w = recon.width;
     let cw = w / 2;
-    let layout = luma_layout(levels.field_dct, w, (x, y));
+    let layout = luma_layout(levels.field_dct, w, (x, 0));
     for (index, (((pw, bx, by), (ps, px, py)), block)) in
         layout.iter().zip(&levels.luma).enumerate()
     {
@@ -4286,8 +4597,11 @@ fn write_inter_blocks(
         if coded {
             write_non_intra_block(writer, block);
         }
+        if !recon.kept() {
+            continue;
+        }
         reconstruct_inter_block(
-            &mut recon.y,
+            recon.y,
             *pw,
             *bx,
             *by,
@@ -4299,19 +4613,23 @@ fn write_inter_blocks(
             qs,
         );
     }
+    let kept = recon.kept();
     for (bit, block, plane, pred) in [
-        (16u8, &levels.cb, &mut recon.cb, &prediction.1),
-        (32u8, &levels.cr, &mut recon.cr, &prediction.2),
+        (16u8, &levels.cb, &mut *recon.cb, &prediction.1),
+        (32u8, &levels.cr, &mut *recon.cr, &prediction.2),
     ] {
         let coded = levels.cbp & bit != 0;
         if coded {
             write_non_intra_block(writer, block);
         }
+        if !kept {
+            continue;
+        }
         reconstruct_inter_block(
             plane,
             cw,
             x / 2,
-            y / 2,
+            0,
             pred,
             8,
             0,
@@ -4322,32 +4640,35 @@ fn write_inter_blocks(
     }
 }
 
+/// The eight samples of `plane` (`width` wide) from `(x, y)` on; `None` when it ends before them.
+#[inline(always)]
+fn row8(plane: &[u8], width: usize, x: usize, y: usize) -> Option<&[u8; 8]> {
+    let start = y.checked_mul(width)?.checked_add(x)?;
+    plane.get(start..)?.first_chunk()
+}
+
+/// [`row8`] to write to.
+#[inline(always)]
+fn row8_mut(plane: &mut [u8], width: usize, x: usize, y: usize) -> Option<&mut [u8; 8]> {
+    let start = y.checked_mul(width)?.checked_add(x)?;
+    plane.get_mut(start..)?.first_chunk_mut()
+}
+
+/// The 8 x 8 block at `(x, y)` of a plane (the encoder's blocks lie inside their planes: [`validate_frame`]).
 fn block8x8(plane: &[u8], width: usize, x: usize, y: usize) -> [u8; 64] {
     let mut block = [0u8; 64];
-
-    for row in 0..8 {
-        for col in 0..8 {
-            let index = (y + row).saturating_mul(width).saturating_add(x + col);
-            if let Some(value) = plane.get(index).copied()
-                && let Some(slot) = block.get_mut(row * 8 + col)
-            {
-                *slot = value;
-            }
+    for (row, slot) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        if let Some(line) = row8(plane, width, x, y + row) {
+            *slot = *line;
         }
     }
-
     block
 }
 
 fn copy_block8x8(plane: &mut [u8], width: usize, x: usize, y: usize, block: &[u8; 64]) {
-    for row in 0..8 {
-        for col in 0..8 {
-            let index = (y + row).saturating_mul(width).saturating_add(x + col);
-            if let Some(value) = block.get(row * 8 + col).copied()
-                && let Some(slot) = plane.get_mut(index)
-            {
-                *slot = value;
-            }
+    for (row, line) in block.as_chunks::<8>().0.iter().enumerate() {
+        if let Some(slot) = row8_mut(plane, width, x, y + row) {
+            *slot = *line;
         }
     }
 }
@@ -4364,41 +4685,18 @@ fn residual_block(
     pred_y: usize,
 ) -> [i16; 64] {
     let mut residual = [0i16; 64];
-
-    for row in 0..8 {
-        for col in 0..8 {
-            let orig_index = (y + row).saturating_mul(width).saturating_add(x + col);
-            let pred_index = (pred_y + row)
-                .saturating_mul(pred_stride)
-                .saturating_add(pred_x + col);
-
-            let o = i16::from(orig.get(orig_index).copied().unwrap_or(0));
-            let p = i16::from(pred.get(pred_index).copied().unwrap_or(0));
-
-            if let Some(slot) = residual.get_mut(row * 8 + col) {
-                *slot = o - p;
-            }
+    for (row, slots) in residual.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let (Some(line), Some(predicted)) = (
+            row8(orig, width, x, y + row),
+            row8(pred, pred_stride, pred_x, pred_y + row),
+        ) else {
+            continue;
+        };
+        for ((slot, &sample), &predicted) in slots.iter_mut().zip(line).zip(predicted) {
+            *slot = i16::from(sample) - i16::from(predicted);
         }
     }
-
     residual
-}
-
-#[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
-fn quantise_residual_block(
-    orig: &[u8],
-    width: usize,
-    x: usize,
-    y: usize,
-    pred: &[u8],
-    pred_stride: usize,
-    pred_x: usize,
-    pred_y: usize,
-    qs: u16,
-) -> [i16; 64] {
-    let residual = residual_block(orig, width, x, y, pred, pred_stride, pred_x, pred_y);
-    let coeffs = forward_dct8x8_i16(&residual);
-    trellis::quantise_non_intra(&coeffs, qs)
 }
 
 #[allow(clippy::too_many_arguments)] // TODO: group into a context struct (tech debt)
@@ -4414,29 +4712,24 @@ fn reconstruct_inter_block(
     levels: Option<&[i16; 64]>,
     qs: u16,
 ) {
-    let residual = levels.map(|l| quant::reconstruct_residual(l, qs));
-
+    let residual = levels.map(|levels| quant::reconstruct_residual(levels, qs));
     for row in 0..8 {
-        for col in 0..8 {
-            let pred_index = (pred_y + row)
-                .saturating_mul(pred_stride)
-                .saturating_add(pred_x + col);
-            let p = i32::from(pred.get(pred_index).copied().unwrap_or(0));
-
-            let r = if let Some(ref res) = residual {
-                res.get(row * 8 + col).copied().unwrap_or(0)
-            } else {
-                0
-            };
-
-            let value = (p + r).clamp(0, 255);
-            let index = (recon_y + row)
-                .saturating_mul(recon_width)
-                .saturating_add(recon_x + col);
-
-            if let Some(slot) = recon_plane.get_mut(index) {
-                *slot = u8::try_from(value).unwrap_or(0);
-            }
+        let (Some(predicted), Some(slots)) = (
+            row8(pred, pred_stride, pred_x, pred_y + row),
+            row8_mut(recon_plane, recon_width, recon_x, recon_y + row),
+        ) else {
+            continue;
+        };
+        let Some(residual) = residual
+            .as_ref()
+            .and_then(|residual| residual.as_chunks::<8>().0.get(row))
+        else {
+            *slots = *predicted;
+            continue;
+        };
+        for ((slot, &predicted), &rest) in slots.iter_mut().zip(predicted).zip(residual) {
+            // Between 0 and 255: nothing is lost.
+            *slot = (i32::from(predicted) + rest).clamp(0, 255) as u8;
         }
     }
 }
@@ -4517,74 +4810,6 @@ fn write_coefficients(
     vlc::write_end_of_block_in(writer, table);
 }
 
-fn build_cos_table() -> [[f64; 8]; 8] {
-    let mut table = [[0.0f64; 8]; 8];
-
-    for freq in 0..8 {
-        for sample in 0..8 {
-            let angle = (2 * sample + 1) as f64 * freq as f64 * std::f64::consts::PI / 16.0;
-            if let Some(row) = table.get_mut(freq)
-                && let Some(cell) = row.get_mut(sample)
-            {
-                *cell = angle.cos();
-            }
-        }
-    }
-
-    table
-}
-
-fn cos_table() -> &'static [[f64; 8]; 8] {
-    COS_TABLE.get_or_init(build_cos_table)
-}
-
-fn forward_dct8x8_i16(samples: &[i16; 64]) -> [f64; 64] {
-    let cos = cos_table();
-    let mut temp = [0.0f64; 64];
-
-    for row in 0..8 {
-        for freq_h in 0..8 {
-            let sum = (0..8).fold(0.0f64, |acc, x| {
-                let sample = samples.get(row * 8 + x).copied().unwrap_or(0);
-                let c = cos
-                    .get(freq_h)
-                    .and_then(|r| r.get(x))
-                    .copied()
-                    .unwrap_or(0.0);
-                acc + f64::from(sample) * c
-            });
-
-            let scale = if freq_h == 0 { 0.5 * INV_SQRT2 } else { 0.5 };
-            if let Some(slot) = temp.get_mut(row * 8 + freq_h) {
-                *slot = sum * scale;
-            }
-        }
-    }
-
-    let mut out = [0.0f64; 64];
-
-    for col in 0..8 {
-        for freq_v in 0..8 {
-            let sum = (0..8).fold(0.0f64, |acc, y| {
-                let t = temp.get(y * 8 + col).copied().unwrap_or(0.0);
-                let c = cos
-                    .get(freq_v)
-                    .and_then(|r| r.get(y))
-                    .copied()
-                    .unwrap_or(0.0);
-                acc + t * c
-            });
-
-            let scale = if freq_v == 0 { 0.5 * INV_SQRT2 } else { 0.5 };
-            if let Some(slot) = out.get_mut(freq_v * 8 + col) {
-                *slot = sum * scale;
-            }
-        }
-    }
-
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::{empty_frame, encode_slices};
@@ -4608,10 +4833,10 @@ mod tests {
     }
 
     #[test]
-    fn slices_on_several_threads_are_the_same_as_on_one() -> Result<(), crate::EncodeError> {
+    fn slices_on_several_threads_are_the_same_as_on_one() {
         let first = picture(0);
         let second = picture(3);
-        let encode = |frame: &Frame420, reference: Option<&Frame420>, workers: usize| {
+        let encode = |frame: &Frame420, reference: Option<&Frame420>, several: bool| {
             let mut recon = empty_frame(frame.width, frame.height);
             let mut out = Vec::new();
             let coding = super::Coding {
@@ -4625,22 +4850,32 @@ mod tests {
             };
             let refs =
                 reference.map_or(super::Refs::None, |frame| super::Refs::Forward(frame, None));
-            encode_slices(frame, (refs, &[]), &mut recon, (coding, workers), &mut out)
-                .map(|_| (out, recon))
+            encode_slices(
+                frame,
+                (refs, &[]),
+                &mut recon,
+                (coding, None, several),
+                &mut out,
+            );
+            (out, recon)
         };
-        let (intra, intra_recon) = encode(&first, None, 1)?;
-        for workers in [2, 7, 30] {
-            let (bytes, recon) = encode(&first, None, workers)?;
-            assert_eq!(bytes, intra, "intra, {workers} threads");
-            assert_eq!(recon, intra_recon, "intra recon, {workers} threads");
+        let intra = encode(&first, None, false);
+        let inter = encode(&second, Some(&intra.1), false);
+        assert!(intra.0.len() > 1000 && inter.0.len() > 1000);
+        for threads in [1, 2, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let (intra_again, inter_again) = pool.install(|| {
+                (
+                    encode(&first, None, true),
+                    encode(&second, Some(&intra.1), true),
+                )
+            });
+            assert!(intra_again == intra, "intra, {threads} threads");
+            assert!(inter_again == inter, "P, {threads} threads");
         }
-        let (inter, inter_recon) = encode(&second, Some(&intra_recon), 1)?;
-        for workers in [2, 7, 30] {
-            let (bytes, recon) = encode(&second, Some(&intra_recon), workers)?;
-            assert_eq!(bytes, inter, "P, {workers} threads");
-            assert_eq!(recon, inter_recon, "P recon, {workers} threads");
-        }
-        Ok(())
     }
 
     /// M6.663: a field prediction's vectors cost two field select bits and each field's vector against its
@@ -4668,6 +4903,51 @@ mod tests {
         assert!(super::field_vectors_cost(&motion, [(2, 0), (0, 0)], &cost) > 18);
     }
 
+    /// M6.954: a field vector's vertical part stays in half the f_code's range (13818-2 7.6.3), however far the fields
+    /// moved: doubled, it predicts the next vector, and past the range a decoder took that one from the wrong place.
+    #[test]
+    fn field_vectors_stay_in_half_the_range() {
+        // Smooth enough for the search to walk to the place.
+        let wave = |x: usize, y: usize| {
+            let (x, y) = (x as f64, y as f64);
+            (128.0 + 45.0 * (x / 9.0).sin() + 60.0 * (y / 14.0).sin()).round() as u8
+        };
+        // Each field `moved` field lines down from where the reference has it.
+        let fields = |moved: usize| {
+            let mut frame = empty_frame(64, 128);
+            for (index, sample) in frame.y.iter_mut().enumerate() {
+                *sample = wave(index % 64, index / 64 + 2 * moved);
+            }
+            [
+                crate::motion::field(&frame, 0),
+                crate::motion::field(&frame, 1),
+            ]
+        };
+        let reference = fields(0);
+        // The search's frame vector, in half pixels, is at most its 15 pixels; f_code 2 holds -32 to 31 half pixels, and
+        // half of it -16 to 15.
+        for (moved, found) in [(5, Some(10)), (7, Some(14)), (8, None), (12, None)] {
+            let coding = super::Coding {
+                code: 8,
+                qs: 16,
+                f_code: 2,
+                search: 15,
+                half_pel: true,
+                field: true,
+                between: (0, 0),
+            };
+            let frame = (0, i32::try_from(4 * moved).unwrap().min(30));
+            let motion =
+                super::search_fields((&fields(moved), &reference), (16, 48), coding, frame);
+            for (_, down) in motion.vectors {
+                assert!((-16..=15).contains(&down), "{moved}: {motion:?}");
+                if let Some(found) = found {
+                    assert_eq!((down, motion.sad), (found, 0), "{moved}: {motion:?}");
+                }
+            }
+        }
+    }
+
     /// A 16 x 16 picture of `sample(x, y)`.
     fn macroblock(sample: impl Fn(usize, usize) -> u8) -> Frame420 {
         let mut frame = empty_frame(16, 16);
@@ -4686,13 +4966,16 @@ mod tests {
             macroblock(|x, y| if y % 2 == 0 { 60 } else { 180 } + u8::try_from(x).unwrap_or(0));
         let smooth = macroblock(|x, y| u8::try_from(40 + y * 8 + x).unwrap_or(0));
         let flat = [120u8; 256];
-        let (field_dct, _, field_cost) = super::choose_luma(&fields, &flat, (0, 0), true, 8);
+        let (field_dct, _, field_cost) =
+            super::choose_luma(&fields, &flat, (0, 0), (true, true), 8);
         assert!(field_dct);
-        let (frame_dct, _, frame_cost) = super::choose_luma(&fields, &flat, (0, 0), false, 8);
+        let (frame_dct, _, frame_cost) =
+            super::choose_luma(&fields, &flat, (0, 0), (false, true), 8);
         assert!(!frame_dct);
         assert!(field_cost < frame_cost, "{field_cost} {frame_cost}");
-        assert!(!super::choose_luma(&smooth, &flat, (0, 0), true, 8).0);
-        assert!(super::intra_field_dct(&fields, 0, 0, 8));
-        assert!(!super::intra_field_dct(&smooth, 0, 0, 8));
+        assert!(!super::choose_luma(&smooth, &flat, (0, 0), (true, true), 8).0);
+        assert!(super::intra_luma(&fields, (0, 0), (8, true)).field_dct);
+        assert!(!super::intra_luma(&fields, (0, 0), (8, false)).field_dct);
+        assert!(!super::intra_luma(&smooth, (0, 0), (8, true)).field_dct);
     }
 }

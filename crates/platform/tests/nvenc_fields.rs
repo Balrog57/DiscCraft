@@ -1,11 +1,13 @@
 //! M12.51: NVIDIA's encoder, through its own interface, codes an interlaced format's frames as fields: a packet a
 //! frame holding its two field pictures (two access unit delimiters), the parameter sets saying fields may be coded,
-//! the first field the top one or the bottom one as asked, and a key frame at each GOP. It runs only where an NVIDIA
-//! encoder codes fields (NVIDIA offers it on Blackwell cards); elsewhere it says why and passes.
+//! the first field the top one or the bottom one as asked, a key frame at each GOP, and (M6.933) nothing about a
+//! player's buffer. It runs only where an NVIDIA encoder codes fields (NVIDIA offers it on Blackwell cards); elsewhere it
+//! says why and passes.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use disccraft_platform::{HwCodec, HwVideoConfig, HwVideoEncoder};
+use disccraft_transcode::h264_hrd::{buffer_said, parameter_set};
 use disccraft_transcode::h264_sps::{first_in_annex_b, top_field_first_in_annex_b};
 
 /// A 1920 x 1080 NV12 frame: a luma ramp moved by `frame`, grey chroma.
@@ -65,6 +67,17 @@ fn nvidia_codes_each_frame_as_its_two_fields() {
         assert_eq!(keys, vec![0, 12, 24]);
         for packet in &packets {
             assert_eq!(delimiters(&packet.data), 2, "two field pictures a frame");
+        }
+        // M6.933: it says nothing of a player's buffer (the disc's writer does): no HRD parameters, no buffering period
+        // and no picture timing messages.
+        let set = parameter_set(&packets[0].data).expect("a parameter set the disc's writer takes");
+        assert_eq!(buffer_said(&set), None);
+        for packet in &packets {
+            let said = packet
+                .data
+                .windows(5)
+                .any(|start| matches!(start, [0, 0, 1, header, 0 | 1] if header & 0x1f == 6));
+            assert!(!said, "a message of the buffer");
         }
         let sps = first_in_annex_b(&packets[0].data).expect("parameter sets before the first IDR");
         assert!(!sps.frame_mbs_only);

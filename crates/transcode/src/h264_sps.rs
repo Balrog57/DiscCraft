@@ -52,6 +52,30 @@ pub struct SliceSyntax {
 }
 
 impl Sps {
+    /// M6.993: whether a disc's video can go on with a stream that has `next` where it starts anew, at an IDR picture: the
+    /// pictures are of one size, shape, rate and kind. (Those of two encoders, or of two settings of one, differ in the
+    /// rest: the profile and level, what is referred to, how the pictures are numbered.)
+    #[must_use]
+    pub fn goes_on_with(&self, next: &Self) -> bool {
+        let of = |sps: &Self| {
+            (
+                (sps.width, sps.height, sps.shown),
+                (sps.frame_mbs_only, sps.yuv420_8bit, sps.full_range),
+            )
+        };
+        // Two ratios.
+        let same = |(a, b): (u32, u32), (c, d): (u32, u32)| {
+            u64::from(a) * u64::from(d) == u64::from(b) * u64::from(c)
+        };
+        let shape = |sps: &Self| sps.pixel_aspect.unwrap_or((1, 1));
+        of(self) == of(next)
+            && same(shape(self), shape(next))
+            && self
+                .timing
+                .zip(next.timing)
+                .is_none_or(|(own, next)| same(own, next))
+    }
+
     /// Frames a second, when the stream says its timing.
     #[must_use]
     pub fn frame_rate(&self) -> Option<f64> {
@@ -70,7 +94,11 @@ struct Extras {
     full_range: bool,
     matrix: Option<u8>,
     pic_timing: Option<(u8, u8)>,
+    /// M6.1034: the highest rate of the HRD parameters ([`max_rate`]).
+    max_rate: Option<u64>,
     mbaff: bool,
+    /// M6.931: where `nal_hrd_parameters_present_flag` is ([`hrd_place`]).
+    hrd_at: Option<usize>,
 }
 
 /// The pixel shapes of `aspect_ratio_idc` 1 to 16 (Table E-1).
@@ -136,23 +164,23 @@ fn read_extras(bits: &mut Bits<'_>, frame_mbs_only: bool, extras: &mut Extras) -
         extras.timing = Some((bits.read(32)?, bits.read(32)?));
         let _fixed_frame_rate = bits.read(1)?;
     }
-    extras.pic_timing = read_pic_timing(bits)?;
+    extras.hrd_at = Some(bits.passed);
+    extras.pic_timing = read_pic_timing(bits, &mut extras.max_rate)?;
     Some(())
 }
 
 /// M6.645: reads on from the VUI's timing: the HRD parameters (their delays' bits) and whether pictures say how
-/// they are shown ([`Sps::pic_timing`]).
-fn read_pic_timing(bits: &mut Bits<'_>) -> Option<Option<(u8, u8)>> {
-    let nal = if bits.read(1)? == 1 {
-        Some(hrd_delays(bits)?)
-    } else {
-        None
+/// they are shown ([`Sps::pic_timing`]). The highest rate they say goes to `max_rate`.
+fn read_pic_timing(bits: &mut Bits<'_>, max_rate: &mut Option<u64>) -> Option<Option<(u8, u8)>> {
+    let mut hrd = || -> Option<Option<(u8, u8)>> {
+        if bits.read(1)? == 0 {
+            return Some(None);
+        }
+        let (delays, rate) = hrd_parameters(bits)?;
+        *max_rate = (*max_rate).max(Some(rate));
+        Some(Some(delays))
     };
-    let vcl = if bits.read(1)? == 1 {
-        Some(hrd_delays(bits)?)
-    } else {
-        None
-    };
+    let (nal, vcl) = (hrd()?, hrd()?);
     if nal.is_some() || vcl.is_some() {
         let _low_delay = bits.read(1)?;
     }
@@ -162,15 +190,18 @@ fn read_pic_timing(bits: &mut Bits<'_>) -> Option<Option<(u8, u8)>> {
 /// The most coded picture buffer specifications HRD parameters have (`cpb_cnt_minus1` up to 31, E.2.2).
 const MAX_CPB_COUNT: u32 = 32;
 
-/// Reads HRD parameters (E.1.2): the bits of `cpb_removal_delay` and of `dpb_output_delay`.
-fn hrd_delays(bits: &mut Bits<'_>) -> Option<(u8, u8)> {
+/// Reads HRD parameters (E.1.2): the bits of `cpb_removal_delay` and of `dpb_output_delay`, and the highest bit rate.
+fn hrd_parameters(bits: &mut Bits<'_>) -> Option<((u8, u8), u64)> {
     let count = bits.ue()?.checked_add(1)?;
     if count > MAX_CPB_COUNT {
         return None;
     }
-    let _scales = bits.read(8)?;
+    // bit_rate_scale, cpb_size_scale.
+    let scale = bits.read(8)? >> 4;
+    let mut rate = 0;
     for _ in 0..count {
-        let _bit_rate = bits.ue()?;
+        let value = u64::from(bits.ue()?).checked_add(1)?;
+        rate = rate.max(value.checked_shl(scale.checked_add(6)?)?);
         let _cpb_size = bits.ue()?;
         let _cbr = bits.read(1)?;
     }
@@ -178,11 +209,16 @@ fn hrd_delays(bits: &mut Bits<'_>) -> Option<(u8, u8)> {
     let removal = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
     let output = u8::try_from(bits.read(5)?).ok()?.checked_add(1)?;
     let _time_offset = bits.read(5)?;
-    Some((removal, output))
+    Some(((removal, output), rate))
 }
 
 /// The first sequence parameter set (NAL type 7) in Annex B `data`.
 pub fn first_in_annex_b(data: &[u8]) -> Option<Sps> {
+    parse(payload_in_annex_b(data)?)
+}
+
+/// The payload of the first sequence parameter set in Annex B `data`, as [`parse`] takes it.
+pub(crate) fn payload_in_annex_b(data: &[u8]) -> Option<&[u8]> {
     let start = data
         .array_windows()
         .position(|&[a, b, c, nal]| [a, b, c] == [0, 0, 1] && nal & 0x1F == 7)?;
@@ -192,11 +228,28 @@ pub fn first_in_annex_b(data: &[u8]) -> Option<Sps> {
         .array_windows()
         .position(|&[a, b, c]| [a, b, c] == [0, 0, 1])
         .unwrap_or(body.len());
-    parse(body.get(..end)?)
+    body.get(..end)
 }
 
 /// Parses a sequence parameter set's payload (the bytes after its NAL header, emulation prevention still in).
 pub fn parse(payload: &[u8]) -> Option<Sps> {
+    read(payload).map(|(sps, _)| sps)
+}
+
+/// M6.1034: the highest bit rate that a sequence parameter set's `payload` (as in [`parse`]) says the stream keeps to (the
+/// `BitRate` of its HRD parameters, E.2.2), when it says one.
+pub(crate) fn max_rate(payload: &[u8]) -> Option<u64> {
+    read(payload)?.1.max_rate
+}
+
+/// M6.931: how many bits of a sequence parameter set's `payload` (as in [`parse`], emulation prevention not counted) are
+/// before its VUI's `nal_hrd_parameters_present_flag` (E.1.1); `None` when it has no VUI parameters.
+pub(crate) fn hrd_place(payload: &[u8]) -> Option<usize> {
+    read(payload)?.1.hrd_at
+}
+
+/// [`parse`], and what else is read on the way.
+fn read(payload: &[u8]) -> Option<(Sps, Extras)> {
     let mut bits = Bits::new(payload);
     let profile = u8::try_from(bits.read(8)?).ok()?;
     let _constraints = bits.read(8)?;
@@ -238,7 +291,7 @@ pub fn parse(payload: &[u8]) -> Option<Sps> {
             ))
         })
         .unwrap_or((width, height));
-    Some(Sps {
+    let sps = Sps {
         profile,
         level,
         width,
@@ -259,7 +312,8 @@ pub fn parse(payload: &[u8]) -> Option<Sps> {
         full_range: extras.full_range,
         matrix: extras.matrix,
         pic_timing: extras.pic_timing,
-    })
+    };
+    Some((sps, extras))
 }
 
 /// Reads the chroma format, bit depths and scaling matrix of a High-family profile: whether it is 4:2:0 at 8 bits,
@@ -609,6 +663,8 @@ struct Bits<'a> {
     used: u8,
     /// Zero bytes just before `at`.
     zeros: u8,
+    /// How many bits were read.
+    passed: usize,
 }
 
 impl<'a> Bits<'a> {
@@ -618,6 +674,7 @@ impl<'a> Bits<'a> {
             at: 0,
             used: 0,
             zeros: 0,
+            passed: 0,
         }
     }
 
@@ -629,6 +686,7 @@ impl<'a> Bits<'a> {
         let byte = *self.data.get(self.at)?;
         let bit = (byte >> (7 - self.used)) & 1;
         self.used += 1;
+        self.passed = self.passed.saturating_add(1);
         if self.used == 8 {
             self.used = 0;
             self.at = self.at.checked_add(1)?;
@@ -710,6 +768,8 @@ pub(crate) mod tests {
                 pic_timing: Some((13, 7)),
             })
         );
+        assert_eq!(super::max_rate(&SPS_1080I), Some(49_600_000));
+        assert_eq!(super::max_rate(&SPS_1080P_FULL_601), None);
         let rate = sps.and_then(|sps| sps.frame_rate()).unwrap_or_default();
         assert!((rate - 30_000.0 / 1001.0).abs() < 1e-9, "{rate}");
     }

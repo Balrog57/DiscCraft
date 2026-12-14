@@ -13,9 +13,11 @@
 mod at_pictures;
 mod chapter_gops;
 mod clip;
+mod clip_joins;
 mod hd;
 mod menus;
 mod nav;
+mod over_room;
 mod pages;
 mod pieces;
 
@@ -29,6 +31,7 @@ use disccraft_project::{
 };
 
 use clip::BuiltClip;
+pub use clip::ClipForImage;
 use menus::{MenuClip, MenuDirs};
 mod uo;
 
@@ -283,6 +286,32 @@ pub fn build_bdmv_with(
     cache_dir: &Path,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<BdBuildReport, BdError> {
+    let (report, _) = build(project, out_dir, (cache_dir, None), progress)?;
+    Ok(report)
+}
+
+/// [`build_bdmv_with`] for a disc image (M6.1052): the folder is whole but for the titles' clips of `least` bytes or more,
+/// which are given back, to be written where the image has them.
+///
+/// # Errors
+///
+/// As [`build_bdmv_with`].
+pub fn build_bdmv_for_image(
+    project: &Project,
+    out_dir: &Path,
+    (cache_dir, least): (&Path, u64),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(BdBuildReport, Vec<ClipForImage>), BdError> {
+    build(project, out_dir, (cache_dir, Some(least)), progress)
+}
+
+/// [`build_bdmv_with`], or (with the `least` bytes) [`build_bdmv_for_image`].
+fn build(
+    project: &Project,
+    out_dir: &Path,
+    (cache_dir, least): (&Path, Option<u64>),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(BdBuildReport, Vec<ClipForImage>), BdError> {
     if project.settings.kind != DiscKind::BluRay {
         return Err(invalid("project is not a Blu-ray project"));
     }
@@ -301,31 +330,10 @@ pub fn build_bdmv_with(
         .with_parental_clips()
         .map_err(|error| invalid(&error.to_string()))?;
     let project = &expanded;
-    // M6.867: what would stop it once its conversions have run.
+    // M6.867: what would stop it once its conversions have run. (Also a source larger than HD with Keep Source Video,
+    // M6.763.)
     if let Some(problem) = disccraft_dvd::refusal(project) {
         return Err(invalid(&problem));
-    }
-
-    // M6.763 (GitHub PR #122): with Keep Source Video, a source larger than HD is refused before any audio is made
-    // ready (a 2160p clip with TrueHD failed in the audio decoder first, without saying why).
-    if project.settings.bd_source_video_only {
-        let videos: std::collections::BTreeSet<_> = project
-            .timelines
-            .values()
-            .flat_map(disccraft_project::Timeline::videos)
-            .collect();
-        for id in videos {
-            if let Some(asset) = project.assets.get(&id)
-                && asset.bluray_transcode.is_none()
-                && let Ok(source) = disccraft_transcode::probe_video(&asset.media_file())
-                && (source.width > 1920 || source.height > 1080)
-            {
-                return Err(BdError::Prepare(format!(
-                    "{}: {}x{} source cannot be copied to an HD Blu-ray profile; select an explicit transcode preset to convert it",
-                    asset.name, source.width, source.height
-                )));
-            }
-        }
     }
 
     // In HD (and in SD as H.264, M10.41) the timelines' video is encoded below; their SD MPEG-2 would be made only to
@@ -378,8 +386,11 @@ pub fn build_bdmv_with(
     // a DVD's VIDEO_TS does: a build stopped or failed while transcoding (a source that cannot be read, Keep Source
     // Video refusing a clip) keeps it. It went before the transcodes began.
     let dirs = prepare_directories(out_dir)?;
-    let mut output = BuildOutput::default();
-    let mut pending = write_title_clips(project, (&titles, &hd_titles), &dirs, &mut output)?;
+    let mut output = BuildOutput {
+        later: least.map(|least| (least, Vec::new())),
+        ..BuildOutput::default()
+    };
+    let mut pending = write_title_clips(project, (titles, &hd_titles), &dirs, &mut output)?;
     let next_title = write_project_playlists(project, &mut output)?;
     let first_playlist = u16_from_usize(
         output
@@ -413,12 +424,10 @@ pub fn build_bdmv_with(
         chapter_playlists: output.chapter_playlist_titles.clone(),
         disc_age: disccraft_project::bd_parental_age(project.settings.parental_level),
     };
-    let first_streams: Vec<disccraft_bdmv::mobj::NavCommand> = stream_command(
+    let first_streams = stream_commands(
         project.settings.audio_default,
         project.settings.subtitle_default,
-    )
-    .into_iter()
-    .collect();
+    );
     let first_override = effective_override(
         &project.settings.first_play,
         project.settings.first_play_override.as_ref(),
@@ -446,11 +455,12 @@ pub fn build_bdmv_with(
     write_navigation(&dirs, &mut output, navigation)?;
     copy_backups(&dirs, &mut output)?;
 
-    Ok(BdBuildReport {
+    let report = BdBuildReport {
         bdmv: dirs.bdmv,
         titles: output.reports,
         total_bytes: output.total_bytes,
-    })
+    };
+    Ok((report, output.later.unwrap_or_default().1))
 }
 
 struct Directories {
@@ -465,6 +475,8 @@ struct Directories {
 
 #[derive(Default)]
 struct BuildOutput {
+    /// For an image (M6.1052): the clips that are not in the folder, which have so many bytes at least.
+    later: Option<(u64, Vec<ClipForImage>)>,
     reports: Vec<BdTitleReport>,
     navs: Vec<TitleNav>,
     built: Vec<BuiltClip>,
@@ -554,17 +566,31 @@ struct PendingPopup {
     others: Vec<(u16, mpls::PlayList)>,
 }
 
+/// The name the title from `source` has in the project.
+fn title_name(project: &Project, source: TitleSource) -> &str {
+    match source {
+        TitleSource::Timeline(id) => project
+            .timelines
+            .get(&TimelineId(id))
+            .map_or("", |timeline| &timeline.name),
+        TitleSource::Slideshow(id) => project
+            .slideshows
+            .get(&id)
+            .map_or("", |slideshow| &slideshow.name),
+    }
+}
+
 /// Writes every title clip and its playlist. A timeline with a pop-up menu gets its playlist from
 /// [`write_popup_titles`], after the navigation (and so the menu's button commands) and the menus' clips exist.
 fn write_title_clips(
     project: &Project,
-    (titles, hd_titles): (&[TitleStreams], &[Option<hd::HdTitle>]),
+    (titles, hd_titles): (Vec<TitleStreams>, &[Option<hd::HdTitle>]),
     dirs: &Directories,
     output: &mut BuildOutput,
 ) -> Result<Vec<PendingPopup>, BdError> {
     let mut pending = Vec::new();
     let popup_groups = pages::popup_page_groups(project);
-    for (index, title) in titles.iter().enumerate() {
+    for (index, mut title) in titles.into_iter().enumerate() {
         // Progress panel ▸ Stop while the titles are multiplexed: before the next title's clip is written.
         if disccraft_transcode::stop_requested() {
             return Err(BdError::Prepare(disccraft_transcode::STOPPED.to_string()));
@@ -580,7 +606,7 @@ fn write_title_clips(
             && let Some(held) = project
                 .slideshows
                 .get(&id)
-                .map(disccraft_project::Slideshow::held_slides)
+                .map(|show| show.held_chapters(project.most_chapters()))
                 .filter(|held| held.contains(&true))
         {
             let _ = output.manual_titles.insert(number, held);
@@ -600,14 +626,22 @@ fn write_title_clips(
             uo::uo_mask(&[own, &project.settings.prohibited_ops]),
         );
         let built = clip::write_clip(
-            title,
+            &mut title,
             hd,
             number,
             &project.settings,
-            (&dirs.stream, &dirs.clipinf),
-        )?;
+            (&dirs.stream, &dirs.clipinf, output.later.as_mut()),
+        )
+        .map_err(|error| match error {
+            // M6.1031: which title it is.
+            BdError::Mux(problem) => BdError::Mux(format!(
+                "\"{}\": {problem}",
+                title_name(project, title.source)
+            )),
+            other => other,
+        })?;
         add_total(output, built.bytes)?;
-        match popup_pages_of(project, title, &popup_groups) {
+        match popup_pages_of(project, &title, &popup_groups) {
             Some(pages) => pending.push(PendingPopup {
                 number,
                 built: built.clone(),
@@ -623,27 +657,29 @@ fn write_title_clips(
             chapters: title.chapter_starts.len(),
             duration_90k: built.duration_90k,
         });
-        push_title_nav(project, title, number, output)?;
+        push_title_nav(project, &title, number, output)?;
         output.built.push(built);
     }
 
     Ok(pending)
 }
 
-/// The menu a timeline title shows on the remote's Pop-up Menu key (Encore's timeline "Set Pop-up Menu", else its
-/// remote menu when that is a pop-up: [`Project::timeline_popup`]), as the indices of its pages among the project's
-/// menus: all of a pop-up whose pages pop up together (one of `groups`, from its first page), else the menu alone.
+/// The menu a title shows on the remote's Pop-up Menu key (Encore's timeline "Set Pop-up Menu", else its remote menu
+/// when that is a pop-up: [`Project::timeline_popup`], [`Project::slideshow_popup`]), as the indices of its pages among
+/// the project's menus: all of a pop-up whose pages pop up together (one of `groups`, from its first page), else the
+/// menu alone.
 fn popup_pages_of(
     project: &Project,
     title: &TitleStreams,
     groups: &[Vec<usize>],
 ) -> Option<Vec<usize>> {
-    let TitleSource::Timeline(id) = title.source else {
-        return None;
-    };
-    let timeline = project.timelines.get(&TimelineId(id))?;
     // Encore's "Set as Blu-ray Pop-up Menu": only flagged menus pop up over the title.
-    let menu_id = project.timeline_popup(timeline)?;
+    let menu_id = match title.source {
+        TitleSource::Timeline(id) => {
+            project.timeline_popup(project.timelines.get(&TimelineId(id))?)?
+        }
+        TitleSource::Slideshow(id) => project.slideshow_popup(project.slideshows.get(&id)?)?,
+    };
     let index = project.menus.keys().position(|key| *key == menu_id)?;
     Some(
         groups
@@ -684,7 +720,7 @@ fn popup_commands(
                 .map(|(number, button)| {
                     // M6.528: Resume on a pop-up closes it; the title under it plays on.
                     if button.link == Link::Resume {
-                        return Ok(stream_command(button.audio, button.subtitle)
+                        return Ok(stream_commands(button.audio, button.subtitle)
                             .into_iter()
                             .chain([mobj::NavCommand::popup_off()])
                             .collect());
@@ -721,7 +757,7 @@ fn popup_commands(
                             None => mobj::NavCommand::set_page(page),
                         },
                     };
-                    Ok(stream_command(button.audio, button.subtitle)
+                    Ok(stream_commands(button.audio, button.subtitle)
                         .into_iter()
                         .chain([turn])
                         .collect())
@@ -1434,11 +1470,7 @@ fn build_menu_navs(project: &Project, start: u16) -> Result<Vec<MenuNav>, BdErro
             button_prefix: menu
                 .buttons
                 .iter()
-                .map(|button| {
-                    stream_command(button.audio, button.subtitle)
-                        .into_iter()
-                        .collect()
-                })
+                .map(|button| stream_commands(button.audio, button.subtitle))
                 .collect(),
             select: default_select(menu),
             pages: places.get(index).cloned().flatten(),
@@ -1492,13 +1524,17 @@ fn effective_override(link: &Link, override_link: Option<&Link>) -> Option<Link>
         .cloned()
 }
 
-/// The SetStream command that selects audio track `audio` (1 to 32) and the subtitle choice (Encore's Set Audio /
-/// Set Subtitle, and a button's Audio / Subtitle); `None` when it changes nothing.
-fn stream_command(
+/// The commands that select audio track `audio` (1 to 32) and the subtitle choice (Encore's Set Audio / Set Subtitle,
+/// and a button's Audio / Subtitle): a SetStream; none when it changes nothing. M6.1023: one that chooses only the
+/// sound names whether subtitles are shown as PSR2 (its top bit) has it: they stay as they are on every player.
+fn stream_commands(
     audio: Option<u8>,
     subtitle: disccraft_project::SubtitleDefault,
-) -> Option<disccraft_bdmv::mobj::NavCommand> {
+) -> Vec<disccraft_bdmv::mobj::NavCommand> {
+    use disccraft_bdmv::mobj::{NavCommand, PSR_OPERAND};
     use disccraft_project::SubtitleDefault;
+    const PG_STREAM: u32 = PSR_OPERAND | 2;
+    const SHOWN: u32 = 0x8000_0000;
     let audio = audio
         .filter(|track| (1..=32).contains(track))
         .map(u16::from);
@@ -1511,8 +1547,16 @@ fn stream_command(
         }
         SubtitleDefault::Stream(_) => None,
     };
-    (audio.is_some() || pg.is_some())
-        .then(|| disccraft_bdmv::mobj::NavCommand::set_stream(audio, pg))
+    match (audio, pg) {
+        (None, None) => Vec::new(),
+        (Some(audio), None) => vec![
+            NavCommand::if_ge(PG_STREAM, SHOWN),
+            NavCommand::set_audio(audio, true),
+            NavCommand::if_lt(PG_STREAM, SHOWN),
+            NavCommand::set_audio(audio, false),
+        ],
+        _ => vec![NavCommand::set_stream(audio, pg)],
+    }
 }
 
 /// The button a menu selects when it is entered without one: its default (the last button when the default is
@@ -1803,6 +1847,70 @@ mod tests {
         let buttons = commands.first().ok_or("no page")?;
         assert_eq!(buttons.first(), Some(&vec![NavCommand::popup_off()]));
         assert_eq!(buttons.get(1), own.get(1));
+        Ok(())
+    }
+
+    /// M6.1023: a button (here a pop-up's) that chooses only the sound leaves the subtitles as they are, on a player
+    /// that takes the display flag only with a subtitle stream and on one that always takes it (libbluray: the
+    /// subtitles went off).
+    #[test]
+    fn choosing_a_sound_leaves_the_subtitles() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_project::{Link, Project, SubtitleDefault};
+        let mut project = Project::default();
+        let menu = project.add_menu(Some("Pop".to_string()))?;
+        for audio in [Some(3), None] {
+            let index = project.add_button(menu, "Sound".to_string(), None, Link::Resume)?;
+            let found = project.menu_mut(menu).ok_or("no menu")?;
+            let button = found.buttons.get_mut(index).ok_or("no button")?;
+            button.audio = audio;
+        }
+        let found = project.menu_mut(menu).ok_or("no menu")?;
+        found.buttons.get_mut(1).ok_or("no button")?.subtitle = SubtitleDefault::Off;
+        let found = project.menu(menu).ok_or("no menu")?;
+        let navigation = super::nav::Navigation {
+            first_playback: 0,
+            top_menu: 1,
+            titles: Vec::new(),
+            objects: Vec::new(),
+            button_commands: vec![vec![Vec::new(), Vec::new()]],
+        };
+        let commands = super::popup_commands(&[found], &[0], &navigation)?;
+        let page = commands.first().ok_or("no page")?;
+        // What a player makes of them: the sound (PSR1) and PSR2, whose top bit says that subtitles are shown.
+        let play = |button: usize, mut subtitles: u32, flag_alone: bool| {
+            let (mut audio, mut skip) = (0u32, false);
+            for command in page.get(button).into_iter().flatten() {
+                let (op, target, value) = (command.opcode(), command.dst(), command.src());
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                match (op >> 27 & 3, op >> 24 & 7, op >> 8 & 15, op & 31) {
+                    // Compare PSR2 with the value: at least (4) or below (7); the next command runs when it is so.
+                    (1, 0, 4, _) => skip = subtitles < value,
+                    (1, 0, 7, _) => skip = subtitles >= value,
+                    (2, 1, _, 1) => {
+                        if target & 0x8000_0000 != 0 {
+                            audio = target >> 16 & 0xFFF;
+                        }
+                        let chosen = target & 0x8000 != 0;
+                        if chosen {
+                            subtitles = subtitles & 0x8000_0000 | target & 0xFFF;
+                        }
+                        if chosen || flag_alone {
+                            subtitles = subtitles & 0xFFF | (target & 0x4000) << 17;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (audio, subtitles)
+        };
+        for flag_alone in [false, true] {
+            for shown in [0x8000_0002, 2] {
+                assert_eq!(play(0, shown, flag_alone), (3, shown), "{flag_alone}");
+                assert_eq!(play(1, shown, flag_alone), (0, 1), "{flag_alone}");
+            }
+        }
         Ok(())
     }
 

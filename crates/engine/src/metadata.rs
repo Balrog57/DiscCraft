@@ -63,9 +63,7 @@ pub fn file_metadata(path: &Path) -> Metadata {
 /// one in the file; `None` when it has none.
 pub(crate) fn packet_of(path: &Path) -> (Option<PathBuf>, Option<Vec<u8>>) {
     for sidecar in sidecars(path) {
-        if let Some(packet) = std::fs::read(&sidecar)
-            .ok()
-            .filter(|bytes| bytes.len() <= MAX_PACKET)
+        if let Some(packet) = sidecar_bytes(&sidecar)
             .and_then(|bytes| packet_in(&bytes).map(<[u8]>::to_vec))
             .filter(|packet| parse_packet(packet).is_some())
         {
@@ -73,6 +71,16 @@ pub(crate) fn packet_of(path: &Path) -> (Option<PathBuf>, Option<Vec<u8>>) {
         }
     }
     (None, embedded_packet(path).or_else(|| png_packet(path)))
+}
+
+/// The sidecar file at `path`, read no further than a packet can be long (M6.996: another file of that name was read
+/// whole before its length was looked at).
+fn sidecar_bytes(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let most = u64::try_from(MAX_PACKET).ok()?.checked_add(1)?;
+    let file = std::fs::File::open(path).ok()?;
+    let _ = file.take(most).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= MAX_PACKET).then_some(bytes)
 }
 
 /// Where a sidecar of `path` would be: `movie.xmp` and `movie.mp4.xmp`.
@@ -127,7 +135,8 @@ const MAX_PNG_PICTURE: usize = 256 << 20;
 
 /// The packet of a PNG file kept in a compressed `iTXt` chunk (keyword `XML:com.adobe.xmp`; XMP Specification
 /// Part 3, PNG): it is not plain text in the file, so the search for the packet's text does not find it. A chunk
-/// after the picture is reached by decoding the picture (up to [`MAX_PNG_PICTURE`]).
+/// after the picture is reached by decoding the picture (up to [`MAX_PNG_PICTURE`]), a row at a time (M6.996: not into
+/// as many bytes as the file says it has).
 fn png_packet(path: &Path) -> Option<Vec<u8>> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
     let mut file = std::fs::File::open(path).ok()?;
@@ -147,8 +156,7 @@ fn png_packet(path: &Path) -> Option<Vec<u8>> {
     if size > MAX_PNG_PICTURE {
         return None;
     }
-    let mut picture = vec![0u8; size];
-    let _ = reader.next_frame(&mut picture).ok()?;
+    while reader.next_row().ok()?.is_some() {}
     reader.finish().ok()?;
     png_xmp(reader.info())
 }
@@ -166,10 +174,43 @@ fn png_xmp(info: &png::Info<'_>) -> Option<Vec<u8>> {
         })
 }
 
+/// The most steps the attributes of a packet take: the parser compares each with those before it in its element, so an
+/// element takes the square of its number. (A camera's raw settings are two or three hundred in one element.)
+const MOST_STEPS: usize = 4_000_000;
+
+/// The packet `text` as XML. `None` when it is not well-formed, or (M6.996) its elements have more attributes than any
+/// real one's ([`MOST_STEPS`]): the window stood still for minutes on a sidecar of under a megabyte.
+pub(crate) fn document_of(text: &str) -> Option<roxmltree::Document<'_>> {
+    let steps = text.split('<').map(attributes_in).fold(0, |sum, found| {
+        found.saturating_mul(found).saturating_add(sum)
+    });
+    if steps > MOST_STEPS {
+        return None;
+    }
+    roxmltree::Document::parse(text).ok()
+}
+
+/// How many attributes the tag `tag` (from behind its `<` on) has.
+fn attributes_in(tag: &str) -> usize {
+    let mut quote = None;
+    let mut found = 0_usize;
+    for byte in tag.bytes() {
+        match (quote, byte) {
+            (Some(open), _) if open == byte => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'=') => found = found.saturating_add(1),
+            (None, b'>') => break,
+            (None, _) => {}
+        }
+    }
+    found
+}
+
 /// The properties of an XMP packet, by schema. `None` when it is not well-formed XML or holds no property.
 fn parse_packet(packet: &[u8]) -> Option<Vec<MetadataGroup>> {
     let text = std::str::from_utf8(packet).ok()?;
-    let document = roxmltree::Document::parse(text).ok()?;
+    let document = document_of(text)?;
     // Properties by namespace, in the packet's order.
     let mut found: Vec<(String, Vec<(String, String)>)> = Vec::new();
     let mut count = 0usize;
@@ -520,5 +561,30 @@ mod tests {
         // A document type is refused by the parser (no entities are expanded).
         let bomb = b"<!DOCTYPE a [<!ENTITY e 'x'>]><x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
         assert!(parse_packet(bomb).is_none());
+    }
+
+    /// M6.996: a damaged or hostile packet is answered at once, whatever is doubled, cut off or repeated in it.
+    #[test]
+    fn damaged_packets_are_answered_at_once() {
+        use disccraft_test_support::hostile::for_each_text_damage;
+        for_each_text_damage(PACKET, 2_000, |_, bytes| {
+            let _ = packet_in(bytes).and_then(parse_packet);
+        });
+        // The raw settings of a camera are read; an element of so many that no program wrote them is not.
+        let with = |attributes: usize| {
+            let own: String = (0..attributes)
+                .map(|number| format!(" xmp:A{number}=\"a = '>' b\""))
+                .collect();
+            PACKET.replacen("<rdf:Description", &format!("<rdf:Description{own}"), 1)
+        };
+        let items = |packet: &str| {
+            parse_packet(packet.as_bytes()).map_or(0, |groups| {
+                groups.iter().map(|group| group.items.len()).sum()
+            })
+        };
+        assert_eq!(items(&with(400)), items(PACKET) + 400);
+        let effort = disccraft_test_support::Effort::start();
+        assert_eq!(items(&with(60_000)), 0);
+        effort.assert_within(std::time::Duration::from_secs(2), "60,000 attributes");
     }
 }

@@ -104,6 +104,19 @@ impl Tool {
     }
 }
 
+/// A tool's key held down: the tool it took the place of, since when (the window's time), and whether the mouse was
+/// used meanwhile.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldTool {
+    key: egui::Key,
+    before: Tool,
+    since: f64,
+    used: bool,
+}
+
+/// How long (seconds) a tool's key held without using the mouse still counts as pressed and let go.
+const TOOL_HOLD: f64 = 0.6;
+
 /// A text being dragged on the menu viewer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TextDrag {
@@ -946,81 +959,87 @@ impl DiscCraftApp {
         let mut change: Option<serde_json::Value> = None;
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Style:"));
-            let toggles: [(&str, bool, &str, &str); 4] = [
-                ("B", format.bold, "bold", tl!("Faux bold")),
-                ("I", format.italic, "italic", tl!("Faux italic")),
-                ("U", format.underline, "underline", tl!("Underline")),
-                (
-                    "S",
-                    format.strikethrough,
-                    "strikethrough",
-                    tl!("Strikethrough"),
-                ),
-            ];
-            for (glyph, on, key, hint) in toggles {
-                if ui.toggle(on, glyph).tip(hint).clicked() {
-                    change = Some(json!({ key: !on }));
+            // M6.1004: in two lines where the panel is narrow (the last ones were outside of it).
+            crate::properties::wrapped_rest(ui, |ui| {
+                let toggles: [(&str, bool, &str, &str); 4] = [
+                    ("B", format.bold, "bold", tl!("Faux bold")),
+                    ("I", format.italic, "italic", tl!("Faux italic")),
+                    ("U", format.underline, "underline", tl!("Underline")),
+                    (
+                        "S",
+                        format.strikethrough,
+                        "strikethrough",
+                        tl!("Strikethrough"),
+                    ),
+                ];
+                for (glyph, on, key, hint) in toggles {
+                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                        change = Some(json!({ key: !on }));
+                    }
                 }
-            }
-            ui.divider();
-            use disccraft_project::TextCaps;
-            for (glyph, caps, hint) in [
-                ("TT", TextCaps::All, tl!("All caps")),
-                ("Tt", TextCaps::Small, tl!("Small caps")),
-            ] {
-                let on = format.caps == caps;
-                if ui.toggle(on, glyph).tip(hint).clicked() {
-                    let next = if on { TextCaps::Normal } else { caps };
-                    change = Some(json!({ "caps": next.as_str() }));
+                ui.divider();
+                use disccraft_project::TextCaps;
+                for (glyph, caps, hint) in [
+                    ("TT", TextCaps::All, tl!("All caps")),
+                    ("Tt", TextCaps::Small, tl!("Small caps")),
+                ] {
+                    let on = format.caps == caps;
+                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                        let next = if on { TextCaps::Normal } else { caps };
+                        change = Some(json!({ "caps": next.as_str() }));
+                    }
                 }
-            }
-            // Encore の T¹ / T₁: 上付き文字 / 下付き文字（もう一度押すと戻る）。
-            use disccraft_project::TextScript;
-            for (glyph, script, hint) in [
-                ("T²", TextScript::Superscript, tl!("Superscript")),
-                ("T₂", TextScript::Subscript, tl!("Subscript")),
-            ] {
-                let on = format.script == script;
-                if ui.toggle(on, glyph).tip(hint).clicked() {
-                    let next = if on { TextScript::Normal } else { script };
-                    change = Some(json!({ "script": next.as_str() }));
+                // Encore の T¹ / T₁: 上付き文字 / 下付き文字（もう一度押すと戻る）。
+                use disccraft_project::TextScript;
+                for (glyph, script, hint) in [
+                    ("T²", TextScript::Superscript, tl!("Superscript")),
+                    ("T₂", TextScript::Subscript, tl!("Subscript")),
+                ] {
+                    let on = format.script == script;
+                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                        let next = if on { TextScript::Normal } else { script };
+                        change = Some(json!({ "script": next.as_str() }));
+                    }
                 }
-            }
+            });
         });
         ui.horizontal(|ui| {
             crate::properties::prop_label(ui, tl!("Alignment:"));
-            use disccraft_project::TextAlign;
-            for (glyph, align, hint) in [
-                ("⇤", TextAlign::Left, tl!("Align left")),
-                ("↔", TextAlign::Center, tl!("Align center")),
-                ("⇥", TextAlign::Right, tl!("Align right")),
-                ("≡", TextAlign::Justify, tl!("Justify last left")),
-            ] {
-                if ui.toggle(format.align == align, glyph).tip(hint).clicked()
-                    && format.align != align
-                {
-                    change = Some(json!({ "align": align.as_str() }));
+            crate::properties::wrapped_rest(ui, |ui| {
+                use disccraft_project::TextAlign;
+                for (glyph, align, hint) in [
+                    ("⇤", TextAlign::Left, tl!("Align left")),
+                    ("↔", TextAlign::Center, tl!("Align center")),
+                    ("⇥", TextAlign::Right, tl!("Align right")),
+                    ("≡", TextAlign::Justify, tl!("Justify last left")),
+                ] {
+                    if ui.toggle(format.align == align, glyph).tip(hint).clicked()
+                        && format.align != align
+                    {
+                        change = Some(json!({ "align": align.as_str() }));
+                    }
                 }
-            }
-            // Encore の行揃えの右の「aa」: アンチエイリアス（なし / 鮮明 / 強く / 滑らかに / シャープ）。
-            ui.divider();
-            let _ = ui.label("aa").tip(tl!("Anti-aliasing"));
-            use disccraft_project::TextAntialias;
-            let name = |mode: TextAntialias| match mode {
-                TextAntialias::None => tl!("None"),
-                TextAntialias::Crisp => tl!("Crisp"),
-                TextAntialias::Strong => tl!("Strong"),
-                TextAntialias::Smooth => tl!("Smooth"),
-                TextAntialias::Sharp => tl!("Sharp"),
-            };
-            if let Some(mode) = crate::select::Choice::new(tl!("Anti-aliasing"), format.antialias)
-                .options(TextAntialias::ALL.map(|mode| (mode, name(mode))))
-                .width(90.0)
-                .show(ui)
-                .picked
-            {
-                change = Some(json!({ "antialias": mode.as_str() }));
-            }
+                // Encore の行揃えの右の「aa」: アンチエイリアス（なし / 鮮明 / 強く / 滑らかに / シャープ）。
+                ui.divider();
+                let _ = ui.label("aa").tip(tl!("Anti-aliasing"));
+                use disccraft_project::TextAntialias;
+                let name = |mode: TextAntialias| match mode {
+                    TextAntialias::None => tl!("None"),
+                    TextAntialias::Crisp => tl!("Crisp"),
+                    TextAntialias::Strong => tl!("Strong"),
+                    TextAntialias::Smooth => tl!("Smooth"),
+                    TextAntialias::Sharp => tl!("Sharp"),
+                };
+                if let Some(mode) =
+                    crate::select::Choice::new(tl!("Anti-aliasing"), format.antialias)
+                        .options(TextAntialias::ALL.map(|mode| (mode, name(mode))))
+                        .width(90.0)
+                        .show(ui)
+                        .picked
+                {
+                    change = Some(json!({ "antialias": mode.as_str() }));
+                }
+            });
         });
         let mut tracking = format.tracking;
         ui.horizontal(|ui| {
@@ -1109,7 +1128,7 @@ impl DiscCraftApp {
             };
             if let Some(mode) = crate::select::Choice::new(tl!("Mojikumi:"), format.mojikumi)
                 .options(TextMojikumi::ALL.map(|mode| (mode, name(mode))))
-                .width(170.0)
+                .width(crate::properties::field_width(ui, 0.0).min(170.0))
                 .show(ui)
                 .picked
             {
@@ -1127,7 +1146,7 @@ impl DiscCraftApp {
             };
             let shown = crate::select::Choice::new(tl!("Kinsoku:"), format.kinsoku)
                 .options(TextKinsoku::ALL.map(|mode| (mode, name(mode))))
-                .width(170.0)
+                .width(crate::properties::field_width(ui, 0.0).min(170.0))
                 .tooltip(tl!(
                     "Where the lines of a text that wraps at a width may not break"
                 ))
@@ -1148,7 +1167,7 @@ impl DiscCraftApp {
             let shown = crate::select::Choice::new(tl!("Kinsoku method:"), format.kinsoku_method)
                 .options(TextKinsokuMethod::ALL.map(|mode| (mode, name(mode))))
                 .enabled(format.kinsoku != disccraft_project::TextKinsoku::None)
-                .width(170.0)
+                .width(crate::properties::field_width(ui, 0.0).min(170.0))
                 .tooltip(tl!(
                     "How a character that may not start a line is kept off it: taken into the line above, or the character before it taken down"
                 ))
@@ -1283,7 +1302,7 @@ impl DiscCraftApp {
                 )
                 .unlisted(shown)
                 .searchable()
-                .width(200.0)
+                .width(crate::properties::field_width(ui, 0.0).min(200.0))
                 .show(ui)
                 .picked;
             if current.is_some_and(|font| !families.iter().any(|family| family == font)) {
@@ -1348,12 +1367,50 @@ impl DiscCraftApp {
         }
     }
 
-    pub(crate) fn tool_buttons(&mut self, ui: &mut Ui) {
-        let typing = ui.ctx().egui_wants_keyboard_input();
-        for (tool, key) in Tool::ALL {
-            if !typing && ui.input(|i| i.modifiers.is_none() && i.key_pressed(key)) {
-                self.tool = tool;
+    /// The tools' keys, with the toolbar shown or not (M6.1002). As Encore's: a key pressed and let go chooses its
+    /// tool; held down, the tool is there while it is held, and the one before comes back.
+    pub(crate) fn tool_keys(&mut self, ctx: &egui::Context) {
+        if let Some(held) = self.held_tool.as_mut() {
+            let (down, pointer_down, now) = ctx.input(|input| {
+                held.used |= input.pointer.any_pressed();
+                (
+                    input.key_down(held.key),
+                    input.pointer.any_down(),
+                    input.time,
+                )
+            });
+            // A drag begun with the held tool ends with it.
+            if !down && !pointer_down {
+                if held.used || now - held.since > TOOL_HOLD {
+                    self.tool = held.before;
+                }
+                self.held_tool = None;
             }
+        }
+        if !self.keys_are_the_panels(ctx) {
+            return;
+        }
+        for (tool, key) in Tool::ALL {
+            let (pressed, down, since) = ctx.input(|input| {
+                let pressed = input.modifiers.is_none() && input.key_pressed(key);
+                (pressed, input.key_down(key), input.time)
+            });
+            // A held key repeats: the tool before it is the one at the first press.
+            if !pressed || self.held_tool.is_some_and(|held| held.key == key) {
+                continue;
+            }
+            self.held_tool = down.then_some(HeldTool {
+                key,
+                before: self.tool,
+                since,
+                used: false,
+            });
+            self.tool = tool;
+        }
+    }
+
+    pub(crate) fn tool_buttons(&mut self, ui: &mut Ui) {
+        for (tool, key) in Tool::ALL {
             let (rect, response) = ui.allocate_exact_size(TOOL_BUTTON, egui::Sense::click());
             let response = response.tip(format!("{} ({})", tool.label(), key.name()));
             if response.clicked() {
@@ -1506,7 +1563,7 @@ pub(crate) fn font_style_row(
                 .id_source(id_source)
                 .options(styles.iter().map(|style| (style.clone(), style.clone())))
                 .unlisted(current.unwrap_or(REGULAR))
-                .width(200.0)
+                .width(crate::properties::field_width(ui, 0.0).min(200.0))
                 .show(ui)
                 .picked
                 .map(|style| (style != REGULAR).then_some(style));

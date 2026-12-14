@@ -163,7 +163,8 @@ fn execute_tool(session: &mut Session, guard: &PathGuard, args: &Value) -> Value
         Ok(params) => params,
         Err(message) => return text_result(message, true),
     };
-    match session.execute(command, &params) {
+    // (A build may take hours: M6.1092.)
+    match disccraft_platform::awake_during(|| session.execute(command, &params)) {
         Ok(value) => success(&value),
         Err(message) => text_result(message, true),
     }

@@ -265,7 +265,13 @@ mod tests {
         };
         draw("本編.mp4 ファイル");
         assert_eq!(craft_ui::fonts::on_demand_registered(&ctx), []);
-        for name in ["한국 드라마.mp4", "这个们.mkv", "ภาพยนตร์.mov"] {
+        for name in [
+            "한국 드라마.mp4",
+            "这个们.mkv",
+            "ภาพยนตร์.mov",
+            "סרט.mp4",
+            "فيلم.mkv",
+        ] {
             draw(name);
             for character in name.chars().filter(|c| c.is_alphabetic()) {
                 assert!(

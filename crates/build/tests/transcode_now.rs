@@ -34,6 +34,19 @@ fn video(ffmpeg: &Path) -> PathBuf {
     video
 }
 
+/// The video made in `cache`, and when each was written: one made again has another time.
+fn written(cache: &std::path::Path) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let files = std::fs::read_dir(cache)
+        .unwrap()
+        .map(|entry| entry.unwrap());
+    let mut videos: Vec<_> = files
+        .filter(|file| file.path().extension().is_some_and(|kind| kind == "m2v"))
+        .map(|file| (file.path(), file.metadata().unwrap().modified().unwrap()))
+        .collect();
+    videos.sort();
+    videos
+}
+
 #[test]
 fn transcode_now_fills_the_builds_cache() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -94,13 +107,13 @@ fn transcode_now_fills_the_builds_cache() {
         status(&project),
         (TranscodeStatus::Transcoded, TranscodeStatus::Transcoded)
     );
-    let made = std::time::Instant::now();
+    let made = written(&cache);
     transcode_now(&project, &options, None, &mut |_, _| {}).unwrap();
-    let again = made.elapsed();
     // The build uses them.
     let report = build(&project, &options).unwrap();
     assert_eq!(report.titles, 2);
-    assert!(again < std::time::Duration::from_secs(5), "{again:?}");
+    assert_eq!(made.len(), 2, "{made:?}");
+    assert_eq!(written(&cache), made, "made again");
 
     // Revert to Original: one asset's transcodes go, the other's stay; the build makes them again.
     assert!(revert_to_original(&project, &options, a).unwrap() >= 2);

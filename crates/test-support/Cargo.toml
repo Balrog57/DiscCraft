@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 craft-media-testkit.workspace = true
+cpu-time.workspace = true
 
 [lints]
 workspace = true

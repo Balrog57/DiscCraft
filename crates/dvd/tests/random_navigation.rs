@@ -1,10 +1,11 @@
 //! Projects put together at random (titles, slideshows, menus, playlists, chapter playlists, end actions, overrides)
 //! are played on the simulated DVD player and on a small model of what their properties say, with the same random
-//! remote: both must be at the same place after every key.
+//! remote: both must be at the same place after every key. And one project of so many menus, playlists and overrides that
+//! their commands go over several program chains.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use disccraft_project::{DiscKind, PlaylistItem, Project, Tick};
+use disccraft_project::{DiscKind, Link, PlaylistItem, Project, Rect, Tick};
 use disccraft_test_support::TempDir;
 use disccraft_vm::{Key, Location, Vm, VmError};
 use std::path::Path;
@@ -123,4 +124,131 @@ fn random_projects_play_as_their_properties_say() {
         "{} of {count} projects play otherwise",
         failed.len()
     );
+}
+
+/// M6.945: a program chain holds at most 128 commands. The hidden ones that find the last menu, the playlist that plays and
+/// the override go on in further ones, and lead to the same places; a title with the most chapters, its playlist and
+/// override checks and a parental level has no more either.
+#[test]
+fn a_disc_of_many_menus_playlists_and_overrides_keeps_to_128_commands_a_chain() {
+    const MENUS: usize = 131;
+    let dir = TempDir::new("many-menus").unwrap();
+    let clip = dir.path().join("clip.m2v");
+    std::fs::write(&clip, b"not read").unwrap();
+    let mut project = Project::default();
+    project.settings.kind = DiscKind::Dvd;
+    let video = project.add_asset(&clip).unwrap();
+    let titles = [(); 2].map(|()| project.add_timeline(video, None).unwrap());
+    for id in titles {
+        for chapter in 1..99 {
+            let _ = project
+                .add_chapter(id, Tick(254_016_000_000 * chapter), None)
+                .unwrap();
+        }
+        let found = project.timeline_mut(id).unwrap();
+        found.menu_remote = Link::LastMenu;
+        found.end_action = Link::LastMenu;
+        found.parental_level = Some(5);
+        found.parental_alternative = Link::LastMenu;
+    }
+    let menus = [(); MENUS].map(|()| project.add_menu(None).unwrap());
+    for (index, menu) in menus.iter().enumerate() {
+        let playlist = project.add_playlist(None).unwrap();
+        for title in titles {
+            let _ = project
+                .add_playlist_entry(playlist, PlaylistItem::Timeline(title), None)
+                .unwrap();
+        }
+        project.playlists.get_mut(&playlist).unwrap().end_action = Link::LastMenu;
+        project.menu_mut(*menu).unwrap().buttons.clear();
+        let title = |chapter| Link::Timeline {
+            id: titles[0],
+            chapter,
+        };
+        let links = [title(98), Link::Playlist { id: playlist }, title(0)];
+        for (row, link) in links.into_iter().enumerate() {
+            let rect = Rect {
+                x: 100,
+                y: [60, 160, 260][row],
+                w: 200,
+                h: 60,
+            };
+            let _ = project
+                .add_button(*menu, format!("{row}"), Some(rect), link)
+                .unwrap();
+        }
+        // (Five further: every menu comes up once.)
+        project.menu_mut(*menu).unwrap().buttons[2].override_link = Some(Link::Menu {
+            id: menus[(index + 5) % MENUS],
+            button: None,
+        });
+    }
+    project.settings.first_play = Link::Menu {
+        id: menus[0],
+        button: None,
+    };
+
+    let nav = disccraft_nav::compile(&project).unwrap();
+    let model = disccraft_dvd::preview_model(&project).unwrap();
+    assert_eq!(
+        disccraft_nav::MAX_PGC_COMMANDS,
+        disccraft_ifo::MAX_PGC_COMMANDS
+    );
+    let most = |lists: &mut dyn Iterator<Item = usize>| lists.max().unwrap();
+    let of_menus = most(&mut model.vmgm.iter().map(|pgc| pgc.pre.len() + pgc.post.len()));
+    let of_titles = most(
+        &mut model
+            .titles
+            .iter()
+            .map(|pgc| pgc.pre.len() + pgc.post.len()),
+    );
+    assert_eq!((of_menus, of_titles <= 128), (128, true), "{of_titles}");
+
+    let mut viewer = Viewer::start(&project);
+    let mut vm = Vm::start(&model).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let step = |viewer: &mut Viewer<'_>, vm: &mut Vm<'_>, keys: &[&str]| {
+        for key in keys {
+            match *key {
+                "enter" => {
+                    vm.press(Key::Enter).unwrap();
+                    viewer.enter();
+                }
+                "down" => {
+                    vm.press(Key::Down).unwrap();
+                    if let At::Menu(_, button) = &mut viewer.at {
+                        *button += 1;
+                    }
+                }
+                "menu" => {
+                    vm.menu_key().unwrap();
+                    viewer.menu_key();
+                }
+                _ => {
+                    vm.finish_title().unwrap();
+                    viewer.title_ends();
+                }
+            }
+            viewer.steps = 0;
+            assert_eq!(place(&project, &nav, *vm.location()), viewer.at, "{key}");
+        }
+    };
+    for _ in 0..MENUS {
+        if let At::Menu(menu, _) = viewer.at {
+            seen.insert(menu);
+        }
+        step(&mut viewer, &mut vm, &["enter", "menu"]);
+        step(
+            &mut viewer,
+            &mut vm,
+            &["down", "enter", "ends", "menu", "down", "enter"],
+        );
+        step(
+            &mut viewer,
+            &mut vm,
+            &["menu", "down", "enter", "ends", "ends"],
+        );
+        step(&mut viewer, &mut vm, &["down", "down", "enter", "ends"]);
+    }
+    assert_eq!(seen.len(), MENUS);
 }

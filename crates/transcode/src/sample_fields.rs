@@ -18,7 +18,7 @@ use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::{FrameRequest, MediaError, MediaInfo, MediaSource};
 use filmcraft_time::{TICKS_PER_SECOND, Tick};
 
-use crate::coded_video::{annex_b, avc_sets};
+use crate::coded_video::{annex_b, annex_b_head, avc_sets};
 use crate::es_source::{Coded, EsSource, Units, frame_90k};
 use crate::field_pairs::{near_rate, second_fields};
 use crate::file_start::{self, matroska_ns, mp4_ns};
@@ -215,16 +215,7 @@ impl Samples {
         } else {
             Vec::new()
         };
-        let mut rest = data.as_slice();
-        while let Some((prefix, behind)) = rest.split_at_checked(self.config.length_size) {
-            let size = prefix
-                .iter()
-                .fold(0usize, |size, byte| size << 8 | usize::from(*byte));
-            let (nal, next) = behind.split_at(size.min(behind.len()));
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(nal);
-            rest = next;
-        }
+        annex_b_head(&data, self.config.length_size, &mut out);
         Some(out)
     }
 

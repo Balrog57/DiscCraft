@@ -10,7 +10,6 @@
     clippy::unreachable
 )]
 
-use std::collections::VecDeque;
 use std::convert::TryFrom;
 use std::path::Path;
 
@@ -48,9 +47,10 @@ pub struct Mixdown {
 }
 
 const SAMPLE_RATE_HZ: u32 = 48_000;
-const BLOCK_SAMPLES: usize = 1_920;
-const STEP_SAMPLES: usize = 480;
-const BLOCK_SAMPLES_F64: f64 = 1_920.0;
+/// A gating block is 400 ms long and starts 100 ms after the one before it (BS.1770-4, Annex 1: 75 % overlap).
+const STEP_SAMPLES: usize = 4_800;
+const BLOCK_STEPS: usize = 4;
+const BLOCK_SAMPLES_F64: f64 = 19_200.0;
 const ABSOLUTE_GATE_LUFS: f64 = -70.0;
 const RELATIVE_GATE_LU: f64 = -10.0;
 const LOUDNESS_OFFSET: f64 = -0.691;
@@ -108,7 +108,8 @@ pub fn mixdown(session: &Path, wav_out: &Path) -> Result<Mixdown, SoundError> {
     parse_mixdown(&reply)
 }
 
-/// Integrated loudness (ITU-R BS.1770-4, LUFS) of interleaved 16-bit big-endian PCM (the DVD/BD LPCM layout) at `sample_rate`.
+/// Integrated loudness (ITU-R BS.1770-4, LUFS) of interleaved 16-bit big-endian PCM at `sample_rate`, its channels in
+/// WAV's order ([`channel_weight`]). Sound of less than one block (400 ms) has none.
 pub fn integrated_loudness_be16(
     samples: &[u8],
     channels: u8,
@@ -158,11 +159,11 @@ pub fn apply_gain_be16(samples: &mut [u8], gain_db: f64) -> Result<u64, SoundErr
 
         let scaled = f64::from(sample) * gain;
         let rounded = scaled.round();
-        if rounded < -32768.0 || rounded > 32767.0 {
+        let value = i16_from_rounded(rounded);
+        if f64::from(value) != rounded {
             clipped = clipped.saturating_add(1);
         }
 
-        let value = i16_from_rounded(rounded);
         pair.copy_from_slice(&value.to_be_bytes());
     }
 
@@ -259,8 +260,6 @@ impl Biquad {
 struct ChannelMeter {
     pre: Biquad,
     high: Biquad,
-    buffer: VecDeque<f64>,
-    sum_sq: f64,
     weight: f64,
 }
 
@@ -269,26 +268,14 @@ impl ChannelMeter {
         Self {
             pre: Biquad::new(),
             high: Biquad::new(),
-            buffer: VecDeque::with_capacity(BLOCK_SAMPLES),
-            sum_sq: 0.0,
             weight,
         }
     }
 
-    fn process(&mut self, sample: f64) {
+    /// The weighted power of one sample, K-weighted.
+    fn process(&mut self, sample: f64) -> f64 {
         let filtered = self.high.process_high(self.pre.process_pre(sample));
-        self.update_buffer(filtered);
-    }
-
-    fn update_buffer(&mut self, filtered: f64) {
-        if self.buffer.len() == BLOCK_SAMPLES
-            && let Some(old) = self.buffer.pop_front()
-        {
-            self.sum_sq -= old * old;
-        }
-
-        self.buffer.push_back(filtered);
-        self.sum_sq += filtered * filtered;
+        self.weight * filtered * filtered
     }
 }
 
@@ -298,44 +285,55 @@ fn make_meters(channels: usize) -> Vec<ChannelMeter> {
         .collect()
 }
 
+/// The weight of channel `index` of `channels` in WAV's order: 1.41 for the surrounds at the listener's sides, none for
+/// an LFE, 1 for the rest (BS.1770-4, Annex 1, table 3; Annex 3, table 4 for the back channels of 6.1 and 7.1).
 fn channel_weight(channels: usize, index: usize) -> f64 {
-    if channels == 6 && index == 3 {
-        return 0.0;
+    let (lfe, surrounds) = match channels {
+        4 => (None, 2..4),
+        5 => (None, 3..5),
+        6 => (Some(3), 4..6),
+        7 => (Some(3), 5..7),
+        8 => (Some(3), 6..8),
+        _ => (None, 0..0),
+    };
+    if lfe == Some(index) {
+        0.0
+    } else if surrounds.contains(&index) {
+        1.41
+    } else {
+        1.0
     }
-    if index < 3 {
-        return 1.0;
-    }
-    if index < 6 {
-        return 1.41;
-    }
-    1.0
 }
 
+/// The weighted mean square of every gating block, summed over the channels (BS.1770-4's z, not divided by anything
+/// but the block's length).
 fn collect_block_z(
     samples: &[u8],
     frame_bytes: usize,
     meters: &mut [ChannelMeter],
 ) -> Result<Vec<f64>, SoundError> {
-    let mut z_values = Vec::new();
-    let mut frames = 0usize;
-
-    for frame in samples.chunks_exact(frame_bytes) {
-        process_frame(frame, meters)?;
-        frames = frames.saturating_add(1);
-
-        if frames >= BLOCK_SAMPLES
-            && frames.is_multiple_of(STEP_SAMPLES)
-            && let Some(z) = block_z(meters)
-        {
-            z_values.push(z);
+    let step_bytes = frame_bytes
+        .checked_mul(STEP_SAMPLES)
+        .ok_or_else(|| invalid("channels too large"))?;
+    let mut steps = Vec::new();
+    // What is left past the last whole step is in no block.
+    for step in samples.chunks_exact(step_bytes) {
+        let mut power = 0.0;
+        for frame in step.chunks_exact(frame_bytes) {
+            power += frame_power(frame, meters)?;
         }
+        steps.push(power);
     }
-
-    Ok(z_values)
+    Ok(steps
+        .windows(BLOCK_STEPS)
+        .map(|block| block.iter().sum::<f64>() / BLOCK_SAMPLES_F64)
+        .collect())
 }
 
-fn process_frame(frame: &[u8], meters: &mut [ChannelMeter]) -> Result<(), SoundError> {
+/// The weighted power of one frame, summed over its channels.
+fn frame_power(frame: &[u8], meters: &mut [ChannelMeter]) -> Result<f64, SoundError> {
     let mut pairs = frame.as_chunks::<2>().0.iter();
+    let mut power = 0.0;
 
     for meter in meters.iter_mut() {
         let Some(pair) = pairs.next() else {
@@ -344,42 +342,10 @@ fn process_frame(frame: &[u8], meters: &mut [ChannelMeter]) -> Result<(), SoundE
         let Some(sample) = sample_from_pair(pair) else {
             return Err(invalid("missing sample bytes"));
         };
-        meter.process(sample);
+        power += meter.process(sample);
     }
 
-    Ok(())
-}
-
-fn block_z(meters: &[ChannelMeter]) -> Option<f64> {
-    if !meters
-        .iter()
-        .all(|meter| meter.buffer.len() == BLOCK_SAMPLES)
-    {
-        return None;
-    }
-
-    let mut sum = 0.0;
-    let mut weight_sum = 0.0;
-
-    for meter in meters {
-        if meter.weight == 0.0 {
-            continue;
-        }
-
-        weight_sum += meter.weight;
-        let mean_sq = if meter.sum_sq > 0.0 {
-            meter.sum_sq / BLOCK_SAMPLES_F64
-        } else {
-            0.0
-        };
-        sum += meter.weight * mean_sq;
-    }
-
-    if weight_sum > 0.0 && sum > 0.0 {
-        Some(sum / weight_sum)
-    } else {
-        None
-    }
+    Ok(power)
 }
 
 fn integrated_from_z(z_values: &[f64]) -> Option<f64> {
@@ -545,11 +511,121 @@ mod tests {
         assert!(!is_session(Path::new("song")));
     }
 
+    /// Parts one after another, each a 1 kHz sine of `seconds` with a peak in each channel (dBFS; `None` silent).
+    fn parts_be16(parts: &[(f64, &[Option<f64>])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut at = 0u32;
+        for (seconds, levels) in parts {
+            for _ in 0..(seconds * 48000.0) as u32 {
+                let sine = (TAU * 1000.0 * f64::from(at) / 48000.0).sin();
+                for level in *levels {
+                    let peak = level.map_or(0.0, |level| 32768.0 * 10f64.powf(level / 20.0));
+                    push_be16(&mut bytes, i16_from_rounded((peak * sine).round()));
+                }
+                at += 1;
+            }
+        }
+        bytes
+    }
+
+    /// M6.960: a full-scale 1 kHz sine in one of left, right and centre is -3.01 LKFS (BS.1770-4, Annex 1), 3.01 dB more
+    /// in two of them, 1.5 dB more in a surround, and nothing in the LFE. The sum over the channels was divided by the sum
+    /// of their weights, so stereo read 3 dB low and 5.1 7.65 dB.
     #[test]
-    fn full_scale_stereo_sine_is_minus_three_lufs() -> Result<(), SoundError> {
-        let bytes = sine_be16(3 * 48000, 2, 32767.0);
+    fn a_full_scale_sine_is_as_loud_as_bs_1770_says() -> Result<(), SoundError> {
+        let tone = |channels: usize, sounding: &[usize]| {
+            let levels: Vec<Option<f64>> = (0..channels)
+                .map(|channel| sounding.contains(&channel).then_some(0.0))
+                .collect();
+            lufs_of(&parts_be16(&[(3.0, &levels)]), channels as u8)
+        };
+        for (channels, sounding, want) in [
+            (1, &[0][..], -3.01),
+            (2, &[0], -3.01),
+            (2, &[0, 1], 0.0),
+            (4, &[3], -1.52),
+            (5, &[2], -3.01),
+            (5, &[3], -1.52),
+            (6, &[0], -3.01),
+            (6, &[2], -3.01),
+            (6, &[4], -1.52),
+            (6, &[5], -1.52),
+            (7, &[4], -3.01),
+            (7, &[6], -1.52),
+            (8, &[4], -3.01),
+            (8, &[7], -1.52),
+        ] {
+            let lufs = tone(channels, sounding)?;
+            assert!(
+                (lufs - want).abs() < 0.05,
+                "{channels} channels, {sounding:?}: {lufs} LUFS, {want} wanted"
+            );
+        }
+        assert!(tone(6, &[3]).is_err(), "the LFE is not measured");
+        Ok(())
+    }
+
+    /// M6.960: the signals of EBU Tech 3341's table 1 that the text alone describes (cases 1 to 6), each -23.0 or
+    /// -33.0 LUFS within 0.1 LU. Case 5 is right only with 400 ms blocks, cases 3 and 4 with both gates.
+    #[test]
+    fn ebu_tech_3341s_signals_measure_as_it_says() -> Result<(), SoundError> {
+        let both = |level: f64| [Some(level), Some(level)];
+        let (l72, l36, l33, l26, l23, l20) = (
+            both(-72.0),
+            both(-36.0),
+            both(-33.0),
+            both(-26.0),
+            both(-23.0),
+            both(-20.0),
+        );
+        let five = [
+            Some(-28.0),
+            Some(-28.0),
+            Some(-24.0),
+            Some(-30.0),
+            Some(-30.0),
+        ];
+        let cases: [(&[(f64, &[Option<f64>])], u8, f64); 6] = [
+            (&[(20.0, &l23)], 2, -23.0),
+            (&[(20.0, &l33)], 2, -33.0),
+            (&[(10.0, &l36), (60.0, &l23), (10.0, &l36)], 2, -23.0),
+            (
+                &[
+                    (10.0, &l72),
+                    (10.0, &l36),
+                    (60.0, &l23),
+                    (10.0, &l36),
+                    (10.0, &l72),
+                ],
+                2,
+                -23.0,
+            ),
+            (&[(20.0, &l26), (20.1, &l20), (20.0, &l26)], 2, -23.0),
+            (&[(20.0, &five)], 5, -23.0),
+        ];
+        for (case, (parts, channels, want)) in cases.iter().enumerate() {
+            let lufs = lufs_of(&parts_be16(parts), *channels)?;
+            assert!(
+                (lufs - want).abs() <= 0.1,
+                "case {}: {lufs} LUFS, {want} wanted",
+                case + 1
+            );
+        }
+        Ok(())
+    }
+
+    /// M6.960: a short sound between silences is measured over blocks of 400 ms: a block is quieter by the part of it that
+    /// is silent, down to the relative gate. The blocks were 40 ms long.
+    #[test]
+    fn blocks_are_four_hundred_milliseconds() -> Result<(), SoundError> {
+        let (tone, silent) = ([Some(-20.0), Some(-20.0)], [None, None]);
+        let bytes = parts_be16(&[(1.0, &silent), (0.2, &tone), (1.0, &silent)]);
+        // Blocks with the tone: 100, 200, 200, 200 and 100 ms of their 400 (starting 0.3 to 0.7 s before its end).
+        let mean: f64 = (0.25 + 0.5 + 0.5 + 0.5 + 0.25) / 5.0;
         let lufs = lufs_of(&bytes, 2)?;
-        assert!((lufs + 3.0).abs() < 0.3);
+        assert!((lufs - (-20.0 + 10.0 * mean.log10())).abs() < 0.1, "{lufs}");
+        assert!(integrated_loudness_be16(&sine_be16(19_199, 2, 8000.0), 2, 48_000)?.is_none());
+        assert!(integrated_loudness_be16(&sine_be16(19_200, 2, 8000.0), 2, 48_000)?.is_some());
         Ok(())
     }
 

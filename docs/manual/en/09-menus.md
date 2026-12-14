@@ -17,7 +17,8 @@
 | A preset in the **Library** for **New Menu** | Creates from a DiscCraft-specific template |
 | **Menu ▸ Add New Page** | The next page of the open menu (same background and settings; see "Menu Pages" below) |
 
-The first menu you create automatically becomes the **First Play** and the **Title Button**.
+The first menu you create automatically becomes the **Title Button**. The **First Play** is the first timeline you create;
+set it to the menu if the disc should open there ([10.1](10-navigation.md#101-first-play-and-title-button)).
 
 ![Menu window](../images/en/menus/window-menu.png)
 
@@ -109,11 +110,11 @@ the arrows below the viewer.
 - **Object ▸ Distribute ▸** **Vertically** / **Horizontally**: makes the gaps between the selected buttons equal. With
   **Distribute Relative to Safe Area** on, they are spread over the whole safe area frame
 - **Edit ▸ Deselect All** (Shift+Ctrl+A): deselects every button selected in the menu
-  instead of the canvas
 - **Cut / Copy / Paste / Duplicate** (Ctrl+X / Ctrl+C / Ctrl+V / Ctrl+D), **Clear** (Delete). A copy keeps the name, the
   link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when pasted
-  into another menu
-- Maximum 36 buttons per menu. Set the **Default button** (the button highlighted first by remote arrow keys) via
+  into another menu. Pasted into another project, it keeps the look; a link that leads to nothing of the same name there
+  is unset
+- Maximum 36 buttons per menu. Set the **Default button** (the button highlighted when the menu opens, where the arrow keys start) via
   Properties or right-click
 - For 16:9 DVD menus, if there are 18 or fewer buttons, highlights for 4:3 TVs viewing the menu in letterbox are
   included. With more than 18, highlights move on 16:9 TVs but do not align with buttons on 4:3 TVs, and the project
@@ -125,7 +126,7 @@ the arrows below the viewer.
   (marked with **(!)** in the Layers panel). Dragging a still image from the Project panel onto it replaces the layer
   content (centered and sized to fit while maintaining shape; layer opacity, shadow, and rotation remain unchanged).
   Dropping elsewhere creates a new layer. Use **Convert to Object** to revert to a normal layer
-- **Window ▸ Text** (F3) shows settings only for the selected text or button text (same rows as Properties). If nothing
+- **Window ▸ Character** (F3) shows settings only for the selected text or button text (same rows as Properties). If nothing
   is selected, it shows settings for the next text you type: Size, Color, Font, Style, Formatting.
 
   > **Details**
@@ -262,7 +263,7 @@ movement, wrap-around, exclusion of "Next"/"Previous" buttons) and name synchron
   size; numeric values (entered or chosen from **▾** 6–72) are pixel distances between baselines (column spacing for
   vertical text)
 - **Formatting Some Characters**: Selecting characters in the **Text** field of Properties makes that row and the
-  character row in the Text panel (F3) show and set values only for the selected characters (size, color, font, font
+  character row in the Character panel (F3) show and set values only for the selected characters (size, color, font, font
   style, bold, italic, underline, strikethrough, uppercase, tracking, baseline). Same as selecting text with the Text
   Tool in Encore and changing it in the Character panel. The **Text** row shows the selected characters; deselecting via
   **Whole text** applies settings to all characters. Paragraph settings like alignment and leading always apply to the
@@ -341,14 +342,15 @@ Set Normal / Selected / Activated colors (highlight frames, text, subpictures) v
 
 Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 
-- Background is color / image / video asset (not timeline). Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
+- Background is color / image / video asset (not timeline). An image of another shape than the screen is stretched to fill it, so crop a photo to 16:9 or 4:3 first. Video makes it a Motion Menu. The Motion tab's Video and Audio can also be filled by dragging the circle on the left of the field (the pick whip) onto an asset in the Project panel (an asset of the right kind is marked gold; over anything else the line turns red). A button's transition Asset and the Basic tab's Background (a picture or a video) work the same way
 - Adding video to PSD-created menus replaces the bottom PSD layer (background); other layers (buttons, text,
   decorations) remain on top. Setting Video to **None** in Motion tab restores PSD background. Editing in PhotoCraft or
   exporting uses PSD as-is; reloading keeps video
 - On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
   highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
   all pages are one menu). **End Action** and **Override** are set for each page
-- **Loop #** (how many times it loops) and loop points, Duration (max 254 seconds for menus)
+- **Loop** (how many seconds of the video the menu uses, 1 to 30), **Loop #** (how many times it plays), **Loop Point**,
+  and for a menu without a video the **Duration** (up to 254 seconds)
 - **End Action** (destination on timeout; also via Menu ▸ Set End Action…) and **Override**
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background
   frame (Blu-ray; [16.1](16-bluray.md#161-pop-up-menus))

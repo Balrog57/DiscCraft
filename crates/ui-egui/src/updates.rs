@@ -86,7 +86,7 @@ impl DiscCraftApp {
     /// and (M6.687) no build, Transcode Now or Render running (a ready update waits for them to end, then closes).
     pub(crate) fn update_may_start(&self) -> bool {
         !self.session.dirty
-            && !self.disc.is_writing()
+            && !self.disc.is_busy()
             && !self.build_job.is_running()
             && !self.transcode_job.is_running()
     }

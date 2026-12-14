@@ -6,7 +6,7 @@
 //! of it: the same the track keeps when its clips are edited (M6.820), so a trim can be taken back, and the subtitles
 //! move, go and come back with their clips as the sound does. A project holds nothing new for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use disccraft_dvd::PicturePart;
@@ -16,12 +16,87 @@ use disccraft_transcode::{EmbeddedFormat, EmbeddedSubtitle};
 use serde_json::Value;
 
 use super::object;
-use super::timeline::{ClipPlace, MAX_SUBTITLE_TRACKS, clip_places, file_frames, subtitle_folder};
+use super::timeline::{ClipPlace, MAX_SUBTITLE_TRACKS, clip_places, file_frames};
 use crate::params::req_u64;
 use crate::{CommandResult, Session};
 
 /// Ticks in a millisecond.
 const MS: i64 = 254_016_000;
+
+/// M6.1041: a subtitle track inside a video that the timeline did not get: it was left out, and nothing was said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LeftOutSubtitle {
+    /// What it is: `text`, `PGS`, `VobSub`, or (those that are not read) `DVB`, `ARIB`, `teletext`, ...
+    format: String,
+    /// The language the file names for it: as a track holds it (`de`), or as written when it is none of those.
+    language: Option<String>,
+    why: Why,
+}
+
+/// Why a subtitle track was left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Its format is not read.
+    Format,
+    /// It is empty or damaged, or could not be written.
+    Nothing,
+    /// The timeline has as many as a disc takes.
+    Full,
+}
+
+impl LeftOutSubtitle {
+    /// The track `subtitle`, which could have been taken out.
+    pub(super) fn new(subtitle: &EmbeddedSubtitle, why: Why) -> Self {
+        Self {
+            format: name_of(subtitle.format).to_owned(),
+            language: subtitle.language.as_deref().map(code_of),
+            why,
+        }
+    }
+
+    /// The tracks of the video file at `path` of a format that is not read.
+    pub(super) fn of_file(path: &Path) -> impl Iterator<Item = Self> {
+        let tracks = disccraft_transcode::unusable_subtitles(path).into_iter();
+        tracks.map(|track| Self {
+            format: track.format,
+            language: track.language.as_deref().map(code_of),
+            why: Why::Format,
+        })
+    }
+
+    /// A command's field that says `tracks`.
+    pub(super) fn field(tracks: &[Self]) -> (&'static str, Value) {
+        let tracks = tracks.iter().map(|track| {
+            let why = match track.why {
+                Why::Format => "format",
+                Why::Nothing => "nothing",
+                Why::Full => "full",
+            };
+            object(&[
+                ("format", Value::from(track.format.as_str())),
+                ("language", Value::from(track.language.as_deref())),
+                ("why", Value::from(why)),
+            ])
+        });
+        ("subtitlesLeftOut", tracks.collect())
+    }
+}
+
+/// A language as a track holds it, when it is one of those.
+fn code_of(written: &str) -> String {
+    disccraft_bdmv::iso639_1(written)
+        .unwrap_or(written)
+        .to_owned()
+}
+
+/// What a subtitle track of this format is called in a command's answer.
+fn name_of(format: EmbeddedFormat) -> &'static str {
+    match format {
+        EmbeddedFormat::Text => "text",
+        EmbeddedFormat::Pgs => "PGS",
+        EmbeddedFormat::VobSub => "VobSub",
+    }
+}
 
 /// A subtitle track inside the files of some of the clips: the same language in each.
 struct Found {
@@ -55,7 +130,7 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
     }
     let found = tracks_of(&files);
     // As an asset's path is written, to know a track's file again.
-    let folder = subtitle_folder(session);
+    let folder = session.subtitle_folder();
     let mut taken = TakenOut {
         folder: std::path::absolute(&folder).unwrap_or(folder),
         files: BTreeMap::new(),
@@ -65,10 +140,21 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
     let all_english = found.iter().all(english);
     let (mut added, mut extended, mut there, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let mut used: Vec<usize> = Vec::new();
+    let videos: BTreeSet<&Path> = files.iter().flatten().map(PathBuf::as_path).collect();
+    let mut left_out: Vec<LeftOutSubtitle> = videos
+        .into_iter()
+        .flat_map(LeftOutSubtitle::of_file)
+        .collect();
+    let of_track = |track: &Found, why| LeftOutSubtitle {
+        format: name_of(track.format).to_owned(),
+        language: track.language.map(str::to_owned),
+        why,
+    };
     for track in &found {
         let Some((asset, spans, parts)) =
             lay_out(session, timeline, (&places, &files), track, &mut taken)
         else {
+            left_out.push(of_track(track, Why::Nothing));
             skipped += 1;
             continue;
         };
@@ -87,10 +173,13 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
             .collect();
         // M6.871: a track with these very subtitles stays the one it is, with what the clips show of them now.
         let same = shown.iter().position(|old| *old == Some(asset.as_path()));
-        // A track that shows some of the same, taken out when there were fewer clips, takes them all.
-        let before = shown
-            .iter()
-            .position(|old| old.is_some_and(|old| parts.iter().any(|part| is_of(old, part))));
+        // A track that shows some of the same, taken out when there were fewer clips, takes them all. M6.1058: so does one
+        // with what the video had before it was exported once more, when nobody has edited it.
+        let shows = |is_it: fn(&Path, &Path) -> bool| {
+            let mut shown = shown.iter();
+            shown.position(|old| old.is_some_and(|old| parts.iter().any(|part| is_it(old, part))))
+        };
+        let before = shows(is_of).or_else(|| shows(disccraft_transcode::are_of_one_track));
         if let Some(number) = same {
             let old = session
                 .project
@@ -121,11 +210,13 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
             continue;
         }
         if before.is_none() && tracks.len() >= MAX_SUBTITLE_TRACKS {
+            left_out.push(of_track(track, Why::Full));
             skipped += 1;
             continue;
         }
         let count = tracks.len();
         let Ok(asset) = session.project.add_asset(&asset) else {
+            left_out.push(of_track(track, Why::Nothing));
             skipped += 1;
             continue;
         };
@@ -160,12 +251,16 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
             added += 1;
         }
     }
-    Ok(object(&[
+    let mut answer = vec![
         ("added", Value::from(added)),
         ("extended", Value::from(extended)),
         ("there", Value::from(there)),
         ("skipped", Value::from(skipped)),
-    ]))
+    ];
+    if !left_out.is_empty() {
+        answer.push(LeftOutSubtitle::field(&left_out));
+    }
+    Ok(object(&answer))
 }
 
 /// The subtitle tracks inside the clips' `files`. A clip's go to the tracks of the clips before it that have their
@@ -271,6 +366,9 @@ fn lay_out(
             }),
         }
     }
+    for copy in &copies {
+        session.made_file(&copy.file);
+    }
     let rate = session.project.settings.frame_rate();
     let whole = places.len() == 1
         && session
@@ -311,7 +409,12 @@ fn lay_out(
     let file = match parts.as_slice() {
         [] => return None,
         [one] => one.clone(),
-        _ => joined(session, track.format, &parts, &starts)?,
+        [first, ..] => {
+            let file = joined(session, track.format, &parts, &starts)?;
+            disccraft_transcode::taken_out_too(first, &file);
+            session.made_file(&file);
+            file
+        }
     };
     Some((file, spans, parts))
 }

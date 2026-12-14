@@ -22,8 +22,10 @@ pub struct ButtonSpec {
     /// Top edge.
     pub y: u16,
     /// Width.
+    #[serde(deserialize_with = "crate::menu::side_in_reason")]
     pub w: u16,
     /// Height.
+    #[serde(deserialize_with = "crate::menu::side_in_reason")]
     pub h: u16,
     /// The button's video thumbnail, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]

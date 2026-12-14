@@ -161,8 +161,11 @@ pub(crate) fn frame_rate(standard: VideoStandard) -> (u32, u32) {
 
 /// Builds an egui temp-memory key for timeline state.
 fn timeline_key(name: &str, id: u64) -> Id {
-    Id::unique(name).with(id)
+    crate::view_memory::key(name).with(id)
 }
+
+/// How soon the viewer looks again for the length of a file still being opened.
+const MEDIA_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Returns a fallback duration when a probe is unavailable.
 fn fallback_duration(chapters: &[ChapterSnapshot]) -> f64 {
@@ -187,7 +190,7 @@ fn marker_time(drag: Option<MarkerDrag>, index: usize, chapter_time: f64) -> f64
 
 /// Cached result of probing a timeline's video asset.
 #[derive(Clone)]
-struct DurationProbe {
+pub(crate) struct DurationProbe {
     /// The video clips that were probed (the first clip and the ones after it).
     videos: Vec<u64>,
     /// Whether the probe has already been attempted.
@@ -200,6 +203,19 @@ struct DurationProbe {
     spans: Vec<(f64, f64)>,
     /// Where each of those clips starts in its file, in seconds (its trimmed in point).
     sources: Vec<f64>,
+}
+
+impl DurationProbe {
+    /// Whether a file of `asset` was measured.
+    pub(crate) fn measured(&self, asset: u64) -> bool {
+        self.videos.contains(&asset)
+    }
+
+    /// The length measured, in seconds (0: unknown).
+    #[cfg(test)]
+    pub(crate) fn seconds(&self) -> f64 {
+        self.seconds
+    }
 }
 
 /// A chapter marker dragged out of the Timeline panel (M6.579; Encore): dropped on a menu's button in the menu
@@ -585,14 +601,15 @@ impl DiscCraftApp {
             }
         }
 
-        let duration = self.timeline_duration(ui, &mut snapshot);
+        let length = self.timeline_duration(&mut snapshot);
+        let duration = length.unwrap_or_else(|| fallback_duration(&snapshot.chapters));
         let view_key = timeline_key("timeline_view", id.0);
         let mut view = ui
             .data(|data| data.get_temp::<craft_timeline::View>(view_key))
             .unwrap_or_default();
         let mut interaction = TimelineInteraction {
             playhead: timeline_playhead(ui, id),
-            selected: timeline_selected(ui, id),
+            selected: selected_chapter(ui.ctx(), id),
             drag: timeline_drag(ui, id),
         };
         self.timeline_requests(id, &mut interaction, &mut view, duration);
@@ -630,7 +647,7 @@ impl DiscCraftApp {
                 // Timeline ▸ Move Track to View asked for a place to scroll to.
                 let wanted = ui.data_mut(|data| data.remove_temp::<f32>(track_view_key(id.0)));
                 let mut rows = egui::ScrollArea::vertical()
-                    .id_salt(("timeline_rows", id.0))
+                    .id_salt(timeline_key("timeline_rows", id.0))
                     .auto_shrink([false, false]);
                 if let Some(offset) = wanted {
                     rows = rows.vertical_scroll_offset(offset.max(0.0));
@@ -651,6 +668,11 @@ impl DiscCraftApp {
                     });
                 });
             });
+        if length.is_none() {
+            // Fitted to the window once the length is known.
+            view.fit_pending = true;
+            ui.ctx().request_repaint_after(MEDIA_LOOK);
+        }
         ui.data_mut(|data| data.insert_temp(view_key, view));
         timeline_store_state(ui, id, &interaction);
         self.accept_timeline_drop(ui, id, area);
@@ -1242,6 +1264,17 @@ impl DiscCraftApp {
                     .collect()
             })
             .collect();
+        // M6.1076: how many sound streams the files of each track have, its first clip's first.
+        let streams: Vec<Vec<Option<u32>>> = timeline
+            .audio
+            .iter()
+            .map(|track| {
+                let more = track.more.iter().map(|clip| clip.asset);
+                let assets = std::iter::once(track.asset).chain(more);
+                let counted = assets.map(|asset| self.asset_probe(asset).streams);
+                counted.collect()
+            })
+            .collect();
         let name = |asset: &disccraft_project::AssetId| {
             self.session
                 .project
@@ -1249,6 +1282,22 @@ impl DiscCraftApp {
                 .get(asset)
                 .map(|asset| crate::project_panel::name_with_extension(&asset.name, &asset.path))
                 .unwrap_or_default()
+        };
+        // M6.424: a clip playing another sound stream of its file than the first says which. (M6.1076: a file without the
+        // track's stream plays its first; and the further clips say it too.)
+        let heard = |asset: &disccraft_project::AssetId,
+                     stream: u32,
+                     streams: Option<&Option<u32>>| {
+            let has_it = streams.is_none_or(|streams| streams.is_none_or(|count| stream < count));
+            if stream > 0 && has_it {
+                tlf!(
+                    "{clip} (Stream {n})",
+                    clip = name(asset),
+                    n = stream.saturating_add(1)
+                )
+            } else {
+                name(asset)
+            }
         };
         let audio = timeline
             .audio
@@ -1258,16 +1307,11 @@ impl DiscCraftApp {
                 label: tlf!("Audio {n}:", n = index.saturating_add(1)),
                 index,
                 language: track.language.clone(),
-                // M6.424: a track playing another sound stream of its file than the first says which.
-                clip: if track.stream > 0 {
-                    tlf!(
-                        "{clip} (Stream {n})",
-                        clip = name(&track.asset),
-                        n = track.stream.saturating_add(1)
-                    )
-                } else {
-                    name(&track.asset)
-                },
+                clip: heard(
+                    &track.asset,
+                    track.stream,
+                    streams.get(index).and_then(|streams| streams.first()),
+                ),
                 subtitle: false,
                 cues: None,
                 asset: track.asset,
@@ -1285,7 +1329,13 @@ impl DiscCraftApp {
                     .enumerate()
                     .map(|(at, clip)| MoreClip {
                         number: at.saturating_add(1),
-                        name: name(&clip.asset),
+                        name: heard(
+                            &clip.asset,
+                            track.stream,
+                            streams
+                                .get(index)
+                                .and_then(|streams| streams.get(at.saturating_add(1))),
+                        ),
                         asset: clip.asset,
                         start: f64::from(clip.start) * frame,
                         length: audio_clip_length(
@@ -1323,9 +1373,11 @@ impl DiscCraftApp {
         audio.chain(subtitles).collect()
     }
 
-    /// Returns the timeline duration, probing the video asset once per timeline.
-    fn timeline_duration(&mut self, ui: &mut Ui, snapshot: &mut TimelineSnapshot) -> f64 {
-        let key = timeline_key("timeline_duration", snapshot.id);
+    /// Returns the timeline duration, probing the video asset once per timeline (and again when the file of one of its
+    /// clips is another one, [`Self::forget_pictures`]; M6.1061: kept by the clips' numbers, it stayed the length of the
+    /// file before a Replace Asset…, and of the project open before this one). `None` while one of its files is still
+    /// being opened: the window does not stand still until a long recording on a slow disk is read.
+    fn timeline_duration(&mut self, snapshot: &mut TimelineSnapshot) -> Option<f64> {
         let videos: Vec<u64> = std::iter::once(snapshot.video)
             .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
             // A marker no asset id takes, then the trims: a different trim is a different measurement.
@@ -1335,8 +1387,8 @@ impl DiscCraftApp {
             .chain(std::iter::once(u64::MAX))
             .chain(snapshot.gaps.iter().copied())
             .collect();
-        let mut probe = match ui.data(|data| data.get_temp::<DurationProbe>(key)) {
-            Some(probe) if probe.videos == videos => probe,
+        let mut probe = match self.timeline_lengths.get(&snapshot.id) {
+            Some(probe) if probe.videos == videos => probe.clone(),
             _ => DurationProbe {
                 videos,
                 done: false,
@@ -1348,6 +1400,16 @@ impl DiscCraftApp {
         };
 
         if !probe.done {
+            let videos = std::iter::once(snapshot.video)
+                .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
+                .filter(|asset| *asset != disccraft_project::NO_VIDEO.0);
+            for asset in videos.collect::<Vec<u64>>() {
+                let params = json!({ "asset": asset, "wait": false });
+                let answer = self.run_query_quiet("asset.probe", params);
+                if crate::project_panel::is_pending(answer.as_ref()) {
+                    return None;
+                }
+            }
             probe.done = true;
             // M6.579: an empty timeline has no length until a video is put on it.
             if snapshot.video == disccraft_project::NO_VIDEO.0 {
@@ -1399,17 +1461,17 @@ impl DiscCraftApp {
                     .map(|(start, _)| *start)
                     .collect();
             }
-            ui.data_mut(|data| data.insert_temp(key, probe.clone()));
+            let _ = self.timeline_lengths.insert(snapshot.id, probe.clone());
         }
         snapshot.joins.clone_from(&probe.joins);
         snapshot.spans.clone_from(&probe.spans);
         snapshot.sources.clone_from(&probe.sources);
 
-        if probe.seconds > 0.0 {
+        Some(if probe.seconds > 0.0 {
             probe.seconds
         } else {
             fallback_duration(&snapshot.chapters)
-        }
+        })
     }
 
     /// Requests from the menus and shortcuts: View ▸ Zoom In / Zoom Out (about the playhead), Fit in Window, add a
@@ -2461,10 +2523,10 @@ pub(crate) fn set_selected_chapter(ctx: &egui::Context, id: TimelineId, index: O
     ctx.data_mut(|data| data.insert_temp(timeline_key("timeline_selected", id.0), index));
 }
 
-/// Reads the selected chapter index from egui temp memory.
-fn timeline_selected(ui: &Ui, id: TimelineId) -> Option<usize> {
+/// The chapter point chosen in the timeline viewer, from egui temp memory.
+pub(crate) fn selected_chapter(ctx: &egui::Context, id: TimelineId) -> Option<usize> {
     let key = timeline_key("timeline_selected", id.0);
-    ui.data(|data| data.get_temp::<Option<usize>>(key))
+    ctx.data(|data| data.get_temp::<Option<usize>>(key))
         .unwrap_or_default()
 }
 
@@ -3657,6 +3719,60 @@ mod tests {
         chapter_label, clip_step, encore_ruler_steps, hit_marker, picture_starts, step_reach,
         tick_height, time_to_x, timecode, x_to_time,
     };
+
+    /// M6.1076: a clip is named with the sound stream it plays where its file has that one: a logo with one sound, in front
+    /// of a film in two languages, plays that one on both tracks.
+    #[test]
+    fn a_clip_names_the_sound_stream_it_plays() {
+        #![allow(clippy::unwrap_used)]
+        use crate::i18n::tlf;
+        use crate::project_panel::ProbeInfo;
+        use disccraft_project::{AudioClip, AudioTrack};
+        let mut window = crate::ui_test::Window::new();
+        let project = &mut window.app.session.project;
+        let [logo, film] = ["logo.mp4", "film.mkv"]
+            .map(|name| project.add_asset(std::path::Path::new(name)).unwrap());
+        let timeline = project.add_timeline(logo, None).unwrap();
+        let tracks = [0, 1].map(|stream| AudioTrack {
+            asset: logo,
+            language: String::new(),
+            stream,
+            start: 0,
+            trim_start: 0,
+            trim_end: None,
+            more: vec![AudioClip {
+                asset: film,
+                start: 300,
+                trim_start: 0,
+                trim_end: None,
+            }],
+        });
+        let mut timeline = project.timeline(timeline).unwrap().clone();
+        timeline.audio = tracks.to_vec();
+        let mut names = |streams: [Option<u32>; 2]| {
+            for (asset, streams) in [logo, film].into_iter().zip(streams) {
+                let probe = ProbeInfo {
+                    seconds: Some(10.0),
+                    streams,
+                    ..ProbeInfo::default()
+                };
+                let _ = window.app.durations.insert(asset.0, probe);
+            }
+            let rows = window.app.track_rows(&timeline).into_iter();
+            let names = rows.flat_map(|row| {
+                let more = row.more.into_iter().map(|clip| clip.name);
+                std::iter::once(row.clip).chain(more)
+            });
+            names.collect::<Vec<_>>()
+        };
+        let [logo, film] = ["logo.mp4", "film.mkv"].map(str::to_owned);
+        let second = |name: &str| tlf!("{clip} (Stream {n})", clip = name, n = 2);
+        let both = [&logo, &film, &logo, &second(&film)].map(String::clone);
+        assert_eq!(names([Some(1), Some(2)]), both);
+        // Not counted yet: the track's stream is named.
+        let unknown = [&logo, &film, &second(&logo), &film].map(String::clone);
+        assert_eq!(names([None, Some(1)]), unknown);
+    }
 
     /// Encore's pictures along a video clip (M6.483): the clip's head and each chapter point inside it, once each.
     #[test]

@@ -13,5 +13,9 @@ effectcraft-host.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+# The temporary folder of the tests (M6.999).
+disccraft-test-support.workspace = true
+
 [lints]
 workspace = true

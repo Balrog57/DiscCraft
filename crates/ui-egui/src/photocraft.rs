@@ -247,6 +247,13 @@ pub(crate) fn unique_path_besides(
     path
 }
 
+impl PsdWrite {
+    /// Whether it is Save Menu as File…, which nothing in the project waits for.
+    pub(crate) fn is_saving(&self) -> bool {
+        self.then == PsdThen::Saved
+    }
+}
+
 impl DiscCraftApp {
     /// 編集 ▸ メニューを PhotoCraft で編集.
     pub(crate) fn edit_menu_in_photocraft(&mut self, id: MenuId) {
@@ -346,7 +353,7 @@ impl DiscCraftApp {
     /// The folder for the files made for other apps: `<project>.menus` next to the project (a temporary folder
     /// before the project is saved).
     pub(crate) fn craft_folder(&self) -> Result<PathBuf, String> {
-        let folder = disccraft_engine::menu_folder_of(self.session.path.as_deref());
+        let folder = self.session.menu_folder();
         std::fs::create_dir_all(&folder)
             .map_err(|error| format!("{}: {error}", folder.display()))?;
         Ok(folder)
@@ -405,6 +412,9 @@ impl DiscCraftApp {
                     Err("internal error while writing the PSD".to_owned())
                 }
             };
+            if outcome.is_ok() {
+                self.session.made_file(&write.path);
+            }
             written.push((write.then, write.path.clone(), outcome));
             false
         });
@@ -431,6 +441,11 @@ impl DiscCraftApp {
             std::thread::sleep(std::time::Duration::from_millis(10));
             self.poll_psd_writes(ctx);
         }
+    }
+
+    /// Whether the file at `path` was opened in another app from here, and is followed ([`Self::poll_external_edits`]).
+    pub(crate) fn is_edited_outside(&self, path: &Path) -> bool {
+        self.external_edits.iter().any(|edit| edit.path == path)
     }
 
     /// Looks at the files being edited outside (once a second) and takes in a saved one.
@@ -497,9 +512,27 @@ impl DiscCraftApp {
         if let Some(asset) = asset {
             let _ = self.thumbnails.remove(&asset.0);
             let _ = self.last_frames.remove(&asset.0);
-            let _ = self.first_frames.remove(&(asset.0, false));
-            let _ = self.first_frames.remove(&(asset.0, true));
+            self.first_frames.retain(|(of, _), _| *of != asset.0);
+            self.timed_frames.retain(|(of, _, _), _| *of != asset.0);
+            self.bd_mismatch_cache.retain(|(of, _), _| *of != asset.0);
             let _ = self.durations.remove(&asset.0);
+            self.timeline_lengths
+                .retain(|_, length| !length.measured(asset.0));
+            let _ = self.metadata_cache.remove(&asset.0);
+            let _ = self.preview_slides.remove(&asset.0);
+            self.waveforms.forget(asset.0);
+            self.clip_thumbs.forget(asset.0);
+            self.clip_cache = None;
+            // Kept by the files' paths: one edited in its app has the path it had.
+            self.flow_frames.clear();
+            self.flow_node_frames.clear();
+            if self
+                .monitor_frame
+                .as_ref()
+                .is_some_and(|(of, _, _)| *of == asset.0)
+            {
+                self.monitor_frame = None;
+            }
         }
     }
 
@@ -545,9 +578,9 @@ impl DiscCraftApp {
     }
 
     /// An asset's file was saved in another app: read it again.
-    fn reload_asset(&mut self, asset: AssetId) {
+    pub(crate) fn reload_asset(&mut self, asset: AssetId) {
         self.forget_pictures(Some(asset));
-        self.transcode_dirty = true;
+        self.mark_dirty();
         let name = self
             .session
             .project
@@ -608,6 +641,7 @@ impl DiscCraftApp {
                 return;
             }
         };
+        self.session.made_file(&project);
         match std::process::Command::new(app).arg(&project).spawn() {
             Ok(_) => {
                 self.watch(EditTarget::Motion(id), movie);
@@ -743,6 +777,93 @@ mod tests {
             "{}",
             window.app.status
         );
+    }
+
+    fn number(value: &serde_json::Value, key: &str) -> u64 {
+        value.get(key).and_then(serde_json::Value::as_u64).unwrap()
+    }
+
+    /// M6.969: a menu's PSD still open in PhotoCraft when another project is opened is not that project's: a save
+    /// there became the new project's menu of the same number. Nor are the dialogs, what was picked and what was read
+    /// of the first project's items.
+    #[test]
+    fn another_project_takes_nothing_over_from_the_one_before() {
+        let dir = disccraft_test_support::TempDir::new("project-after-project").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let menu = |window: &mut crate::ui_test::Window, name: &str| {
+            let made = window.run("menu.create", serde_json::json!({ "name": name }));
+            disccraft_project::MenuId(number(&made, "menu"))
+        };
+        let first = menu(&mut window, "Main");
+        let psd = dir.join("Main.psd");
+        let write = |window: &crate::ui_test::Window| {
+            let project = &window.app.session.project;
+            let menu = project.menus.values().next().unwrap();
+            disccraft_menu::export_menu_psd(project, menu, None, &psd).unwrap();
+        };
+        write(&window);
+        window
+            .app
+            .watch(super::EditTarget::Menu(first), psd.clone());
+        let _ = window.app.first_frames.insert((1, true), None);
+        let _ = window.app.timed_frames.insert((1, 0, None), None);
+        let _ = window.app.menu_thumbnails.insert(1, (0, None));
+        window.app.selected_graphic = Some(0);
+        window.app.timeline_color_set_dialog = Some(disccraft_project::TimelineId(1));
+        let _ = window
+            .app
+            .heard_audio
+            .insert(disccraft_project::TimelineId(1), (1, 0));
+
+        window.app.new_project();
+        let second = menu(&mut window, "Other");
+        assert_eq!(first, second, "the same number in both projects");
+        let _ = window.settle();
+        let before = window.app.session.project.clone();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(&window);
+        for _ in 0..16 {
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(window.app.session.project, before, "{}", window.app.status);
+        assert!(window.app.first_frames.is_empty() && window.app.timed_frames.is_empty());
+        assert!(window.app.heard_audio.is_empty());
+        assert_eq!(window.app.selected_graphic, None);
+        assert_eq!(window.app.timeline_color_set_dialog, None);
+    }
+
+    /// M6.969: what is shown of an asset (here its file's size) follows its file: Edit ▸ Undo of Replace Asset… put
+    /// the file back and the replacement's values stayed, and an asset imported after an undone import showed that
+    /// one's.
+    #[test]
+    fn what_is_read_of_an_asset_follows_its_file() {
+        let dir = disccraft_test_support::TempDir::new("asset-follows-file").unwrap();
+        let (one, other) = (dir.join("one.bmp"), dir.join("other.bmp"));
+        std::fs::write(&one, "BM").unwrap();
+        std::fs::write(&other, "BM and more").unwrap();
+        let mut window = crate::ui_test::Window::new();
+        let import = |window: &mut crate::ui_test::Window, path: &Path| {
+            let made = window.run("asset.import", serde_json::json!({ "path": path }));
+            disccraft_project::AssetId(number(&made, "asset"))
+        };
+        let size = |window: &mut crate::ui_test::Window, asset| {
+            let _ = window.settle_media();
+            window.app.asset_probe(asset).size
+        };
+        let asset = import(&mut window, &one);
+        assert_eq!(size(&mut window, asset), Some(2));
+        window.app.relink_asset_to(asset, &other);
+        assert_eq!(size(&mut window, asset), Some(11));
+        window.run("edit.undo", serde_json::json!({}));
+        assert_eq!(size(&mut window, asset), Some(2), "undone");
+        window.run("edit.redo", serde_json::json!({}));
+        assert_eq!(size(&mut window, asset), Some(11), "redone");
+
+        // The number of an undone import goes to the next asset.
+        window.run("edit.undo", serde_json::json!({}));
+        window.run("edit.undo", serde_json::json!({}));
+        assert_eq!(import(&mut window, &other), asset);
+        assert_eq!(size(&mut window, asset), Some(11));
     }
 
     /// M6.752: two menus of one name edited in PhotoCraft one after the other, before either PSD is written, get a

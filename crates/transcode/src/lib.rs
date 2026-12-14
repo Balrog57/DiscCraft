@@ -14,24 +14,38 @@
 )]
 
 mod aac;
+mod answers;
+pub use answers::Answers;
+mod coded_words;
+pub use coded_words::is_coded_wave;
 mod cut_ends;
 mod field_type;
+mod flv;
+mod flv_mp4;
 mod gpu_yuv;
 mod leading;
+mod listed;
+mod long_groups;
+pub use long_groups::{LongGroups, long_groups};
 mod lost_pictures;
 pub use cut_ends::ends_in_a_picture;
 pub use field_type::{FieldType, field_type, fields_were_misread, fields_were_swapped};
 pub use gpu_yuv::{GpuConverter, set_gpu_converter};
 pub use leading::{starts_with_unshown_pictures, units_start_90k, video_start_90k};
-pub use lost_pictures::has_lost_pictures;
+pub use lost_pictures::{has_lost_pictures, is_joined_apart};
 mod audio;
 pub use audio::Fold;
 mod avi;
 mod avi_mpeg;
 mod blend;
+mod caf_packets;
+pub use caf_packets::priming_was_heard;
+mod changing_sound;
 mod container_fields;
+mod decoded_room;
 mod decoders;
 mod deinterlace;
+mod dts;
 mod dv_decoder;
 mod dv_source;
 mod dvd_planes;
@@ -63,10 +77,13 @@ mod cut_short;
 pub use bd_ac3::extract_bd_ac3;
 pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
+pub use dts::{DtsClip, DtsSound, SoundMoved, dts_seconds, dts_sound, is_plain_dts, write_dts};
 mod embedded_subtitles;
 pub use embedded_subtitles::{
-    EmbeddedFormat, EmbeddedSubtitle, embedded_subtitles, extract_embedded_subtitle, vobsub_files,
+    EmbeddedFormat, EmbeddedSubtitle, are_of_one_track, embedded_subtitles,
+    extract_embedded_subtitle, taken_out_too, vobsub_files,
 };
+pub mod h264_hrd;
 pub mod h264_in_point;
 mod h264_refs;
 mod h264_slice;
@@ -76,8 +93,15 @@ pub mod hd;
 mod media_cache;
 mod menu_video;
 pub use menu_video::{MenuVideo, MenuVideoFrame};
+mod mirrored;
+mod mono_pairs;
+pub use mono_pairs::{has_mono_pairs, is_second_of_pair};
 mod mkv_probe;
+mod mpeg2_groups;
+pub use mpeg2_groups::{Gops, Groups, groups, read_groups_ahead};
 mod moving_slide;
+mod near_units;
+pub use near_units::{NearUnits, read_unit};
 mod open_gops;
 mod own_sound;
 mod own_source;
@@ -86,53 +110,73 @@ mod pack_ends;
 mod parted_aac;
 pub mod temp_cache;
 pub use media_cache::{
-    cached_blob, clear_probe_cache, enable_probe_cache, media_open, probe_cache_dir, probe_ready,
-    store_blob, warm, warming,
+    OneLook, cached_blob, clear_probe_cache, enable_probe_cache, media_open, open_again,
+    probe_cache_dir, probe_ready, store_blob, warm, warming,
 };
 mod picture;
 mod picture_end;
+mod picture_kinds;
 pub use picture::TakePicture;
+pub use picture_kinds::{Mpeg2Kind, other_kinds};
 mod pixel_aspect;
 mod placed_sound;
 mod plane_colour;
 mod pulldown;
 mod rate;
 mod raw_ac3;
+mod raw_mpa;
 pub use raw_ac3::surrounds_were_folded;
 mod resample;
+mod same_times;
 mod sample_fields;
 mod session;
 mod shown_order;
 pub use pixel_aspect::{
-    chosen_pixel_aspect, pixel_aspect, set_pixel_aspects, still_default_aspect, still_own_aspect,
-    still_pixel_aspect, was_drawn_narrow,
+    chosen_pixel_aspect, is_resized, picture_size, pixel_aspect, set_pixel_aspects,
+    still_default_aspect, still_own_aspect, still_pixel_aspect, was_drawn_narrow,
 };
 pub use session::{document_metadata, document_of, set_compositions};
 mod flac_pcm;
 pub mod slideshow;
 pub use slideshow::slide_decodes;
+mod sound_alone;
+pub use sound_alone::holds_sound_alone;
 mod sound_codes;
+mod sound_containers;
 mod sound_file;
 mod speakers;
-pub use flac_pcm::BluRayFlac;
+pub use flac_pcm::{BluRayFlac, is_flac};
 pub use speakers::channels_were_misplaced;
 mod source;
 pub use source::{seconds_with_the_sound_after, seconds_without_the_last_pictures};
 mod still;
+pub use disccraft_photo::is_turned_png;
 pub use still::has_own_colours;
+#[cfg(test)]
+mod pool_tests;
 mod stream_fields;
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
 pub use ts_audio::stream_was_misplayed;
+mod true_hd_ac3;
 mod ts_clock;
 pub mod ts_index;
 mod ts_probe;
 mod ts_streams;
+pub use true_hd_ac3::{Ac3Inside, ac3_inside};
 pub use ts_streams::{ts_sound_pids, ts_stream_types};
 mod turned;
-pub use turned::{card_left_it_unturned, is_turned};
+pub use turned::{card_left_it_unturned, is_mirrored, is_turned};
+mod undecoded;
+mod unusable_subtitles;
+pub use undecoded::{
+    is_dts_alone, is_dts_file, undecoded_file, undecoded_sound, undecoded_streams, unlisted_sound,
+};
+pub use unusable_subtitles::{UnusableSubtitle, unusable_subtitles};
 mod wav;
+#[cfg(target_arch = "x86_64")]
+mod wide_sums;
 
 use std::path::{Path, PathBuf};
 
@@ -288,7 +332,8 @@ pub struct TranscodeOutput {
 
 pub(crate) const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
-/// Transcode `input` into DVD-compliant MPEG-2 video and optional LPCM WAV audio.
+/// Transcode `input` into DVD-compliant MPEG-2 video and optional LPCM WAV audio: [`transcode_video`] and
+/// [`transcode_title_sound`].
 pub fn transcode(
     input: &Path,
     video_out: &Path,
@@ -296,6 +341,22 @@ pub fn transcode(
     options: &TranscodeOptions,
     progress: &mut dyn FnMut(f32),
 ) -> Result<TranscodeOutput, TranscodeError> {
+    let frames = transcode_video(input, video_out, options, progress)?;
+    let audio = transcode_title_sound(input, audio_out, options)?;
+    Ok(TranscodeOutput {
+        video: video_out.to_path_buf(),
+        audio,
+        frames,
+    })
+}
+
+/// The picture of [`transcode`] alone (M6.963): of a title that has other sound. Returns the number of encoded frames.
+pub fn transcode_video(
+    input: &Path,
+    video_out: &Path,
+    options: &TranscodeOptions,
+    progress: &mut dyn FnMut(f32),
+) -> Result<u64, TranscodeError> {
     if options.video_bitrate == 0 {
         return Err(TranscodeError::Unsupported(
             "video bitrate must be non-zero".to_string(),
@@ -308,34 +369,88 @@ pub fn transcode(
         options.max_bitrate.max(options.video_bitrate)
     };
 
+    let (source, frames, _) = title_source(input, options)?;
+    picture::encode_video(&source, video_out, options, max_bitrate, frames, progress)?;
+    Ok(frames)
+}
+
+/// The pictures `range` of the video [`transcode_video`] makes of `input` with `options`, in the order they are shown in, as
+/// a stream of their own (M6.1036): it starts with a closed GOP and has no sequence end code. `options.gop_starts` count
+/// from the video's start, as there. It is coded in two passes, whatever `options.mode` says, to take its `video_bitrate`,
+/// which may be more than its highest one for a few pictures that the buffer holds. `buffer`: how many bits of it can have
+/// come to the player when the first picture is decoded, where what is shown before took the rest of the time (`None`: a
+/// full buffer).
+///
+/// # Errors
+///
+/// As [`transcode_video`], when the video has no such pictures, or when they cannot be coded so small.
+pub fn transcode_pictures(
+    input: &Path,
+    range: std::ops::Range<u64>,
+    options: &TranscodeOptions,
+    buffer: Option<u64>,
+) -> Result<Vec<u8>, TranscodeError> {
+    const SEQUENCE_END: &[u8] = &[0, 0, 1, 0xB7];
+    let (source, frames, _) = title_source(input, options)?;
+    if options.video_bitrate == 0 || range.is_empty() || range.end > frames {
+        return Err(TranscodeError::Unsupported(
+            "the video has no such pictures".to_string(),
+        ));
+    }
+    let inside = options.gop_starts.iter();
+    let inside = inside.filter(|start| range.contains(start));
+    let options = TranscodeOptions {
+        gop_starts: inside
+            .map(|start| start.saturating_sub(range.start))
+            .collect(),
+        mode: RateMode::Vbr2Pass,
+        scan_file: None,
+        ..options.clone()
+    };
+    let mut data = picture::encode_part(&source, range, &options, buffer)?;
+    if data.ends_with(SEQUENCE_END) {
+        data.truncate(data.len().saturating_sub(SEQUENCE_END.len()));
+    }
+    Ok(data)
+}
+
+/// The sound of [`transcode`] alone (M6.963), as long as the picture `options` make: `audio_out`, or `None` when the
+/// file has none.
+pub fn transcode_title_sound(
+    input: &Path,
+    audio_out: &Path,
+    options: &TranscodeOptions,
+) -> Result<Option<PathBuf>, TranscodeError> {
+    let (source, frames, film) = title_source(input, options)?;
+    // A title's sound: 5.1 stays 5.1 (M6.725).
+    audio::extract_audio(
+        &source,
+        frames,
+        (options.standard, film),
+        audio_out,
+        Fold::FiveOne,
+    )
+}
+
+/// `input` as a title of the disc of `options` plays it, how many pictures that has, and whether it stays film.
+fn title_source(
+    input: &Path,
+    options: &TranscodeOptions,
+) -> Result<(source::Source, u64, bool), TranscodeError> {
     let film = options.film && options.standard == Standard::Ntsc;
     let rate = if film {
         (24_000, 1001)
     } else {
         picture::disc_rate(options.standard)
     };
-    let source = source::Source::open(input)?.on_a_disc_of(rate);
+    let source = source::Source::open(input)?
+        .on_a_disc_of(rate)
+        .with_same_times();
     let duration = source.info().duration;
     let frames = picture::frame_count(duration, options.standard, film).ok_or_else(|| {
         TranscodeError::Unsupported("could not compute output frame count".to_string())
     })?;
-
-    picture::encode_video(&source, video_out, options, max_bitrate, frames, progress)?;
-
-    // A title's sound: 5.1 stays 5.1 (M6.725).
-    let audio = audio::extract_audio(
-        &source,
-        frames,
-        (options.standard, film),
-        audio_out,
-        Fold::FiveOne,
-    )?;
-
-    Ok(TranscodeOutput {
-        video: video_out.to_path_buf(),
-        audio,
-        frames,
-    })
+    Ok((source, frames, film))
 }
 
 /// Transcode an audio-only input to a 48 kHz stereo 16-bit WAV file (a DVD menu's sound).
@@ -355,7 +470,7 @@ pub fn transcode_audio(
 ///
 /// # Errors
 ///
-/// When the file cannot be read, has no such stream, or the WAV cannot be written.
+/// When the file cannot be read, has no sound, or the WAV cannot be written. (A file with fewer streams gives its first.)
 pub fn transcode_audio_stream(
     input: &Path,
     stream: usize,
@@ -380,7 +495,7 @@ pub fn transcode_audio_stream(
 
 /// The channels of the WAV [`transcode_audio_stream`] with [`Fold::FiveOne`] (and [`transcode`]) makes of sound stream
 /// `stream` of `input` (M6.725): 6 (5.1) when the file says the stream has five to eight channels, else 2. 2 when the
-/// file cannot be read or has no such stream. What the file says is remembered in the probe cache, so a build's
+/// file cannot be read or has no sound. What the file says is remembered in the probe cache, so a build's
 /// bit-rate budget does not open the file again.
 #[must_use]
 pub fn converted_channels(input: &Path, stream: usize) -> u16 {
@@ -388,7 +503,12 @@ pub fn converted_channels(input: &Path, stream: usize) -> u16 {
     let is_stream = raw_ac3::is_raw_ac3(input)
         || ts_probe::looks_like_ts(input)
         || ts_probe::looks_like_ps(input);
-    let kind = format!("{}channels{stream}", if is_stream { "own " } else { "" });
+    let kind = match is_stream {
+        true => format!("own channels{stream}"),
+        // (M6.1075: one was remembered of the first of two mono tracks.)
+        false if mono_pairs::pairs(input).contains(&stream) => return 2,
+        false => format!("channels{stream}"),
+    };
     let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
         Some(channels) => channels,
         None => {
@@ -433,7 +553,9 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         height: parts.next()?.parse().ok()?,
         fps: parts.next()?.parse().ok()?,
         wide: parts.next()? == "1",
-        has_audio: parts.next()? == "1",
+        // (M6.1040: the DTS of a transport stream, which was not listed before, is sound too. M6.1072: and the Dolby
+        // Digital beside its Dolby TrueHD.)
+        has_audio: parts.next()? == "1" || !undecoded::listed_sound(input).is_empty(),
     };
     // What was remembered before the length of a Matroska file became its picture's is measured again, and before a
     // transport stream of H.264 coded as fields was counted in frames (M6.772), or the frames of an MPEG-2 stream of
@@ -441,12 +563,14 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
     // are together (M6.776; M6.783 in a program stream, M6.784 with times near each other), or the rate of a stream with pictures missing was that of the
     // others (M6.777), or one that stops in the middle of a picture ended with its last whole one (M6.783), or the
     // last pictures of an MP4 that holds them back were counted (M6.827), or a Matroska file turned on its side was as
-    // wide as it is shown (M6.847), or an AVI or Ogg file was as long as its picture and not its sound (M6.859).
+    // wide as it is shown (M6.847), or an AVI or Ogg file was as long as its picture and not its sound (M6.859), or one
+    // mirrored along a diagonal was as wide as it is shown (M6.959).
     let facts = parts.next()?;
     let since: u8 = facts.parse().ok()?;
     let known = since == VIDEO_FACTS
         || ((2..VIDEO_FACTS).contains(&since)
             && seconds_with_the_sound_after(input).is_none()
+            && (since >= 12 || !turned::is_mirrored_on_its_side(input))
             && (since >= 10 || !turned::matroska_is_on_its_side(input))
             && (since >= 9 || seconds_without_the_last_pictures(input).is_none())
             && (since >= 8 || !ts_index::is_joined(input))
@@ -461,7 +585,8 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
 /// The version of the video facts remembered of a file (M6.666: a Matroska file's length is its picture's, no longer
 /// its segment's): the last field of what is remembered, so facts of an older version are measured again.
 ///
-/// 2 to 10 are right but for some files: before 11 AVI and Ogg files whose sound runs on after their picture (M6.859, as
+/// 2 to 11 are right but for some files: before 12 those shown mirrored along a diagonal (M6.959, as wide as they are
+/// coded), before 11 AVI and Ogg files whose sound runs on after their picture (M6.859, as
 /// long as the sound), before 10 Matroska files turned on their side (M6.847, as wide as they are
 /// coded), before 9 MP4 files whose last pictures were left out (M6.827), before 8 recordings joined end to end whose
 /// times are near each other (M6.784), before 7 streams that stop in the middle of a picture (with that one) and
@@ -469,7 +594,7 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
 /// (M6.778, counted in fields), before 5 streams with pictures missing or damaged (M6.777), before 4 transport streams
 /// of recordings joined end to end (M6.776), and before 3 transport streams of H.264 coded as fields (M6.772, counted
 /// in fields) and MPEG-2 streams of 23.976 or 59.94 frames a second (M6.773, whose length was rounded).
-const VIDEO_FACTS: u8 = 11;
+const VIDEO_FACTS: u8 = 12;
 
 /// The GOPs of an MPEG-2 video elementary stream (`.m2v`), read without decoding: when each one's first picture is
 /// shown, in seconds from the stream's first shown picture (soft pulldown counted), and whether it is closed. A DVD
@@ -620,6 +745,20 @@ pub fn tell_audio_seconds(input: &Path, seconds: f64) {
         return;
     }
     tell("audio", input, &seconds.to_string());
+}
+
+/// Whether the file `path` is what `look` finds out. The answer is remembered as `kind` with what else is known of the file
+/// as it is now; `None`, for a file that cannot be read now, is no, and is not.
+#[must_use]
+pub fn remembered(kind: &str, path: &Path, look: impl FnOnce() -> Option<bool>) -> bool {
+    if let Some(known) = media_cache::fact(kind, path) {
+        return known == "1";
+    }
+    let Some(found) = look() else {
+        return false;
+    };
+    media_cache::remember(kind, path, if found { "1" } else { "0" });
+    found
 }
 
 /// Keeps fact `kind` of `input` for this run (whether or not the media cache keeps facts between runs) and in the
@@ -833,14 +972,13 @@ impl AudioReader {
     ///
     /// # Errors
     ///
-    /// When the file cannot be read or has no such stream.
+    /// When the file cannot be read or has no sound. (A file with fewer streams plays its first.)
     pub fn open_stream(input: &Path, stream: usize) -> Result<Self, TranscodeError> {
         let source = source::Source::open_audio_or_extracted(input)?.with_stream(stream);
         if !source.has_audio() {
             return Err(TranscodeError::Unsupported(format!(
-                "{}: no sound stream {}",
-                input.display(),
-                stream + 1
+                "{}: the file has no sound",
+                input.display()
             )));
         }
         Ok(Self {
@@ -913,6 +1051,8 @@ pub struct FrameReader {
     >,
     /// For [`FrameReader::pictures`] of an interlaced video, once it is known whether it is one.
     woven: std::sync::Mutex<Option<Option<deinterlace::Woven>>>,
+    /// Where [`FrameReader::disc_field`]'s fields come from, once it is known.
+    fields: std::sync::OnceLock<Option<stream_fields::FieldsFrom>>,
 }
 
 /// The pictures [`FrameReader::pictures`] has decoded at once: each is made the size asked for on a thread of its own.
@@ -925,6 +1065,7 @@ impl FrameReader {
             source: source::Source::open(input)?,
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
+            fields: std::sync::OnceLock::new(),
         })
     }
 
@@ -935,6 +1076,7 @@ impl FrameReader {
             source: source::Source::open_own(input)?,
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
+            fields: std::sync::OnceLock::new(),
         })
     }
 
@@ -944,6 +1086,14 @@ impl FrameReader {
     #[must_use]
     pub fn on_a_disc_of(mut self, rate: (u32, u32)) -> Self {
         self.source = self.source.on_a_disc_of(rate);
+        self
+    }
+
+    /// M6.1071: the same file for pictures that go on a disc, which has to come out the same each time: of two pictures
+    /// that the file shows at the same time always the same one. The whole of a Matroska file is gone through for it once.
+    #[must_use]
+    pub fn with_same_times(mut self) -> Self {
+        self.source = self.source.with_same_times();
         self
     }
 
@@ -1049,6 +1199,29 @@ impl FrameReader {
         out
     }
 
+    /// M6.1082: the picture at `seconds` (clamped to the file) as it is decoded, an interlaced one the moment of one field:
+    /// for a video of a DVD's kind of pictures (8 bits, 4:2:0).
+    #[must_use]
+    pub fn planes(&self, seconds: f64) -> Option<disccraft_mpeg2venc::Frame420> {
+        use filmcraft_frame::{Chroma, PixelData};
+        let frame = self.moments(&[seconds]).pop()?.ok()?.frame();
+        let PixelData::Yuv8 {
+            planes: [y, cb, cr],
+            chroma: Chroma::C420,
+            ..
+        } = &frame.data
+        else {
+            return None;
+        };
+        Some(disccraft_mpeg2venc::Frame420 {
+            width: u16::try_from(frame.width).ok()?,
+            height: u16::try_from(frame.height).ok()?,
+            y: y.to_vec(),
+            cb: cb.to_vec(),
+            cr: cr.to_vec(),
+        })
+    }
+
     /// What the pictures at `times` (seconds) are made of.
     fn moments(&self, times: &[f64]) -> Vec<Result<deinterlace::Moment, TranscodeError>> {
         let mut woven = self
@@ -1136,22 +1309,62 @@ impl FrameReader {
         Ok((width, height, rgb))
     }
 
+    /// M6.955: how many seconds after a field's time its picture is to be asked for, as a title's are (one that starts
+    /// that little later is the field's: a file's times are rounded).
+    #[must_use]
+    pub fn field_lateness(&self) -> f64 {
+        let slack = if deinterlace::field_order(&self.source).is_some() {
+            stream_fields::SLACK
+        } else {
+            self.source.field_slack()
+        };
+        slack as f64 / TICKS_PER_SECOND as f64
+    }
+
+    /// M6.958: whether the two fields of a frame of a disc interlaced at `rate` (numerator, denominator) frames a second
+    /// show two moments of the video, each the one at its time ([`kept_fields`]).
+    #[must_use]
+    pub fn has_two_moments(&self, rate: (u32, u32)) -> bool {
+        stream_fields::FieldsFrom::of(&self.source, rate).is_some()
+    }
+
     /// Picture `index` of a disc interlaced at `fps` frames a second that shows the video with its fields two moments
     /// ([`kept_fields`], `top_first`), twice `fps` pictures a second: field `index` as a whole picture, the first or the
     /// second of frame `index / 2` ([`FrameReader::field_sized`]), or (M6.785) the source's frame that field is made
-    /// from, when it is progressive with about twice as many frames.
+    /// from, when it is progressive of another rate (M6.955: film's pictures for three fields and two in turn), or
+    /// (M6.956) the moment of the source's field, when it is interlaced of another rate.
     pub fn disc_field(
         &self,
         index: i64,
         (fps, top_first): (f64, bool),
         (width, height): (u32, u32),
     ) -> Result<(u32, u32, Vec<u8>), TranscodeError> {
-        let frames = self.source.info().video.as_ref().map(|video| {
-            let rate = video.frame_rate;
-            rate.num as f64 / rate.den.max(1) as f64
+        let from = *self.fields.get_or_init(|| {
+            let rate = self.source.info().video.as_ref()?.frame_rate;
+            let frames = rate.num as f64 / rate.den.max(1) as f64;
+            stream_fields::FieldsFrom::at(self.source.path(), frames, fps)
         });
-        if frames.is_some_and(|frames| stream_fields::is_twice_as_fast(frames, fps)) {
-            return self.frame_sized(index as f64 / (2.0 * fps), width, height);
+        let slack = if from == Some(stream_fields::FieldsFrom::Frames) {
+            self.source.field_slack()
+        } else {
+            stream_fields::SLACK
+        };
+        let seconds = index as f64 / (2.0 * fps) + slack as f64 / TICKS_PER_SECOND as f64;
+        match from {
+            Some(stream_fields::FieldsFrom::Frames) => {
+                return self.frame_sized(seconds, width, height);
+            }
+            Some(stream_fields::FieldsFrom::Moments) => {
+                let width = width.clamp(16, MAX_FRAME_WIDTH);
+                let height = height.clamp(16, MAX_FRAME_HEIGHT);
+                let moment = self.moments(&[seconds]).pop().unwrap_or_else(|| {
+                    let none = "no picture was asked for".to_string();
+                    Err(TranscodeError::Decode(none))
+                })?;
+                let rgb = hd::render_fit(&moment.frame(), width, height)?;
+                return Ok((width, height, rgb));
+            }
+            Some(stream_fields::FieldsFrom::Fields(_)) | None => {}
         }
         let second = index.rem_euclid(2) == 1;
         let frame = index.div_euclid(2) as f64 / fps;
@@ -1161,21 +1374,54 @@ impl FrameReader {
 
 /// M6.574: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are two
 /// moments of the video at `input`, and which comes first (`true` the top one), as the DVD and HD encodes make them:
-/// interlaced video (by its headers, [`field_type`]) at that rate keeps its fields, each scaled on its own, and
-/// progressive video of about twice as many frames gives each field a frame of its own ([`has_a_frame_a_field`]).
-/// `None`: each of the disc's frames is one of the video's.
+/// interlaced video (by its headers, [`field_type`]) at that rate keeps its fields, each scaled on its own, and video
+/// of another rate gives each field the picture shown at its time ([`has_a_frame_a_field`], [`is_paced_by_fields`],
+/// [`has_moments_of_another_rate`]). `None`: each of the disc's frames is one of the video's.
 #[must_use]
 pub fn kept_fields(input: &Path, rate: (u32, u32)) -> Option<bool> {
-    let top_first = match field_type(input) {
-        Some(FieldType::UpperFirst) => true,
-        Some(FieldType::LowerFirst) => false,
-        Some(FieldType::Progressive) | None => {
-            return has_a_frame_a_field(input, rate).then_some(true);
-        }
-    };
+    fields_from(input, rate).map(|(from, _)| from.top_first())
+}
+
+/// Where the fields of a disc interlaced at `rate` come from in the video at `input`, and the video's frames a second and
+/// the disc's; `None`: each of the disc's frames is one of the video's.
+fn fields_from(input: &Path, rate: (u32, u32)) -> Option<(stream_fields::FieldsFrom, (f64, f64))> {
+    let disc = f64::from(rate.0) / f64::from(rate.1.max(1));
     let fps = probe_video(input).ok()?.fps;
-    let wanted = f64::from(rate.0) / f64::from(rate.1.max(1));
-    ((fps - wanted).abs() < 0.01).then_some(top_first)
+    let from = stream_fields::FieldsFrom::at(input, fps, disc)?;
+    Some((from, (fps, disc)))
+}
+
+/// M6.955: whether the pictures of the video at `input` are given to the fields of a disc interlaced at `rate` (numerator,
+/// denominator) frames a second, each field the one shown at its time, though they are not about twice as many: film
+/// (shown for three fields and two in turn on an NTSC disc), and other progressive video whose pictures fill no whole
+/// number of the disc's frames. They had been given to whole frames, one in a few shown twice as long as the others (the
+/// conversions' caches make those again).
+#[must_use]
+pub fn is_paced_by_fields(input: &Path, rate: (u32, u32)) -> bool {
+    fields_from(input, rate).is_some_and(|(from, (fps, disc))| {
+        from == stream_fields::FieldsFrom::Frames && !stream_fields::is_twice_as_fast(fps, disc)
+    })
+}
+
+/// Whether the video at `input` is interlaced, each of its frames two fields of two moments ([`field_type`]).
+#[must_use]
+pub fn is_interlaced(input: &Path) -> bool {
+    matches!(
+        field_type(input),
+        Some(FieldType::UpperFirst | FieldType::LowerFirst)
+    )
+}
+
+/// M6.956: whether the video at `input` is interlaced at another rate than a disc's of `rate` (numerator, denominator)
+/// frames a second, interlaced too: each of the disc's fields shows the moment of its field shown then. They had been
+/// given one moment a frame, half of them left out (the conversions' caches make those again).
+#[must_use]
+pub fn has_moments_of_another_rate(input: &Path, rate: (u32, u32)) -> bool {
+    fields_from(input, rate).is_some_and(|(from, (fps, disc))| match from {
+        stream_fields::FieldsFrom::Moments => true,
+        stream_fields::FieldsFrom::Fields(_) => (fps - disc).abs() >= 0.01,
+        stream_fields::FieldsFrom::Frames => false,
+    })
 }
 
 /// M6.785: whether each field of a disc interlaced at `rate` (numerator, denominator) frames a second is made from a
@@ -1318,10 +1564,10 @@ pub fn encode_frames(
             data.extend_from_slice(piece);
             Ok(())
         },
-        pictures,
+        &mut |_, take| pictures(take),
         top_first,
         options,
-        options.max_bitrate.max(options.video_bitrate),
+        (options.max_bitrate.max(options.video_bitrate), None),
         frames,
         &mut |_| (),
     )?;

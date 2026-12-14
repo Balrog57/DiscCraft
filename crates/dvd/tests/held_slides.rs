@@ -55,11 +55,12 @@ fn title(project: &Project, dir: &TempDir) -> TitleStreams {
 fn lumas(title: &TitleStreams) -> Vec<u8> {
     let mut decoder = craft_video::mpeg2::Decoder::new();
     let mut frames = Vec::new();
-    for (at, range) in craft_video::mpeg2::access_units(&title.video_data)
+    let stream = title.video_data.bytes(0..title.video_data.len()).unwrap();
+    for (at, range) in craft_video::mpeg2::access_units(&stream)
         .into_iter()
         .enumerate()
     {
-        frames.extend(decoder.decode(&title.video_data[range], at as i64).unwrap());
+        frames.extend(decoder.decode(&stream[range], at as i64).unwrap());
     }
     frames.extend(decoder.flush());
     assert_eq!(decoder.errors(), 0, "{:?}", decoder.last_error());
@@ -190,8 +191,31 @@ fn silent_wav(path: &Path, seconds: u32) {
     std::fs::write(path, out).unwrap();
 }
 
+/// M6.1047: the pictures of a fitted show, counted: every slide is up for the same time, whatever its own length is.
+#[test]
+fn a_fitted_shows_slides_are_up_equally_long() {
+    let dir = TempDir::new("held-slides-equal").unwrap();
+    let mut project = show(&dir, VideoStandard::Ntsc, [1.0, 2.0, 5.0, 2.0], 0.0);
+    let id = *project.slideshows.keys().next().unwrap();
+    let sound = dir.join("music.wav");
+    silent_wav(&sound, 6);
+    let sound = project.add_asset(&sound).unwrap();
+    project.add_slideshow_audio(id, sound).unwrap();
+    project.slideshows.get_mut(&id).unwrap().fit_to_audio = true;
+    let title = title(&project, &dir);
+    let lumas = lumas(&title);
+    let up = LEVELS.map(|level| {
+        let shown = lumas.iter();
+        shown
+            .filter(|luma_| luma_.abs_diff(luma(level)) <= 2)
+            .count()
+    });
+    assert_eq!(up, [45, 45, 45, 45]);
+}
+
 /// M6.874: in a show stretched (or shrunk) to its music, the last slide's subtitle had stayed for as long as the slide
-/// was before, so it went away in the middle of the slide.
+/// was before, so it went away in the middle of the slide. (M6.1047: the slides of 1, 2, 1 and 2 seconds are then all of
+/// one length.)
 #[test]
 fn a_fitted_slides_subtitle_stays_as_long_as_the_slide() {
     for seconds in [12_u32, 3] {
@@ -215,8 +239,8 @@ fn a_fitted_slides_subtitle_stays_as_long_as_the_slide() {
                 (at(cue.start), at(cue.end))
             })
             .collect();
-        let sixth = f64::from(seconds) / 6.0;
-        let wanted = [(0.0, sixth), (4.0 * sixth, 6.0 * sixth)];
+        let quarter = f64::from(seconds) / 4.0;
+        let wanted = [(0.0, quarter), (3.0 * quarter, 4.0 * quarter)];
         assert_eq!(shown.len(), 2);
         for (found, wanted) in shown.iter().zip(wanted) {
             assert!(
@@ -224,5 +248,82 @@ fn a_fitted_slides_subtitle_stays_as_long_as_the_slide() {
                 "{seconds} s: {shown:?}"
             );
         }
+    }
+}
+
+/// M6.1048: a show fitted to a sound that is too short for its slides (these would be up for less than a picture each)
+/// can be built: each is up for a tenth of a second. The build stopped at two chapters in one GOP.
+#[test]
+fn a_show_fitted_to_a_short_sound_is_built() {
+    let dir = TempDir::new("held-slides-short").unwrap();
+    let mut project = show(&dir, VideoStandard::Ntsc, [0.5; 4], 0.0);
+    let id = *project.slideshows.keys().next().unwrap();
+    let assets: Vec<_> = project.assets.keys().copied().collect();
+    for index in 4..40 {
+        project
+            .add_slide(id, assets[index % 4], Tick(TICKS_PER_SECOND / 2))
+            .unwrap();
+    }
+    let sound = dir.join("click.wav");
+    silent_wav(&sound, 1);
+    let sound = project.add_asset(&sound).unwrap();
+    project.add_slideshow_audio(id, sound).unwrap();
+    project.slideshows.get_mut(&id).unwrap().fit_to_audio = true;
+    project.settings.first_play = disccraft_project::Link::Slideshow { id };
+    let found = title(&project, &dir);
+    assert_eq!((cells(&found).len(), lumas(&found).len()), (40, 120));
+    let out = dir.join("disc");
+    disccraft_dvd::build_video_ts(&project, &out).unwrap();
+    let disc = disccraft_vm::load_video_ts(&out.join("VIDEO_TS")).unwrap();
+    assert_eq!(disc.titles[0].chapters, 40);
+}
+
+/// M6.1048: a DVD title has at most 99 chapters, and a show could not have more slides. The slides from the 99th on
+/// are in the last chapter (as Encore has it), each still up for its own time; those of them that were to wait for the
+/// viewer play on, and only the show's last one waits.
+#[test]
+fn the_slides_after_the_99th_are_in_its_chapter() {
+    const SLIDES: usize = 103;
+    let dir = TempDir::new("held-slides-hundred").unwrap();
+    let mut project = show(&dir, VideoStandard::Ntsc, [0.5; 4], 0.0);
+    let id = *project.slideshows.keys().next().unwrap();
+    let assets: Vec<_> = project.assets.keys().copied().collect();
+    for index in 4..SLIDES {
+        project
+            .add_slide(id, assets[index % 4], Tick(TICKS_PER_SECOND / 2))
+            .unwrap();
+    }
+    project.set_manual_advance(id, true).unwrap();
+    project.settings.first_play = disccraft_project::Link::Slideshow { id };
+    let found = title(&project, &dir);
+    let (cells, lumas) = (cells(&found), lumas(&found));
+    assert_eq!(cells.len(), 99);
+    // 103 halves of a second at 29.97 pictures each second.
+    assert_eq!(lumas.len(), 1543);
+    let at = |slide: usize| (slide as f64 * 0.5 * 30_000.0 / 1001.0).round() as usize;
+    for slide in 0..SLIDES {
+        if slide < 99 {
+            assert!(cells[slide].abs_diff(at(slide)) <= 1, "{slide}");
+        }
+        for picture in [at(slide) + 1, at(slide + 1).min(lumas.len()) - 2] {
+            let (shown, level) = (lumas[picture], luma(LEVELS[slide % 4]));
+            assert!(shown.abs_diff(level) <= 2, "{slide}: {shown} for {level}");
+        }
+    }
+    // And the disc: what a player finds in its files is what the preview plays.
+    let out = dir.join("disc");
+    disccraft_dvd::build_video_ts(&project, &out).unwrap();
+    let disc = disccraft_vm::load_video_ts(&out.join("VIDEO_TS")).unwrap();
+    assert_eq!(disc, disccraft_dvd::preview_model(&project).unwrap());
+    assert_eq!(disc.titles[0].chapters, 99);
+    // Its program chain: 99 programs of a cell each, every one a still until the viewer goes on.
+    let ifo = std::fs::read(out.join("VIDEO_TS/VTS_01_0.IFO")).unwrap();
+    let number = |at: usize| u32::from_be_bytes(ifo[at..at + 4].try_into().unwrap()) as usize;
+    let chains = number(0xcc) * 2048;
+    let chain = chains + number(chains + 12);
+    assert_eq!((ifo[chain + 2], ifo[chain + 3]), (99, 99));
+    let cells = chain + usize::from(u16::from_be_bytes([ifo[chain + 0xe8], ifo[chain + 0xe9]]));
+    for cell in 0..99 {
+        assert_eq!(ifo[cells + cell * 24 + 2], 0xff, "{cell}");
     }
 }

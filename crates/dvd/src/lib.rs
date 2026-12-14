@@ -9,6 +9,7 @@
 )]
 
 pub mod cache;
+mod closed_up;
 mod cue_layout;
 mod cue_shown;
 pub use cue_shown::{CueColors, cues_drawn_at, subtitle_picture};
@@ -19,11 +20,14 @@ pub use thumbnails::{ThumbnailFrame, still_thumbnails};
 mod demux;
 mod demux_mkv;
 mod demux_mp4;
+mod dts_track;
+pub use dts_track::{DtsTrack, disc_dts, of_track as dts_of_track};
 mod film_pace;
 mod h264_cut;
 mod h264_open;
 mod join_pictures;
 pub use join_pictures::{PicturePart, join_pictures};
+mod on_time;
 mod open_start;
 mod output;
 mod parental;
@@ -42,12 +46,15 @@ pub use demux::{
     video_fits_bd,
 };
 pub use demux_mkv::H264Samples;
+pub use disccraft_transcode::OneLook;
 pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_points};
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
-    ClipOverRoom, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate, TimelineRate,
-    TranscodeStatus, asset_goes_as_is, clips_over_room, container_gop_starts, encode_hd_slideshow,
-    estimate, hd_budget, hd_default_kbps, mux_bytes, timeline_rates, transcode_status,
+    BdLongGop, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate,
+    LongGop, OverRoom, TimelineRate, TranscodeStatus, asset_goes_as_is, bd_long_gops,
+    clips_over_room, container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, hd_budget,
+    hd_default_kbps, hd_menu_kbps, is_put_on_time, long_gop_cuts, long_gops, mux_bytes,
+    plays_other_kinds, rooms_too_small, timeline_rates, title_room_kbps, transcode_status,
     transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
 };
 pub use sup::PgSegment;
@@ -55,7 +62,7 @@ pub use sup::PgSegment;
 pub use preview::preview_model;
 mod source;
 mod stops;
-pub use stops::{BuildStop, StopItem, barely_sent, build_stops, refusal};
+pub use stops::{BuildStop, StopItem, barely_sent, build_stops, refusal, sound_left_out};
 pub mod streams;
 pub use streams::{
     SubtitleCue, SubtitleTrack, TitleAudio, TitleSource, TitleStreams, load_timeline_for_hd,
@@ -210,8 +217,6 @@ pub(crate) struct BuiltTitles {
     /// Total bytes written for all title sets.
     pub(crate) total_bytes: u64,
 }
-
-const MAX_CELLS: usize = 255;
 
 /// Convert a project tick to a 27 MHz timestamp.
 /// The lines a subpicture may cover on a frame `frame_height` lines high: 478 on 525/60 (NTSC), 573 on 625/50 (PAL).
@@ -596,15 +601,12 @@ fn build_timeline_titles(
     Ok(())
 }
 
-/// How much of the usual maximum bit rate a title's video is converted again at when it cannot be sent beside its sound.
-const LOWER_PEAKS: [u32; 2] = [85, 70];
-
 /// Builds the title set of `timeline`; also gives its manual layer break's cell.
 ///
 /// A conversion keeps to what the disc carries beside the sound from its own first picture on. Where clips are joined,
 /// or cut out of the middle of it, large pictures may follow large ones all the same, and the multiplexer cannot send
-/// them in time: the build ended there, after all the conversions. The clips are converted again then, with lower peaks
-/// (M6.868).
+/// them in time: the build ended there, after all the conversions. They are converted again then
+/// ([`prepare::Budget::after_late`]).
 fn build_timeline_title(
     project: &Project,
     timeline: &disccraft_project::Timeline,
@@ -615,11 +617,13 @@ fn build_timeline_title(
     let usual = prep.budget;
     let mut built = build_timeline_title_at(project, timeline, place, nav, prep);
     if prepare::converts_video(project, timeline) {
-        for percent in LOWER_PEAKS {
-            if !matches!(built, Err(DvdError::Late(_))) {
+        let mut next = None;
+        while matches!(built, Err(DvdError::Late(_))) {
+            let next = next.get_or_insert_with(|| usual.after_late(project, timeline).into_iter());
+            let Some(budget) = next.next() else {
                 break;
-            }
-            prep.budget = usual.with_peaks(percent);
+            };
+            prep.budget = budget;
             built = build_timeline_title_at(project, timeline, place, nav, prep);
         }
         prep.budget = usual;
@@ -821,7 +825,7 @@ pub(crate) fn load_slideshow_title(
     validate_video(&video, standard)?;
     let first_pts = first_pts(&video)?;
     let durations = prepare::effective_slide_durations(project, slideshow)?;
-    let cell_starts = slideshow_cell_starts(&durations)?;
+    let cell_starts = slideshow_cell_starts(&durations, project.most_chapters())?;
 
     let soundtrack = prepared
         .transcoded_audio
@@ -831,6 +835,7 @@ pub(crate) fn load_slideshow_title(
         soundtrack,
         first_pts,
         source::audio_language(project),
+        project.settings.kind,
     )?];
 
     // Encore's "Create Subtitle": the name of each slide that asks for it, shown while the slide is up.
@@ -888,26 +893,25 @@ pub(crate) fn load_slideshow_title(
         // 手動で進める: そのスライドのセルを無限の静止にして、リモコンの次へ / 決定で進む（スライドショー全体か、
         // スライドごと）。
         cell_stills: slideshow
-            .held_slides()
+            .held_chapters(project.most_chapters())
             .into_iter()
             .map(|held| if held { 0xFF } else { 0 })
             .collect(),
     })
 }
 
-/// The cells' start times (27 MHz) from the slides' (built) durations.
-fn slideshow_cell_starts(durations: &[Tick]) -> Result<Vec<i64>, DvdError> {
+/// The cells' start times (27 MHz) from the slides' (built) durations: a cell, which is a chapter, for each slide.
+/// M6.1048: at most `most` of them, the last one with all the slides that are left, as Encore has it. (A show had at
+/// most 99 slides.)
+fn slideshow_cell_starts(durations: &[Tick], most: usize) -> Result<Vec<i64>, DvdError> {
     if durations.is_empty() {
         return Err(DvdError::Invalid("slideshow has no slides".to_string()));
     }
-    if durations.len() > MAX_CELLS {
-        return Err(DvdError::Unsupported("too many slides".to_string()));
-    }
 
-    let mut starts = Vec::with_capacity(durations.len());
+    let mut starts = Vec::with_capacity(durations.len().min(most));
     let mut elapsed = 0i64;
 
-    for (index, duration) in durations.iter().enumerate() {
+    for (index, duration) in durations.iter().enumerate().take(most) {
         if duration.0 < 0 {
             return Err(DvdError::Invalid(
                 "slide duration must not be negative".to_string(),
@@ -1046,7 +1050,7 @@ mod tests {
                 .iter()
                 .map(|slide| slide.duration)
                 .collect();
-            slideshow_cell_starts(&durations)?
+            slideshow_cell_starts(&durations, 99)?
         };
 
         assert_eq!(

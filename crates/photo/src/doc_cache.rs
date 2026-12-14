@@ -20,10 +20,12 @@ use photocraft_geom::Rect;
 
 use crate::PhotoError;
 
-/// A document as read: the document and its canvas.
+/// A document as read: the document and its canvas, and the size of the picture it was made of.
 pub(crate) struct Loaded {
     pub(crate) doc: Document,
     pub(crate) canvas: Rect,
+    /// A picture's own size, where it was not read as a document (M6.1045: a large one is made smaller).
+    pub(crate) size: Option<(u32, u32)>,
 }
 
 /// The most documents kept (M6.775: 16 before, fewer than a menu may have on it).
@@ -81,7 +83,7 @@ fn cache() -> &'static Mutex<Cache> {
 /// The document at `path`, read with `read` unless it was read before and the file has not changed since.
 pub(crate) fn load(
     path: &Path,
-    read: impl FnOnce() -> Result<Loaded, PhotoError>,
+    read: impl FnOnce() -> Result<Loaded, PhotoError> + Send,
 ) -> Result<Arc<Loaded>, PhotoError> {
     let display = path.display().to_string();
     let metadata = std::fs::metadata(path).map_err(|error| PhotoError::Io {
@@ -118,7 +120,8 @@ pub(crate) fn load(
         }
     };
     let result = slot.get_or_init(|| {
-        read().map(Arc::new).map_err(|error| match error {
+        let read = crate::apart::apart(read);
+        read.map(Arc::new).map_err(|error| match error {
             PhotoError::Io { path, message } => (path, message),
             PhotoError::Invalid(message) => (String::new(), message),
         })
@@ -299,6 +302,7 @@ mod tests {
             Ok(super::Loaded {
                 doc: imported.document,
                 canvas,
+                size: None,
             })
         })
     }

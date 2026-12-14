@@ -20,6 +20,32 @@ use crate::field_pairs::{CodedFrame, coded_frames, near_rate, rate_of};
 /// a picture up to half as long again as another (three fields after two), and a missing one doubles it.
 const GAP_TENTHS: i64 = 17;
 
+/// The most pictures in a row whose times may be later than that of one shown after them ([`in_order`]): those of a group.
+const MOST_OUT_OF_ORDER: usize = 18;
+
+/// M6.1086: `times` (90 kHz, as the decoder shows the pictures) without those that are later than one that comes after them:
+/// what is left of a group whose middle was lost is shown in an order its times do not have, and those of clips joined by
+/// copying that overlap go back where the stream does not say them all. Such a picture gets the time of that one. `None` for
+/// times that are in order, as nearly all are, and for ones that are out of it for longer.
+pub(crate) fn in_order(times: &[Option<i64>]) -> Option<Vec<Option<i64>>> {
+    let mut times = times.iter().copied().collect::<Option<Vec<i64>>>()?;
+    let (mut next, mut moved, mut in_a_row) = (i64::MAX, false, 0_usize);
+    for time in times.iter_mut().rev() {
+        if *time <= next {
+            next = *time;
+            in_a_row = 0;
+            continue;
+        }
+        *time = next;
+        moved = true;
+        in_a_row = in_a_row.saturating_add(1);
+        if in_a_row > MOST_OUT_OF_ORDER {
+            return None;
+        }
+    }
+    moved.then(|| times.into_iter().map(Some).collect())
+}
+
 /// The distances between the times (90 kHz, in order), without those where pictures are missing; `None` when none are.
 fn steps_beside_gaps(times: &[i64]) -> Option<Vec<i64>> {
     let mut steps: Vec<i64> = times
@@ -92,9 +118,43 @@ pub fn has_lost_pictures(path: &Path) -> bool {
     lost
 }
 
+/// M6.1019: whether `path`, a program or transport stream, is of clips joined by copying that are up to a picture apart, or
+/// that start on the last picture of the one before. Before M6.1019 its pictures were shown evenly spread over the whole
+/// file: what was made of it is made again. So is (M6.1056) what was made of interlaced ones of all codecs: the fields
+/// shown on a progressive disc were up to half a picture from their times; and (M6.1086) what was made of those whose
+/// pictures are out of order ([`in_order`]). The answer is remembered.
+#[must_use]
+pub fn is_joined_apart(path: &Path) -> bool {
+    const FACT: &str = "joined apart, fields and order too";
+    if !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let Ok(source) = crate::source::Source::open(path) else {
+        return false;
+    };
+    let apart = source.is_joined_apart();
+    crate::media_cache::remember(FACT, path, if apart { "1" } else { "0" });
+    apart
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{rate_beside_gaps, steps_beside_gaps};
+    use super::{in_order, rate_beside_gaps, steps_beside_gaps};
+
+    #[test]
+    fn a_picture_later_than_the_next_ones_gets_their_time() {
+        let of = |times: &[i64]| in_order(&times.iter().copied().map(Some).collect::<Vec<_>>());
+        assert_eq!(of(&[0, 10, 20, 20, 30]), None);
+        let found = [0, 10, 11, 11, 20, 30].map(Some).to_vec();
+        assert_eq!(of(&[0, 10, 70, 11, 20, 30]), Some(found));
+        // A clock that was set back is no group out of order.
+        let back: Vec<i64> = (0..40).chain(5..40).collect();
+        assert_eq!(of(&back), None);
+        assert_eq!(in_order(&[Some(5), None, Some(1)]), None);
+    }
 
     /// `count` frames at `rate` from 0 on (90 kHz), those of `lost` left out.
     fn times(count: i64, (num, den): (i64, i64), lost: std::ops::Range<i64>) -> Vec<i64> {

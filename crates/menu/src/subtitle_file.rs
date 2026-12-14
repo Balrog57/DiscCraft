@@ -381,11 +381,16 @@ fn vtt_line(line: &str) -> String {
     let line = without_overrides(line);
     let mut out = String::with_capacity(line.len());
     let mut rest = &*line;
+    // M6.995: no tag ends behind this point. Looked for once, not from each of a damaged file's `<` to the line's end.
+    let tags_end = line
+        .rfind('>')
+        .map_or(0, |at| line.len().saturating_sub(at));
     while let Some(at) = rest.find(['<', '&']) {
         let (before, after) = rest.split_at_checked(at).unwrap_or((rest, ""));
         out.push_str(before);
         let tag = after
             .strip_prefix('<')
+            .filter(|tag| tags_end > 0 && tag.len() >= tags_end)
             // `a < b` is wrong in WebVTT, but it is no tag.
             .filter(|tag| tag.starts_with(|c: char| c.is_ascii_alphanumeric() || "/.".contains(c)))
             .and_then(|tag| tag.split_once('>'));
@@ -409,10 +414,20 @@ fn vtt_line(line: &str) -> String {
     out
 }
 
+/// The longest character reference looked for, without its `&` and `;`: a number with zeros before it.
+const LONGEST_REFERENCE: usize = 32;
+
 /// The character the reference at the start of `text` stands for, and the text behind it: those WebVTT names, and
 /// any by its number (`&#233;`, `&#xe9;`).
 fn character_reference(text: &str) -> Option<(char, &str)> {
-    let (name, behind) = text.strip_prefix('&')?.split_once(';')?;
+    let reference = text.strip_prefix('&')?;
+    // M6.995: not from each `&` to the end of the line.
+    let end = reference
+        .bytes()
+        .take(LONGEST_REFERENCE + 1)
+        .position(|byte| byte == b';')?;
+    let (name, behind) = reference.split_at_checked(end)?;
+    let behind = behind.get(1..)?;
     let character = match name {
         "amp" => '&',
         "lt" => '<',
@@ -829,7 +844,7 @@ fn srt_time(tick: Tick) -> String {
 mod tests {
     use super::{
         SubtitleFormat, decode_text, parse_fab_script, parse_image_script, parse_text_script,
-        parse_vtt, read_subtitles, write_srt, write_text_script,
+        parse_vtt, read_subtitles, vtt_line, write_srt, write_text_script,
     };
     use crate::subtitle::parse_srt;
     use disccraft_project::{DiscSettings, Tick, VideoStandard, parse_time};
@@ -1211,6 +1226,51 @@ mod tests {
         assert_eq!(parse_srt(&write_srt(&cues))?, cues);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M6.995: subtitle files with lines lost, doubled and cut off and with numbers past any time, and with a line of
+    /// nothing but marks that open something: WebVTT's `<` and `&` each looked for their end through the rest of the
+    /// line, minutes for a file of a megabyte.
+    #[test]
+    fn damaged_lines_and_long_runs_of_marks_are_read_at_once() {
+        use disccraft_test_support::hostile::for_each_text_damage;
+        let settings = DiscSettings::default();
+        let vtt = "WEBVTT
+
+STYLE
+::cue(.y) { color: #ff0; }
+
+00:01.000 --> 00:03.500 line:10% align:start
+<c.y>A</c> &amp; <i>b</i> &#233;
+";
+        let srt = "1
+00:00:01,000 --> 00:00:02,500
+{\\an8}<font color=\"#ff0000\">A</font> <i>b</i>
+";
+        let script = "00:00:01:00 00:00:02:12 A &lt; <i>b</i>
+";
+        for_each_text_damage(vtt, 2_000, |_, bytes| {
+            let _ = parse_vtt(&decode_text(bytes));
+        });
+        for_each_text_damage(srt, 2_000, |_, bytes| {
+            let _ = parse_srt(&decode_text(bytes));
+        });
+        for_each_text_damage(script, 2_000, |_, bytes| {
+            let _ = parse_text_script(&decode_text(bytes), &settings);
+        });
+        for mark in ["<", "<a", "</", "&", "&#", "{\\", "<a>", "&;"] {
+            let long = mark.repeat(1_000_000 / mark.len());
+            let effort = disccraft_test_support::Effort::start();
+            let cues = parse_vtt(&format!("WEBVTT\n\n00:01.000 --> 00:02.000\n{long} end\n"));
+            effort.assert_within(std::time::Duration::from_secs(2), mark);
+            assert!(
+                cues.is_ok_and(|cues| cues.len() == 1 && cues[0].text.ends_with("end")),
+                "{mark:?}"
+            );
+        }
+        // A tag and a reference far behind others that do not end are still read.
+        assert_eq!(vtt_line("a < b &c <i>d</i> <e &amp;"), "a < b &c d <e &");
+        assert_eq!(vtt_line("&#0000000000000065;&x;<b>"), "A&x;");
     }
 
     /// M6.678: subtitle files from outside are hostile (AGENTS.md rule 1): variants of each format DiscCraft reads

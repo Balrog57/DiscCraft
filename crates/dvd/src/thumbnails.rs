@@ -45,7 +45,8 @@ pub fn still_thumbnails(project: &Project, menu: &Menu) -> Vec<ThumbnailFrame> {
             let asset = project.assets.get(&thumbnail.source.asset)?;
             let reader = disccraft_transcode::FrameReader::open(&asset.media_file())
                 .ok()?
-                .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard));
+                .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard))
+                .with_same_times();
             let start = thumbnail.source.start.seconds();
             let time = if thumbnail.source.poster {
                 start
@@ -102,17 +103,42 @@ struct MovingThumbnail {
     least: (u32, u32),
     /// Where it starts and loops back to, in seconds of its video.
     start: f64,
-    /// How long one play is.
-    span: f64,
+    /// How many of the disc's frames one play of it is ([`frames_of`]).
+    frames: u64,
+    /// The disc's frames a second (numerator, denominator).
+    rate: (u32, u32),
+    /// M6.958: whether the two fields of a disc's frame are two moments of it, as a title's are.
+    fields: bool,
+    /// How many seconds after a field's time its picture is asked for.
+    late: f64,
+}
+
+/// Every thumbnail's picture in a frame of the disc, and in the frame's second field where any is another there.
+pub(crate) type InFields = (Vec<ThumbnailFrame>, Option<Vec<ThumbnailFrame>>);
+
+/// Whether the video of `thumbnail`, playing from its still picture on, is over before `seconds` and starts again.
+pub(crate) fn starts_again(
+    project: &Project,
+    thumbnail: &disccraft_project::MenuThumbnail,
+    seconds: f64,
+) -> bool {
+    let source = &thumbnail.source;
+    let Some(asset) = project.assets.get(&source.asset).filter(|_| !source.still) else {
+        return false;
+    };
+    let probe = disccraft_transcode::probe_video(&asset.media_file());
+    let whole = probe.map_or(0.0, |video| video.seconds);
+    let end = source.end.map_or(whole, |end| end.seconds().min(whole));
+    end - source.start.seconds().max(0.0) < seconds
 }
 
 /// The most thumbnails played with a decoder of their own (one of 1080p holds some tens of MB).
 const OWN_DECODERS: usize = 12;
 
 impl MovingThumbnails {
-    /// Opens the videos of `menu`'s thumbnails for a disc of `rate` (numerator, denominator) frames a second (a video
-    /// that cannot be read leaves its thumbnail still and empty).
-    pub(crate) fn open(project: &Project, menu: &Menu, rate: (u32, u32)) -> Self {
+    /// Opens the videos of `menu`'s thumbnails for a disc of `rate` (numerator, denominator) frames a second, each two
+    /// fields when `interlaced` (a video that cannot be read leaves its thumbnail still and empty).
+    pub(crate) fn open(project: &Project, menu: &Menu, rate: (u32, u32), interlaced: bool) -> Self {
         let all = project.menu_thumbnails(menu, &|video| video_frames(project, video));
         let stills = all
             .iter()
@@ -130,7 +156,10 @@ impl MovingThumbnails {
                 } else {
                     disccraft_transcode::FrameReader::open
                 };
-                let reader = open(&asset.media_file()).ok()?.on_a_disc_of(rate);
+                let reader = open(&asset.media_file())
+                    .ok()?
+                    .on_a_disc_of(rate)
+                    .with_same_times();
                 let start = thumbnail.source.start.seconds().max(0.0);
                 // Only the part the timeline plays (M6.863).
                 let whole = reader.duration_seconds();
@@ -138,46 +167,71 @@ impl MovingThumbnails {
                     .source
                     .end
                     .map_or(whole, |end| end.seconds().min(whole));
-                let span = end - start;
                 Some(MovingThumbnail {
                     button: thumbnail.button,
+                    fields: interlaced && reader.has_two_moments(rate),
+                    late: reader.field_lateness(),
                     reader,
                     least: (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h)),
                     start,
-                    span,
+                    frames: frames_of(end - start, rate),
+                    rate,
                 })
             })
             .collect();
         Self { thumbnails, stills }
     }
 
-    /// The thumbnails' pictures at each of the moments `elapsed` (seconds into the menu), in that order. The thumbnails
-    /// are read beside each other, each a few pictures at a time.
-    pub(crate) fn frames_at(&self, elapsed: &[f64]) -> Vec<Vec<ThumbnailFrame>> {
-        let played: Vec<Vec<Option<ThumbnailFrame>>> = self
+    /// Whether the two fields of a frame show two moments of any of them.
+    pub(crate) fn has_fields(&self) -> bool {
+        self.thumbnails.iter().any(|thumbnail| thumbnail.fields)
+    }
+
+    /// The thumbnails' pictures in each of the menu's frames `indexes`, in that order. The thumbnails are read beside
+    /// each other, each a few pictures at a time.
+    pub(crate) fn frames_at(&self, indexes: &[u64]) -> Vec<InFields> {
+        let played: Vec<Vec<[Option<ThumbnailFrame>; 2]>> = self
             .thumbnails
             .par_iter()
-            .map(|thumbnail| thumbnail.frames_at(elapsed))
+            .map(|thumbnail| thumbnail.frames_at(indexes))
             .collect();
-        let mut moments: Vec<Vec<ThumbnailFrame>> =
-            elapsed.iter().map(|_| self.stills.clone()).collect();
+        let mut pictures: Vec<[Vec<ThumbnailFrame>; 2]> = indexes
+            .iter()
+            .map(|_| [self.stills.clone(), self.stills.clone()])
+            .collect();
         for frames in played {
-            for (moment, frame) in moments.iter_mut().zip(frames) {
-                moment.extend(frame);
+            for ([first, second], [one, other]) in pictures.iter_mut().zip(frames) {
+                first.extend(one);
+                second.extend(other);
             }
         }
-        moments
+        pictures
+            .into_iter()
+            .map(|[first, second]| {
+                let moved = first != second;
+                (first, moved.then_some(second))
+            })
+            .collect()
     }
 }
 
 impl MovingThumbnail {
-    /// Its picture at each of the moments `elapsed`; none where it cannot be read.
-    fn frames_at(&self, elapsed: &[f64]) -> Vec<Option<ThumbnailFrame>> {
-        let times: Vec<f64> = elapsed
+    /// Its picture in the two fields of each of the menu's frames `indexes`; none where it cannot be read.
+    fn frames_at(&self, indexes: &[u64]) -> Vec<[Option<ThumbnailFrame>; 2]> {
+        let half = f64::from(self.rate.1) / f64::from(self.rate.0.max(1)) / 2.0;
+        let times: Vec<f64> = indexes
             .iter()
-            .map(|elapsed| loop_time(self.start, self.span, *elapsed))
+            .flat_map(|index| {
+                let frame = self.start + loop_time(*index, self.frames, self.rate);
+                if self.fields {
+                    vec![frame + self.late, frame + half + self.late]
+                } else {
+                    vec![frame]
+                }
+            })
             .collect();
-        self.reader
+        let mut pictures = self
+            .reader
             .pictures(&times, self.least)
             .into_iter()
             .map(|picture| {
@@ -188,25 +242,47 @@ impl MovingThumbnail {
                     width: usize::try_from(width).ok()?,
                     height: usize::try_from(height).ok()?,
                 })
+            });
+        indexes
+            .iter()
+            .map(|_| {
+                let first = pictures.next().flatten();
+                let second = if self.fields {
+                    pictures.next().flatten()
+                } else {
+                    first.clone()
+                };
+                [first, second]
             })
             .collect()
     }
 }
 
-/// The time in a thumbnail's video `elapsed` seconds into the menu: from `start`, looping back to it every `span`
-/// seconds (a span too short to play stays on the start).
-pub(crate) fn loop_time(start: f64, span: f64, elapsed: f64) -> f64 {
-    // Shorter than about a frame: nothing to play.
-    const MIN_SPAN: f64 = 0.04;
-    if !span.is_finite() || span < MIN_SPAN || !elapsed.is_finite() || elapsed <= 0.0 {
-        return start;
+/// How many frames of a disc of `rate` (numerator, denominator) frames a second a thumbnail plays that has `span`
+/// seconds of its video to show, at least one. M6.957: a whole number of them, the nearest: gone back by the seconds, a
+/// play that was not one was now a frame longer, now one shorter, and one that was showed now and then, by a rounding
+/// of the seconds, the picture after its last.
+fn frames_of(span: f64, (num, den): (u32, u32)) -> u64 {
+    let frames = (span * f64::from(num) / f64::from(den.max(1))).round();
+    // `as`: from 1 to 2^32.
+    if frames >= 1.0 {
+        frames.min(f64::from(u32::MAX)) as u64
+    } else {
+        1
     }
-    start + elapsed.rem_euclid(span)
+}
+
+/// How far in its video a thumbnail that plays `frames` frames, again and again, is in the menu's frame `index`, in
+/// seconds.
+fn loop_time(index: u64, frames: u64, (num, den): (u32, u32)) -> f64 {
+    // (Small numbers: the float holds them exactly.)
+    let frame = index.checked_rem(frames).unwrap_or(0) as f64;
+    frame * f64::from(den) / f64::from(num.max(1))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MovingThumbnails, loop_time, still_thumbnails};
+    use super::{MovingThumbnails, frames_of, loop_time, still_thumbnails};
     use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::{Link, Project};
 
@@ -307,13 +383,14 @@ mod tests {
             &[60.0, 100.0, 188.0],
         );
         // Moving: the last one's clip ends at picture 30, 6 pictures on; then 24 again.
-        let frame = 1001.0 / 30_000.0;
-        let moving = MovingThumbnails::open(&project, &menu, (30_000, 1001));
-        let at: Vec<f64> = [0.1, 5.1, 6.1].iter().map(|n| n * frame).collect();
+        let moving = MovingThumbnails::open(&project, &menu, (30_000, 1001), false);
         let last: Vec<f64> = moving
-            .frames_at(&at)
+            .frames_at(&[0, 5, 6])
             .iter()
-            .filter_map(|moment| Some(luma(&moment.iter().find(|found| found.button == 2)?.rgb)))
+            .filter_map(|(first, second)| {
+                assert!(second.is_none());
+                Some(luma(&first.iter().find(|found| found.button == 2)?.rgb))
+            })
             .collect();
         near(last, &[188.0, 198.0, 188.0]);
         Ok(())
@@ -321,13 +398,41 @@ mod tests {
 
     #[test]
     fn a_thumbnail_loops_back_to_its_poster_frame() {
-        // From 7 s in a 20 s video: 13 s to play, then 7 s again.
-        assert!((loop_time(7.0, 13.0, 0.0) - 7.0).abs() < 1e-9);
-        assert!((loop_time(7.0, 13.0, 5.0) - 12.0).abs() < 1e-9);
-        assert!((loop_time(7.0, 13.0, 12.9) - 19.9).abs() < 1e-9);
-        assert!((loop_time(7.0, 13.0, 13.1) - 7.1).abs() < 1e-9);
+        let (pal, ntsc) = ((25, 1), (30_000, 1001));
+        // 13 s to play, then its start again.
+        assert_eq!(frames_of(13.0, pal), 325);
+        for (index, seconds) in [(0, 0.0), (125, 5.0), (324, 12.96), (325, 0.0), (327, 0.08)] {
+            let found = loop_time(index, 325, pal);
+            assert!((found - seconds).abs() < 1e-9, "{index}: {found}");
+        }
         // A poster frame at the very end, or a broken length, stays still.
-        assert!((loop_time(20.0, 0.0, 5.0) - 20.0).abs() < 1e-9);
-        assert!((loop_time(3.0, f64::NAN, 5.0) - 3.0).abs() < 1e-9);
+        for span in [0.0, -3.0, 0.01, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(frames_of(span, pal), 1, "{span}");
+        }
+        assert_eq!(frames_of(f64::INFINITY, pal), u64::from(u32::MAX));
+        assert!(loop_time(70, 1, ntsc).abs() < 1e-9 && loop_time(70, 0, ntsc).abs() < 1e-9);
+    }
+
+    /// M6.957: every play of a button's video is as long as the others and has the same pictures, whether or not the
+    /// video's length is a whole number of the disc's frames.
+    #[test]
+    fn every_play_of_a_thumbnail_is_the_same() {
+        for rate in [(30_000, 1001), (25, 1), (24_000, 1001)] {
+            let frame = f64::from(rate.1) / f64::from(rate.0);
+            for pictures in [2_u64, 7, 10, 71, 449] {
+                for more in [0.0, 1e-9, -1e-9, 0.02, 0.3, -0.3] {
+                    let frames = frames_of((pictures as f64 + more) * frame, rate);
+                    assert_eq!(frames, pictures, "{pictures} and {more} at {rate:?}");
+                    for index in 0..3 * pictures + 2 {
+                        let found = loop_time(index, frames, rate) / frame;
+                        let expected = (index % pictures) as f64;
+                        assert!(
+                            (found - expected).abs() < 1e-6,
+                            "{pictures} and {more} at {rate:?}: frame {index} shows {found}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

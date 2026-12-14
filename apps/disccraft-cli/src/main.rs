@@ -16,6 +16,7 @@
 mod bd_chapters;
 mod check_disc;
 mod inspect;
+mod room;
 
 use clap::{Parser, Subcommand};
 use disccraft_build::{BuildOptions, OutputKind, Source};
@@ -85,10 +86,10 @@ enum Sub {
     },
     Build {
         project: PathBuf,
-        /// Output folder (VIDEO_TS is written inside it)
+        /// Output folder (VIDEO_TS, or a Blu-ray's BDMV, is written inside it)
         #[arg(long, required_unless_present_any = ["iso", "ddp"])]
         out: Option<PathBuf>,
-        /// Write a DVD ISO image instead of a folder
+        /// Write a disc image (.iso) instead of a folder
         #[arg(long)]
         iso: Option<PathBuf>,
         /// Write a DVD's DDP image for replication into this folder (MAIN.DAT, CONTROL.DAT, DDPID)
@@ -218,6 +219,7 @@ enum Sub {
 }
 
 fn main() -> ExitCode {
+    disccraft_platform::bound_transcodes_by_memory();
     // M12.40: DISCCRAFT_HARDWARE_ENCODER=1 encodes HD H.264 on the system's hardware encoder (as the application's
     // Preferences ▸ Memory does), falling back to the CPU.
     if std::env::var_os("DISCCRAFT_HARDWARE_ENCODER").is_some_and(|value| value == "1") {
@@ -247,6 +249,21 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    // M6.1064: a build or a disc being written does not stand still because nobody touches the computer. (The MCP server
+    // waits for its agent most of the time, and asks while a command runs, M6.1092; what only tells something is done at
+    // once.)
+    if matches!(
+        cli.command,
+        Sub::Exec { .. }
+            | Sub::Run { .. }
+            | Sub::Build { .. }
+            | Sub::BuildFrom { .. }
+            | Sub::Burn { .. }
+            | Sub::Verify { .. }
+            | Sub::CheckDisc { .. }
+    ) {
+        let _ = disccraft_platform::stay_awake(disccraft_platform::Awake::Working);
+    }
     match cli.command {
         Sub::Commands { json } => list_commands(json),
         Sub::Exec {
@@ -872,6 +889,13 @@ fn build_project(
     }
 
     let mut session = Session::open(project)?;
+    // M6.1066: told before hours of work, not after them.
+    let free = disccraft_platform::disk_room::free_bytes;
+    if let Some(warning) = room::warning(&session, (output, out), cache, free) {
+        use std::io::Write;
+        // A closed error stream is not a reason to panic.
+        let _ = writeln!(std::io::stderr(), "{warning}");
+    }
     let mut params = Map::new();
     params.insert("output".to_string(), Value::String(output.to_string()));
     params.insert(
@@ -981,11 +1005,27 @@ fn open_session(project: &Path) -> Result<Session, String> {
     }
 }
 
+/// Saves what the commands changed: in the project's own file (the one the last `file.open` or `file.saveAs` went to,
+/// M6.965: it was written over the first one), or for a project without one (`file.new`) in `project`, the file on the
+/// command line.
 fn save_if_dirty(session: &mut Session, project: &Path) -> Result<(), String> {
     if session.dirty {
+        let target = session
+            .path
+            .clone()
+            .unwrap_or_else(|| project.to_path_buf());
         session
-            .save(Some(project))
+            .save(Some(&target))
             .map_err(|error| error.to_string())?;
+    }
+    for file in session.left_behind() {
+        use std::io::Write;
+        // A closed error stream is not a reason to panic.
+        let _ = writeln!(
+            std::io::stderr(),
+            "warning: {} could not be put beside the project; the project uses it in the temporary folder",
+            file.display()
+        );
     }
     Ok(())
 }
