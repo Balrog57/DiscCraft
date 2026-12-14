@@ -29,7 +29,8 @@ pub(crate) fn check_menus(project: &Project, problems: &mut Vec<Problem>) {
 }
 
 /// M6.579: a Blu-ray pop-up menu opens only over the timelines that choose it as their Pop-up Menu (Encore's timeline
-/// "Set Pop-up Menu"); one that no timeline chooses never shows on the disc, whatever its background timeline.
+/// "Set Pop-up Menu") and the slideshows whose Remote Menu it is; one that no title chooses never shows on the disc,
+/// whatever its background timeline.
 fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
     if project.settings.kind != crate::model::DiscKind::BluRay {
         return;
@@ -38,11 +39,17 @@ fn check_unused_popups(project: &Project, problems: &mut Vec<Problem>) {
         if !menu.popup || menu.page_of.is_some() {
             continue;
         }
-        let opened = project.timelines.values().any(|timeline| {
-            project
-                .timeline_popup(timeline)
-                .is_some_and(|popup| project.menu_root(popup) == menu.id)
-        });
+        let opens = |popup: Option<crate::ids::MenuId>| {
+            popup.is_some_and(|popup| project.menu_root(popup) == menu.id)
+        };
+        let opened = project
+            .timelines
+            .values()
+            .any(|timeline| opens(project.timeline_popup(timeline)))
+            || project
+                .slideshows
+                .values()
+                .any(|slideshow| opens(project.slideshow_popup(slideshow)));
         if !opened {
             problems.push(warning(
                 "popupUnused",
@@ -611,6 +618,19 @@ mod tests {
         }
         assert_eq!(unused(&project), 0);
         if let Some(found) = project.timeline_mut(timeline) {
+            found.menu_remote = Link::LastMenu;
+        }
+        // M6.942: a slideshow brings up the pop-up that is its remote menu.
+        assert_eq!(unused(&project), 1);
+        let slideshow = project.add_slideshow(None)?;
+        if let Some(found) = project.slideshow_mut(slideshow) {
+            found.menu_remote = Link::Menu {
+                id: popup,
+                button: None,
+            };
+        }
+        assert_eq!(unused(&project), 0);
+        if let Some(found) = project.slideshow_mut(slideshow) {
             found.menu_remote = Link::LastMenu;
         }
         project.settings.kind = crate::model::DiscKind::Dvd;

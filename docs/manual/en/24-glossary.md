@@ -72,7 +72,7 @@ p stands for progressive. These go directly onto Blu-ray discs; when placed on a
 ### AC-3 (Dolby Digital)
 
 The standard compressed audio format for DVDs and Blu-rays. Audio that does not match the disc specifications is
-converted to AC-3 during the build: 448 kbps 5.1 for sound of five to eight channels, 192 kbps stereo for the rest. Existing AC-3 files are included without conversion.
+converted to AC-3 during the build: 448 kbps 5.1 for sound of five to eight channels, 192 kbps stereo for the rest. Existing AC-3 files are included without conversion (on a DVD, those of up to 448 kbps).
 
 → [5.3 About Assets](05-assets.md#53-about-assets), [22. Limits and Rules](22-limits.md#22-limits-and-rules) · Related:
 [LPCM](#lpcm), [DTS](#dts), [Transcode](#transcode)
@@ -265,8 +265,9 @@ linked to the project.
 
 ### DTS
 
-A compressed audio format used in films and other media. DTS files (`.dts`) are included directly on DVD and Blu-ray
-Audio Tracks without conversion (up to 48 kHz, 1509.75 kbps). DiscCraft cannot convert audio to DTS.
+A compressed audio format used in films and other media. DTS files (`.dts`) and the DTS in videos are included directly
+on DVD and Blu-ray Audio Tracks without conversion (up to 48 kHz, 1509.75 kbps). DiscCraft cannot convert audio to DTS,
+nor play it.
 
 → [5.2 Supported Files](05-assets.md#52-supported-files) · Related: [AC-3 (Dolby Digital)](#ac-3-dolby-digital),
 [Audio Track](#audio-track)
@@ -350,7 +351,9 @@ converted during the build.
 ### GOP (group of pictures)
 
 A group of frames encoded together in compressed video. In MPEG-2 files that go directly onto a disc, chapter points and
-trim cuts can only be placed at the start of a GOP, so DiscCraft snaps them to the nearest GOP boundary.
+trim cuts can only be placed at the start of a GOP, so DiscCraft snaps them to the nearest GOP boundary. A DVD allows
+GOPs of up to 18 frames (NTSC) or 15 (PAL); MPEG-2 with longer ones is transcoded for it. A Blu-ray's are up to a second
+long, or two up to 15 Mbit/s; the project check tells of longer ones.
 
 → [6.2 Multiple Video Clips](06-timelines.md#62-multiple-video-clips) · Related: [MPEG-2](#mpeg-2), [Chapter](#chapter)
 
@@ -509,8 +512,8 @@ animated images are generated (you can generate them in advance using **File ▸
 
 ### MPEG-2
 
-A video compression method. All DVD video is MPEG-2, and it can also be used for SD video on Blu-ray discs. MPEG-2 files
-that comply with the standard are included without conversion.
+A video compression method. DVD video is MPEG-2 (a DVD also takes MPEG-1), and on a Blu-ray disc it is used for SD and
+1080i video unless you choose H.264. MPEG-2 files that comply with the standard are included without conversion.
 
 → [5.3 About Assets](05-assets.md#53-about-assets) · Related: [GOP (group of pictures)](#gop-group-of-pictures),
 [H.264](#h264), [Transcode](#transcode)
@@ -520,7 +523,7 @@ that comply with the standard are included without conversion.
 *多重化*
 
 Combining video, audio, and subtitles into a single continuous data stream for the disc. This is part of the build
-process, and the disc usage calculation includes the overhead added by multiplexing (about 2%).
+process, and the disc usage calculation includes the overhead added by multiplexing (about 2% on a DVD).
 
 → [14.3 Disc Info](14-build.md#143-disc-info) · Related: [Build](#build)
 
@@ -742,7 +745,7 @@ and you can add music.
 *サブピクチャ*
 
 Low-color images overlaid on video in DVDs. They are used for menu button highlights and subtitles. You select the
-colors for the three states (Standard, Selected, Activated) from a Color Set.
+colors for the three states (Normal, Selected, Activated) from a Color Set.
 
 → [9.4 Colors and Highlights](09-menus.md#94-colors-and-highlights) · Related: [Highlight](#highlight),
 [Color Set](#color-set), [Activated](#activated)
@@ -841,8 +844,8 @@ scenes. This is used, for example, to prevent skipping warning videos.
 
 Methods for setting the bitrate. VBR (Variable Bitrate) adjusts the data amount based on scene complexity, while CBR
 (Constant Bitrate) keeps the data amount constant. Two-pass VBR analyzes the entire video once before conversion; it
-takes twice as long but allocates more data to complex scenes. One-pass VBR of MPEG-2 also looks quickly over the whole
-clip first (about 1.5 times as long as without that look).
+takes twice as long but allocates more data to complex scenes. One-pass VBR also looks quickly over the whole clip
+first (about 1.5 times as long as without that look for MPEG-2, 15 % longer for H.264 made by the processor).
 
 → [5.3 About Assets](05-assets.md#53-about-assets) · Related: [Bitrate](#bitrate), [Transcode](#transcode)
 

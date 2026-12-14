@@ -142,7 +142,7 @@ pub(crate) fn system_report(language: Language) -> Vec<(&'static str, String)> {
         (tl!("Log folder"), folder(logs_dir())),
         (
             tl!("Cache of Craft documents"),
-            std::env::temp_dir()
+            disccraft_project::temporary_folder()
                 .join("disccraft-sessions")
                 .display()
                 .to_string(),
@@ -212,6 +212,25 @@ pub(crate) const HELP_ITEMS: [Option<Action>; 11] = [
     Some(Action::About),
 ];
 
+/// Opens `url` in the web browser. On Linux and macOS through the system's opener, which says when nothing opened it
+/// (M6.1067; egui's own way only logs that).
+fn open_address(ctx: &Context, url: &str) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    if crate::sandbox::allows("open a web page") {
+        let opened = disccraft_platform::open_address(url);
+        // Without the opener, egui's way knows some browsers by name.
+        if opened
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        return opened;
+    }
+    ctx.open_url(egui::OpenUrl::new_tab(url));
+    Ok(())
+}
+
 impl DiscCraftApp {
     /// ヘルプメニュー。
     pub(crate) fn help_menu(&self, m: &mut dyn crate::menu_model::MenuSink) {
@@ -223,10 +242,16 @@ impl DiscCraftApp {
         }
     }
 
-    /// Opens `url` in the web browser and says so in the status bar.
+    /// Opens `url` in the web browser and says so in the status bar, or what was in the way.
     pub(crate) fn open_link(&mut self, ctx: &Context, url: &str) {
-        ctx.open_url(egui::OpenUrl::new_tab(url));
-        self.status = tlf!("Opened {url}", url = url);
+        self.status = match open_address(ctx, url) {
+            Ok(()) => tlf!("Opened {url}", url = url),
+            Err(error) => tlf!(
+                "Could not open {path}: {reason}",
+                path = url,
+                reason = error
+            ),
+        };
     }
 
     /// ヘルプ ▸ ログファイルを表示…: このセッションのログ（M9.73: 起動から書き続けている `disccraft.log`）を

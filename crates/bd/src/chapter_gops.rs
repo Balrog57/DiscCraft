@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use disccraft_project::Tick;
 use disccraft_transcode::RateMode;
-use disccraft_transcode::hd::{AccessUnit, HdCodec, HdOptions, HdPart};
+use disccraft_transcode::hd::{AccessUnit, HdCodec, HdOptions, HdPart, mpeg2_gop};
 
 use super::hd::{
     ClipCoding, HdSource, Stretch, black_part, cached_paths, encoded, frame_of_90k, frame_to_90k,
@@ -22,15 +22,42 @@ use super::{BdError, invalid};
 
 /// The fewest pictures between two starts of an encoder: two IDR pictures next to each other must tell themselves apart
 /// (`idr_pic_id`), which two encodes' do not.
-const NEAREST: u64 = 2;
+pub(crate) const NEAREST: u64 = 2;
 /// The steps (kbit/s) of the rate a group is encoded again at, and the least of them.
-const RATE_STEP: u32 = 500;
+pub(crate) const RATE_STEP: u32 = 500;
 /// The hundredths of the size the pictures had that they are encoded again in: less only when a player's buffer would not
 /// hold them with the I picture there is more.
 const SHARES: [u32; 3] = [100, 85, 70];
 
 /// A part of a title's video: where it is read from, and its access units, timed from 0.
 pub(crate) type Part = (HdSource, Vec<AccessUnit>);
+
+/// A part of a title, and where it comes from.
+#[derive(Clone)]
+pub(crate) struct Piece<'a> {
+    pub(crate) part: Part,
+    /// How its clip was encoded (`None`: the black of a gap, and what goes on the disc as it is).
+    pub(crate) encode: Option<&'a Encode>,
+    /// The number of its first picture in the clip.
+    pub(crate) first: u64,
+}
+
+impl<'a> Piece<'a> {
+    /// The parts a clip is made of, one after the other.
+    fn of(parts: Vec<Part>, encode: Option<&'a Encode>) -> impl Iterator<Item = Self> {
+        let mut next = 0_u64;
+        parts.into_iter().map(move |part| {
+            let first = next;
+            // (Each of an encoded clip's units is a picture.)
+            next = next.saturating_add(u64::try_from(part.1.len()).unwrap_or(u64::MAX));
+            Self {
+                part,
+                encode,
+                first,
+            }
+        })
+    }
+}
 
 /// How a clip of a title was encoded: what it takes to encode some of its pictures again.
 pub(crate) struct Encode {
@@ -215,7 +242,6 @@ fn made(
     let mut parts = Vec::with_capacity(again.starts.len());
     let ends = again.starts.iter().skip(1).chain([&again.end]);
     for (number, (&start, &end)) in again.starts.iter().zip(ends).enumerate() {
-        let out_of_range = || invalid("trim point out of range");
         let options = match encode.options.mode {
             RateMode::Cbr => encode.options.clone(),
             RateMode::Vbr | RateMode::Vbr2Pass => HdOptions {
@@ -229,46 +255,87 @@ fn made(
                 ..encode.options.clone()
             },
         };
-        let (quality, rendering, _) = encode.coding;
-        let from = trim_tick(u32::try_from(start).map_err(|_| out_of_range())?, rate)?;
-        let pictures = disccraft_dvd::Encoded {
-            from: Tick(encode.from.0.checked_add(from.0).ok_or_else(out_of_range)?),
-            frames: u32::try_from(end.saturating_sub(start)).map_err(|_| out_of_range())?,
-        };
-        let (es, index, scan) = cached_paths(
-            title.cache_dir,
-            &encode.source,
-            (
-                (title.format, title.rate),
-                (options.target_kbps, options.max_kbps),
-                (quality, rendering, options.mode),
-            ),
-            Stretch::Pictures(pictures),
-        )?;
         let of = again.starts.len().max(1) as f32;
-        let units = encoded(
-            &encode.source,
-            (&es, &index, scan.as_deref()),
-            (
-                &options,
-                &HdPart {
-                    range: (pictures.from, None),
-                    pictures: Some(u64::from(pictures.frames)),
-                    between: true,
-                },
-            ),
-            &mut |fraction| progress((number as f32 + fraction) / of),
-        )?;
-        // (A scene that starts with its last picture gives two IDR pictures in a row.)
-        let twice = options.codec == HdCodec::H264
-            && units.len() > 1
-            && units.last().is_some_and(|unit| unit.keyframe);
-        if units.len() != pictures.frames as usize || twice {
-            return Ok(None);
-        }
-        parts.push((HdSource::File(es), units));
+        let part = pictures_again((encode, start..end), &options, title, &mut |fraction| {
+            progress((number as f32 + fraction) / of);
+        })?;
+        let Some(part) = part else { return Ok(None) };
+        parts.push(part);
     }
     Ok(Some(parts))
+}
+
+/// The pictures `range` of the clip that was made by `encode`, encoded again with `options` (and kept in the cache). `None`
+/// when they did not come out as they have to be.
+pub(crate) fn pictures_again(
+    (encode, range): (&Encode, Range<u64>),
+    options: &HdOptions,
+    title: &Title<'_>,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Option<Part>, BdError> {
+    let out_of_range = || invalid("trim point out of range");
+    let (quality, rendering, _) = encode.coding;
+    let start = u32::try_from(range.start).map_err(|_| out_of_range())?;
+    let from = trim_tick(start, title.rate.0)?;
+    let pictures = disccraft_dvd::Encoded {
+        from: Tick(encode.from.0.checked_add(from.0).ok_or_else(out_of_range)?),
+        frames: u32::try_from(range.end.saturating_sub(range.start)).map_err(|_| out_of_range())?,
+    };
+    let (es, index, scan) = cached_paths(
+        title.cache_dir,
+        &encode.source,
+        (
+            (title.format, title.rate),
+            (options.target_kbps, options.max_kbps),
+            (quality, rendering, options.mode),
+        ),
+        Stretch::Pictures(pictures),
+    )?;
+    let units = encoded(
+        &encode.source,
+        (&es, &index, scan.as_deref()),
+        (
+            options,
+            &HdPart {
+                range: (pictures.from, None),
+                pictures: Some(u64::from(pictures.frames)),
+                between: true,
+            },
+        ),
+        progress,
+    )?;
+    // (A scene that starts with its last picture gives two IDR pictures in a row.)
+    let twice = options.codec == HdCodec::H264
+        && units.len() > 1
+        && units.last().is_some_and(|unit| unit.keyframe);
+    let whole = units.len() == pictures.frames as usize && !twice;
+    Ok(whole.then_some((HdSource::Encoded(es), units)))
+}
+
+/// The access units `range` of `units`, one a picture, timed from 0.
+pub(crate) fn from_to(
+    units: &[AccessUnit],
+    range: Range<usize>,
+    rate: (u32, u32),
+) -> Result<Vec<AccessUnit>, BdError> {
+    let first = i64::try_from(range.start).unwrap_or(i64::MAX);
+    let moved = |time: i64| {
+        frame_of_90k(time, rate)
+            .and_then(|frame| frame.checked_sub(first))
+            .and_then(|frame| frame_to_90k(frame, rate))
+            .ok_or_else(|| invalid("HD time stamp out of range"))
+    };
+    let units = units.get(range).unwrap_or_default();
+    units
+        .iter()
+        .map(|unit| {
+            Ok(AccessUnit {
+                pts: moved(unit.pts)?,
+                dts: moved(unit.dts)?,
+                ..unit.clone()
+            })
+        })
+        .collect()
 }
 
 /// The clip `part` with the pictures of each of `again` from the parts beside them.
@@ -278,30 +345,11 @@ fn with_those(
     rate: (u32, u32),
 ) -> Result<Vec<Part>, BdError> {
     let mut parts = Vec::new();
-    // The clip's own units from one to another, timed from 0.
     let own = |parts: &mut Vec<Part>, range: Range<usize>| -> Result<(), BdError> {
-        let units = units.get(range.clone()).unwrap_or_default();
-        if units.is_empty() {
-            return Ok(());
+        let units = from_to(units, range, rate)?;
+        if !units.is_empty() {
+            parts.push((source.clone(), units));
         }
-        let first = i64::try_from(range.start).unwrap_or(i64::MAX);
-        let moved = |time: i64| {
-            frame_of_90k(time, rate)
-                .and_then(|frame| frame.checked_sub(first))
-                .and_then(|frame| frame_to_90k(frame, rate))
-                .ok_or_else(|| invalid("HD time stamp out of range"))
-        };
-        let units = units
-            .iter()
-            .map(|unit| {
-                Ok(AccessUnit {
-                    pts: moved(unit.pts)?,
-                    dts: moved(unit.dts)?,
-                    ..unit.clone()
-                })
-            })
-            .collect::<Result<Vec<_>, BdError>>()?;
-        parts.push((source.clone(), units));
         Ok(())
     };
     let mut at = 0;
@@ -318,13 +366,13 @@ fn with_those(
 /// 27 MHz from the title's start), in those of them that were encoded (`encodes`, by their number; `None`: the
 /// black of a gap). A chapter stays where
 /// it was, up to a second behind the start of its group, when a player's buffer would not hold the pictures otherwise.
-pub(crate) fn on_chapters(
+pub(crate) fn on_chapters<'a>(
     parts: Vec<Part>,
-    (encodes, starts): (&BTreeMap<usize, Option<Encode>>, &[u64]),
+    (encodes, starts): (&'a BTreeMap<usize, Option<Encode>>, &[u64]),
     chapters: &[i64],
     title: &Title<'_>,
     progress: &mut dyn FnMut(&str, f32),
-) -> Result<Vec<Part>, BdError> {
+) -> Result<Vec<Piece<'a>>, BdError> {
     let (rate, _) = title.rate;
     let mut chapters: Vec<u64> = chapters
         .iter()
@@ -332,12 +380,12 @@ pub(crate) fn on_chapters(
         .collect();
     chapters.sort_unstable();
     chapters.dedup();
-    // A group is a second long at most (MPEG-2's are half as long).
-    let second = u64::from(rate.0.div_ceil(rate.1.max(1)));
-    let mut title_parts = Vec::with_capacity(parts.len());
+    // A group is a second long at most (MPEG-2's a little shorter).
+    let second = rate.0.div_ceil(rate.1.max(1));
+    let mut pieces = Vec::with_capacity(parts.len());
     for (number, part) in parts.into_iter().enumerate() {
         let Some(encoded) = encodes.get(&number) else {
-            title_parts.push(part);
+            pieces.extend(Piece::of(vec![part], None));
             continue;
         };
         let start = starts.get(number).copied().unwrap_or_default();
@@ -354,18 +402,19 @@ pub(crate) fn on_chapters(
         let Some(encode) = encoded else {
             let pictures = u64::try_from(part.1.len()).unwrap_or(u64::MAX);
             for pictures in black(pictures, &inside) {
-                title_parts.push(black_part(
-                    title.cache_dir,
-                    pictures,
-                    title.format,
-                    title.options,
-                )?);
+                let part = black_part(title.cache_dir, pictures, title.format, title.options)?;
+                pieces.extend(Piece::of(vec![part], None));
             }
             continue;
         };
         let mpeg2 = encode.options.codec == HdCodec::Mpeg2;
-        let longest = if mpeg2 { second / 2 } else { second };
-        let found = again(&part.1, rate, &inside, (longest, second));
+        let longest = if mpeg2 { mpeg2_gop(second) } else { second };
+        let found = again(
+            &part.1,
+            rate,
+            &inside,
+            (u64::from(longest), u64::from(second)),
+        );
         // (What a player's buffer does not hold of the long encode alone is not for this to tell.)
         let held = |parts: &[Part]| -> Result<bool, BdError> {
             let (_, units) = join_hd_clips(parts.to_vec(), rate)?;
@@ -387,13 +436,14 @@ pub(crate) fn on_chapters(
                 let _ = groups.pop();
             }
         }
-        if groups.is_empty() {
-            title_parts.push(part);
+        let made = if groups.is_empty() {
+            vec![part]
         } else {
-            title_parts.extend(with_those(&part, &groups, rate)?);
-        }
+            with_those(&part, &groups, rate)?
+        };
+        pieces.extend(Piece::of(made, Some(encode)));
     }
-    Ok(title_parts)
+    Ok(pieces)
 }
 
 #[cfg(test)]

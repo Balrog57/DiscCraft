@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::metadata::{MAX_PACKET, packet_of};
+use crate::metadata::{MAX_PACKET, document_of, packet_of};
 use crate::xmp_schemas::{PropertyKind, PropertySpec, SCHEMAS, SchemaSpec};
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -124,7 +124,7 @@ pub fn editable_values(path: &Path) -> Vec<(EditableProperty, String)> {
 
 /// The editable properties' values in the packet `text`.
 fn values_in(text: &str) -> Vec<(EditableProperty, String)> {
-    let Ok(document) = roxmltree::Document::parse(text) else {
+    let Some(document) = document_of(text) else {
         return Vec::new();
     };
     let descriptions = top_descriptions(&document);
@@ -245,7 +245,7 @@ pub fn write_metadata(
 
 /// The packet `text` (`<x:xmpmeta …>…</x:xmpmeta>`) with `edits` made; `None` when it is not XMP's RDF.
 fn edit_packet(text: &str, edits: &[(EditableProperty, String)]) -> Option<String> {
-    let document = roxmltree::Document::parse(text).ok()?;
+    let document = document_of(text)?;
     let descriptions = top_descriptions(&document);
     let first = descriptions.first()?;
     // (range, replacement), not overlapping.
@@ -297,7 +297,7 @@ fn edit_packet(text: &str, edits: &[(EditableProperty, String)]) -> Option<Strin
         out.replace_range(range.clone(), &replacement);
         last_start = range.start;
     }
-    roxmltree::Document::parse(&out).ok()?;
+    let _ = document_of(&out)?;
     (out.len() <= MAX_PACKET).then_some(out)
 }
 

@@ -143,6 +143,20 @@ pub(crate) fn annex_b(sample: &[u8], length_size: usize, sets: Option<Vec<u8>>) 
     Some(out)
 }
 
+/// Puts the NAL units of `head`, the start of a sample, behind start codes after `out`; the last is as far as it goes.
+pub(crate) fn annex_b_head(head: &[u8], length_size: usize, out: &mut Vec<u8>) {
+    let mut rest = head;
+    while let Some((prefix, behind)) = rest.split_at_checked(length_size.max(1)) {
+        let size = prefix
+            .iter()
+            .fold(0usize, |size, byte| size << 8 | usize::from(*byte));
+        let (nal, next) = behind.split_at(size.min(behind.len()));
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+        rest = next;
+    }
+}
+
 impl CodedVideo {
     /// The first video track of `path` when it is H.264 or HEVC in an MP4 / QuickTime or Matroska file (no media is
     /// read yet).
@@ -257,6 +271,14 @@ impl CodedVideo {
             Codec::Hevc { hvcc } => (CodedCodec::Hevc, hevc_sets(&HevcConfig::parse(hvcc).ok()?)?),
             _ => return None,
         };
+        // M6.959: mirrored by it: not here.
+        if info
+            .video
+            .as_ref()
+            .is_some_and(|video| crate::turned::mirror_in(video).is_some())
+        {
+            return None;
+        }
         // M6.847: turned by its projection, counter-clockwise.
         let turn = match info.video.as_ref().map_or(0, crate::turned::quarters_of) {
             1 => [0, -1, 1, 0],

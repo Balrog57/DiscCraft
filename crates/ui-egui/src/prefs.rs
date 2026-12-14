@@ -668,17 +668,69 @@ impl DiscCraftApp {
     }
 
     /// Puts the library content in `folder` (`None`: back beside the settings). A folder that has a library
-    /// already is opened as it is; an empty one gets the items the library has now.
+    /// already is opened as it is; an empty one gets what the library has now: its items, their files (M6.1000: the
+    /// items of files came without them, and could not be placed any more) and the user's styles (which stayed in the
+    /// old folder, and were gone at the next start). The files are copied on a thread of their own, and the library
+    /// changes its place once they are there.
     pub(crate) fn move_library(&mut self, folder: Option<&std::path::Path>) {
+        if self.library_busy() {
+            return;
+        }
+        let old = crate::workspace::library_dir();
+        let chosen = folder.filter(|folder| folder.is_absolute());
+        let new = chosen
+            .map(std::path::Path::to_path_buf)
+            .or_else(crate::workspace::default_library_dir);
+        let setting = folder.map(std::path::Path::to_path_buf);
+        let has_library = new.as_ref().is_some_and(|dir| {
+            ["library.json", "styles.json"]
+                .iter()
+                .any(|file| dir.join(file).is_file())
+        });
+        let (Some(old), Some(new)) = (old, new) else {
+            self.library_is_in(setting.as_deref(), has_library, &[]);
+            return;
+        };
+        if has_library || old == new {
+            self.library_is_in(setting.as_deref(), has_library, &[]);
+            return;
+        }
+        let copies = self.user_library.files_into(&old, &new);
+        let writes = copies.iter().map(|copy| copy.to.clone()).collect();
+        let files = copies.clone();
+        self.in_background(
+            writes,
+            move || crate::user_library::copy_files(&files),
+            move |app| app.library_is_in(setting.as_deref(), false, &copies),
+        );
+    }
+
+    /// The library's place is `folder` from now on (`None`: beside the settings): what the folder holds is opened
+    /// (`open`), else the library (its files there as `copies`) and the styles as they are now are written there.
+    fn library_is_in(
+        &mut self,
+        folder: Option<&std::path::Path>,
+        open: bool,
+        copies: &[crate::user_library::FileCopy],
+    ) {
         if let Err(error) = crate::workspace::save_library_dir(folder) {
             self.status = error;
             return;
         }
-        let has_library =
-            crate::workspace::library_dir().is_some_and(|dir| dir.join("library.json").is_file());
-        if has_library {
+        self.user_library.files_are_in(copies);
+        // The pictures of files of the same names in the folder before.
+        self.library_previews.clear();
+        if open {
             self.user_library = crate::user_library::UserLibrary::load();
-        } else if let Err(error) = self.user_library.save() {
+            self.styles.user = crate::styles_panel::UserStyles::load();
+            self.library.set = crate::library_panel::LibrarySet::default();
+            self.library.selected = None;
+            self.styles.selected = None;
+        } else if let Err(error) = self
+            .user_library
+            .save()
+            .and_then(|()| self.styles.user.save())
+        {
             self.status = error;
         }
     }
@@ -740,7 +792,7 @@ impl DiscCraftApp {
             ui,
             match encoders.first() {
                 Some(name) => tlf!(
-                    "{name}: the Blu-ray's 1080p and 720p H.264 in one pass (VBR or CBR), several times as fast. 1080i, standard definition and two-pass encodes stay on the processor, as does a video the encoder fails on.",
+                    "{name}: the Blu-ray's 1080p and 720p H.264, several times as fast. Interlaced H.264 (1080i, standard definition) too, when the graphics card can encode fields. MPEG-2 stays on the processor, as does a video the encoder fails on.",
                     name = name
                 ),
                 None => tl!("No hardware H.264 encoder was found.").to_string(),

@@ -80,6 +80,29 @@ fn crc(bytes: &[u8]) -> u16 {
 
 /// Parse an AC-3 elementary stream.
 pub fn parse_ac3(data: &[u8], start_pts: i64) -> Result<Ac3Stream, EsError> {
+    parse_frames(&super::in_memory(data), data.len(), start_pts)
+}
+
+/// M6.1051: [`parse_ac3`] of a stream that is not in memory, of which only the frames' headers are read.
+///
+/// # Errors
+///
+/// When it cannot be read, or is no such stream.
+pub fn parse_ac3_from(
+    data: &dyn crate::mux::VideoBytes,
+    start_pts: i64,
+) -> Result<Ac3Stream, EsError> {
+    parse_frames(&super::read_from(data), data.len(), start_pts)
+}
+
+/// More than the bytes a frame's header takes.
+const HEADER_BYTES: usize = 32;
+
+fn parse_frames(
+    bytes: &super::Bytes<'_>,
+    len: usize,
+    start_pts: i64,
+) -> Result<Ac3Stream, EsError> {
     let mut frames = Vec::new();
     let mut sample_rate = 0u32;
     let mut bit_rate_kbps = 0u32;
@@ -90,12 +113,12 @@ pub fn parse_ac3(data: &[u8], start_pts: i64) -> Result<Ac3Stream, EsError> {
     let mut offset = 0usize;
     let mut index = 0usize;
 
-    while offset < data.len() {
+    while offset < len {
         if frames.len() >= MAX_AC3_FRAMES {
             return Err(es_err("too many AC-3 frames"));
         }
 
-        let header = parse_ac3_header(data, offset)?;
+        let header = parse_ac3_header(&super::head(bytes, len, offset, HEADER_BYTES)?, 0)?;
         if index == 0 {
             sample_rate = header.sample_rate;
             bit_rate_kbps = header.bit_rate_kbps;
@@ -114,7 +137,7 @@ pub fn parse_ac3(data: &[u8], start_pts: i64) -> Result<Ac3Stream, EsError> {
         let end = offset
             .checked_add(header.len)
             .ok_or_else(|| es_err("AC-3 frame length overflow"))?;
-        if end > data.len() {
+        if end > len {
             return Err(es_err("truncated AC-3 frame"));
         }
 
@@ -377,6 +400,36 @@ mod tests {
             assert_eq!(stream.channels, 2);
             assert_eq!(stream.bit_rate_kbps, 192);
             assert_eq!(stream.sample_rate, 48_000);
+        }
+    }
+
+    /// M6.1051: of a stream that is not in memory only the frames' headers are read; what is found in it, and what is wrong
+    /// with it, is the same.
+    #[test]
+    fn a_stream_that_is_not_in_memory_reads_the_same() {
+        #[derive(Debug)]
+        struct Heads<'a>(&'a [u8]);
+        impl crate::mux::VideoBytes for Heads<'_> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn bytes(
+                &self,
+                range: std::ops::Range<usize>,
+            ) -> Result<Vec<u8>, crate::mux::MuxError> {
+                assert!(range.len() <= 64, "{range:?}");
+                crate::mux::VideoBytes::bytes(&self.0.to_vec(), range)
+            }
+        }
+        let data = build_ac3_frame(0, 20, 2, 0).repeat(3);
+        let whole = parse_ac3(&data, 5).unwrap();
+        assert_eq!(whole.frames.len(), 3);
+        assert_eq!(super::parse_ac3_from(&Heads(&data), 5).unwrap(), whole);
+        for cut in [&data[..data.len() - 1], &data[1..], &data[..775], &[]] {
+            assert_eq!(
+                super::parse_ac3_from(&Heads(cut), 5).map_err(|error| error.to_string()),
+                parse_ac3(cut, 5).map_err(|error| error.to_string())
+            );
         }
     }
 

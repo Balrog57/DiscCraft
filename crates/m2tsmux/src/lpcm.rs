@@ -309,6 +309,131 @@ pub fn read_bd_lpcm_header(header: &[u8]) -> Option<BdLpcmFormat> {
     })
 }
 
+/// M6.1051: how LPCM samples are put into BD LPCM units, one at a time ([`bd_lpcm_units_of`] makes all of them): big-endian
+/// interleaved samples of so many bits, samples a second and channels on WAV speakers.
+#[derive(Debug, Clone)]
+pub struct LpcmUnits {
+    header: [u8; 4],
+    /// For each channel of the stream, where it comes from; `None`: as in the WAV.
+    order: Option<Vec<LpcmSource>>,
+    /// The silent bytes a sample frame ends with.
+    silent: Vec<u8>,
+    sample_bytes: usize,
+    frame_bytes: usize,
+    frames_per_unit: usize,
+    /// What a unit holds: its frames of the stored channels.
+    payload: usize,
+}
+
+impl LpcmUnits {
+    /// For samples of `bits` (16 or 24) at `sample_rate` (48, 96 or 192 kHz) of `channels` on WAV speakers `mask` (see
+    /// [`bd_lpcm_layout`]).
+    ///
+    /// # Errors
+    ///
+    /// When a Blu-ray's LPCM does not hold such samples.
+    pub fn new(channels: u8, mask: u32, (bits, sample_rate): (u8, u32)) -> Result<Self, M2tsError> {
+        let (assignment, order) = bd_lpcm_layout(channels, mask).ok_or_else(|| {
+            M2tsError("BD LPCM has no channel assignment for these speakers".to_string())
+        })?;
+        let (frames_per_unit, rate_code) = match sample_rate {
+            48_000 => (240_usize, 1_u8),
+            96_000 => (480, 4),
+            192_000 => (960, 5),
+            _ => {
+                return Err(M2tsError("BD LPCM is 48, 96 or 192 kHz".to_string()));
+            }
+        };
+        let (sample_bytes, bits_code) = match bits {
+            16 => (2_usize, 1_u8),
+            24 => (3, 3),
+            _ => return Err(M2tsError("BD LPCM is 16 or 24 bits".to_string())),
+        };
+        let stored = order.len().max(2).next_multiple_of(2);
+        let stored_bits = u64::from(sample_rate) * u64::from(bits) * stored as u64;
+        if stored_bits > MAX_BITRATE {
+            return Err(M2tsError("BD LPCM is at most 27.648 Mbit/s".to_string()));
+        }
+        let payload = frames_per_unit * stored * sample_bytes;
+        let channel_count = usize::from(channels);
+        let in_order = order.len() == channel_count
+            && order
+                .iter()
+                .enumerate()
+                .all(|(slot, source)| *source == LpcmSource::Channel(slot));
+        let silent = vec![0_u8; (stored - order.len()) * sample_bytes];
+        Ok(Self {
+            header: bd_header(assignment, payload, rate_code, bits_code)?,
+            // Channels in the WAV's order need no reordering.
+            order: (!in_order || !silent.is_empty()).then_some(order),
+            silent,
+            sample_bytes,
+            frame_bytes: channel_count * sample_bytes,
+            frames_per_unit,
+            payload,
+        })
+    }
+
+    /// The bytes of the samples of one unit (the last one may have fewer): 5 ms of them.
+    #[must_use]
+    pub fn samples(&self) -> usize {
+        self.frames_per_unit * self.frame_bytes
+    }
+
+    /// A unit's length in bytes.
+    #[must_use]
+    pub fn unit_len(&self) -> usize {
+        self.header.len() + self.payload
+    }
+
+    /// When each unit of `bytes` of samples is played (90 kHz), from `start_pts` on.
+    ///
+    /// # Errors
+    ///
+    /// When the samples are no whole number of sample frames, or the times are too large.
+    pub fn times(&self, bytes: usize, start_pts: u64) -> Result<Vec<u64>, M2tsError> {
+        if !bytes.is_multiple_of(self.frame_bytes) {
+            return Err(M2tsError(
+                "BD LPCM sample byte count is not a whole frame".to_string(),
+            ));
+        }
+        (0..bytes.div_ceil(self.samples()))
+            .map(|index| unit_pts(start_pts, index))
+            .collect()
+    }
+
+    /// The unit of `samples` (as many as [`LpcmUnits::samples`] says, or the last ones): the channels in the stream's order,
+    /// filled up with silence.
+    #[must_use]
+    pub fn unit(&self, samples: &[u8]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(self.unit_len());
+        data.extend_from_slice(&self.header);
+        if let Some(order) = &self.order {
+            for frame in samples.chunks_exact(self.frame_bytes) {
+                for source in order {
+                    let sample = |channel: usize| {
+                        let at = channel * self.sample_bytes;
+                        frame.get(at..at + self.sample_bytes).unwrap_or_default()
+                    };
+                    match *source {
+                        LpcmSource::Channel(channel) => data.extend_from_slice(sample(channel)),
+                        LpcmSource::Halved(channel) => push_halved(&mut data, sample(channel)),
+                        LpcmSource::Silent => {
+                            data.extend(std::iter::repeat_n(0, self.sample_bytes));
+                        }
+                    }
+                }
+                data.extend_from_slice(&self.silent);
+            }
+        } else {
+            data.extend_from_slice(samples);
+        }
+        // The last unit is filled up with silence.
+        data.resize(self.unit_len(), 0);
+        data
+    }
+}
+
 /// Split big-endian interleaved samples of `bits` (16 or 24) at `sample_rate` (48, 96 or 192 kHz) of `channels`
 /// on WAV speakers `mask` (see [`bd_lpcm_layout`]) into 5 ms BD LPCM units: 240 sample frames at 48 kHz, 480 at
 /// 96 kHz, 960 at 192 kHz. The channels go in the stream's order; an odd count is stored with one more, silent
@@ -320,96 +445,18 @@ pub fn bd_lpcm_units_of(
     (bits, sample_rate): (u8, u32),
     start_pts: u64,
 ) -> Result<Vec<EsUnit>, M2tsError> {
-    let (assignment, order) = bd_lpcm_layout(channels, mask).ok_or_else(|| {
-        M2tsError("BD LPCM has no channel assignment for these speakers".to_string())
-    })?;
-    let (frames_per_unit, rate_code) = match sample_rate {
-        48_000 => (240_usize, 1_u8),
-        96_000 => (480, 4),
-        192_000 => (960, 5),
-        _ => {
-            return Err(M2tsError("BD LPCM is 48, 96 or 192 kHz".to_string()));
-        }
-    };
-    let (sample_bytes, bits_code) = match bits {
-        16 => (2_usize, 1_u8),
-        24 => (3, 3),
-        _ => return Err(M2tsError("BD LPCM is 16 or 24 bits".to_string())),
-    };
-    let stored = order.len().max(2).next_multiple_of(2);
-    let stored_bits = u64::from(sample_rate) * u64::from(bits) * stored as u64;
-    if stored_bits > MAX_BITRATE {
-        return Err(M2tsError("BD LPCM is at most 27.648 Mbit/s".to_string()));
-    }
-    // What a unit holds: its frames of the stored channels.
-    let unit_payload = frames_per_unit * stored * sample_bytes;
-
-    let channel_count = usize::from(channels);
-    let frame_bytes = channel_count * sample_bytes;
-
-    if !samples.len().is_multiple_of(frame_bytes) {
-        return Err(M2tsError(
-            "BD LPCM sample byte count is not a whole frame".to_string(),
-        ));
-    }
-
-    let total_frames = samples.len() / frame_bytes;
-    let unit_count = total_frames.div_ceil(frames_per_unit);
-    let header = bd_header(assignment, unit_payload, rate_code, bits_code)?;
-    // Channels in the WAV's order need no reordering.
-    let in_order = order.len() == channel_count
-        && order
-            .iter()
-            .enumerate()
-            .all(|(slot, source)| *source == LpcmSource::Channel(slot));
-    let silent = vec![0_u8; (stored - order.len()) * sample_bytes];
-
-    let mut units = Vec::with_capacity(unit_count);
-
-    for index in 0..unit_count {
-        let start_frame = index * frames_per_unit;
-        let frames = (total_frames - start_frame).min(frames_per_unit);
-        let offset = start_frame * frame_bytes;
-        let len = frames * frame_bytes;
-
-        let chunk = samples
-            .get(offset..offset.saturating_add(len))
-            .unwrap_or_default();
-
-        let mut data = Vec::with_capacity(4 + unit_payload);
-        data.extend_from_slice(&header);
-        if in_order && silent.is_empty() {
-            data.extend_from_slice(chunk);
-        } else {
-            for frame in chunk.chunks_exact(frame_bytes) {
-                for source in &order {
-                    let sample = |channel: usize| {
-                        let at = channel * sample_bytes;
-                        frame.get(at..at + sample_bytes).unwrap_or_default()
-                    };
-                    match *source {
-                        LpcmSource::Channel(channel) => data.extend_from_slice(sample(channel)),
-                        LpcmSource::Halved(channel) => push_halved(&mut data, sample(channel)),
-                        LpcmSource::Silent => data.extend(std::iter::repeat_n(0, sample_bytes)),
-                    }
-                }
-                data.extend_from_slice(&silent);
-            }
-        }
-        // The last unit is filled up with silence.
-        data.resize(4 + unit_payload, 0);
-
-        let pts = unit_pts(start_pts, index)?;
-
-        units.push(EsUnit {
+    let units = LpcmUnits::new(channels, mask, (bits, sample_rate))?;
+    let times = units.times(samples.len(), start_pts)?;
+    Ok(times
+        .into_iter()
+        .zip(samples.chunks(units.samples()))
+        .map(|(pts, samples)| EsUnit {
             pts,
             dts: pts,
-            data,
+            data: units.unit(samples),
             random_access: true,
-        });
-    }
-
-    Ok(units)
+        })
+        .collect())
 }
 
 /// Build the four-byte BD LPCM unit header: the payload's size (16 bits), the channel assignment (4 bits:

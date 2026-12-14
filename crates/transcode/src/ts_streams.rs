@@ -9,8 +9,12 @@
 use std::io::Read;
 use std::path::Path;
 
+use crate::Answers;
+
 /// How much of the file is looked through for the tables.
-const HEAD_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const HEAD_BYTES: u64 = 4 * 1024 * 1024;
+/// What of it shows whether it has transport packets at all ([`packet_layout`]).
+const PACKETS_SEEN: u64 = 4096;
 /// A transport packet's sync byte.
 const SYNC: u8 = 0x47;
 /// The most bytes one table section holds (a 12-bit length).
@@ -21,13 +25,29 @@ const MAX_SECTION: usize = 4096;
 /// or whose tables are not in its first megabytes.
 #[must_use]
 pub fn ts_stream_types(path: &Path) -> Option<Vec<u8>> {
+    static KNOWN: Answers<(), Option<Vec<u8>>> = Answers::new();
+    KNOWN
+        .of(path, (), || Some(stream_types(&head_of(path)?)))
+        .flatten()
+}
+
+/// The bytes of the file `path` that are looked through for the tables; `None` when it cannot be read.
+pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
     let mut head = Vec::new();
-    let _ = std::fs::File::open(path)
-        .ok()?
-        .take(HEAD_BYTES)
+    let _ = file
+        .by_ref()
+        .take(PACKETS_SEEN)
         .read_to_end(&mut head)
         .ok()?;
-    stream_types(&head)
+    // (Most files asked about are something else: the rest of the head is read of a transport stream only.)
+    if packet_layout(&head).is_some() {
+        let _ = file
+            .take(HEAD_BYTES - PACKETS_SEEN)
+            .read_to_end(&mut head)
+            .ok()?;
+    }
+    Some(head)
 }
 
 /// [`ts_stream_types`] of the bytes of a file's head.
@@ -47,13 +67,10 @@ fn stream_types(head: &[u8]) -> Option<Vec<u8>> {
 /// Dolby TrueHD. `None` as for [`ts_stream_types`].
 #[must_use]
 pub fn ts_sound_pids(path: &Path) -> Option<Vec<u16>> {
-    let mut head = Vec::new();
-    let _ = std::fs::File::open(path)
-        .ok()?
-        .take(HEAD_BYTES)
-        .read_to_end(&mut head)
-        .ok()?;
-    sound_pids(&head)
+    static KNOWN: Answers<(), Option<Vec<u16>>> = Answers::new();
+    KNOWN
+        .of(path, (), || Some(sound_pids(&head_of(path)?)))
+        .flatten()
 }
 
 /// [`ts_sound_pids`] of the bytes of a file's head.
@@ -109,9 +126,29 @@ pub(crate) fn payload(packet: &[u8]) -> Option<(u16, &[u8])> {
     Some(((u16::from(b1 & 0x1F) << 8) | u16::from(b2), payload))
 }
 
+/// What the packetized elementary stream packet `pes` carries, as far as its bytes go: what follows its header (ISO/IEC
+/// 13818-1, 2.4.3.6: the start code, the stream's id, the length, two bytes of flags, and the length of what else is in
+/// the header). `None` when it does not start with one.
+pub(crate) fn pes_payload(pes: &[u8]) -> Option<&[u8]> {
+    let header = usize::from(*pes.get(8)?);
+    pes.starts_with(&[0, 0, 1])
+        .then(|| pes.get(9 + header..))
+        .flatten()
+}
+
 /// The packet layout of a file's head and the streams of its first programme: each one's stream type and PID, in
 /// the order the programme map table lists them.
 pub(crate) fn programme(head: &[u8]) -> Option<((usize, usize), Vec<(u8, u16)>)> {
+    let (layout, streams) = programme_map(head)?;
+    let streams = streams.into_iter().map(|(kind, pid, _)| (kind, pid));
+    Some((layout, streams.collect()))
+}
+
+/// A stream as a programme map table lists it: its type, its PID and its descriptors.
+pub(crate) type MappedStream = (u8, u16, Vec<u8>);
+
+/// [`programme`] with what the table says of each stream.
+pub(crate) fn programme_map(head: &[u8]) -> Option<((usize, usize), Vec<MappedStream>)> {
     let layout = packet_layout(head)?;
     let pat = section(packets(head, layout), 0)?;
     // The PAT's programmes: number (2), PID (2); number 0 is the network PID.
@@ -137,10 +174,14 @@ pub(crate) fn programme(head: &[u8]) -> Option<((usize, usize), Vec<(u8, u16)>)>
     let mut streams = Vec::new();
     while at.checked_add(5)? <= end {
         let pid = u16::from_be_bytes([*pmt.get(at + 1)?, *pmt.get(at + 2)?]) & 0x1FFF;
-        streams.push((*pmt.get(at)?, pid));
         let es_info =
             usize::from(u16::from_be_bytes([*pmt.get(at + 3)?, *pmt.get(at + 4)?]) & 0x0FFF);
-        at = at.checked_add(5)?.checked_add(es_info)?;
+        let descriptors = at + 5..at.checked_add(5)?.checked_add(es_info)?;
+        let kind = *pmt.get(at)?;
+        at = descriptors.end;
+        // (One that says more than there is has none to read.)
+        let descriptors = pmt.get(descriptors).unwrap_or_default().to_vec();
+        streams.push((kind, pid, descriptors));
     }
     Some((layout, streams))
 }

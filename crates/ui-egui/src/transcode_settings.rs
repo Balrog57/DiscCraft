@@ -1002,7 +1002,7 @@ impl DiscCraftApp {
         let mut choice = crate::select::Choice::new(tl!("Quality Preset:"), ticked)
             .id_source(id_source)
             .unlisted(text)
-            .width((ui.available_width() - 8.0).max(COMBO_WIDTH))
+            .width(crate::properties::field_width(ui, 0.0))
             .list_width(340.0);
         for (index, entry) in rows.iter().enumerate() {
             let mut row =

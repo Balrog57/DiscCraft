@@ -7,9 +7,10 @@ use std::sync::mpsc;
 static MOST_AT_A_TIME: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets how many transcodes run at a time (Preferences ▸ Memory: each takes memory of its own); 0 runs one for
-/// every core of the CPU, as before.
+/// every core of the CPU, as before. M6.1050: no more stretches of a Blu-ray's H.264 are encoded at a time, either.
 pub fn set_parallel_transcodes(most: usize) {
     MOST_AT_A_TIME.store(most, Ordering::Relaxed);
+    disccraft_transcode::hd::set_encodes_at_a_time(most);
 }
 
 /// How many of `jobs` run at a time: one a core, no more than was set, and at least one.

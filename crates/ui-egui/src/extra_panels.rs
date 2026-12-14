@@ -146,6 +146,7 @@ impl DiscCraftApp {
     /// The Character panel: the character rows of the text, or of the one button, selected in the menu shown in
     /// the Menu Viewer; with nothing selected, those of the next text typed (Encore's defaults).
     pub(crate) fn character_panel(&mut self, ui: &mut Ui) {
+        crate::properties::begin_sheet(ui);
         let Some(menu) = self.viewer_menu() else {
             self.next_text_rows(ui);
             return;

@@ -99,6 +99,7 @@ fn frames_coded_as_field_pictures_decode_as_reconstructed() {
     })
     .unwrap();
     encoder.set_b_frames(2);
+    encoder.set_reconstruct_all(true);
     encoder.set_field_pictures(true);
     let mut coded: Vec<CodedPicture> = Vec::new();
     for (index, frame) in sources.iter().enumerate() {

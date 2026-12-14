@@ -77,6 +77,7 @@ fn a_stream_with_pictures_missing_keeps_its_rate_and_each_picture_its_time() {
             continue;
         };
         assert!(!disccraft_transcode::has_lost_pictures(&whole), "{codec}");
+        assert!(!disccraft_transcode::is_joined_apart(&whole), "{codec}");
         let bytes = std::fs::read(&whole).unwrap();
 
         // About half a second of packets lost from 1.9 seconds on.
@@ -120,6 +121,162 @@ fn a_stream_with_pictures_missing_keeps_its_rate_and_each_picture_its_time() {
                 picture(&paused, frame) == picture(&whole, own),
                 "{codec}: paused: frame {frame}"
             );
+        }
+    }
+}
+
+/// M6.1019: clips joined by copying their streams (ffmpeg's concat). Each has sound that ends a little after its picture, so
+/// the next one's first picture comes a little later than the last one's end: that is no picture missing. Or the next one
+/// starts with the last one's last picture, when its sound ends earlier. Their pictures were shown evenly spread over the
+/// whole file, so after many short clips they were far from their sound.
+#[test]
+fn clips_joined_a_little_apart_keep_each_picture_its_time() {
+    const CLIPS: usize = 12;
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("joined-apart").unwrap();
+    let x264 = "keyint=12:min-keyint=12:scenecut=0";
+    let x265 = "keyint=12:min-keyint=12:scenecut=0:open-gop=0:log-level=error";
+    let codecs: [(&str, &[&str]); 3] = [
+        (
+            "h264",
+            &["-c:v", "libx264", "-b:v", "3M", "-x264-params", x264],
+        ),
+        (
+            "hevc",
+            &["-c:v", "libx265", "-b:v", "3M", "-x265-params", x265],
+        ),
+        ("mpeg2", &["-c:v", "mpeg2video", "-b:v", "6M"]),
+    ];
+    for (codec, options) in codecs {
+        let one = |name: &str, options: &[&str]| {
+            recording(&ffmpeg, &dir, &format!("{codec}-{name}.ts"), 1, options)
+        };
+        let (Some(long), Some(short)) = (
+            one("long", options),
+            one("short", &[options, &["-t", "1"]].concat()),
+        ) else {
+            eprintln!("ffmpeg cannot make {codec}; skipping it");
+            continue;
+        };
+        // How long a short one of 25 pictures is until the next one.
+        for length in [1.024, 0.96] {
+            let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+            let list = dir.join(format!("{codec}.txt"));
+            let files = format!("file '{}'\nduration {length}\n", name(&short)).repeat(CLIPS);
+            std::fs::write(&list, files + &format!("file '{}'\n", name(&long))).unwrap();
+            let joined = dir.join(format!("{codec}-{length}.ts"));
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "fatal", "-y", "-f", "concat", "-i"])
+                .arg(&list)
+                .args(["-c", "copy"])
+                .arg(&joined)
+                .status();
+            assert!(made.unwrap().success());
+            assert!(!disccraft_transcode::has_lost_pictures(&joined), "{codec}");
+            assert!(
+                !disccraft_transcode::ts_index::is_joined(&joined),
+                "{codec}"
+            );
+            // MPEG-2's pictures were shown at their times, but for two that have the same.
+            let was_wrong = codec != "mpeg2" || length < 1.0;
+            assert!(
+                disccraft_transcode::is_joined_apart(&joined) == was_wrong,
+                "{codec}: {length}"
+            );
+            let (seconds, _) = length_and_rate(&joined);
+            let last = CLIPS as f64 * length;
+            assert!((seconds - last - 5.0).abs() < 0.05, "{codec}: {seconds}");
+            let is_shown = |start: f64, frame: usize, of: &Path| {
+                let time = start + (frame as f64 + 0.4) / RATE as f64;
+                let shown = disccraft_transcode::frame_at(&joined, time).unwrap().2;
+                assert!(
+                    shown == picture(of, frame),
+                    "{codec}: {length}: {start} s: frame {frame}"
+                );
+            };
+            for clip in [0, 1, 6, CLIPS - 1] {
+                for frame in [0, 1, 12, 23] {
+                    is_shown(clip as f64 * length, frame, &short);
+                }
+            }
+            for frame in [0, 1, 60, 124] {
+                is_shown(last, frame, &long);
+            }
+        }
+    }
+}
+
+/// M6.1056: and of interlaced ones each field, where their frames are made one moment each (for a progressive disc, and
+/// small pictures): which field is shown was told by an even spacing from the start of the file, so after a joint it was
+/// up to half a frame from its time.
+#[test]
+fn interlaced_clips_joined_a_little_apart_show_each_field_at_its_time() {
+    const CLIPS: usize = 12;
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("joined-fields").unwrap();
+    // Flat fields, 50 a second, in five greys that take turns: clips of a second and one of five.
+    let grey = |field: usize| 40 + 40 * (field % 5);
+    let x264 = "keyint=12:min-keyint=12:scenecut=0:tff=1";
+    let codecs: [(&str, &[&str]); 2] = [
+        ("h264", &["-c:v", "libx264", "-x264-params", x264]),
+        ("mpeg2", &["-c:v", "mpeg2video", "-g", "12", "-bf", "2"]),
+    ];
+    for (codec, options) in codecs {
+        let clip = |name: &str, seconds: &str| {
+            let clip = dir.join(format!("{codec}-{name}.ts"));
+            let made = Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("color=size=720x576:rate=50,format=yuv420p,geq=lum=40+40*mod(N\\,5):cb=128:cr=128")
+                .args(["-vf", "tinterlace=interleave_top", "-t", seconds])
+                .args(options)
+                .args(["-b:v", "6M", "-flags", "+ildct+ilme"])
+                .arg(&clip)
+                .status();
+            made.is_ok_and(|status| status.success()).then_some(clip)
+        };
+        let (Some(_), Some(long)) = (clip("short", "1"), clip("long", "5")) else {
+            eprintln!("ffmpeg cannot make {codec}; skipping it");
+            continue;
+        };
+        // (12 ms from the last frame's end to the next one's start.)
+        let length = 1.012;
+        let list = dir.join(format!("{codec}.txt"));
+        let files = format!("file '{codec}-short.ts'\nduration {length}\n").repeat(CLIPS);
+        std::fs::write(&list, files + &format!("file '{codec}-long.ts'\n")).unwrap();
+        let joined = dir.join(format!("{codec}-joined.ts"));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "fatal", "-y", "-f", "concat", "-i"])
+            .arg(&list)
+            .args(["-c", "copy"])
+            .arg(&joined)
+            .status();
+        assert!(made.unwrap().success());
+        // (What an earlier DiscCraft made of them is made again.)
+        assert!(!disccraft_transcode::is_joined_apart(&long), "{codec}");
+        assert!(disccraft_transcode::is_joined_apart(&joined), "{codec}");
+        let reader = disccraft_transcode::FrameReader::open(&joined).unwrap();
+        for clip in 0..=CLIPS {
+            for field in [10, 11, 23, 36, 161, 228] {
+                if clip < CLIPS && field >= 50 {
+                    continue;
+                }
+                let time = clip as f64 * length + (field as f64 + 0.5) / 50.0;
+                let (width, height, rgb) = reader.picture(time).unwrap();
+                let middle = (height as usize / 2 * width as usize + width as usize / 2) * 3;
+                // (RGB's white is 235 of the video's.)
+                let seen = f64::from(rgb[middle]) * 219.0 / 255.0 + 16.0;
+                assert!(
+                    (seen - grey(field) as f64).abs() < 15.0,
+                    "{codec}: clip {clip}, field {field}: {seen} instead of {}",
+                    grey(field)
+                );
+            }
         }
     }
 }

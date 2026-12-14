@@ -60,19 +60,73 @@ pub fn close_start(head: &[u8], whole: bool) -> Option<Vec<u8>> {
         Some(pictures) if whole => pictures,
         _ => head,
     };
-    close_first_gop(&units(pictures), whole).map(|units| units.concat())
+    close_first_gop(&units(pictures, MAX_LEADING + 1), whole).map(|units| units.concat())
 }
 
-/// The first pictures of the stream `head`, each from the first header after the slices of the one before: as many as
-/// an open GOP's start can need.
-fn units(head: &[u8]) -> Vec<&[u8]> {
+/// M6.1036: the group of pictures `gop`, all of its bytes, without the B pictures shown before its I picture: closed, the
+/// others numbered from that on. So it follows pictures that were coded anew up to where those B pictures are shown, which
+/// they are then part of; the rest decodes to the same samples as before.
+///
+/// `None` when that cannot be done: the group does not start with a GOP header and an I picture, it is MPEG-1 or codes
+/// fields as pictures, or its pictures are not numbered as they have to be.
+#[must_use]
+pub fn without_leading(gop: &[u8]) -> Option<Vec<u8>> {
+    let units = units(gop, usize::MAX);
+    let first = headers(units.first()?)?;
+    if first.kind != TYPE_I {
+        return None;
+    }
+    let leading = first.temporal_reference;
+    let mut out = Vec::with_capacity(gop.len());
+    let mut left = leading;
+    for (index, unit) in units.iter().enumerate() {
+        let found = headers(unit)?;
+        if found.structure != FRAME_PICTURE || found.gop.is_some() != (index == 0) {
+            return None;
+        }
+        let Some(number) = found.temporal_reference.checked_sub(leading) else {
+            if found.kind != TYPE_B {
+                return None;
+            }
+            left = left.checked_sub(1)?;
+            continue;
+        };
+        let start = out.len();
+        out.extend_from_slice(unit);
+        let unit = out.get_mut(start..)?;
+        if let Some(gop) = found.gop {
+            // closed_gop and broken_link, after the 25 bits of the time code.
+            let link = unit.get_mut(gop.checked_add(3)?)?;
+            *link = (*link & !0x20) | 0x40;
+        }
+        renumber(unit, &found, number)?;
+    }
+    (left == 0).then_some(out)
+}
+
+/// Writes the temporal reference `number` into the picture in `unit`, whose headers are at `found`.
+pub(crate) fn renumber(unit: &mut [u8], found: &Headers, number: u16) -> Option<()> {
+    if number > 0x3FF {
+        return None;
+    }
+    // The ten bits after the picture's start code.
+    let [high, low] = (number << 6).to_be_bytes();
+    *unit.get_mut(found.picture)? = high;
+    let byte = unit.get_mut(found.picture.checked_add(1)?)?;
+    *byte = (*byte & 0x3F) | low;
+    Some(())
+}
+
+/// The first pictures of the stream `head`, at most `most` of them and one more, each from the first header after the
+/// slices of the one before.
+fn units(head: &[u8], most: usize) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let (mut start, mut sliced, mut at) = (0_usize, false, 0_usize);
     while let Some((found, code)) = next_start_code(head, at) {
         let slice = (0x01..=0xAF).contains(&code);
         if sliced && !slice {
             out.extend(head.get(start..found));
-            if out.len() > MAX_LEADING + 1 {
+            if out.len() > most {
                 return out;
             }
             (start, sliced) = (found, false);
@@ -146,9 +200,7 @@ pub(crate) fn close_first_gop(units: &[&[u8]], whole: bool) -> Option<Vec<Vec<u8
     let mut intra_unit = first.to_vec();
     let linked = intra_unit.get_mut(link)?;
     *linked = (*linked & !0x20) | 0x40;
-    // The temporal reference: ten bits after the picture's start code.
-    *intra_unit.get_mut(intra.picture)? = 0;
-    *intra_unit.get_mut(intra.picture.checked_add(1)?)? &= 0x3F;
+    renumber(&mut intra_unit, &intra, 0)?;
     set_flags(&mut intra_unit, &intra, *intra_flags)?;
     out.push(intra_unit);
 
@@ -281,7 +333,7 @@ pub(crate) fn repeat_picture(
         // The first macroblock and the last of a slice are never skipped (6.1.2).
         for skipped in [0, columns.saturating_sub(2)] {
             vlc::write_macroblock_address_increment_after(&mut writer, skipped);
-            vlc::write_p_macroblock_type(&mut writer, vlc::PType::McNotCoded);
+            vlc::write_p_macroblock_type(&mut writer, vlc::PType::McNotCoded, false);
             vlc::write_motion_code(&mut writer, 0);
             vlc::write_motion_code(&mut writer, 0);
         }
@@ -321,8 +373,12 @@ mod tests {
         let picture = [0, 0, 1, 0, 7];
         let gop = [0, 0, 1, 0xB8, 7];
         let stream = [&gop[..], &picture, &slice, &picture, &slice, &gop, &picture].concat();
-        let lengths: Vec<usize> = units(&stream).iter().map(|unit| unit.len()).collect();
-        assert_eq!(lengths, [21, 16, 10]);
-        assert!(units(&[]).is_empty());
+        let lengths = |most| -> Vec<usize> {
+            let units = units(&stream, most);
+            units.iter().map(|unit| unit.len()).collect()
+        };
+        assert_eq!(lengths(usize::MAX), [21, 16, 10]);
+        assert_eq!(lengths(1), [21, 16]);
+        assert!(units(&[], 1).is_empty());
     }
 }

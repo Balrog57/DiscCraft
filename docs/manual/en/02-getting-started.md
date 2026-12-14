@@ -25,7 +25,8 @@ After closing the welcome screen, you can do the same things with **File ▸ New
 Project…** (Ctrl+O).
 
 Opening a `.dcproj` from Explorer or another file manager while DiscCraft runs starts no second DiscCraft: the running
-one comes to the front and opens the project (asking first about unsaved changes).
+one comes to the front and opens the project (asking first about unsaved changes). A project that is open already stays
+as it is.
 
 ## 2.2 New Project
 
@@ -38,6 +39,7 @@ The **New Project** dialog has two tabs: **Basic** and **Advanced**.
 | Basic | Name, Location, Authoring mode (DVD / Blu-ray), TV standard (NTSC / PAL), Blu-ray video format (Blu-ray only), Transcode settings summary |
 | Advanced | Aspect ratio (4:3 / 16:9), Disc capacity (DVD5 / DVD9, BD25 / BD50 / BD100 / BD128) |
 
+- Location starts as the folder of your last project, or your Documents folder (on Linux, the one your desktop names).
 - If you leave Location empty, you will be asked for a location when saving.
 - If Location is a relative path such as "discs" (one that does not start with a drive or /), that folder is made inside your Documents folder.
 - You can change the TV standard later in the disc's properties. Where the clips are cut, where the sounds are, and the
@@ -63,8 +65,18 @@ format)**, and **MPEG-2 (every format)**) via the **Disc** panel.
 
 The project (`.dcproj`) is a JSON text file. Assets are not copied; they are referenced by path. If you move assets to
 another location, they become "Offline," so use **Replace Asset…** to specify the new location. Show it one file, and it
-finds the others that moved with it. A `<Project>.menus` folder may appear next to the project (this is where PSD files
-go when editing menus in PhotoCraft or similar tools).
+finds the others that moved with it.
+
+Files that DiscCraft makes for the project go into folders beside it:
+
+| Folder | Contents |
+|---|---|
+| `<Project>.menus` | PSD files of menus edited in PhotoCraft or similar tools, pictures placed from the Library, EffectCraft projects and movies |
+| `<Project>.subtitles` | Subtitles and DTS sound taken out of videos and discs |
+| `<Project>.cache` | Converted video and audio ([14.6](14-build.md#146-about-output)). It is only there to save time: what is missing is converted again |
+
+What was made before the first save is put there when you save. When you move the project to another folder or another
+PC, take `.menus` and `.subtitles` along with it, and the assets too.
 
 ## 2.4 Where Settings Are Stored
 
@@ -72,7 +84,7 @@ Workspace layout, display language, recent projects, and table column widths are
 
 | Location | Contents |
 |---|---|
-| Windows: `%APPDATA%\disccraft\config.toml`<br>Other: `~/.config/disccraft/config.toml` | Workspace, panel layout, display language, recent projects, default TV standard, preferences. An older version's `workspace.json` is moved here the first time DiscCraft starts, and left where it is. Saving cannot leave the file half-written, and the previous contents are kept as a backup; a damaged file is set aside and the defaults are used |
+| Windows: `%APPDATA%\disccraft\config.toml`<br>Other: `~/.config/disccraft/config.toml` (in `$XDG_CONFIG_HOME/disccraft` where that variable is set) | Workspace, panel layout, display language, recent projects, default TV standard, preferences. An older version's `workspace.json` is moved here the first time DiscCraft starts, and left where it is. Saving cannot leave the file half-written, and the previous contents are kept as a backup; a damaged file is set aside and the defaults are used |
 | `library.json` in the same folder | Your own menus, buttons, backgrounds, text items, layer sets, and replacement layers added to the Library. Your own styles added in the Styles panel are in `styles.json`. Both are written in a way that a stop half-way does not damage. A file that cannot be read is not written over as empty: it is moved to `library.unreadable.json` (`styles.unreadable.json`) and kept. Items a newer version of DiscCraft added that this version does not know are kept as they are and written back |
 | `Recovery` in the same folder | Autosaved copies of a project with unsaved changes ([18.1](18-preferences.md#181-general)). They go when the project is saved or closed, or when DiscCraft quits; one stays only when DiscCraft ends unexpectedly, and the next start offers to recover it |
 | `logs` in the same folder | The logs: `disccraft.log` of this run, `disccraft.1.log` / `disccraft.2.log` of the two runs before, and `crash-<day>.log` when DiscCraft ended unexpectedly |

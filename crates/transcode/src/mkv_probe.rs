@@ -290,7 +290,7 @@ fn track_blocks(mkv: &MkvFile, track: usize) -> Option<(u64, Option<u64>)> {
 
 /// The head of the element at offset `at`: its ID, where its body starts and its size; `None` when it cannot be read
 /// or its size is unknown.
-fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
+pub(crate) fn head_at(file: &mut std::fs::File, at: u64) -> Option<(u32, u64, u64)> {
     let mut head = [0u8; MOST_HEADER];
     let read = read_at(file, at, &mut head)?;
     let head = head.get(..read)?;

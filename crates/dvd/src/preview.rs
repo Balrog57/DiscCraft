@@ -182,7 +182,8 @@ pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
             TitleModel {
                 pre: entry.pre.clone(),
                 post: entry.post.clone(),
-                chapters: u16::try_from(slideshow.slides.len())
+                // M6.1048: the slides that are more are in the last chapter.
+                chapters: u16::try_from(slideshow.slides.len().min(project.most_chapters()))
                     .map_err(|_| DvdError::Unsupported("too many slides".to_string()))?,
                 menu_remote: entry.menu_remote.clone(),
                 prohibited_ops: entry.prohibited_ops,

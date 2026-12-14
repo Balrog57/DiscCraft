@@ -8,7 +8,9 @@
 use std::convert::TryFrom;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use craft_video::h264::{
     Encoder, EncoderConfig, Packet, PacketFormat, Pass, PassStats, Preset, Profile, RateControl,
@@ -23,6 +25,12 @@ use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 use std::borrow::Cow;
+
+mod player_buffer;
+mod stretches;
+
+pub use crate::decoded_room::set_installed_memory;
+pub use stretches::set_encodes_at_a_time;
 
 /// HD encoding settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,9 +264,10 @@ pub struct GpuSource {
     /// same rate, [`fields_from`]): decoded woven and scaled across only. M12.69: with [`GpuSource::moments`], at
     /// another height too: each frame's lines woven from the moments of its two fields.
     pub fields: bool,
-    /// M6.785: a progressive source of about twice the frames coded, each frame woven of two of its pictures
-    /// ([`FieldsFrom::Frames`]): the times asked for a picture are its fields' then, a frame's time once for each of its
-    /// fields, the top one's first.
+    /// M6.785: a progressive source of another rate than the frames coded, each frame woven of two of its pictures, or
+    /// (M6.955) both its fields from one ([`FieldsFrom::Frames`]): the times asked for a picture are its fields' then, a
+    /// frame's time once for each of its fields, the top one's first. M6.956: with [`GpuSource::moments`], an interlaced
+    /// source of another rate, its moments woven so ([`FieldsFrom::Moments`]).
     pub pairs: bool,
     /// M12.69: an interlaced source made the moments of its fields on the card, as the processor's path makes them
     /// ([`crate::deinterlace`]): each moment a picture at its own time (the second field's half a frame after the
@@ -596,10 +605,22 @@ impl HdGops {
         }
     }
 
-    /// Whether `frame`, number `index` (each asked for in order, from 0), starts a GOP.
-    fn starts(&mut self, index: u64, frame: &disccraft_mpeg2venc::Frame420) -> bool {
-        let scene = self.cuts.push(frame);
-        self.planner.starts(index, scene) != disccraft_mpeg2venc::encoder::GopStart::Continue
+    /// How `frame`, number `index` (each asked for in order, from 0), starts a GOP, and what was seen of it to tell.
+    fn starts(
+        &mut self,
+        index: u64,
+        frame: &disccraft_mpeg2venc::Frame420,
+    ) -> (
+        disccraft_mpeg2venc::encoder::GopStart,
+        disccraft_mpeg2venc::encoder::Look,
+    ) {
+        use disccraft_mpeg2venc::encoder::GopStart;
+        let look = self.cuts.look(frame);
+        let start = match self.planner.starts(index, look.new_scene) {
+            GopStart::Continue => GopStart::Continue,
+            GopStart::Open | GopStart::Closed => GopStart::Closed,
+        };
+        (start, look)
     }
 }
 
@@ -654,12 +675,8 @@ impl HdScan {
             Self::Mpeg2(scan, coded, gops) => {
                 // M6.744: the GOPs the encode starts (M6.759: [`HdGops`]), all closed.
                 let frame = mpeg2_frame(planes, *coded)?;
-                let start = if gops.starts(index, &frame) {
-                    disccraft_mpeg2venc::encoder::GopStart::Closed
-                } else {
-                    disccraft_mpeg2venc::encoder::GopStart::Continue
-                };
-                scan.push(&frame, start);
+                let (start, look) = gops.starts(index, &frame);
+                scan.push_look(&look, start);
                 Ok(())
             }
             Self::H264(scan) => scan
@@ -683,6 +700,17 @@ enum HdPass {
 enum HdStats {
     H264(PassStats),
     Mpeg2(Vec<disccraft_mpeg2venc::encoder::PictureStats>),
+}
+
+/// The pictures of a Blu-ray's MPEG-2 GOP of `second` pictures a second (M6.889): an I picture and as many B B P groups as
+/// stay under a second, the longest a Blu-ray's GOP may be (the GOPs are closed: each ends with a P picture). Against half a
+/// second, as on a DVD, VMAF rose by 0.56 at 18 Mbit/s and 0.25 at 28 on average over seven 1080p clips (at most 0.91), and
+/// by 0.37 and 0.32 on a 1080i one.
+#[must_use]
+pub fn mpeg2_gop(second: u32) -> u32 {
+    (second.saturating_sub(2) / 3)
+        .saturating_mul(3)
+        .saturating_add(1)
 }
 
 /// The MPEG-2 encoder's settings for `options`, and the rate of a progressive sequence: 1920 x 1080, or (M6.393)
@@ -727,12 +755,12 @@ fn mpeg2_config(
     } else {
         disccraft_mpeg2venc::Standard::Ntsc
     };
-    // Half a second, as on a DVD (a whole number of I B B P groups for a progressive rate).
-    let gop_size = match progressive {
-        Some(rate) => u16::try_from(rate.nominal() / 2 / 3 * 3).unwrap_or(12),
-        None if standard == disccraft_mpeg2venc::Standard::Ntsc => 15,
-        None => 12,
+    let nominal = match progressive {
+        Some(rate) => rate.nominal(),
+        None if standard == disccraft_mpeg2venc::Standard::Ntsc => 30,
+        None => 25,
     };
+    let gop_size = u16::try_from(mpeg2_gop(nominal)).unwrap_or(22);
     let config = disccraft_mpeg2venc::encoder::EncoderConfig {
         standard,
         gop_size,
@@ -885,6 +913,8 @@ impl HdEncoder {
                 let mut encoder = mpeg2_encoder(options)?;
                 encoder.set_quality(options.quality);
                 encoder.set_b_frames(crate::picture::B_FRAMES);
+                // M6.952: what stays in the picture is quantised finer than what is soon gone.
+                encoder.set_look_ahead(true);
                 if let Some(top_first) = fields {
                     encoder.set_interlaced(top_first);
                 }
@@ -902,6 +932,27 @@ impl HdEncoder {
                 ))
             }
         }
+    }
+
+    /// M6.1027: the H.264 encoder at one `quantiser` (that of the P pictures) instead of a bit rate, of the same stream
+    /// otherwise as [`HdEncoder::with_pass`]'s.
+    fn at_quantiser(
+        options: &HdOptions,
+        quantiser: u8,
+        fields: Option<bool>,
+    ) -> Result<Self, TranscodeError> {
+        let mut config = h264_config(options, fields);
+        config.rate = RateControl::Qp(quantiser);
+        Encoder::new(config)
+            .map(|encoder| Self::H264(Box::new(encoder)))
+            .map_err(|error| TranscodeError::Encode(error.to_string()))
+    }
+
+    /// The sequence parameter set (a NAL unit) of the H.264 encoder's streams.
+    fn parameter_set(options: &HdOptions, fields: Option<bool>) -> Result<Vec<u8>, TranscodeError> {
+        Encoder::new(h264_config(options, fields))
+            .map(|encoder| encoder.sps_pps().0)
+            .map_err(|error| TranscodeError::Encode(error.to_string()))
     }
 
     /// Says how many frames the video has (M6.740): MPEG-2's one-pass VBR then ends on its target.
@@ -1016,9 +1067,9 @@ impl HdEncoder {
             Self::Mpeg2(encoder, pictures, gops) => {
                 let (config, _) = mpeg2_config(options)?;
                 let frame = mpeg2_frame(planes, config.format.coded_size(config.standard))?;
-                let start = gops.starts(u64::try_from(index).unwrap_or_default(), &frame);
+                let (start, look) = gops.starts(u64::try_from(index).unwrap_or_default(), &frame);
                 let coded = encoder
-                    .push_frame(&frame, start)
+                    .push_look(&frame, &look, start)
                     .map_err(|error| TranscodeError::Encode(error.to_string()))?;
                 Ok(mpeg2_coded(coded, pictures))
             }
@@ -1301,6 +1352,8 @@ struct PacketWriter<'a, W: Write> {
     path: &'a Path,
     /// Current stream offset.
     offset: u64,
+    /// The frames of the stream before the first one written here.
+    before: i64,
     /// Collected access-unit entries.
     units: Vec<AccessUnit>,
 }
@@ -1312,6 +1365,7 @@ impl<'a, W: Write> PacketWriter<'a, W> {
             writer,
             path,
             offset: 0,
+            before: 0,
             units: Vec::new(),
         }
     }
@@ -1329,8 +1383,8 @@ impl<'a, W: Write> PacketWriter<'a, W> {
             .checked_add(u64::from(len))
             .ok_or_else(|| TranscodeError::Unsupported("stream offset overflow".to_string()))?;
 
-        let pts = frame_time_to_90k(packet.pts, options)?;
-        let dts = frame_time_to_90k(packet.dts, options)?;
+        let pts = frame_time_to_90k(packet.pts.saturating_add(self.before), options)?;
+        let dts = frame_time_to_90k(packet.dts.saturating_add(self.before), options)?;
         self.units.push(AccessUnit {
             offset: start,
             len,
@@ -1338,6 +1392,23 @@ impl<'a, W: Write> PacketWriter<'a, W> {
             dts,
             keyframe: packet.keyframe,
         });
+        Ok(())
+    }
+
+    /// M6.1050: writes `data`, the next pictures of the stream, whose access units are `units` in it.
+    fn append(&mut self, data: &[u8], units: Vec<AccessUnit>) -> Result<(), TranscodeError> {
+        self.writer
+            .write_all(data)
+            .map_err(|error| io_error(self.path, error))?;
+        let start = self.offset;
+        self.offset = u64::try_from(data.len())
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .ok_or_else(|| TranscodeError::Unsupported("stream offset overflow".to_string()))?;
+        self.units.extend(units.into_iter().map(|unit| AccessUnit {
+            offset: unit.offset.saturating_add(start),
+            ..unit
+        }));
         Ok(())
     }
 
@@ -1424,7 +1495,9 @@ pub fn transcode_h264_part(
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
     validate_options(options)?;
-    let source = Source::open(input)?.on_a_disc_of((options.fps_num, options.fps_den));
+    let source = Source::open(input)?
+        .on_a_disc_of((options.fps_num, options.fps_den))
+        .with_same_times();
     let (start, length) = source_range(source.info().duration, part.range);
     let frames = match part.pictures {
         Some(pictures) => pictures.max(1),
@@ -1524,6 +1597,33 @@ fn transcode_part(
         }
     }
 
+    // M6.1050: the processor's H.264 in stretches, several at a time, unless it is as short as one.
+    let stretches = stretches::of(frames, options);
+    if !stretches.is_empty() {
+        let video = stretches::Video {
+            source,
+            start: range_start,
+            options,
+            fields,
+        };
+        let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
+        let mut writer = BufWriter::new(file);
+        let mut packets = PacketWriter::new(&mut writer, es_out);
+        video.encode(&stretches, &mut packets, progress)?;
+        packets.flush()?;
+        let mut units = packets.units;
+        drop(writer);
+        keep_to_the_buffer(
+            (source, range_start, frames),
+            (options, fields),
+            es_out,
+            &mut units,
+        )?;
+        write_h264_index(index_out, &units)?;
+        progress(1.0);
+        return Ok(frames);
+    }
+
     // VBR 2 pass (M6.328): the video is gone through once to measure it, writing nothing, then encoded by what
     // was measured; the progress runs once over both passes. HEVC is encoded in one (M12.43).
     let two_pass =
@@ -1602,9 +1702,176 @@ fn transcode_part(
         &mut |fraction| progress(from + fraction * span),
     )?;
     packets.flush()?;
-    write_h264_index(index_out, packets.units())?;
+    let mut units = packets.units;
+    drop(writer);
+    keep_to_the_buffer(
+        (source, range_start, frames),
+        (options, fields),
+        es_out,
+        &mut units,
+    )?;
+    write_h264_index(index_out, &units)?;
     progress(1.0);
     Ok(frames)
+}
+
+/// M6.1027: whether a Blu-ray player's buffer holds the H.264 access units `units`, encoded with `options`, at their maximum
+/// bit rate: the ones that come late otherwise are encoded again ([`keep_h264_to_the_buffer`]).
+#[must_use]
+pub fn fits_the_buffer(units: &[AccessUnit], options: &HdOptions) -> bool {
+    options.codec != HdCodec::H264 || player_buffer::fits(units, buffer_of(options))
+}
+
+/// M6.1030: pictures of a title that a player's buffer does not hold in time ([`late_groups`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LateGroups {
+    /// The last access unit the buffer was full for.
+    pub since: usize,
+    /// The one that is not all there when it is decoded.
+    pub unit: usize,
+    /// The groups of pictures that have to get smaller for it to be, as the units they are.
+    pub groups: Range<usize>,
+}
+
+/// M6.1030: the first of a title's access units `units`, from the one `from` on, that a player's buffer does not hold at the
+/// maximum bit rate of `options`. (Each of a title's clips does by itself, as its encoder kept to the buffer: but one starts
+/// as if it were full, and the clip before it may have left it empty.)
+#[must_use]
+pub fn late_groups(units: &[AccessUnit], options: &HdOptions, from: usize) -> Option<LateGroups> {
+    player_buffer::late_groups(units, title_buffer(options)?, from)
+}
+
+/// M6.1030: how much of their size (1: all of it) the access units `range` of `units` may have for a player's buffer to hold
+/// them in time, and for those behind them to be in time too.
+#[must_use]
+pub fn share_in_time(units: &[AccessUnit], options: &HdOptions, range: &Range<usize>) -> f64 {
+    title_buffer(options).map_or(1.0, |buffer| {
+        player_buffer::share_in_time(units, buffer, range)
+    })
+}
+
+/// The buffer of a player for video encoded with `options`.
+fn title_buffer(options: &HdOptions) -> Option<player_buffer::Buffer> {
+    match options.codec {
+        HdCodec::H264 => Some(buffer_of(options)),
+        HdCodec::Mpeg2 => {
+            let (config, _) = mpeg2_config(options).ok()?;
+            let bits = config.format.vbv_bits();
+            Some(player_buffer::Buffer::of_mpeg2(bits, most_kbps(options)))
+        }
+        HdCodec::Hevc => None,
+    }
+}
+
+/// The most kilobits that come a second of video encoded with `options`.
+fn most_kbps(options: &HdOptions) -> u32 {
+    if options.mode == crate::RateMode::Cbr {
+        options.target_kbps
+    } else {
+        options.max_kbps.max(options.target_kbps)
+    }
+}
+
+/// The buffer of a player for H.264 encoded with `options`.
+fn buffer_of(options: &HdOptions) -> player_buffer::Buffer {
+    let field = options
+        .interlaced
+        .then(|| i64::from(options.fps_den) * 45_000 / i64::from(options.fps_num.max(1)));
+    player_buffer::Buffer::new(most_kbps(options), field)
+}
+
+/// M6.1028: what [`transcode_h264_part`] does to its own encodes since M6.1027, to one in the files `out` from before:
+/// encodes the pictures again that a player's buffer does not hold. `options` and `part` are those it was made with. Whether
+/// there were any. The files say the same thing as each other after an error, too. Nothing is done to a stream of another
+/// encoder than the processor's.
+///
+/// # Errors
+///
+/// When the input or the files cannot be read, or the files cannot be written.
+pub fn keep_h264_to_the_buffer(
+    input: &Path,
+    (es, index): (&Path, &Path),
+    options: &HdOptions,
+    part: &HdPart,
+) -> Result<bool, TranscodeError> {
+    validate_options(options)?;
+    let mut units = read_h264_index(index)?;
+    if fits_the_buffer(&units, options) {
+        return Ok(false);
+    }
+    let source = Source::open(input)?
+        .on_a_disc_of((options.fps_num, options.fps_den))
+        .with_same_times();
+    let (start, _) = source_range(source.info().duration, part.range);
+    let frames = u64::try_from(units.len()).unwrap_or(u64::MAX);
+    let fields = fields_from(&source, options);
+    let before = units.clone();
+    let kept = keep_to_the_buffer((&source, start, frames), (options, fields), es, &mut units);
+    if units != before {
+        write_h264_index(index, &units)?;
+    }
+    kept
+}
+
+/// Encodes the pictures again that a player's buffer does not hold of the H.264 stream of `units` in `es`, made of `frames`
+/// pictures of `source` from `range_start` on ([`player_buffer`]), when the processor's encoder made it. Whether there were
+/// any; `units` says what is in the file, after an error too.
+fn keep_to_the_buffer(
+    (source, range_start, frames): (&Source, Tick, u64),
+    (options, fields): (&HdOptions, Option<FieldsFrom>),
+    es: &Path,
+    units: &mut Vec<AccessUnit>,
+) -> Result<bool, TranscodeError> {
+    use std::io::{Read, Seek, SeekFrom};
+    if fits_the_buffer(units, options) || u64::try_from(units.len()) != Ok(frames) {
+        return Ok(false);
+    }
+    let wrong = |error: std::io::Error| io_error(es, error);
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(es)
+        .map_err(wrong)?;
+    let kept = fields.map(FieldsFrom::top_first);
+    let set = {
+        let mut first = vec![0; units.first().map_or(0, |unit| unit.len as usize)];
+        file.read_exact(&mut first).map_err(wrong)?;
+        crate::h264_hrd::parameter_set(&first)
+    };
+    if set.is_none() || set != Some(HdEncoder::parameter_set(options, kept)?) {
+        return Ok(false);
+    }
+    player_buffer::keep(
+        units,
+        buffer_of(options),
+        &mut |pictures, quantiser| {
+            let first = u64::try_from(pictures.start).unwrap_or(u64::MAX);
+            let start = range_start.0.saturating_add(frame_tick(first, options)?.0);
+            let count = u64::try_from(pictures.len()).unwrap_or(u64::MAX);
+            let mut encoder = HdEncoder::at_quantiser(options, quantiser, kept)?;
+            let mut data = Vec::new();
+            let mut packets = PacketWriter::new(&mut data, es);
+            packets.before = i64::try_from(first).unwrap_or(i64::MAX);
+            encode_range(
+                (source, Tick(start), count),
+                (options, fields),
+                &mut encoder,
+                &mut packets,
+                &mut |_| {},
+            )?;
+            let units = packets.units;
+            Ok(Some(player_buffer::Made { data, units }))
+        },
+        &mut |place, data| {
+            let rest = place.end.saturating_sub(place.start);
+            let rest = rest.saturating_sub(u64::try_from(data.len()).unwrap_or(u64::MAX));
+            file.seek(SeekFrom::Start(place.start))
+                .and_then(|_| file.write_all(data))
+                .and_then(|()| std::io::copy(&mut std::io::repeat(0).take(rest), &mut file))
+                .map_err(wrong)?;
+            Ok(())
+        },
+    )
 }
 
 /// One pass of the hardware encoder `encoder` over the video into `es_out` and its index: the bytes of the stream.
@@ -1853,8 +2120,9 @@ fn gpu_pass(
     // a picture, both as the processor's path does (M6.655, M6.662).
     let from = fields_from(source, options);
     let kept = from.map(FieldsFrom::top_first);
-    // M6.785: a progressive source, two of whose frames are woven into each coded.
-    let pairs = from == Some(FieldsFrom::Frames);
+    // M6.785: a progressive source, two of whose frames are woven into each coded; M6.956: or two moments of an
+    // interlaced one of another rate.
+    let pairs = matches!(from, Some(FieldsFrom::Frames | FieldsFrom::Moments));
     let area = gpu_area(geometry, options.width, options.height);
     let Some((fields, order)) = gpu_fields(
         (
@@ -2070,18 +2338,28 @@ fn half_frame(rate: filmcraft_time::FrameRate) -> Option<i64> {
         .flatten()
 }
 
+impl HdOptions {
+    /// Whether the stream's frames are two fields, shown one after the other: MPEG-2 at 29.97 or 25 frames a second, or
+    /// H.264 coded as interlaced frames.
+    #[must_use]
+    pub fn has_fields(&self) -> bool {
+        match self.codec {
+            HdCodec::Mpeg2 => matches!(mpeg2_config(self), Ok((_, None))),
+            HdCodec::H264 => self.interlaced,
+            HdCodec::Hevc => false,
+        }
+    }
+}
+
 /// Whether the two fields of an HD stream's frames are two moments, and where they come from ([`FieldsFrom`]): the output
 /// is interlaced (MPEG-2 at 29.97 or 25 frames a second, or H.264 coded as interlaced frames) and the source is
 /// interlaced at the output's frame rate (M12.37, as a DVD's since M12.26; M12.42: one whose bottom field comes first,
 /// DV's and some camcorders', too, the stream then marked so: each field is scaled from the lines of its own parity,
-/// whichever comes first) or progressive with about twice as many frames (M6.785); `None`: the frames are scaled whole.
+/// whichever comes first) or of another rate (progressive with about twice as many frames: M6.785; film and others whose
+/// pictures fill no whole number of frames: M6.955; interlaced: M6.956); `None`: the frames are scaled whole.
 pub(crate) fn fields_from(source: &Source, options: &HdOptions) -> Option<FieldsFrom> {
-    let interlaced = match options.codec {
-        HdCodec::Mpeg2 => matches!(mpeg2_config(options), Ok((_, None))),
-        HdCodec::H264 => options.interlaced,
-        HdCodec::Hevc => false,
-    };
-    interlaced
+    options
+        .has_fields()
         .then(|| FieldsFrom::of(source, (options.fps_num, options.fps_den)))
         .flatten()
 }
@@ -2105,7 +2383,7 @@ fn encode_range<W: Write>(
         &mut |frame_index, planes, packed| {
             encode_planes(
                 encoder,
-                (&planes, packed.as_deref()),
+                (planes, packed.as_deref()),
                 frame_index,
                 options,
                 packets,
@@ -2130,7 +2408,7 @@ fn scan_range(
         (options, fields),
         None,
         &mut |frame_index, planes, _| {
-            scan.push(&planes, frame_index)?;
+            scan.push(planes, frame_index)?;
             report_progress(progress, frame_index, frames);
             crate::check_stop()
         },
@@ -2145,35 +2423,41 @@ fn each_planes(
     (source, range_start, frames): (&Source, Tick, u64),
     (options, fields): (&HdOptions, Option<FieldsFrom>),
     packing: Option<(usize, usize)>,
-    picture: &mut dyn FnMut(u64, YuvPlanes, Option<Vec<u8>>) -> Result<(), TranscodeError>,
+    picture: &mut dyn FnMut(u64, &YuvPlanes, Option<Vec<u8>>) -> Result<(), TranscodeError>,
 ) -> Result<(), TranscodeError> {
+    let _room = crate::decoded_room::DecodedRoom::of(source)?;
     // The pictures are decoded, scaled and converted on a thread of their own, a few ahead of the encoder, so the
     // two overlap.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
-        Result<(YuvPlanes, Option<Vec<u8>>), TranscodeError>,
+        Result<(Arc<YuvPlanes>, Option<Vec<u8>>), TranscodeError>,
     >(PIPELINE_DEPTH);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         let _ = scope.spawn(move || {
             // M6.655: an interlaced source whose fields do not stay apart: each picture one field's moment. M6.662: one
             // whose fields stay apart, under "Use Maximum Render Quality": each frame with the frames around it, for
             // the moments of its two fields.
-            let mut woven = (fields.is_none() || options.rendering.max_quality)
+            // M6.956: one of another rate, each field the moment of one of its.
+            let moments = fields == Some(FieldsFrom::Moments);
+            let mut woven = (fields.is_none() || moments || options.rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
                 .flatten();
+            let mut pair = [None, None];
             for frame_index in 0..frames {
                 let planes = (|| {
                     let time = frame_tick(frame_index, options)?;
                     let time = Tick(time.0.saturating_add(range_start.0));
                     let planes = if fields == Some(FieldsFrom::Frames) {
-                        frame_pair_planes(source, time, options)?
+                        frame_pair_planes(source, time, options, &mut pair)?
+                    } else if let Some(woven) = woven.as_mut().filter(|_| moments) {
+                        Arc::new(moment_pair_planes(source, (woven, time), options)?)
                     } else {
                         let kept = fields.is_some();
-                        picture_planes(
+                        Arc::new(picture_planes(
                             source,
                             time,
                             options,
                             (kept, woven.as_mut(), Shrink::Sharp),
-                        )?
+                        )?)
                     };
                     let packed = packing.map(|size| nv12_of(&planes, size)).transpose()?;
                     Ok((planes, packed))
@@ -2193,25 +2477,102 @@ fn each_planes(
             let (planes, packed) = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            picture(frame_index, planes, packed)?;
+            picture(frame_index, &planes, packed)?;
         }
         Ok(())
     })
 }
 
-/// M6.785: the interlaced stream's picture at `time` whose fields are two of a faster progressive `source`'s frames
+/// A source's picture and the stream's planes it was made.
+type MadePlanes = (Arc<VideoFrame>, Arc<YuvPlanes>);
+
+/// M6.785: the interlaced stream's picture at `time` whose fields are those of a progressive `source` of another rate
 /// ([`FieldsFrom::Frames`]): each made the stream's planes as a progressive picture (two frames mixed under Encore's
 /// frame blending), the top field from the one shown at `time`, the bottom field from the one shown half a frame later.
+/// `made`: the last two, which the next fields show again (M6.955: film's pictures are in up to four).
 fn frame_pair_planes(
     source: &Source,
     time: Tick,
     options: &HdOptions,
+    made: &mut [Option<MadePlanes>; 2],
+) -> Result<Arc<YuvPlanes>, TranscodeError> {
+    let rate = (options.fps_num, options.fps_den);
+    let times = crate::stream_fields::picture_times(source, time, rate);
+    let mut planes = |time: Tick| {
+        if options.rendering.frame_blend && source.between(time).is_some() {
+            return picture_planes(source, time, options, (false, None, Shrink::Whole))
+                .map(Arc::new);
+        }
+        let frame = source.video_frame(time)?;
+        let known = made.iter().flatten();
+        if let Some((_, planes)) = known.into_iter().find(|made| Arc::ptr_eq(&made.0, &frame)) {
+            return Ok(Arc::clone(planes));
+        }
+        let planes = Arc::new(whole_planes(&frame, options, Shrink::Whole)?);
+        made.rotate_left(1);
+        made[1] = Some((frame, Arc::clone(&planes)));
+        Ok(planes)
+    };
+    let (top, bottom) = (planes(times[0])?, planes(times[1])?);
+    if Arc::ptr_eq(&top, &bottom) {
+        return Ok(top);
+    }
+    woven_planes(&top, &bottom, options)
+        .map(Arc::new)
+        .ok_or_else(|| TranscodeError::Encode("two fields of different sizes".to_string()))
+}
+
+/// M6.956: the interlaced stream's picture at `time` whose fields are the moments of an interlaced source of another
+/// rate (`woven`; [`FieldsFrom::Moments`]), each made the stream's planes as a progressive picture: the top field from
+/// the one shown at `time`, the bottom field from the one shown half a frame later.
+fn moment_pair_planes(
+    source: &Source,
+    (woven, time): (&mut crate::deinterlace::Woven, Tick),
+    options: &HdOptions,
 ) -> Result<YuvPlanes, TranscodeError> {
     let rate = (options.fps_num, options.fps_den);
-    let [top, bottom] = crate::stream_fields::moments(time, rate, source.info().duration)
-        .map(|time| picture_planes(source, time, options, (false, None, Shrink::Whole)));
+    let times = crate::stream_fields::moments(time, rate, source.info().duration);
+    let [top, bottom] = if options.rendering.frame_blend {
+        times.map(|time| mixed_moment_planes(source, (woven, time), options))
+    } else {
+        let [top, bottom] = times.map(|time| woven.moment(source, time));
+        let (top, bottom) = (top?, bottom?);
+        let planes = |moment: &crate::deinterlace::Moment| {
+            whole_planes(&moment.frame(), options, Shrink::Whole)
+        };
+        let (top, bottom) = rayon::join(|| planes(&top), || planes(&bottom));
+        [top, bottom]
+    };
     woven_planes(&top?, &bottom?, options)
         .ok_or_else(|| TranscodeError::Encode("two fields of different sizes".to_string()))
+}
+
+/// M6.956: the stream's picture at `time` of an interlaced `source`, its moments mixed (Encore's frame blending,
+/// [`crate::deinterlace::Woven::mixed`]).
+fn mixed_moment_planes(
+    source: &Source,
+    (woven, time): (&mut crate::deinterlace::Woven, Tick),
+    options: &HdOptions,
+) -> Result<YuvPlanes, TranscodeError> {
+    let rgb = woven.mixed(source, time, &|frame| render_rgb_frame(frame, options))?;
+    rgb_to_yuv_as(&rgb, options, false)
+}
+
+/// `frame`, a whole picture, made the stream's: from its own planes ([`plane_planes_as`]), else on the graphics card or
+/// rendered and converted.
+fn whole_planes(
+    frame: &VideoFrame,
+    options: &HdOptions,
+    shrink: Shrink,
+) -> Result<YuvPlanes, TranscodeError> {
+    if let Some(planes) = plane_planes_as(frame, options, (false, shrink)) {
+        return Ok(planes);
+    }
+    if let Some(planes) = gpu_planes(frame, options) {
+        return Ok(planes);
+    }
+    let rgb = render_rgb_frame(frame, options)?;
+    rgb_to_yuv_as(&rgb, options, false)
 }
 
 /// The stream's picture at `time` of `source`: made from the decoded frame's own planes when it is not mixed with
@@ -2223,6 +2584,13 @@ fn picture_planes(
     options: &HdOptions,
     (fields, mut woven, shrink): (bool, Option<&mut crate::deinterlace::Woven>, Shrink),
 ) -> Result<YuvPlanes, TranscodeError> {
+    if options.rendering.frame_blend
+        && !fields
+        && let Some(woven) = woven.as_deref_mut()
+    {
+        // M6.956: two moments mixed, not two frames of two moments each.
+        return mixed_moment_planes(source, (woven, time), options);
+    }
     let mixed = options.rendering.frame_blend && source.between(time).is_some();
     // M6.653: an interlaced picture whose fields stay apart, scaled in its planes field by field; M6.662: through its
     // two fields' moments where its height changes.
@@ -2253,14 +2621,7 @@ fn picture_planes(
             Some(woven) => woven.picture(source, time)?,
             None => source.video_frame(time)?,
         };
-        if let Some(planes) = plane_planes_as(&frame, options, (false, shrink)) {
-            return Ok(planes);
-        }
-        if let Some(planes) = gpu_planes(&frame, options) {
-            return Ok(planes);
-        }
-        let rgb = render_rgb_frame(&frame, options)?;
-        return rgb_to_yuv_as(&rgb, options, fields);
+        return whole_planes(&frame, options, shrink);
     }
     let rgb = crate::blend::picture_at(source, time, options.rendering.frame_blend, &|frame| {
         if fields {
@@ -2426,6 +2787,12 @@ pub struct H264Frames {
     first: i64,
     /// The frames to start it again on, the next one last ([`H264Frames::set_gop_starts`]).
     restarts: Vec<i64>,
+    /// All of them, the first one first.
+    starts: Vec<i64>,
+    /// The last picture pushed, as the encoder takes it.
+    last: Option<YuvPlanes>,
+    /// M6.1029: the quantiser of a part that is encoded again ([`H264Frames::finish_in_time`]).
+    quantiser: Option<u8>,
 }
 
 /// The fewest frames between two starts of an encoder: two IDR pictures next to each other must tell themselves apart
@@ -2460,6 +2827,9 @@ impl H264Frames {
             next: 0,
             first: 0,
             restarts: Vec::new(),
+            starts: Vec::new(),
+            last: None,
+            quantiser: None,
         })
     }
 
@@ -2492,8 +2862,8 @@ impl H264Frames {
                     }
                     kept
                 });
-                starts.reverse();
-                self.restarts = starts;
+                self.restarts = starts.iter().rev().copied().collect();
+                self.starts = starts;
             }
         }
         Ok(())
@@ -2504,7 +2874,10 @@ impl H264Frames {
         for packet in &self.encoder.flush()? {
             self.add(packet)?;
         }
-        self.encoder = HdEncoder::with_pass(&self.options, HdPass::Single, self.top_first)?;
+        self.encoder = match self.quantiser {
+            Some(quantiser) => HdEncoder::at_quantiser(&self.options, quantiser, self.top_first)?,
+            None => HdEncoder::with_pass(&self.options, HdPass::Single, self.top_first)?,
+        };
         self.first = self.next;
         Ok(())
     }
@@ -2524,12 +2897,25 @@ impl H264Frames {
                 "picture size mismatch".to_string(),
             ));
         }
-        let planes = rgb_to_yuv_as(rgb, &self.options, self.top_first.is_some())?;
+        self.last = Some(rgb_to_yuv_as(rgb, &self.options, self.top_first.is_some())?);
+        self.push_again()
+    }
+
+    /// M6.925: encodes the last picture given to [`H264Frames::push_rgb`] once more (a slide held for its time).
+    ///
+    /// # Errors
+    ///
+    /// When there has been none or it cannot be encoded.
+    pub fn push_again(&mut self) -> Result<(), TranscodeError> {
         if self.restarts.pop_if(|start| *start <= self.next).is_some() {
             self.restart()?;
         }
         let frame = self.next.saturating_sub(self.first);
-        let packets = self.encoder.encode(&planes, frame, &self.options)?;
+        let planes = self
+            .last
+            .as_ref()
+            .ok_or_else(|| TranscodeError::Encode("no picture to encode again".to_string()))?;
+        let packets = self.encoder.encode(planes, frame, &self.options)?;
         self.next = self.next.saturating_add(1);
         for packet in &packets {
             self.add(packet)?;
@@ -2547,6 +2933,64 @@ impl H264Frames {
             self.add(packet)?;
         }
         Ok((self.data, self.units))
+    }
+
+    /// M6.1029: [`H264Frames::finish`], with the pictures encoded again that a Blu-ray player's buffer does not hold at the
+    /// maximum bit rate ([`fits_the_buffer`]): `again` pushes those of a range of frames once more, into the encoder it is
+    /// given. It may be asked several times.
+    ///
+    /// # Errors
+    ///
+    /// When a time stamp is out of range, or `again` fails.
+    pub fn finish_in_time(
+        self,
+        again: &mut dyn FnMut(Range<u64>, &mut H264Frames) -> Result<(), TranscodeError>,
+    ) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
+        let (options, top_first, starts) =
+            (self.options.clone(), self.top_first, self.starts.clone());
+        let (mut data, mut units) = self.finish()?;
+        if fits_the_buffer(&units, &options) {
+            return Ok((data, units));
+        }
+        let _ = player_buffer::keep(
+            &mut units,
+            buffer_of(&options),
+            &mut |pictures, quantiser| {
+                let frame = |picture: usize| i64::try_from(picture).unwrap_or(i64::MAX);
+                let (first, end) = (frame(pictures.start), frame(pictures.end));
+                let mut part = Self::of_fields(&options, top_first)?;
+                part.encoder = HdEncoder::at_quantiser(&options, quantiser, top_first)?;
+                part.quantiser = Some(quantiser);
+                (part.first, part.next) = (first, first);
+                let inside = starts
+                    .iter()
+                    .filter(|start| **start > first && **start < end);
+                part.restarts = inside.rev().copied().collect();
+                again(first.unsigned_abs()..end.unsigned_abs(), &mut part)?;
+                let (data, units) = part.finish()?;
+                Ok(Some(player_buffer::Made { data, units }))
+            },
+            &mut |place, made| {
+                let start = usize::try_from(place.start).ok();
+                let old = start
+                    .zip(usize::try_from(place.end).ok())
+                    .and_then(|(start, end)| data.get_mut(start..end))
+                    .ok_or_else(|| TranscodeError::Unsupported("stream too large".to_string()))?;
+                for (old, new) in old.iter_mut().zip(made) {
+                    *old = *new;
+                }
+                Ok(())
+            },
+        )?;
+        // The units one after another again, without what is left of the old ones behind the new.
+        let mut whole = Vec::with_capacity(data.len());
+        for unit in &mut units {
+            let start = usize::try_from(unit.offset).unwrap_or(usize::MAX);
+            let end = start.saturating_add(usize::try_from(unit.len).unwrap_or(usize::MAX));
+            unit.offset = u64::try_from(whole.len()).unwrap_or(u64::MAX);
+            whole.extend_from_slice(data.get(start..end).unwrap_or_default());
+        }
+        Ok((whole, units))
     }
 
     fn add(&mut self, packet: &Coded) -> Result<(), TranscodeError> {
@@ -2615,6 +3059,28 @@ pub fn read_h264_index(path: &Path) -> Result<Vec<AccessUnit>, TranscodeError> {
         ));
     }
     Ok(units)
+}
+
+/// An access unit an index says is `len` bytes long at `offset` of `file`. M6.997: the bytes are taken as the file gives
+/// them; of a damaged index's length of up to 4 GB, so much memory was asked for first.
+///
+/// # Errors
+///
+/// When the file cannot be read, or ends before the unit does.
+pub fn read_unit(file: &mut File, offset: u64, len: u32) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    /// Longer than nearly every picture on a disc.
+    const USUAL: u32 = 1 << 20;
+    let _ = file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::with_capacity(len.min(USUAL) as usize);
+    let read = file.take(u64::from(len)).read_to_end(&mut bytes)?;
+    if read < len as usize {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("the file ends within the {len} bytes at {offset}"),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Validate HD options.
@@ -3025,7 +3491,7 @@ fn scaled_planes(
     // The chroma, by the area filter's taps (an area average made smaller, a linear interpolation between sample
     // centres made larger) even without "Use Maximum Render Quality". Made smaller (M12.49): through RGB it was
     // averaged, by the 2 x 2 average that made the 4:2:0 planes, and sampled two by two it would alias. Made larger
-    // (M12.50): the bilinear sampling's ends meet the luma's ends, which at the chroma's spacing puts each chroma
+    // (M12.50): the bilinear sampling's ends met the luma's ends (until M6.951), which at the chroma's spacing puts each chroma
     // sample off its pixels; an SD picture's chroma made HD came out 2 dB further from a filtered reference (720p:
     // 1.4 dB) than with sample centres, and 1.3 dB nearer than through RGB.
     // M6.648: made larger with the luma's Lanczos kernel under "Use Maximum Render Quality".
@@ -3261,113 +3727,30 @@ fn target_geometry(
     output_width: u32,
     (output_height, output_wide): (u32, bool),
 ) -> Option<Geometry> {
-    let (wide, tall) = output_pixel_aspect(output_width, output_height, output_wide);
-    if (wide, tall) == (1, 1) {
-        return square_geometry(
-            source_width,
-            source_height,
-            par,
-            output_width,
-            output_height,
-        );
-    }
-    // Fitted into the frame as it is shown, then back to its pixels.
-    let shown = square_geometry(
-        source_width,
-        source_height,
-        par,
-        output_width.checked_mul(wide)?,
-        output_height.checked_mul(tall)?,
-    )?;
-    let width = (shown.width.saturating_add(wide / 2) / wide).clamp(1, output_width);
-    let height = (shown.height.saturating_add(tall / 2) / tall).clamp(1, output_height);
-    Some(Geometry {
-        x: output_width.saturating_sub(width) / 2,
-        y: output_height.saturating_sub(height) / 2,
-        width,
-        height,
-    })
-}
-
-/// [`target_geometry`] for an output frame of square pixels.
-fn square_geometry(
-    source_width: u32,
-    source_height: u32,
-    par: (u32, u32),
-    output_width: u32,
-    output_height: u32,
-) -> Option<Geometry> {
     if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
         return None;
     }
-
-    let par_num = if par.0 == 0 { 1 } else { par.0 };
-    let par_den = if par.1 == 0 { 1 } else { par.1 };
-    let aspect_num = u128::from(source_width).checked_mul(u128::from(par_num))?;
-    let aspect_den = u128::from(source_height).checked_mul(u128::from(par_den))?;
-    if aspect_num == 0 || aspect_den == 0 {
-        return None;
-    }
-
-    let left = aspect_num.checked_mul(u128::from(output_height))?;
-    let right = u128::from(output_width).checked_mul(aspect_den)?;
-    let (width, height) = if left == right {
-        (output_width, output_height)
-    } else if left > right {
-        let height = scaled_height(output_width, output_height, aspect_num, aspect_den)?;
-        (output_width, height)
-    } else {
-        let width = scaled_width(output_width, output_height, aspect_num, aspect_den)?;
-        (width, output_height)
-    };
-
-    let width = width.clamp(1, output_width);
-    let height = height.clamp(1, output_height);
-    let x = output_width.saturating_sub(width) / 2;
-    let y = output_height.saturating_sub(height) / 2;
+    let (wide, tall) = output_pixel_aspect(output_width, output_height, output_wide);
+    // The picture's shape over the frame's, as both are shown.
+    let left = u128::from(source_width)
+        .checked_mul(u128::from(par.0.max(1)))?
+        .checked_mul(u128::from(output_height))?
+        .checked_mul(u128::from(tall))?;
+    let right = u128::from(source_height)
+        .checked_mul(u128::from(par.1.max(1)))?
+        .checked_mul(u128::from(output_width))?
+        .checked_mul(u128::from(wide))?;
+    let placed = crate::picture::fitted(
+        (source_width, source_height),
+        (output_width, output_height),
+        (left, right),
+    )?;
     Some(Geometry {
-        x,
-        y,
-        width,
-        height,
+        x: placed.x,
+        y: placed.y,
+        width: placed.width,
+        height: placed.height,
     })
-}
-
-/// Scale height when source aspect is wider than output.
-fn scaled_height(
-    output_width: u32,
-    output_height: u32,
-    aspect_num: u128,
-    aspect_den: u128,
-) -> Option<u32> {
-    if aspect_num == 0 {
-        return Some(output_height);
-    }
-    let numerator = u128::from(output_width).checked_mul(aspect_den)?;
-    Some(clamp_u128(numerator / aspect_num, output_height))
-}
-
-/// Scale width when source aspect is taller than output.
-fn scaled_width(
-    output_width: u32,
-    output_height: u32,
-    aspect_num: u128,
-    aspect_den: u128,
-) -> Option<u32> {
-    if aspect_den == 0 {
-        return Some(output_width);
-    }
-    let numerator = u128::from(output_height).checked_mul(aspect_num)?;
-    Some(clamp_u128(numerator / aspect_den, output_width))
-}
-
-/// Clamp a u128 value to a u32 maximum.
-fn clamp_u128(value: u128, max: u32) -> u32 {
-    if value > u128::from(max) {
-        max
-    } else {
-        u32::try_from(value).unwrap_or(max)
-    }
 }
 
 /// [`render_rgb`] for the other transcodes (the DVD's 720 pixel wide frame): the picture at `(x, y)` of the
@@ -3678,28 +4061,30 @@ fn fill_rows<P: Copy + Sync>(
         });
 }
 
-/// Map an output coordinate to a fixed-point source coordinate.
-fn source_coordinate(output_pos: u32, origin: u32, content_size: u32, source_size: u32) -> u64 {
-    if content_size <= 1 || source_size <= 1 {
+/// Where in `source_size` pixels the middle of pixel `output_pos` of `content_size` (from `origin` on) lies, in
+/// [`FIXED_POINT_SHIFT`] bits from the middle of the first one; at the sides no further out than the outermost. M6.951: the
+/// outermost pixels were laid on the outermost ones, which at the sides put the picture up to half a new pixel off its
+/// place, and off its colour, which is scaled by the middles ([`crate::resample`]).
+pub(crate) fn source_coordinate(
+    output_pos: u32,
+    origin: u32,
+    content_size: u32,
+    source_size: u32,
+) -> u64 {
+    if content_size == 0 || source_size == 0 {
         return 0;
     }
-    let offset = output_pos.saturating_sub(origin);
-    let max_source = source_size.saturating_sub(1);
-    let denom = content_size.checked_sub(1).unwrap_or(1);
-    if max_source == 0 || denom == 0 {
-        return 0;
-    }
-    let scaled = u128::from(offset)
-        .checked_mul(u128::from(max_source))
-        .and_then(|value| value.checked_mul(u128::from(FIXED_POINT_ONE)))
-        .unwrap_or(0);
-    let value = scaled / u128::from(denom);
-    u64::try_from(value).unwrap_or(u64::MAX)
+    // (2 p + 1) s / 2 c - 1 / 2, over 2 c. (Of 32-bit numbers: it fits.)
+    let (content, source) = (u128::from(content_size), u128::from(source_size));
+    let middle = (u128::from(output_pos.saturating_sub(origin)) * 2 + 1) * source;
+    let at = middle.saturating_sub(content) * u128::from(FIXED_POINT_ONE) / (content * 2);
+    let last = u64::from(source_size - 1) * FIXED_POINT_ONE;
+    u64::try_from(at).unwrap_or(u64::MAX).min(last)
 }
 
 /// Sample RGBA bilinearly and composite alpha onto black (the reference [`render_rgb`] matches).
 #[cfg(test)]
-fn sample_bilinear(
+pub(crate) fn sample_bilinear(
     rgba: &[u8],
     source_width: u32,
     source_height: u32,
@@ -3790,13 +4175,15 @@ fn interpolate_rgb(
     ]
 }
 
-/// Bilinearly interpolate one channel.
+/// Bilinearly interpolate one channel, to the nearest level. M6.951: cut to a whole level across and again down, it came
+/// out 1 to 1.5 levels too dark.
 fn interpolate_channel(c00: u8, c01: u8, c10: u8, c11: u8, fx: u32, fy: u32) -> u8 {
-    let top =
-        (u32::from(c00) * (FIXED_POINT_ONE_U32 - fx) + u32::from(c01) * fx) >> FIXED_POINT_SHIFT;
-    let bottom =
-        (u32::from(c10) * (FIXED_POINT_ONE_U32 - fx) + u32::from(c11) * fx) >> FIXED_POINT_SHIFT;
-    let value = (top * (FIXED_POINT_ONE_U32 - fy) + bottom * fy) >> FIXED_POINT_SHIFT;
+    // Across with 8 bits past the level, down with 24 (under 2^32).
+    let across = |left: u8, right: u8| {
+        (u32::from(left) * (FIXED_POINT_ONE_U32 - fx) + u32::from(right) * fx + 128) >> 8
+    };
+    let (top, bottom) = (across(c00, c01), across(c10, c11));
+    let value = (top * (FIXED_POINT_ONE_U32 - fy) + bottom * fy + (1 << 23)) >> 24;
     u8::try_from(value).unwrap_or(255)
 }
 
@@ -4559,7 +4946,8 @@ mod tests {
             .max()
             .unwrap();
         assert!(worst <= 2, "{worst}");
-        // BT.601: in the planes too (M12.50); an odd place in the frame: through RGB.
+        // BT.601: in the planes too (M12.50); an odd size: through RGB (an odd place in the frame too, until M6.953 made
+        // every place even).
         let sd = VideoFrame {
             color: ColorInfo {
                 matrix: Matrix::Bt601,
@@ -4568,8 +4956,9 @@ mod tests {
             ..flat((64, 36), [100, 90, 150])
         };
         assert!(plane_planes(&sd, &options_of(32, 18)).is_some());
-        assert!(scaled(&flat((62, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
-        assert!(plane_planes(&flat((62, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
+        assert!(plane_planes(&flat((62, 48), [100, 90, 150]), &options_of(64, 36)).is_some());
+        assert!(scaled(&flat((63, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
+        assert!(plane_planes(&flat((63, 48), [100, 90, 150]), &options_of(64, 36)).is_none());
     }
 
     /// M6.662: a still interlaced SD picture made a 1080i stream's picture through its fields' moments is the picture
@@ -5040,6 +5429,48 @@ mod tests {
         );
     }
 
+    /// M6.953: whatever the picture's shape, its sides are on whole samples of the colour, and it is made from the decoded
+    /// planes: a film of 2.4:1 or 1.85:1, a phone's upright video, a shape a hair off the frame's (which fills it), and a
+    /// picture as wide as the frame, which keeps its lines (820 of 818 would have scaled them all).
+    #[test]
+    fn a_picture_between_bars_is_made_from_its_planes() {
+        use filmcraft_color::ColorInfo;
+        use filmcraft_frame::{Chroma, PixelData, VideoFrame};
+        use std::sync::Arc;
+        for ((width, height), output, place) in [
+            ((1280, 534), 1920, (0, 140, 1920, 800)),
+            ((1998, 1080), 1920, (0, 22, 1920, 1036)),
+            ((1080, 1920), 1920, (656, 0, 608, 1080)),
+            ((1366, 768), 1920, (0, 0, 1920, 1080)),
+            ((1920, 818), 1920, (0, 130, 1920, 818)),
+            ((1280, 534), 1440, (0, 140, 1440, 800)),
+            ((640, 480), 1440, (180, 0, 1080, 1080)),
+        ] {
+            let g = target_geometry(width, height, (1, 1), output, (1080, false)).unwrap();
+            let name = format!("{width} x {height} on {output}");
+            assert_eq!((g.x, g.y, g.width, g.height), place, "{name}");
+            let (w, h) = (width as usize, height as usize);
+            let frame = VideoFrame {
+                width,
+                height,
+                data: PixelData::Yuv8 {
+                    planes: [
+                        Arc::new(vec![128; w * h]),
+                        Arc::new(vec![128; w * h / 4]),
+                        Arc::new(vec![128; w * h / 4]),
+                    ],
+                    chroma: Chroma::C420,
+                    alpha: None,
+                },
+                color: ColorInfo::default(),
+                par: (1, 1),
+                pts: filmcraft_time::Tick(0),
+            };
+            let planes = super::plane_planes(&frame, &test_options(output, 1080));
+            assert!(planes.is_some(), "{name} through RGB");
+        }
+    }
+
     /// Anamorphic DVD 16:9 source fills HD width.
     #[test]
     fn geometry_dvd_16_9_full_width() {
@@ -5122,6 +5553,22 @@ mod tests {
         let read = read_h264_index(&path).unwrap();
         assert_eq!(read, units);
         let _ = fs::remove_file(&path);
+    }
+
+    /// M6.997: a length the file does not have is an error, and nothing that long is asked for.
+    #[test]
+    fn a_unit_is_read_up_to_the_end_of_the_file() {
+        let dir = disccraft_test_support::TempDir::new("hd-unit").unwrap();
+        let path = dir.path().join("es.264");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(super::read_unit(&mut file, 2, 3).unwrap(), b"234");
+        assert_eq!(super::read_unit(&mut file, 9, 0).unwrap(), b"");
+        // Lengths a damaged index has.
+        for (offset, len) in [(0, 11), (5, u32::MAX), (1 << 40, 1)] {
+            let error = super::read_unit(&mut file, offset, len).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        }
     }
 
     /// Truncated index files are rejected.
@@ -5251,6 +5698,27 @@ mod tests {
         }
     }
 
+    /// M6.889: a Blu-ray's MPEG-2 GOPs are an I picture and whole B B P groups, as many as stay under a second.
+    #[test]
+    fn mpeg2_gops_stay_under_a_second() {
+        for (num, den, (width, height), gop) in [
+            (24_000, 1001, (1920, 1080), 22),
+            (24, 1, (1280, 720), 22),
+            (25, 1, (1920, 1080), 22),
+            (30_000, 1001, (1440, 1080), 28),
+            (50, 1, (1280, 720), 49),
+            (60_000, 1001, (1280, 720), 58),
+        ] {
+            let options = HdOptions {
+                width,
+                height,
+                ..mpeg2_options(num, den)
+            };
+            let (config, _) = super::mpeg2_config(&options).unwrap();
+            assert_eq!(config.gop_size, gop, "{num}/{den}");
+        }
+    }
+
     /// M10.14: with the MPEG-2 codec the pictures become an MP@HL sequence, one access unit a picture, a key frame
     /// where a GOP starts with its sequence header. M12.33: in decoding order, two B pictures between the reference
     /// pictures (each shown at its place, decoded a frame before its place in decoding order).
@@ -5259,7 +5727,7 @@ mod tests {
         let options = mpeg2_options(25, 1);
         let mut frames = super::H264Frames::new(&options).unwrap();
         let mut rgb = vec![40_u8; 1920 * 1080 * 3];
-        for index in 0..13_usize {
+        for index in 0..23_usize {
             // Something moves, so the P pictures are not empty.
             for value in rgb.iter_mut().skip(index * 3000).take(3000) {
                 *value = 200;
@@ -5267,16 +5735,17 @@ mod tests {
             frames.push_rgb(&rgb).unwrap();
         }
         let (data, units) = frames.finish().unwrap();
-        assert_eq!(units.len(), 13);
-        // I0 P3 B1 B2 P6 B4 B5 P9 B7 B8, then (the GOP of 12 closed) P11 B10, and I12.
-        let shown = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10, 12];
+        assert_eq!(units.len(), 23);
+        // I0 P3 B1 B2 P6 B4 B5 ... P21 B19 B20 (M6.889: a closed GOP of 22), and I22.
+        let mut shown = vec![0];
+        shown.extend((1..8).flat_map(|group| [3 * group, 3 * group - 2, 3 * group - 1]));
+        shown.push(22);
         for (index, (unit, place)) in units.iter().zip(shown).enumerate() {
             // 25 frames a second: 3600 ticks of 90 kHz a frame.
             assert_eq!(unit.pts, place * 3600, "unit {index}");
             assert_eq!(unit.dts, (index as i64 - 1) * 3600, "unit {index}");
             assert!(unit.dts <= unit.pts);
-            // A GOP of 12 at 25 frames a second.
-            assert_eq!(unit.keyframe, place % 12 == 0, "unit {index}");
+            assert_eq!(unit.keyframe, place % 22 == 0, "unit {index}");
             let start = unit.offset as usize;
             let bytes = &data[start..start + unit.len as usize];
             let expected: &[u8] = if unit.keyframe {
@@ -5488,5 +5957,73 @@ mod render_tests {
             height: 4,
         };
         assert_eq!(render_rgb(&[0; 12], 4, 4, geometry, 4, 4), None);
+    }
+
+    /// M6.951: the two-by-two sampling keeps a picture's brightness (each of its two steps cut its result to a whole level,
+    /// which made every picture 1 to 1.5 levels darker), through the planes and through RGB, as frames and as fields.
+    #[test]
+    fn two_by_two_sampling_keeps_the_brightness() {
+        let (sw, sh) = (960_usize, 540_usize);
+        let mut seed = 11_u32;
+        let luma: Vec<u8> = (0..sw * sh)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                60 + (seed >> 16) as u8 % 120
+            })
+            .collect();
+        let mean = |samples: &[u8]| {
+            samples.iter().map(|v| f64::from(*v)).sum::<f64>() / samples.len() as f64
+        };
+        let rgba: Vec<u8> = luma.iter().flat_map(|v| [*v, *v, *v, 255]).collect();
+        for (ow, oh) in [(720_usize, 480_usize), (1280, 720)] {
+            let size = (ow as u32, oh as u32);
+            for fields in [false, true] {
+                let mut plane = vec![0_u8; ow * oh];
+                let place = (0, 0, ow, oh);
+                super::scale_plane_bilinear_as(&luma, (sw, sh), &mut plane, ow, place, fields)
+                    .unwrap();
+                let source = (sw as u32, sh as u32);
+                let place = (0, 0, size.0, size.1);
+                let rgb = if fields {
+                    super::render_rgb_fields_at(&rgba, source, place, size).unwrap()
+                } else {
+                    super::render_rgb_at(&rgba, source, place, size).unwrap()
+                };
+                for made in [&plane, &rgb] {
+                    let off = mean(made) - mean(&luma);
+                    assert!(off.abs() < 0.1, "{ow} x {oh}, fields {fields}: {off:.2}");
+                }
+            }
+        }
+    }
+
+    /// M6.951: the picture's centre stays its centre and its sides its sides: each new pixel is taken from where its middle
+    /// lies in the source, as the colour and "Use Maximum Render Quality"'s filter have it (the first and the last pixel
+    /// were the source's outermost ones: the sides of 1920 pixels made 720 lay 0.8 of them too far out, off the colour).
+    #[test]
+    fn two_by_two_sampling_keeps_the_place() {
+        // Brighter by 2 a pixel, across or down.
+        for (from, to) in [(96_usize, 36_usize), (96, 64), (48, 108)] {
+            for (down, fields) in [(false, false), (true, false), (true, true)] {
+                let ramp: Vec<u8> = (0..from * from)
+                    .map(|at| if down { at / from } else { at % from })
+                    .map(|along| 20 + 2 * along as u8)
+                    .collect();
+                let mut out = vec![0_u8; to * to];
+                let place = (0, 0, to, to);
+                super::scale_plane_bilinear_as(&ramp, (from, from), &mut out, to, place, fields)
+                    .unwrap();
+                // (A field's outermost lines have no line of their own beyond them.)
+                for along in 2..to - 2 {
+                    let at = (along as f64 + 0.5) * from as f64 / to as f64 - 0.5;
+                    let got = out.get(if down { along * to } else { along });
+                    let off = got.map_or(0.0, |got| f64::from(*got)) - (20.0 + 2.0 * at);
+                    assert!(
+                        off.abs() < 0.51,
+                        "{from} to {to}, down {down}, fields {fields}: {along} off by {off:.2}"
+                    );
+                }
+            }
+        }
     }
 }

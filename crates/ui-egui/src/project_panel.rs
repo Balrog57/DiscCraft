@@ -180,14 +180,15 @@ impl ProjectColumn {
     /// The column's width before it is dragged (M6.469): Encore's (名前 222, 種類 78, デュレーション 78, DVD トランスコード
     /// ステータス 113, DVD トランスコード設定 223, the Blu-ray ones 78, as its Project panel opens) for its 11-pixel text,
     /// grown with the interface's text (M9.68: 12 pixels, so that a duration still fits), less the gap between cells;
-    /// the columns Encore hides at first take the width of one of the same sort.
+    /// the columns Encore hides at first take the width of one of the same sort. The suite's digits are wider than
+    /// Encore's font's: the Duration column is a little wider (M6.1004: "00;00;05;00" was cut to "00;00;0...0").
     pub(crate) fn encore_width(self) -> f32 {
         let encore: f32 = match self {
             ProjectColumn::Name | ProjectColumn::DvdSettings => 222.0,
             ProjectColumn::DvdStatus | ProjectColumn::Category | ProjectColumn::Modified => 113.0,
             ProjectColumn::Description | ProjectColumn::Path => 222.0,
+            ProjectColumn::Duration => 84.0,
             ProjectColumn::Type
-            | ProjectColumn::Duration
             | ProjectColumn::Dimensions
             | ProjectColumn::BlurayStatus
             | ProjectColumn::BluraySettings
@@ -434,11 +435,20 @@ impl DiscCraftApp {
         rows.retain(|row| filter.shows(row.selection));
         let rows = self.folder_tree(rows);
         egui::ScrollArea::both()
-            .id_salt("project_table")
+            .id_salt(crate::view_memory::key("project_table"))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 crate::pickwhip::scroll_near_edges(ui);
-                self.project_table(ui, &rows);
+                // M6.1002: the arrows go up and down the rows, Home and End to the first and last.
+                let items: Vec<Selection> = rows.iter().map(|row| row.selection).collect();
+                let listed = self.listed_selection();
+                let stepped = self.project_row_by_key(ui.ctx(), &items, listed);
+                if let Some(row) = stepped {
+                    self.select(row);
+                    // What the viewers show of it does not take the keys from the list.
+                    self.active_panel = Some(crate::workspace::Panel::Project);
+                }
+                self.project_table(ui, &rows, stepped);
                 // 表の下の何もないところ: 押すと選択を外し、右クリックで 読み込み ▸ / 新規 ▸（Encore と同じ）。
                 let rest = ui.available_size().max(egui::vec2(1.0, 1.0));
                 let response = ui.allocate_response(rest, egui::Sense::click());
@@ -670,8 +680,8 @@ impl DiscCraftApp {
         }
     }
 
-    /// 表の本体。
-    fn project_table(&mut self, ui: &mut Ui, rows: &[ProjectRow]) {
+    /// 表の本体。`stepped` はキーで選んだばかりの行（見えるところまでスクロールする）。
+    fn project_table(&mut self, ui: &mut Ui, rows: &[ProjectRow], stepped: Option<Selection>) {
         let selected = rows.iter().position(|row| {
             row.selection != Selection::None && row.selection == self.listed_selection()
         });
@@ -738,6 +748,12 @@ impl DiscCraftApp {
                     let id = egui::Id::unique("project_row").with(index);
                     let response =
                         crate::theme::table_row_draggable(ui, id, first, fill.row_end(first, last));
+                    if stepped == Some(row.selection) {
+                        // Down the list only: the row reaches over the table's whole width.
+                        let at = ui.clip_rect().left();
+                        let left = egui::Rect::from_x_y_ranges(at..=at, response.rect.y_range());
+                        ui.scroll_to_rect(left, None);
+                    }
                     // 行はフォルダーへドラッグできる（Encore と同じ）。
                     if let Some(item) = selection_item_id(row.selection) {
                         response.dnd_set_drag_payload(DragRow(item));
@@ -856,8 +872,11 @@ impl DiscCraftApp {
                             .id_source(("folder_rename", folder))
                             .focus_when_none()
                             .show(ui);
-                        if response.lost_focus() || response.escaped() {
-                            if response.escaped() {
+                        // M6.1002: an Escape before anything was typed too (the field reports only an edit it gave up).
+                        let escaped = response.escaped()
+                            || (response.has_focus() && crate::framework::escape_arrived(ui.ctx()));
+                        if response.lost_focus() || escaped {
+                            if escaped {
                                 cancel_rename = true;
                             } else {
                                 committed_name = Some(text.clone());
@@ -1058,6 +1077,16 @@ impl DiscCraftApp {
 
     /// Takes the answer of `asset.transcodeStatus`.
     pub(crate) fn apply_transcode(&mut self, value: &Value) {
+        let assets = value.get("assets").and_then(Value::as_array);
+        self.dvd_reasons = assets
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let asset = entry.get("asset").and_then(Value::as_u64)?;
+                let reason = entry.get("dvdReason").filter(|reason| !reason.is_null())?;
+                Some((asset, reason.clone()))
+            })
+            .collect();
         self.transcode_fits = value
             .get("assets")
             .and_then(Value::as_array)
@@ -1410,30 +1439,22 @@ impl DiscCraftApp {
     }
 
     /// The lengths of a slideshow's slides as the disc plays them: their own, or, with "Fit Slideshow to Audio
-    /// Duration" and the sound's length known, stretched or shrunk to the sound.
+    /// Duration" and the sound's length known, equal ones that end with the sound.
     pub(crate) fn slide_ticks(&mut self, show: u64) -> Vec<i64> {
         let Some(found) = self.session.project.slideshow(show) else {
             return Vec::new();
         };
-        let own: Vec<i64> = found
-            .slides
-            .iter()
-            .map(|slide| slide.duration.0.max(0))
-            .collect();
-        if !found.fit_to_audio {
-            return own;
-        }
-        let clips = found.audio_list();
+        let clips = if found.fit_to_audio {
+            found.audio_list()
+        } else {
+            Vec::new()
+        };
         let sound: Option<f64> = clips.into_iter().map(|clip| self.asset_seconds(clip)).sum();
-        let total: f64 = own.iter().map(|ticks| ticks_to_seconds(*ticks)).sum();
-        match sound {
-            // `as` saturates.
-            Some(sound) if sound > 0.0 && total > 0.0 => own
-                .iter()
-                .map(|ticks| (*ticks as f64 * sound / total).round() as i64)
-                .collect(),
-            _ => own,
-        }
+        let Some(found) = self.session.project.slideshow(show) else {
+            return Vec::new();
+        };
+        let lengths = found.lengths_shown(sound);
+        lengths.iter().map(|length| length.0.max(0)).collect()
     }
 
     /// The length of a slideshow as the disc plays it ([`Self::slide_ticks`]).
@@ -1707,7 +1728,7 @@ impl DiscCraftApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 egui::ScrollArea::both()
-                    .id_salt("menus_table")
+                    .id_salt(crate::view_memory::key("menus_table"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         crate::pickwhip::scroll_near_edges(ui);
@@ -1985,7 +2006,7 @@ impl DiscCraftApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 egui::ScrollArea::both()
-                    .id_salt("timelines_table")
+                    .id_salt(crate::view_memory::key("timelines_table"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         crate::pickwhip::scroll_near_edges(ui);

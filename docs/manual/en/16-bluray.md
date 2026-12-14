@@ -20,8 +20,8 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 
   > **Details**
   >
-  > - If you set the disc's **Blu-ray codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames,
-  >   with the top field first. The bitrate follows H.264 standards).
+  > - If you set the disc's **Blu-ray codec** to **H.264 (every format)**, 1080i also uses H.264 (as interlaced frames.
+  >   The bitrate follows H.264 standards).
   > - For SD, you can use MPEG-2 like DVD, or if you choose **H.264 (every format)**, it uses 720×480 / 720×576 H.264
   >   (as interlaced frames. Pixel shape matches the title's 4:3 / 16:9 aspect ratio. The bitrate is determined
   >   similarly to HD H.264. Menus remain MPEG-2).
@@ -44,7 +44,7 @@ panel, and choose the video size SD (MPEG-2) / HD (H.264) in the **Disc** panel.
 - **Pop-up Menu** is a Blu-ray menu shown over the video while it plays ([16.1](#161-pop-up-menus)).
 - HD (1080p, 720p) uses H.264, and clips are connected by IDR frames, so they appear exactly at the trimmed position
   (this also applies to clips converted for DVD. MPEG-2 files inserted directly cut at GOP boundaries).
-- DTS files can be included on Blu-ray just as on DVD (the core only).
+- DTS, of files and of videos, can be included on Blu-ray just as on DVD (the core only).
 - Subtitles for HD or PAL Blu-rays must have a gap of at least 5 frames from the previous subtitle in the same track.
   The project check flags this (**Subtitle Spacing**).
 - The build process is the same (**File ▸ Build ▸ Folder…** / **Image…**). The folder becomes `BDMV` instead of
@@ -67,16 +67,23 @@ for an HD Blu-ray.
 A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
 its check box before building (in SD neither can be turned on).
 
+For format references and source-to-disc checks, see [Blu-ray format qualification](../../bluray-format-qualification.md).
+
 ### Require LPCM for FLAC
 
-On SD and HD Blu-ray, select **Require LPCM for FLAC** in the **Disc** panel to stop the build if a timeline
-audio track uses a standalone FLAC file that would be converted to Dolby Digital. Project Check flags incompatible
-files and edits, including a FLAC joined to another clip. A decode failure during the build also stops the export.
-Use a whole compatible file at 48, 96 or 192 kHz. To allow the ordinary conversion, clear the box (off by default).
-This option checks the choice of codec. It does not check the number of samples or cover audio embedded in video,
-menu sound or DVD. **Reject audio truncation** remains independent.
+A FLAC file used whole on a timeline's audio track goes on a Blu-ray as LPCM, without loss, when the disc's LPCM can
+hold it ([5.2](05-assets.md#52-supported-files)). Any other FLAC file is converted to Dolby Digital without a
+question. With **Require LPCM for FLAC** on (below the safeguards above, off at first, for SD and HD), the build stops
+instead. Its tip: **Stop if a FLAC file on a timeline audio track would be converted to Dolby Digital. Use a
+whole compatible file or clear this option to allow conversion.**
 
-For format references and source-to-disc checks, see [Blu-ray format qualification](../../bluray-format-qualification.md).
+- The file has to be 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout and at a bit rate Blu-ray LPCM has, and
+  to be used whole: not cut, not moved from the start of the timeline, not joined to another clip. Project Check says
+  which track is not so before the build ([12.1](12-check.md#121-problems-and-what-to-do))
+- A file that turns out to be damaged while it is decoded stops the build too, instead of being converted as far as
+  it can be read
+- It is about what the sound is stored as on the disc. It does not compare the samples, and it leaves the sound inside
+  videos, the sound of menus and slideshows, and DVDs alone
 
 ## 16.1 Pop-up Menus
 
@@ -89,9 +96,10 @@ button brings it up and takes it away; use it, for example, to choose another ch
    with pages is set with all its pages.
 3. In the Properties of the timeline it should pop up over, choose the menu as its **Pop-up Menu**
    ([6.5](06-timelines.md#65-end-action-override-remote-menu)). Only menus set as pop-ups are listed. A pop-up menu that
-   no timeline chooses does not appear on the disc (the project check warns about it). The pop-up appears wherever the
+   no timeline or slideshow chooses does not appear on the disc (the project check warns about it). The pop-up appears wherever the
    title is played from (a chapter, after a pop-up button jumps to a chapter, a resumed title): the player loads it
-   before the title plays. It appears over the timeline's chapter playlists too.
+   before the title plays. It appears over the timeline's chapter playlists too. For a slideshow, choose the menu as its
+   **Remote Menu** ([7](07-slideshows.md#7-making-slideshows)).
 4. **Background Timeline** and **Background Frame** on the menu's **Pop-up** tab choose the video shown behind the menu
    in the Menu Viewer. The list holds the timelines that chose this menu in step 3. They are for seeing how the menu
    looks over the video, and do not go onto the disc. A menu with pages gets the same video on every page.

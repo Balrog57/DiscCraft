@@ -10,8 +10,9 @@
 
 ## 6.1 Creation
 
-Select a video asset and choose **File ▸ New ▸ Timeline** (Ctrl+T), or **Timeline ▸ New Timeline**. If no video is
-selected, an empty timeline (named **Timeline 1** and so on) is made and opens in the Timeline panel. Right-clicking an
+Select a video asset and choose **File ▸ New ▸ Timeline** (Ctrl+T), or **Timeline ▸ New Timeline** (with
+no video selected, it lists the project's videos to choose from). If no video is selected, **File ▸ New ▸ Timeline**
+makes an empty timeline (named **Timeline 1** and so on), which opens in the Timeline Viewer. Right-clicking an
 empty part of the Project panel and choosing **New ▸ Timeline** does the same. Drag a video from the Project panel onto
 an empty timeline and it becomes the first clip. A timeline without video is an error in the project check (it cannot
 be built).
@@ -33,7 +34,9 @@ junction (up to 99 clips per title).
 > **Details**
 >
 > - The audio for each clip is placed alongside it: on the Audio Track for that clip's audio (the previous clip's audio
->   is cut at the junction), or in a new Audio 1 track if the timeline has no audio tracks.
+>   is cut at the junction), or in a new Audio 1 track if the timeline has no audio tracks. A clip with several audio
+>   tracks (two languages, for example) continues each of them. Where it has fewer, its first is played; where it has
+>   more, a track is added.
 > - For multi-clip titles without audio tracks, the audio from each clip plays during preview and on the disc.
 > - Clips and their adjacent audio are linked. Trimming, moving, or deleting a clip affects its audio similarly, and the
 >   audio of subsequent clips moves with them. Chapters and subtitles follow the clips too
@@ -63,6 +66,8 @@ junction (up to 99 clips per title).
   area or a chapter point deselects everything.
 - For program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the like) clips, chapters and trims also snap to
   GOP boundaries.
+- Chapter snapping is decided clip by clip. In a clip that is converted, a chapter stays at the frame where you set it;
+  in an MPEG-2 clip that goes onto the disc as it is, it moves to the start of a GOP of that clip.
 
 Dropping audio and subtitle assets into the Timeline Viewer places them in the first Audio Track / Subtitle Track.
 
@@ -108,13 +113,13 @@ Dolby Digital.
 
 > **Details**
 >
-> - DTS tracks cannot be moved (this causes build errors; return them to the start).
+> - A moved DTS clip stays as it is too, with silence of the same format before it.
 > - Dragging the left or right edge of a clip trims it (in frames).
 > - Remaining audio stays at its original position, so trimming the start moves the clip's beginning with it.
 > - Dragging edges outward restores the file to its full length from start to end.
 > - Trimmed Dolby Digital files are cut only at frame boundaries (32 ms) without re-encoding. Trimmed WAV files remain
 >   PCM. Other audio is cut and converted to Dolby Digital.
-> - DTS tracks cannot be trimmed.
+> - Trimmed DTS is cut only at frame boundaries (10.7 ms) without re-encoding.
 > - Monitor and Preview also play the trimmed range.
 > - You can place multiple clips on one track (up to 99): Right-click the track at the desired start position and choose
 >   **Add Audio Clip Here ▸** from a project audio file, or drag an audio file from the Project panel to the track row
@@ -130,7 +135,9 @@ Dolby Digital.
 > - If all clips are WAV, the result is PCM.
 > - If all clips are Dolby Digital with identical format (bitrate and channels), they are joined frame-by-frame without
 >   re-encoding (positions are in 32 ms units).
-> - Other combinations are decoded and remade into Dolby Digital (DTS files cannot be part of a multi-clip track).
+> - If all clips are DTS of identical format (channels and sampling rate), they are joined frame-by-frame in the same way
+>   (positions are in 10.7 ms units). DTS cannot be on one track with other sound.
+> - Other combinations are decoded and remade into Dolby Digital.
 > - Monitor and Preview also play clips at their respective positions.
 
 The limits are 8 audio tracks and 32 subtitle tracks.
@@ -143,7 +150,7 @@ The Timeline sheet in Properties has three link fields and a field for the Blu-r
 
 | Field | Meaning |
 |---|---|
-| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Do Nothing) |
+| End Action | Destination after playing to the end (Menu, another Timeline, Slideshow, Playlist, Chapter Playlist, **Last menu** or **Stop**) |
 | Override | Destination after the End Action target finishes (e.g., Warning → Main Movie → Extras Menu flow) |
 | Remote Menu | Menu displayed by the remote control's Menu button |
 | Pop-up Menu | On a Blu-ray, the menu shown over the video by the remote control's Pop-up Menu button while the timeline plays. Only menus with **Set as Blu-ray Pop-up Menu** are listed ([16.1](16-bluray.md#161-pop-up-menus)) |
@@ -152,7 +159,7 @@ There are five ways to set links ([Five Ways to Link Buttons](17-advanced.md#177
 fastest methods:
 
 - Drag the circle (pick whip) on the left of the field to an item in the Project panel, a box in the Flowchart, a
-  chapter marker in the Timeline panel (that chapter), or a button in the Menu Viewer (that button). While you drag,
+  chapter marker in the Timeline Viewer (that chapter), or a button in the Menu Viewer (that button). While you drag,
   a gold line runs from the circle to the pointer; a destination a drop links to is marked gold, and the line turns
   red where it cannot link (Esc cancels). Hold it near the edge of a list or the Flowchart to scroll.
 - Choose **Object ▸ Specify Link…** (Ctrl+L) to select from a dialog.

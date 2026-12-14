@@ -94,7 +94,10 @@ pub(crate) fn min_subtitle_frames(num: u32, den: u32) -> i64 {
 /// when it has nothing to do, as Encore CS6 decides it (`frame` is one frame, `added` the length of an added
 /// subtitle and `shortest` the shortest subtitle a trim leaves, in ticks):
 ///
-/// - previous / next: the start of the last subtitle starting before now / the first starting after;
+/// - previous / next: the start of the last subtitle starting before now / the first starting after. A subtitle file's
+///   times are not on frames: the start is the first frame that shows the subtitle (M6.1000: the time itself is between
+///   two frames, and from there the nearest frame can be the one before it, so that Next went to the same subtitle
+///   again and again);
 /// - trim in / out: only inside a subtitle, and only when at least `shortest` ([`min_subtitle_frames`]) is left of it (the out
 ///   point is the current frame, so the subtitle ends before it);
 /// - add: where no subtitle is shown and `added` fits before the next one.
@@ -109,16 +112,23 @@ pub(crate) fn subtitle_step(
         .enumerate()
         .find(|(_, (start, end))| *start <= now && now < *end)
         .map(|(index, &(start, end))| (index, start, end));
+    let one = frame.max(1);
+    let first_frame = |start: i64| {
+        // (Times that went through seconds and back are a tick or so off.)
+        let frames = start.saturating_sub(one / 1000).div_euclid(one);
+        let over = start.saturating_sub(frames.saturating_mul(one)) > one / 1000;
+        frames.saturating_add(i64::from(over)).saturating_mul(one)
+    };
     match button {
         SubtitleButton::Previous => cues
             .iter()
-            .map(|&(start, _)| start)
+            .map(|&(start, _)| first_frame(start))
             .filter(|&start| start < now)
             .max()
             .map(SubtitleStep::Seek),
         SubtitleButton::Next => cues
             .iter()
-            .map(|&(start, _)| start)
+            .map(|&(start, _)| first_frame(start))
             .filter(|&start| start > now)
             .min()
             .map(SubtitleStep::Seek),
@@ -459,6 +469,38 @@ mod tests {
             assert_eq!(at(TrimIn, frame), None);
             assert_eq!(at(TrimOut, frame), None);
         }
+    }
+
+    /// M6.1000: a subtitle file's times lie between frames: Next and Previous go to the first frame that shows the
+    /// subtitle, each press one subtitle further (from the time itself, the nearest frame could be the one before it,
+    /// and Next stayed where it was).
+    #[test]
+    fn next_goes_on_from_a_subtitle_that_starts_between_frames() {
+        use SubtitleButton::{Next, Previous};
+        // NTSC: 1.010 s is 30.27 frames, 2.000 s 59.94, 3.003 s frame 90.
+        let f = 8_475_667_200_i64;
+        let ms = S / 1000;
+        let cues = [
+            (1010 * ms, 1900 * ms),
+            (2000 * ms, 2900 * ms),
+            (3003 * ms, 4000 * ms),
+        ];
+        let walk = |button, from: i64| {
+            let (mut now, mut seen) = (from * f, Vec::new());
+            while let Some(SubtitleStep::Seek(to)) =
+                subtitle_step(button, &cues, now, (f, 60 * f, 13 * f))
+            {
+                // Where the playhead is set, as seconds, and back on the frame grid.
+                #[allow(clippy::cast_precision_loss)]
+                let seconds = to as f64 / S as f64;
+                now = frame_ticks(seconds, 30_000, 1001);
+                seen.push(now / f);
+                assert!(seen.len() < 9, "{seen:?}");
+            }
+            seen
+        };
+        assert_eq!(walk(Next, 0), [31, 60, 90]);
+        assert_eq!(walk(Previous, 120), [90, 60, 31]);
     }
 
     /// Adding, as Encore CS6 does it: not on a subtitle, and two seconds must fit before the next one.

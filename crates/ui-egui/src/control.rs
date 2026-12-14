@@ -11,9 +11,12 @@
 //! Methods (`params` an object):
 //! - `ping`: `{app, version}`.
 //! - `status`: the project's file, whether it has unsaved changes, the status bar's text, the interface language,
-//!   whether the timeline viewer plays (`playing`, M6.711: what a real Space did, seen from outside).
+//!   whether the timeline viewer plays (`playing`, M6.711: what a real Space did, seen from outside), and what runs
+//!   (`job`: `build`, `writing`, `transcode` or null).
 //! - `command` (or the Craft apps' `engine.execute`) `{command, params}`: an engine command, as `disccraft-cli exec`
-//!   and the headless MCP run it, but on the window's project (undoable there, and the window shows the change).
+//!   and the headless MCP run it, but on the window's project (undoable there, and the window shows the change). What
+//!   the window's own menus would not do now is refused (M6.965): a change while a build or a disc writing runs,
+//!   another project while a transcode runs or over unsaved changes (`discardChanges` drops them).
 //! - `inspect`: `project.inspect` and `project.check` of the window's project.
 //! - `screenshot`: the main window as a PNG (`{png: base64, width, height}`).
 //! - `ui.click`, `ui.move`, `ui.drag`, `ui.wheel`, `ui.key`, `ui.release`, `ui.type`, `ui.focus`, `ui.drop`: input as
@@ -52,6 +55,8 @@ pub struct Control {
     channel: ControlChannel,
     listening: Listening,
     shots: Vec<PendingShot>,
+    /// Requests seen while the window was hidden, for its next pass ([`Self::waits`]).
+    seen: Vec<ControlRequest>,
 }
 
 impl Control {
@@ -59,6 +64,14 @@ impl Control {
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.listening.addr
+    }
+
+    /// Whether something waits for a pass of the window: a request, or what an earlier one began.
+    pub(crate) fn waits(&mut self) -> bool {
+        while let Some(request) = self.channel.next_request() {
+            self.seen.push(request);
+        }
+        !self.seen.is_empty() || !self.shots.is_empty() || self.channel.waiting() > 0
     }
 }
 
@@ -119,7 +132,8 @@ impl crate::app::DiscCraftApp {
         let Some(mut control) = self.control.take() else {
             return;
         };
-        while let Some(request) = control.channel.next_request() {
+        let _ = control.waits();
+        for request in std::mem::take(&mut control.seen) {
             match self.control_answer(ui, &request) {
                 Answer::Now(reply) => control.channel.settle(request, reply, None, 0.0),
                 Answer::Picture(picture) => control.shots.push(PendingShot {
@@ -166,6 +180,7 @@ impl crate::app::DiscCraftApp {
                 "status": self.status,
                 "language": self.language.code(),
                 "playing": self.is_playing(),
+                "job": self.running_job(),
             }))),
             "command" | "engine.execute" => now(self.control_command(params)),
             "inspect" => {
@@ -207,15 +222,89 @@ impl crate::app::DiscCraftApp {
             .ok_or_else(|| "command: a string `command` is required".to_owned())?
             .to_owned();
         let command_params = params.get("params").cloned().unwrap_or(Value::Null);
-        let value = self.run_command_for(&id, command_params)?;
-        if id.starts_with("file.") {
-            // Another project, or the same one saved elsewhere: the panels follow it.
-            self.reset_state();
-            self.preload_viewers();
-            // A project made or opened over the channel takes the start screen's place, as one opened from it does.
-            self.welcome = crate::welcome::Welcome::default();
+        if let Some(why) = self.held_command(&id, &command_params) {
+            return Err(format!("{id}: {why}"));
         }
-        Ok(value)
+        match (id.as_str(), command_params.get("path")) {
+            ("file.open", Some(Value::String(path))) => {
+                // As File ▸ Open opens it: the files not found are told, and it is the latest of the recent projects.
+                self.open_path(std::path::Path::new(path))
+                    .map_err(|error| format!("file.open: {error}"))?;
+                Ok(json!({ "path": path }))
+            }
+            ("file.save" | "file.saveAs", _) => {
+                // As File ▸ Save: the panels stay as they are, and a new project takes its transcodes along.
+                let unsaved_cache = self.unsaved_cache();
+                let value = self.run_command_for(&id, command_params)?;
+                self.adopt_cache(unsaved_cache);
+                if let Some(path) = self.session.path.clone() {
+                    self.remember(&path);
+                }
+                Ok(value)
+            }
+            ("file.new", _) => {
+                let value = self.run_command_for(&id, command_params)?;
+                self.reset_state();
+                self.preload_viewers();
+                // A project made over the channel takes the start screen's place, as one made from it does.
+                self.welcome = crate::welcome::Welcome::default();
+                Ok(value)
+            }
+            _ => self.run_command_for(&id, command_params),
+        }
+    }
+
+    /// What runs now, for `status`.
+    fn running_job(&self) -> Option<&'static str> {
+        if self.disc.is_writing() {
+            Some("writing")
+        } else if self.build_job.is_running() {
+            Some("build")
+        } else if self.transcode_job.is_running() {
+            Some("transcode")
+        } else {
+            None
+        }
+    }
+
+    /// Why a command of the channel is not run now; `None` when it is. M6.965: as the window itself goes. While a
+    /// build runs or a disc is written, the Build Progress dialog keeps everything from being changed; while
+    /// Transcode Now or Render runs, no other project, build or transcode begins; and another project asks about
+    /// unsaved changes first, which nobody answers here: the caller saves them, or gives `discardChanges`.
+    fn held_command(&self, id: &str, params: &Value) -> Option<String> {
+        let replaces = matches!(id, "file.new" | "file.open");
+        let converts = matches!(id, "build.start" | "build.transcode" | "build.revert");
+        let changes = disccraft_engine::find_command(id).is_some_and(|spec| spec.journal)
+            || id.starts_with("edit.")
+            || id.starts_with("file.")
+            // Written into the media file, which the build reads.
+            || id == "asset.setMetadata";
+        match self.running_job() {
+            Some(job @ ("build" | "writing")) if changes || converts => {
+                let what = if job == "build" {
+                    "a build is running"
+                } else {
+                    "a disc is being written"
+                };
+                return Some(format!(
+                    "{what} in the window, so the project cannot be changed now; wait until `status` says `job` is \
+                     null"
+                ));
+            }
+            Some("transcode") if replaces || converts => {
+                return Some(
+                    "a transcode of this project is running in the window; wait until `status` says `job` is null"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+        let discards = params.get("discardChanges") == Some(&Value::Bool(true));
+        (replaces && self.session.dirty && !discards).then(|| {
+            "the project in the window has unsaved changes; save them first (file.save, or file.saveAs with a \
+             path), or give \"discardChanges\": true to lose them"
+                .to_owned()
+        })
     }
 
     /// DiscCraft's own window methods (M9.82), as the manual's capture script takes the same steps.
@@ -246,6 +335,13 @@ impl crate::app::DiscCraftApp {
                     .find(|panel| format!("{panel:?}") == name)
                     .ok_or_else(|| format!("ui.show: no panel `{name}`"))?;
                 self.show_panel(panel);
+            }
+            // M6.965: under the Build Progress dialog, the window's menus cannot be used.
+            "ui.action" | "ui.preview" if self.job_running() => {
+                return Err(format!(
+                    "{method}: a build or a disc writing is running in the window; wait until `status` says `job` is \
+                     null"
+                ));
             }
             "ui.action" => {
                 let name = text("action")?;
@@ -318,6 +414,7 @@ fn start(ctx: &egui::Context, port: u16, token: Option<&str>) -> Result<Control,
         channel: ControlChannel::new(requests),
         listening,
         shots: Vec::new(),
+        seen: Vec::new(),
     })
 }
 
@@ -492,6 +589,156 @@ mod tests {
         assert!(app.project_preview.is_none());
     }
 
+    /// The errors of `replies`, `None` for one that was answered.
+    fn refusals(replies: &[Result<Value, String>]) -> Vec<Option<&str>> {
+        replies
+            .iter()
+            .map(|reply| reply.as_ref().err().map(String::as_str))
+            .collect()
+    }
+
+    /// M6.965: another project over the channel does not lose the window's unsaved changes: it is refused until they
+    /// are saved or given up. It went through without a word. An opened project is the latest of the recent ones, as
+    /// from the menu, and saving keeps the panels as they are.
+    #[test]
+    fn unsaved_changes_are_not_lost_to_the_channel() {
+        let dir = disccraft_test_support::TempDir::new("control-unsaved").unwrap();
+        let (kept, other) = (dir.join("Kept.dcproj"), dir.join("Other.dcproj"));
+        let mut session = disccraft_engine::Session::new();
+        let _ = session.save(Some(&other)).unwrap();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::app::DiscCraftApp::new(&ctx);
+        app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+        let command =
+            |id: &str, params: Value| ("command", json!({ "command": id, "params": params }));
+        let replies = exchange(
+            &mut app,
+            &ctx,
+            vec![
+                command("file.new", json!({ "kind": "dvd" })),
+                command("menu.create", json!({ "name": "Main" })),
+                command("file.open", json!({ "path": &other })),
+                command("file.new", json!({})),
+            ],
+        );
+        let refused = refusals(&replies);
+        assert_eq!(refused[..2], [None, None], "{replies:?}");
+        for why in &refused[2..] {
+            let why = why.expect("refused");
+            assert!(
+                why.contains("unsaved changes") && why.contains("discardChanges"),
+                "{why}"
+            );
+        }
+        assert_eq!(app.session.project.menus.len(), 1);
+        assert!(app.session.dirty);
+
+        app.build_path = "D:/Discs/Here".to_owned();
+        let replies = exchange(
+            &mut app,
+            &ctx,
+            vec![command("file.saveAs", json!({ "path": &kept }))],
+        );
+        assert_eq!(refusals(&replies), [None]);
+        assert_eq!(app.build_path, "D:/Discs/Here", "saving resets nothing");
+
+        let replies = exchange(
+            &mut app,
+            &ctx,
+            vec![
+                command("file.open", json!({ "path": &other })),
+                command("menu.create", json!({ "name": "Given up" })),
+                command(
+                    "file.open",
+                    json!({ "path": &kept, "discardChanges": true }),
+                ),
+                command("file.open", json!({ "path": dir.join("Gone.dcproj") })),
+                ("status", json!({})),
+            ],
+        );
+        assert_eq!(refusals(&replies)[..3], [None, None, None]);
+        assert!(replies[3].is_err(), "{replies:?}");
+        assert_eq!(app.session.path.as_deref(), Some(kept.as_path()));
+        assert_eq!(app.session.project.menus.len(), 1);
+        assert_eq!(app.recent.first(), Some(&kept));
+        let status = replies[4].as_ref().unwrap();
+        assert_eq!(
+            (&status["unsaved"], &status["job"]),
+            (&json!(false), &Value::Null)
+        );
+    }
+
+    /// M6.965: while a build runs the window lets nothing be changed, and neither does the channel; while Transcode
+    /// Now runs, only another project, a build and another transcode wait.
+    #[test]
+    fn the_channel_changes_nothing_under_a_running_build() {
+        let dir = disccraft_test_support::TempDir::new("control-build").unwrap();
+        let path = dir.join("Project.dcproj");
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::app::DiscCraftApp::new(&ctx);
+        app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+        assert!(
+            app.run_command("menu.create", json!({ "name": "Main" }))
+                .is_some()
+        );
+        let command =
+            |id: &str, params: Value| ("command", json!({ "command": id, "params": params }));
+        let build = json!({ "output": "folder", "path": dir.join("Out") });
+        let replaced = vec![
+            command("file.new", json!({ "discardChanges": true })),
+            command(
+                "file.open",
+                json!({ "path": &path, "discardChanges": true }),
+            ),
+            command("build.start", build.clone()),
+            command("build.transcode", build),
+        ];
+        let mut changed = replaced.clone();
+        changed.extend([
+            command("menu.create", json!({ "name": "B" })),
+            command("edit.undo", json!({})),
+            command("file.saveAs", json!({ "path": &path })),
+            ("ui.action", json!({ "action": "Undo" })),
+            ("ui.preview", json!({})),
+        ]);
+
+        app.build_job.begin();
+        let refused = changed.len();
+        changed.extend([command("menu.list", json!({})), ("status", json!({}))]);
+        let replies = exchange(&mut app, &ctx, changed);
+        for reply in &replies[..refused] {
+            assert!(
+                reply.as_ref().unwrap_err().contains("running"),
+                "{replies:?}"
+            );
+        }
+        assert_eq!(refusals(&replies[refused..]), [None, None]);
+        assert_eq!(replies[refused + 1].as_ref().unwrap()["job"], "build");
+        assert_eq!(app.session.project.menus.len(), 1);
+        assert!(
+            app.build_job.is_running(),
+            "the window still follows its build"
+        );
+        app.build_job.finish(Err("stopped".to_owned()));
+
+        app.transcode_job.begin();
+        let refused = replaced.len();
+        let mut calls = replaced;
+        calls.push(command("menu.create", json!({ "name": "B" })));
+        let replies = exchange(&mut app, &ctx, calls);
+        for reply in &replies[..refused] {
+            assert!(
+                reply.as_ref().unwrap_err().contains("running"),
+                "{replies:?}"
+            );
+        }
+        assert_eq!(refusals(&replies[refused..]), [None]);
+        assert_eq!(app.session.project.menus.len(), 2);
+        assert!(!path.exists());
+    }
+
     /// Synthetic input goes through the Craft apps' input methods: a malformed request is refused before anything
     /// is queued.
     #[test]
@@ -557,6 +804,85 @@ mod tests {
         assert!(replies.iter().all(Result::is_ok), "{replies:?}");
         assert!(probe_seen, "the menu was made");
         assert!(!has_probe(&app), "Ctrl+Z took the menu back");
+    }
+
+    /// M6.998: messages no client of DiscCraft's sends (items that are not there, places past any screen, values of
+    /// another type, nested and very long ones): each gets its answer, and the window is drawn after it.
+    #[test]
+    fn odd_messages_are_answered_and_the_window_goes_on() {
+        let mut window = crate::ui_test::Window::new();
+        let _ = window.timeline_with_video();
+        let _ = window.run("menu.create", json!({ "name": "M" }));
+        let ctx = window.ctx.clone();
+        window.app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+        let address = window.app.control.as_ref().unwrap().address();
+        let odd = [
+            json!(null),
+            json!(-1),
+            json!(1e308),
+            json!(u64::MAX),
+            json!("\u{202e}\0"),
+            json!("x".repeat(100_000)),
+            json!([[[[[]]]]]),
+            json!({ "a": { "b": [1, "c"] } }),
+        ];
+        let mut calls: Vec<(&str, Value)> = Vec::new();
+        for kind in [
+            "asset",
+            "timeline",
+            "menu",
+            "slideshow",
+            "playlist",
+            "chapterPlaylist",
+            "thing",
+        ] {
+            for id in [0, 1, 99, u64::MAX] {
+                calls.push(("ui.select", json!({ "kind": kind, "id": id })));
+            }
+        }
+        for value in &odd {
+            for method in ["ui.click", "ui.move", "ui.wheel"] {
+                calls.push((method, json!({ "x": value, "y": value, "dy": value })));
+            }
+            calls.push(("ui.select", json!({ "kind": "menu", "id": value })));
+            calls.push(("ui.type", json!({ "text": value })));
+            calls.push(("ui.key", json!({ "key": value })));
+            calls.push(("ui.drop", json!({ "paths": [value], "x": 10, "y": 10 })));
+            calls.push((
+                "ui.drag",
+                json!({ "from": value, "to": value, "steps": value }),
+            ));
+            calls.push((
+                "ui.preview",
+                json!({ "menu": value, "title": value, "timeline": value }),
+            ));
+            for method in ["ui.preview", "ui.show", "ui.remote", "command", "nothing"] {
+                calls.push((method, value.clone()));
+            }
+            calls.push(("command", json!({ "command": value, "params": value })));
+            calls.push((
+                "command",
+                json!({ "command": "menu.create", "params": value }),
+            ));
+        }
+        let sent = calls.len();
+        let client = std::thread::spawn(move || {
+            let mut client = ControlClient::connect(address, TOKEN).unwrap();
+            calls
+                .into_iter()
+                .filter(|(method, params)| client.call(method, params.clone()).is_ok())
+                .count()
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !client.is_finished() && Instant::now() < deadline {
+            let _ = window.pass(Vec::new());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(client.is_finished(), "an answer did not come");
+        let taken = client.join().unwrap();
+        assert!(taken > 0 && taken < sent, "{taken} of {sent}");
+        let _ = window.settle();
+        assert!(window.shows("M"), "{:?}", window.shown);
     }
 
     /// The window's picture goes out as a PNG.

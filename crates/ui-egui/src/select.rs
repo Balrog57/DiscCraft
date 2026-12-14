@@ -4,6 +4,11 @@
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
 use craft_ui::pickers::Select;
 
+/// How wide craft-ui draws a field no width is asked for.
+const OWN_WIDTH: f32 = 192.0;
+/// The narrowest a field gets in a narrow panel.
+const LEAST_WIDTH: f32 = 64.0;
+
 /// A choice among options, built and then shown: `Choice::new(name, current).option(value, text)…show(ui)`.
 pub(crate) struct Choice<T> {
     /// The accessible name (the field's own label is drawn beside it).
@@ -164,6 +169,17 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Choice<T> {
         if let Some(text) = tooltip {
             select = select.tooltip(text);
         }
+        // M6.1004: no wider than the room the row has left (in a narrow panel its end, with the arrow, lay outside).
+        let room = if ui.layout().main_wrap() {
+            ui.max_rect().width()
+        } else {
+            ui.available_width()
+        }
+        .max(LEAST_WIDTH);
+        let width = match width {
+            None if room < OWN_WIDTH => Some(room),
+            width => width.map(|width| width.min(room)),
+        };
         let output = match width {
             Some(width) => {
                 let size = egui::vec2(width, ui.spacing().interact_size.y);
@@ -213,5 +229,32 @@ mod tests {
         let (width, picked) = shown.unwrap();
         assert!((width - 180.0).abs() < 1.0, "{width}");
         assert_eq!(picked, None);
+    }
+
+    /// M6.1004: in a row with less room than its width, and than the width it has by itself, a choice ends with the row.
+    #[test]
+    fn a_choice_is_no_wider_than_its_row() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        for (row, asked, wide) in [
+            (400.0, None, super::OWN_WIDTH),
+            (400.0, Some(180.0), 180.0),
+            (120.0, None, 120.0),
+            (120.0, Some(180.0), 120.0),
+        ] {
+            let mut shown = 0.0;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_max_width(row);
+                    let mut choice = Choice::new("Size:", 2_u8).options([(1, "One"), (2, "Two")]);
+                    if let Some(asked) = asked {
+                        choice = choice.width(asked);
+                    }
+                    shown = choice.show(ui).response.rect.width();
+                });
+                output.textures_delta.clear();
+            }
+            assert!((shown - wide).abs() < 1.0, "{row} {asked:?}: {shown}");
+        }
     }
 }

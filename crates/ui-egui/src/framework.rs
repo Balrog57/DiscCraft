@@ -407,7 +407,7 @@ pub(crate) fn take_tab_menu(
 }
 
 /// Whether this frame's raw input of the running window carried an Escape press, whoever the runtime routed it to.
-fn escape_arrived(ctx: &Context) -> bool {
+pub(crate) fn escape_arrived(ctx: &Context) -> bool {
     let viewport = ctx.viewport_id();
     ctx.with_plugin(|inputs: &mut WindowInputs| inputs.escapes.contains(&viewport))
         .unwrap_or(false)
@@ -509,7 +509,8 @@ mod tests {
         // the window's fields, as egui's own was; DiscCraft binds no Tab.)
         let shortcuts = Action::ALL
             .into_iter()
-            .filter_map(|action| match action.trigger() {
+            .flat_map(|action| [action.trigger(), action.other_trigger()])
+            .filter_map(|trigger| match trigger {
                 Some(Trigger::Key(shortcut)) => Some(key(shortcut.logical_key, shortcut.modifiers)),
                 _ => None,
             });
@@ -518,6 +519,12 @@ mod tests {
             key(Key::ArrowUp, Modifiers::SHIFT),
             key(Key::Space, Modifiers::NONE),
             key(Key::Enter, Modifiers::NONE),
+            key(Key::Home, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::Insert, Modifiers::NONE),
+            key(Key::Num1, Modifiers::NONE),
+            key(Key::Num2, Modifiers::ALT.plus(Modifiers::SHIFT)),
+            key(Key::Minus, Modifiers::COMMAND),
             key(Key::Delete, Modifiers::SHIFT),
             Event::Copy,
             Event::Cut,

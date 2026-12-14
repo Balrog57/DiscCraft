@@ -132,15 +132,25 @@ impl ClipThumbs {
         self.shared.1.notify_all();
     }
 
-    /// Forgets every picture (a project closed, an asset replaced).
+    /// Forgets every picture (a project closed). One still being decoded is for the project before: its thread ends
+    /// with it (M6.969).
     pub(crate) fn clear(&mut self) {
-        if let Ok(mut shared) = self.shared.0.lock() {
-            shared.jobs.clear();
-            shared.done.clear();
+        *self = Self::default();
+    }
+
+    /// Forgets the pictures of asset `asset` (its file is another one now, or was edited); the others asked for are
+    /// asked for again.
+    pub(crate) fn forget(&mut self, asset: u64) {
+        if !self.drawn.keys().any(|(of, _)| *of == asset) {
+            return;
         }
-        self.textures.clear();
-        self.drawn.clear();
-        self.asked.clear();
+        let mut textures = std::mem::take(&mut self.textures);
+        let mut drawn = std::mem::take(&mut self.drawn);
+        textures.retain(|(of, _), _| *of != asset);
+        drawn.retain(|(of, _), _| *of != asset);
+        self.clear();
+        self.textures = textures;
+        self.drawn = drawn;
     }
 
     /// Makes textures of the pictures that came back, forgetting the least lately drawn ones past [`KEPT`].

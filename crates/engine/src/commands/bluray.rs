@@ -368,6 +368,60 @@ fn subtitles_of(item: &OutlineItem) -> &[OutlineStream] {
     &item.subtitles
 }
 
+/// Whether a timeline made of a playlist gets this audio stream: one DiscCraft reads, or takes out of the clips.
+fn comes_in(stream: &OutlineStream) -> bool {
+    readable(stream.coding)
+        || ((dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some())
+}
+
+/// The number (from 1) of `streams`' stream `number` (a player's, from 1) among those that `come`; `None` when it is
+/// none of them.
+fn track_number(
+    streams: &[OutlineStream],
+    number: u16,
+    come: impl Fn(&OutlineStream) -> bool,
+) -> Option<u8> {
+    let index = usize::from(number.checked_sub(1)?);
+    if !come(streams.get(index)?) {
+        return None;
+    }
+    u8::try_from(
+        streams
+            .iter()
+            .take(index + 1)
+            .filter(|one| come(one))
+            .count(),
+    )
+    .ok()
+}
+
+/// M6.1026: the audio track (from 1) that the timeline made of `outline` has for the playlist's audio stream `number`;
+/// `None` for one that is left out, and when the playlist has no other one to choose from.
+pub(crate) fn audio_track(outline: &Outline, number: u16) -> Option<u8> {
+    let streams = &item_of_streams(outline, audio_of)?.audio;
+    if streams.iter().filter(|stream| comes_in(stream)).count() < 2 {
+        return None;
+    }
+    track_number(streams, number, comes_in).filter(|track| usize::from(*track) <= MAX_AUDIO_TRACKS)
+}
+
+/// M6.1026: as [`audio_track`], the subtitle track for the subtitle stream `number`.
+pub(crate) fn subtitle_track(outline: &Outline, number: u16) -> Option<u8> {
+    let streams = &item_of_streams(outline, subtitles_of)?.subtitles;
+    track_number(streams, number, is_pg)
+        .filter(|track| usize::from(*track) <= super::timeline::MAX_SUBTITLE_TRACKS)
+}
+
+/// Whether the timeline made of `outline` has subtitles.
+pub(crate) fn has_subtitles(outline: &Outline) -> bool {
+    item_of_streams(outline, subtitles_of).is_some_and(|item| item.subtitles.iter().any(is_pg))
+}
+
+/// Whether a subtitle stream is one the import takes out of the clips.
+fn is_pg(stream: &OutlineStream) -> bool {
+    stream.coding == 0x90 && stream.pid.is_some()
+}
+
 /// `bluray.playlists`: the playlists of the disc at `path`, with their lengths, chapters, clips and languages.
 fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
@@ -417,7 +471,7 @@ fn run_playlists(_session: &mut Session, params: &Value) -> CommandResult {
 }
 
 /// 45 kHz units as frames of the disc's standard rate, to the nearest frame.
-fn frames_of(rate: FrameRate, units: u64) -> u32 {
+pub(crate) fn frames_of(rate: FrameRate, units: u64) -> u32 {
     let ticks = i64::try_from(units)
         .unwrap_or(i64::MAX / TICKS_PER_45K)
         .saturating_mul(TICKS_PER_45K);
@@ -771,10 +825,11 @@ pub(crate) fn import_playlist(
     let mut tracks: Vec<AudioTrack> = Vec::new();
     let mut left_out: Vec<String> = Vec::new();
     // M6.591: DTS streams are taken out of the clips (each a job); M6.736: the Dolby Digital of TrueHD ones too.
-    let mut taken_out: Vec<OutlineStream> = Vec::new();
+    // Each with how many of the sounds read here come before it (M6.1022).
+    let mut taken_out: Vec<(usize, OutlineStream)> = Vec::new();
     for (place, stream) in listed.iter().enumerate() {
         if (dts_core(stream.coding) || dolby_digital_in(stream.coding)) && stream.pid.is_some() {
-            taken_out.push(*stream);
+            taken_out.push((tracks.len(), *stream));
         } else if readable(stream.coding) && tracks.len() < MAX_AUDIO_TRACKS {
             let (track, missing) =
                 sound_track(&outline, (&layout, &clips), (place, stream), &mut numbers);
@@ -843,6 +898,9 @@ pub(crate) fn import_playlist(
     );
     left_out.extend(sound_left_out);
     jobs.splice(0..0, sound_jobs);
+    for job in &jobs {
+        session.making_file(&job.file);
+    }
     Ok(Imported {
         timeline,
         clips: clips.len(),
@@ -909,6 +967,10 @@ pub(crate) struct SubtitleJob {
     parts: Vec<disccraft_transcode::BdSubtitlePart>,
     /// Where the track starts on the timeline, in frames (M6.901: a Dolby Digital stream the first play items lack).
     start: u32,
+    /// Where a sound goes among the timeline's audio tracks (M6.1022): after so many of the tracks the import laid at
+    /// once, and after those of the files of the jobs before it.
+    place: usize,
+    after: Vec<PathBuf>,
 }
 
 impl SubtitleJob {
@@ -940,6 +1002,16 @@ impl SubtitleJob {
             ),
             ("parts", Value::from(parts)),
             ("start", Value::from(self.start)),
+            ("place", Value::from(self.place)),
+            (
+                "after",
+                Value::from(
+                    self.after
+                        .iter()
+                        .map(|file| file.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
         ])
     }
 
@@ -1003,6 +1075,24 @@ impl SubtitleJob {
                 .and_then(Value::as_u64)
                 .and_then(|start| u32::try_from(start).ok())
                 .unwrap_or(0),
+            // One from before M6.1022 has none: behind the timeline's tracks.
+            place: job
+                .get("place")
+                .and_then(Value::as_u64)
+                .and_then(|place| usize::try_from(place).ok())
+                .unwrap_or(usize::MAX),
+            after: job
+                .get("after")
+                .and_then(Value::as_array)
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .take(MAX_AUDIO_TRACKS)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 
@@ -1064,7 +1154,7 @@ fn subtitle_jobs(
         .unwrap_or_default();
     let kind = |stream: &OutlineStream| if stream.coding == 0x92 { "text" } else { "PG" };
     let mut left_out = Vec::new();
-    let folder = super::timeline::subtitle_folder(session);
+    let folder = session.subtitle_folder();
     let stem = job_stem(session, timeline);
     let mut room = session.project.timeline(timeline).map_or(0, |found| {
         super::timeline::MAX_SUBTITLE_TRACKS.saturating_sub(found.subtitles.len())
@@ -1086,7 +1176,13 @@ fn subtitle_jobs(
             .chars()
             .filter(char::is_ascii_alphanumeric)
             .collect();
-        let file = job_file(&folder, &format!("{stem}.{pid:04x}.{safe}"), "sup", &jobs);
+        let file = job_file(
+            session,
+            &folder,
+            &format!("{stem}.{pid:04x}.{safe}"),
+            "sup",
+            &jobs,
+        );
         jobs.push(SubtitleJob {
             kind: JobKind::Subtitle,
             timeline,
@@ -1100,6 +1196,8 @@ fn subtitle_jobs(
                 lists(&item.subtitles, pid, JobKind::Subtitle.streams())
             }),
             start: 0,
+            place: 0,
+            after: Vec::new(),
         });
     }
     (jobs, left_out)
@@ -1157,12 +1255,17 @@ fn sound_span(outline: &Outline, pid: u16, kind: JobKind) -> Result<usize, Optio
 
 /// The start of the names of the files a timeline's jobs write: its name in letters, digits and `-`.
 fn job_stem(session: &Session, timeline: TimelineId) -> String {
-    session
-        .project
-        .timeline(timeline)
-        .map(|found| found.name.clone())
-        .unwrap_or_default()
-        .chars()
+    file_stem(
+        session
+            .project
+            .timeline(timeline)
+            .map_or("", |found| found.name.as_str()),
+    )
+}
+
+/// `name` in letters, digits and `-`, for a file's name.
+pub(crate) fn file_stem(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' {
                 c
@@ -1175,8 +1278,14 @@ fn job_stem(session: &Session, timeline: TimelineId) -> String {
 }
 
 /// A file in `folder` named `base` and `extension` that no other file and no other job has (a project's earlier
-/// import, another unsaved project's).
-fn job_file(folder: &Path, base: &str, extension: &str, jobs: &[SubtitleJob]) -> PathBuf {
+/// import, also one whose files are not taken out yet, M6.1018).
+pub(crate) fn job_file(
+    session: &Session,
+    folder: &Path,
+    base: &str,
+    extension: &str,
+    jobs: &[SubtitleJob],
+) -> PathBuf {
     (1..100u32)
         .map(|n| {
             folder.join(if n == 1 {
@@ -1185,32 +1294,33 @@ fn job_file(folder: &Path, base: &str, extension: &str, jobs: &[SubtitleJob]) ->
                 format!("{base}-{n}.{extension}")
             })
         })
-        .find(|file| !file.exists() && jobs.iter().all(|job| job.file != *file))
+        .find(|file| !session.has_file(file) && jobs.iter().all(|job| job.file != *file))
         .unwrap_or_else(|| folder.join(format!("{base}.{extension}")))
 }
 
 /// M6.591: the playlist's DTS streams (`streams`, as its longest play item lists them) as jobs to take each one's core
 /// frames out of the play items' clips into a `.dts` beside the project (in the subtitles' folder), for an audio track
 /// in the disc's language; M6.736: and its Dolby TrueHD streams, each one's Dolby Digital frames into a `.ac3`. Those
-/// the timeline has no room for are left out. Gives the jobs and the streams left out.
+/// the timeline has no room for are left out. Each stream comes with how many of the timeline's tracks the disc lists
+/// before it (M6.1022). Gives the jobs and the streams left out.
 fn sound_jobs(
     session: &Session,
     timeline: TimelineId,
     (disc, outline): (&Disc, &Outline),
     (layout, rate): (&Layout, FrameRate),
-    streams: &[OutlineStream],
+    streams: &[(usize, OutlineStream)],
 ) -> (Vec<SubtitleJob>, Vec<String>) {
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<SubtitleJob> = Vec::new();
     let mut left_out = Vec::new();
     if streams.is_empty() {
         return (jobs, left_out);
     }
-    let folder = super::timeline::subtitle_folder(session);
+    let folder = session.subtitle_folder();
     let stem = job_stem(session, timeline);
     let mut room = session.project.timeline(timeline).map_or(0, |found| {
         MAX_AUDIO_TRACKS.saturating_sub(found.audio.len())
     });
-    for stream in streams {
+    for (place, stream) in streams {
         let language = stream.language_code();
         let name = stream_name(stream);
         let Some(pid) = stream.pid else {
@@ -1239,6 +1349,7 @@ fn sound_jobs(
             .filter(char::is_ascii_alphanumeric)
             .collect();
         let file = job_file(
+            session,
             &folder,
             &format!("{stem}.{pid:04x}.{safe}"),
             kind.name(),
@@ -1257,6 +1368,8 @@ fn sound_jobs(
                 lists(&item.audio, pid, kind.streams())
             }),
             start,
+            place: *place,
+            after: jobs.iter().map(|job| job.file.clone()).collect(),
         });
     }
     (jobs, left_out)
@@ -1267,24 +1380,47 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
     let missing = || format!("timeline {} does not exist", job.timeline.0);
     let found = session.project.timeline(job.timeline).ok_or_else(missing)?;
     // M6.591: a DTS stream's `.dts` (M6.736: a TrueHD stream's `.ac3`), as an audio track from the timeline's start.
+    // M6.1022: in the disc's order, its first sound first (a player plays the first; behind the others, a film whose
+    // main sound is DTS played its commentary).
     if job.kind != JobKind::Subtitle {
         if found.audio.len() >= MAX_AUDIO_TRACKS {
             return Err("the timeline has as many audio tracks as a disc takes".to_string());
         }
+        // M6.1016: where they are now, when the project was saved since.
+        let after: Vec<PathBuf> = job
+            .after
+            .iter()
+            .map(|file| session.place_of(file))
+            .collect();
+        let before = found
+            .audio
+            .iter()
+            .filter_map(|track| session.project.assets.get(&track.asset))
+            .filter(|asset| {
+                after
+                    .iter()
+                    .any(|file| same_file(Path::new(&asset.path), file))
+            })
+            .count();
+        let place = job.place.saturating_add(before).min(found.audio.len());
         let asset = session
             .project
             .add_asset(&job.file)
             .map_err(|error| error.to_string())?;
+        session.made_file(&job.file);
         let found = session
             .project
             .timeline_mut(job.timeline)
             .ok_or_else(missing)?;
-        found.audio.push(AudioTrack {
-            language: job.language.clone(),
-            start: job.start,
-            ..AudioTrack::of(asset)
-        });
-        return Ok((asset, found.audio.len().saturating_sub(1)));
+        found.audio.insert(
+            place.min(found.audio.len()),
+            AudioTrack {
+                language: job.language.clone(),
+                start: job.start,
+                ..AudioTrack::of(asset)
+            },
+        );
+        return Ok((asset, place));
     }
     if found.subtitles.len() >= super::timeline::MAX_SUBTITLE_TRACKS {
         return Err("the timeline has as many subtitle tracks as a disc takes".to_string());
@@ -1293,6 +1429,7 @@ fn add_taken(session: &mut Session, job: &SubtitleJob) -> Result<(AssetId, usize
         .project
         .add_asset(&job.file)
         .map_err(|error| error.to_string())?;
+    session.made_file(&job.file);
     let found = session
         .project
         .timeline_mut(job.timeline)

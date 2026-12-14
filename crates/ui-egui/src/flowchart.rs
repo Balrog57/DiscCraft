@@ -2808,7 +2808,7 @@ impl DiscCraftApp {
         // Where the bars scrolled to last frame.
         let scroll_to = Id::unique("flowchart_canvas_scroll_to");
         let mut area = ScrollArea::both()
-            .id_salt("flowchart_canvas")
+            .id_salt(crate::view_memory::key("flowchart_canvas"))
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         if let Some(to) = ui.data_mut(|data| data.remove_temp::<Vec2>(scroll_to)) {

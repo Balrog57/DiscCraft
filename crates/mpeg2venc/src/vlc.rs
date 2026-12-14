@@ -19,7 +19,7 @@ pub(crate) enum PType {
     Intra,
 }
 
-/// How a B-picture macroblock is predicted (13818-2 table B.4; the quantiser is never changed per macroblock).
+/// How a B-picture macroblock is predicted (13818-2 table B.4; a B picture's quantiser is never changed per macroblock).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BPrediction {
     /// From the past reference picture.
@@ -196,13 +196,17 @@ pub(crate) fn macroblock_address_increment(n: u8) -> Option<VlcCode> {
     lookup(&MACROBLOCK_ADDRESS_INCREMENT, n)
 }
 
-/// Return the P-picture macroblock type code.
-pub(crate) fn p_macroblock_type(kind: PType) -> VlcCode {
-    match kind {
-        PType::McCoded => (1, 1),
-        PType::NoMcCoded => (0b01, 2),
-        PType::McNotCoded => (0b001, 3),
-        PType::Intra => (0b00011, 5),
+/// Return the P-picture macroblock type code (13818-2 table B.3). M6.952: with `turns` (macroblock_quant) the
+/// macroblock has a quantiser_scale_code of its own; one with nothing coded has none.
+pub(crate) fn p_macroblock_type(kind: PType, turns: bool) -> VlcCode {
+    match (kind, turns) {
+        (PType::McCoded, false) => (1, 1),
+        (PType::McCoded, true) => (0b00010, 5),
+        (PType::NoMcCoded, false) => (0b01, 2),
+        (PType::NoMcCoded, true) => (0b00001, 5),
+        (PType::McNotCoded, _) => (0b001, 3),
+        (PType::Intra, false) => (0b00011, 5),
+        (PType::Intra, true) => (0b000001, 6),
     }
 }
 
@@ -268,9 +272,15 @@ pub(crate) fn write_macroblock_address_increment_after(writer: &mut BitWriter, s
     write_macroblock_address_increment(writer, u8::try_from(increment).unwrap_or(1));
 }
 
-/// Write a P-picture macroblock type code.
-pub(crate) fn write_p_macroblock_type(writer: &mut BitWriter, kind: PType) {
-    let code = p_macroblock_type(kind);
+/// Write an I-picture macroblock type code (13818-2 table B.2): with `turns` (macroblock_quant, M6.952) the macroblock
+/// has a quantiser_scale_code of its own.
+pub(crate) fn write_i_macroblock_type(writer: &mut BitWriter, turns: bool) {
+    writer.write_bits(1, if turns { 2 } else { 1 });
+}
+
+/// Write a P-picture macroblock type code ([`p_macroblock_type`]).
+pub(crate) fn write_p_macroblock_type(writer: &mut BitWriter, kind: PType, turns: bool) {
+    let code = p_macroblock_type(kind, turns);
     writer.write_bits(code.0, code.1);
 }
 
@@ -357,9 +367,11 @@ pub(crate) fn wrap_motion_delta(delta: i32, f_code: u8) -> i32 {
 
 /// Write an escape coefficient: `000001`, run, and 12-bit two's-complement level.
 pub(crate) fn write_escape_coefficient(writer: &mut BitWriter, run: u8, level: i32) {
-    writer.write_bits(0b000001, 6);
-    writer.write_bits(u32::from(run & 0x3F), 6);
-    writer.write_bits(level_to_twos_complement_12(level), 12);
+    let code = (0b000001 << 6) | u32::from(run & 0x3F);
+    writer.write_bits(
+        (code << 12) | (level_to_twos_complement_12(level) & 0xFFF),
+        24,
+    );
 }
 
 /// Write the end-of-block code.
@@ -393,10 +405,8 @@ pub(crate) fn write_coefficient(
         return;
     }
     match run_level_code(table, run, magnitude) {
-        Some((bits, len)) => {
-            writer.write_bits(bits, len);
-            writer.write_bits(sign, 1);
-        }
+        // The longest code has 16 bits.
+        Some((bits, len)) => writer.write_bits((bits << 1) | sign, len + 1),
         None => write_escape_coefficient(writer, run, level),
     }
 }
@@ -745,10 +755,13 @@ mod tests {
 
     fn p_macroblock_type_codes() -> Vec<VlcCode> {
         vec![
-            p_macroblock_type(PType::McCoded),
-            p_macroblock_type(PType::NoMcCoded),
-            p_macroblock_type(PType::McNotCoded),
-            p_macroblock_type(PType::Intra),
+            p_macroblock_type(PType::McCoded, false),
+            p_macroblock_type(PType::NoMcCoded, false),
+            p_macroblock_type(PType::McNotCoded, false),
+            p_macroblock_type(PType::Intra, false),
+            p_macroblock_type(PType::McCoded, true),
+            p_macroblock_type(PType::NoMcCoded, true),
+            p_macroblock_type(PType::Intra, true),
         ]
     }
 
@@ -789,7 +802,7 @@ mod tests {
         assert_eq!(macroblock_codes().len(), 33);
         assert_eq!(coded_block_pattern_codes().len(), 64);
         assert_eq!(motion_codes().len(), 33);
-        assert_eq!(p_macroblock_type_codes().len(), 4);
+        assert_eq!(p_macroblock_type_codes().len(), 7);
         assert_eq!(luma_dc_codes().len(), 12);
         assert_eq!(chroma_dc_codes().len(), 12);
     }
@@ -810,10 +823,13 @@ mod tests {
         assert_eq!(macroblock_address_increment(2), Some((0b011, 3)));
         assert_eq!(macroblock_address_increment(33), Some((0b00000011000, 11)));
 
-        assert_eq!(p_macroblock_type(PType::McCoded), (1, 1));
-        assert_eq!(p_macroblock_type(PType::NoMcCoded), (0b01, 2));
-        assert_eq!(p_macroblock_type(PType::McNotCoded), (0b001, 3));
-        assert_eq!(p_macroblock_type(PType::Intra), (0b00011, 5));
+        assert_eq!(p_macroblock_type(PType::McCoded, false), (1, 1));
+        assert_eq!(p_macroblock_type(PType::NoMcCoded, false), (0b01, 2));
+        assert_eq!(p_macroblock_type(PType::McNotCoded, false), (0b001, 3));
+        assert_eq!(p_macroblock_type(PType::Intra, false), (0b00011, 5));
+        assert_eq!(p_macroblock_type(PType::McCoded, true), (0b00010, 5));
+        assert_eq!(p_macroblock_type(PType::NoMcCoded, true), (0b00001, 5));
+        assert_eq!(p_macroblock_type(PType::Intra, true), (0b000001, 6));
 
         assert_eq!(coded_block_pattern(60), Some((0b111, 3)));
         assert_eq!(coded_block_pattern(0), Some((0b000000001, 9)));

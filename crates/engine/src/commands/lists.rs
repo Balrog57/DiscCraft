@@ -783,6 +783,9 @@ fn run_remove_slide(session: &mut Session, params: &Value) -> CommandResult {
 fn run_set_audio(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let asset = opt_u64(params, "asset")?;
+    if let Some(asset) = asset {
+        crate::undecoded::refuse_undecoded(&session.project, AssetId(asset), 0)?;
+    }
 
     let Some(slideshow) = session.project.slideshow_mut(id) else {
         return Err(format!("slideshow {id} does not exist"));
@@ -797,6 +800,7 @@ fn run_set_audio(session: &mut Session, params: &Value) -> CommandResult {
 fn run_add_audio_clip(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "slideshow")?;
     let asset = req_u64(params, "asset")?;
+    crate::undecoded::refuse_undecoded(&session.project, AssetId(asset), 0)?;
     let index = session
         .project
         .add_slideshow_audio(id, AssetId(asset))
@@ -1477,7 +1481,7 @@ mod tests {
             session
                 .project
                 .slideshow(slideshow)
-                .map(disccraft_project::Slideshow::held_slides)
+                .map(|show| show.held_slides(99))
         };
         assert_eq!(held(&session), Some(vec![false, false, false]));
         session.execute(

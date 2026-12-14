@@ -22,8 +22,8 @@ mod timing;
 
 pub use rle::{rle_decode, rle_encode};
 pub use segment::{
-    Composition, CompositionObject, PaletteEntry, Window, end, entry_to_rgba, name_frame_rate, ods,
-    pcs, pds, rgba_to_entry, wds,
+    Composition, CompositionObject, PaletteEntry, Window, end, entry_to_rgba, name_frame_rate,
+    number_compositions, ods, pcs, pds, rgba_to_entry, wds,
 };
 pub use timing::time_display_sets;
 
@@ -76,6 +76,15 @@ pub struct TimedSegment {
     pub data: Vec<u8>,
 }
 
+/// M6.943: the colours of a subtitle from a time on ([`encode_changing_subtitles`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteStep {
+    /// From when on, in 90 kHz units: after the subtitle's start and before its end.
+    pub at: u64,
+    /// Its palette from then on: each entry it shows.
+    pub palette: Vec<PaletteEntry>,
+}
+
 fn err(message: &str) -> PgsError {
     PgsError(message.to_string())
 }
@@ -123,6 +132,37 @@ fn validate_geometry(sub: &Subtitle, video_width: u16, video_height: u16) -> Res
     Ok(())
 }
 
+/// The one object that shows `sub`.
+fn shown_object(sub: &Subtitle) -> CompositionObject {
+    CompositionObject {
+        object_id: 0,
+        window_id: 0,
+        x: sub.x,
+        y: sub.y,
+        forced: sub.forced,
+    }
+}
+
+/// M6.943: the display set that gives `sub` the colours of `step`, its palette's version `version`.
+fn step_set(
+    sub: &Subtitle,
+    step: &PaletteStep,
+    (number, version): (u16, u8),
+    (width, height): (u16, u16),
+) -> Result<Vec<TimedSegment>, PgsError> {
+    let composition = Composition {
+        width,
+        height,
+        number,
+        state: 0x00,
+        palette_update: true,
+        palette_id: 0,
+        objects: vec![shown_object(sub)],
+    };
+    let segments = vec![pcs(&composition)?, pds(0, version, &step.palette)?, end()];
+    Ok(timed_segments(step.at, segments))
+}
+
 fn start_set(
     sub: &Subtitle,
     number: u16,
@@ -131,21 +171,14 @@ fn start_set(
 ) -> Result<Vec<TimedSegment>, PgsError> {
     let rle = rle_encode(sub.width, sub.height, &sub.pixels)?;
 
-    let objects = vec![CompositionObject {
-        object_id: 0,
-        window_id: 0,
-        x: sub.x,
-        y: sub.y,
-        forced: sub.forced,
-    }];
-
     let composition = Composition {
         width: video_width,
         height: video_height,
         number,
         state: 0x80,
+        palette_update: false,
         palette_id: 0,
-        objects,
+        objects: vec![shown_object(sub)],
     };
 
     let window = Window {
@@ -177,6 +210,7 @@ fn end_set(
         height: video_height,
         number,
         state: 0x00,
+        palette_update: false,
         palette_id: 0,
         objects: Vec::new(),
     };
@@ -205,11 +239,44 @@ pub fn encode_subtitles(
     video_width: u16,
     video_height: u16,
 ) -> Result<Vec<TimedSegment>, PgsError> {
+    encode(
+        subtitles.iter().map(|one| (one, &[][..])),
+        video_width,
+        video_height,
+    )
+}
+
+/// M6.943: [`encode_subtitles`] of subtitles that change their colours while they are up (they fade), each with its steps
+/// in their order: at each a display set PCS (normal state, the palette alone changes, the same object) + PDS (palette 0,
+/// its next version) + END. The picture is not sent again.
+///
+/// # Errors
+///
+/// As [`encode_subtitles`], and when a step is not after the one before it or not while its subtitle is up.
+pub fn encode_changing_subtitles(
+    subtitles: &[(Subtitle, Vec<PaletteStep>)],
+    video_width: u16,
+    video_height: u16,
+) -> Result<Vec<TimedSegment>, PgsError> {
+    encode(
+        subtitles.iter().map(|(one, steps)| (one, steps.as_slice())),
+        video_width,
+        video_height,
+    )
+}
+
+/// [`encode_changing_subtitles`] of `subtitles`, each with its steps.
+fn encode<'a>(
+    subtitles: impl Iterator<Item = (&'a Subtitle, &'a [PaletteStep])>,
+    video_width: u16,
+    video_height: u16,
+) -> Result<Vec<TimedSegment>, PgsError> {
+    let mut subtitles = subtitles.peekable();
     let mut output = Vec::new();
     let mut previous_end: Option<u64> = None;
     let mut number = 0u16;
 
-    for (index, sub) in subtitles.iter().enumerate() {
+    while let Some((sub, steps)) = subtitles.next() {
         check_subtitle_order(sub, previous_end)?;
         validate_geometry(sub, video_width, video_height)?;
 
@@ -217,8 +284,27 @@ pub fn encode_subtitles(
         output.append(&mut start);
         number = number.wrapping_add(1);
 
-        let next = subtitles.get(index.saturating_add(1));
-        if next.is_none_or(|next| next.start != sub.end) {
+        let mut before = sub.start;
+        for (version, step) in (1_u64..).zip(steps) {
+            if step.at <= before || step.at >= sub.end {
+                return Err(err("subtitle changes out of its time"));
+            }
+            before = step.at;
+            // The version counts the palettes of the epoch, in 8 bits.
+            let version = (version & 0xFF) as u8;
+            output.extend(step_set(
+                sub,
+                step,
+                (number, version),
+                (video_width, video_height),
+            )?);
+            number = number.wrapping_add(1);
+        }
+
+        if subtitles
+            .peek()
+            .is_none_or(|(next, _)| next.start != sub.end)
+        {
             let mut end = end_set(sub, number, video_width, video_height)?;
             output.append(&mut end);
             number = number.wrapping_add(1);
@@ -252,7 +338,10 @@ pub fn to_sup(segments: &[TimedSegment]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PaletteEntry, Subtitle, TimedSegment, encode_subtitles, to_sup};
+    use super::{
+        PaletteEntry, PaletteStep, Subtitle, TimedSegment, encode_changing_subtitles,
+        encode_subtitles, to_sup,
+    };
 
     fn sample_subtitle(start: u64, end: u64) -> Subtitle {
         Subtitle {
@@ -316,6 +405,67 @@ mod tests {
                 (0x80, 200, None),
             ]
         );
+    }
+
+    /// M6.943: a subtitle that changes its colours while it is up sends its palette again, not its picture; the player is
+    /// told that nothing else changes (palette_update_flag, the byte behind the composition state).
+    #[test]
+    fn a_subtitle_changes_its_palette_while_it_is_up() {
+        let step = |at: u64, alpha: u8| PaletteStep {
+            at,
+            palette: vec![PaletteEntry {
+                id: 0,
+                y: 16,
+                cr: 128,
+                cb: 128,
+                alpha,
+            }],
+        };
+        let fading = |steps: Vec<PaletteStep>| {
+            encode_changing_subtitles(
+                &[
+                    (sample_subtitle(0, 100), steps),
+                    (sample_subtitle(100, 200), Vec::new()),
+                ],
+                4,
+                4,
+            )
+        };
+        let segments = fading(vec![step(40, 128), step(70, 0)]).unwrap();
+        assert_eq!(
+            listed(&segments)[5..12],
+            [
+                (0x16, 40, Some(1)),
+                (0x14, 40, None),
+                (0x80, 40, None),
+                (0x16, 70, Some(2)),
+                (0x14, 70, None),
+                (0x80, 70, None),
+                (0x16, 100, Some(3)),
+            ]
+        );
+        // The state, the flag, the palette and the count of objects of each composition.
+        let compositions: Vec<&[u8]> = segments
+            .iter()
+            .filter(|segment| segment.data.first() == Some(&0x16))
+            .map(|segment| &segment.data[10..14])
+            .collect();
+        assert_eq!(
+            compositions,
+            [
+                [0x80, 0x00, 0, 1],
+                [0x00, 0x80, 0, 1],
+                [0x00, 0x80, 0, 1],
+                [0x80, 0x00, 0, 1],
+                [0x00, 0x00, 0, 0],
+            ]
+        );
+        // The palette, its version and the entry's contrast.
+        assert_eq!(segments[6].data[3..], [0, 1, 0, 16, 128, 128, 128]);
+        assert_eq!(segments[9].data[3..], [0, 2, 0, 16, 128, 128, 0]);
+        for steps in [vec![step(0, 1)], vec![step(100, 1)], vec![step(50, 1); 2]] {
+            assert!(fading(steps).is_err());
+        }
     }
 
     // M6.805: two display sets at the same time (one that clears the screen, one that fills it) would leave it to

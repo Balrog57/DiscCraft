@@ -604,6 +604,13 @@ impl AssetKind {
         }
     }
 
+    /// Whether the file at `path` can take the place of one of this kind: it is of the same one, or (M6.1044) this is sound
+    /// and the file's container is one made for video, which may hold sound alone (its first bytes do not say).
+    pub(crate) fn may_be(self, path: &Path) -> bool {
+        let found = Self::of_file(path);
+        found == self || (self == AssetKind::Audio && found == AssetKind::Video)
+    }
+
     /// Guess an asset kind from a file extension.
     pub fn guess_from_path(path: &Path) -> Self {
         let ext = path
@@ -618,20 +625,28 @@ impl AssetKind {
             | Some("dv") | Some("dif")
             // Ogg video: Theora (M6.567). Old mobile phones' 3GP (H.263, M6.563; its name, M6.568).
             | Some("ogv") | Some("3gp") | Some("3g2")
+            // The names of camcorders (`.mod`, `.tod`) and DVD recorders (`.vro`), and others of the same containers
+            // (M6.1044).
+            | Some("mod") | Some("tod") | Some("vro") | Some("mpe") | Some("m2p") | Some("qt") | Some("f4v")
             // EffectCraft compositions are rendered to video.
             | Some("ecproj") => {
                 AssetKind::Video
             }
             Some("wav") | Some("ac3") | Some("dts") | Some("aif") | Some("aiff") | Some("mp3") | Some("mpa")
-            | Some("m4a")
+            // (`.m4b`: audiobooks, M6.1044.)
+            | Some("m4a") | Some("m4b")
             // Dolby Digital Plus (M6.565), heard through craft-audio's E-AC-3 decoder and converted for a disc.
             | Some("eac3") | Some("ec3")
+            // DTS-HD, whose core goes on the disc (M6.1073).
+            | Some("dtshd") | Some("dtsma")
             // SoundCraft sessions are mixed down to audio.
             | Some("flac") | Some("scraft")
             // More sound files a tester may have: all go through the same decoders.
             | Some("aac") | Some("mka") | Some("mp2") | Some("ogg") | Some("oga") | Some("opus")
             // Apple's Core Audio Format (M6.825).
             | Some("caf")
+            // AIFF-C, Wave64, and NeXT's and Sun's .au / .snd (M6.961).
+            | Some("aifc") | Some("w64") | Some("au") | Some("snd")
             => AssetKind::Audio,
             Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => AssetKind::Image,
             // Subtitle files; a .txt is read as a timecoded subtitle script. VobSub (.idx, with its .sub) and PGS
@@ -1693,6 +1708,25 @@ impl Timeline {
         self.video_trims.get(clip).copied().unwrap_or_default()
     }
 
+    /// M6.990: how many of the clips from `clip` on are one part of one file, each going on from the frame the one before
+    /// it ends on without a gap between them (a clip cut in two, and the two side by side), and what that part is.
+    pub fn video_stretch(&self, clip: usize) -> (usize, ClipTrim) {
+        let mut trim = self.video_trim(clip);
+        let videos = self.videos();
+        let video = videos.get(clip);
+        let next = videos.iter().enumerate().skip(clip).skip(1);
+        let mut count = 1;
+        for (next, _) in next.take_while(|(_, next)| Some(*next) == video) {
+            let follows = self.video_trim(next);
+            if trim.end != Some(follows.start) || self.video_gap(next) > 0 {
+                break;
+            }
+            trim.end = follows.end;
+            count += 1;
+        }
+        (count, trim)
+    }
+
     /// The frames of empty track in front of clip `clip` (0 = the first).
     pub fn video_gap(&self, clip: usize) -> u32 {
         self.video_gaps.get(clip).copied().unwrap_or(0)
@@ -1780,6 +1814,12 @@ pub struct Project {
     /// not say so, they go on for as long as the file's sound, and what is behind them moves up when it is opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ends_with_pictures: bool,
+    /// The files that were gone when the project was opened in another folder than it was saved in, neither where they
+    /// were nor beside it as they were (M6.967): their paths, and where they stood from the project's folder. A save
+    /// writes those places again ([`crate::save`]), so that the files are found once they are brought along. In the
+    /// autosaved copy too, not in a project file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lost_places: BTreeMap<String, String>,
     /// The language of the words DiscCraft makes up for the project (default names, a chapter index's Previous /
     /// Next, a menu's PSD layers): the display language, which the session sets (M6.433). Not saved.
     #[serde(skip)]
@@ -1877,6 +1917,7 @@ impl Default for Project {
             next_id: 1,
             counts_last_pictures: true,
             ends_with_pictures: true,
+            lost_places: BTreeMap::new(),
             words: crate::Words::default(),
         }
     }
@@ -1942,12 +1983,11 @@ impl Project {
             )));
         }
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let kind = AssetKind::of_file(&absolute);
         let asset = self
             .assets
             .get_mut(&id)
             .ok_or_else(|| ProjectError::Invalid("asset does not exist".to_string()))?;
-        if kind != asset.kind {
+        if !asset.kind.may_be(&absolute) {
             return Err(ProjectError::Invalid(
                 "the new file must be the same kind of media".to_string(),
             ));
@@ -2914,7 +2954,8 @@ mod tests {
         use std::path::Path;
         for name in [
             "a.wav", "a.ac3", "a.dts", "a.mp3", "a.AAC", "a.m4a", "a.mka", "a.mp2", "a.ogg",
-            "a.oga", "a.opus", "a.flac", "a.aiff", "a.caf", "a.eac3", "a.EC3",
+            "a.oga", "a.opus", "a.flac", "a.aiff", "a.caf", "a.eac3", "a.EC3", "a.aifc", "a.w64",
+            "a.au", "a.snd", "a.dtshd", "a.DTSMA",
         ] {
             assert_eq!(
                 AssetKind::guess_from_path(Path::new(name)),

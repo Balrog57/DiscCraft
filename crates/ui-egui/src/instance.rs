@@ -86,6 +86,8 @@ fn hand_off_in(dir: &RuntimeDir, path: Option<&Path>, own: u32, allow: impl Fn(u
 pub(crate) struct Instance {
     server: Option<Server>,
     requests: Receiver<Request>,
+    /// Requests seen while the window was hidden, for its next pass ([`Self::waits`]).
+    seen: Vec<Request>,
 }
 
 impl Instance {
@@ -121,6 +123,7 @@ impl Instance {
             Ok(server) => Some(Self {
                 server: Some(server),
                 requests,
+                seen: Vec::new(),
             }),
             Err(error) => {
                 crate::help::log(&format!(
@@ -132,8 +135,16 @@ impl Instance {
     }
 
     /// The requests that came since the last pass.
-    pub(crate) fn take(&self) -> Vec<Request> {
-        self.requests.try_iter().collect()
+    pub(crate) fn take(&mut self) -> Vec<Request> {
+        let mut requests = std::mem::take(&mut self.seen);
+        requests.extend(self.requests.try_iter());
+        requests
+    }
+
+    /// Whether a later launch asked for something (kept for [`Self::take`]).
+    pub(crate) fn waits(&mut self) -> bool {
+        self.seen.extend(self.requests.try_iter());
+        !self.seen.is_empty()
     }
 }
 
@@ -153,19 +164,30 @@ impl crate::app::DiscCraftApp {
     }
 
     /// The requests later launches made since the last pass: the window comes to the front, and a file they named
-    /// opens as a recent project does (after the question about unsaved changes).
+    /// opens as a recent project does (after the question about unsaved changes). The project that is open already stays
+    /// as it is (M6.1000: it was read again, without its undo steps, or asked to be saved first).
     pub(crate) fn answer_later_launches(&mut self, ctx: &egui::Context) {
-        let requests = match &self.instance {
+        let requests = match &mut self.instance {
             Some(instance) => instance.take(),
             None => return,
         };
         for request in requests {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            if let Some(path) = request.open {
+            crate::hidden_window::come_forward(ctx);
+            if let Some(path) = request.open
+                && !self.is_open(&path)
+            {
                 self.confirm_or_run(ctx, crate::confirm::PendingAction::OpenRecent(path));
             }
         }
+    }
+
+    /// Whether `path` is the project in the window (by the file, however its path is written).
+    fn is_open(&self, path: &Path) -> bool {
+        let same = |open: &Path| match (open.canonicalize(), path.canonicalize()) {
+            (Ok(open), Ok(path)) => open == path,
+            _ => false,
+        };
+        self.session.path.as_deref().is_some_and(same)
     }
 }
 
@@ -240,7 +262,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// The requests of `instance`, waiting a moment for them: the server takes `app.activate` on its own threads.
-    fn requests(instance: &Instance) -> Vec<Request> {
+    fn requests(instance: &mut Instance) -> Vec<Request> {
         for _ in 0..100 {
             let taken = instance.take();
             if !taken.is_empty() {
@@ -275,11 +297,11 @@ mod tests {
         ));
 
         let ctx = egui::Context::default();
-        let instance = Instance::serve_in(dir.clone(), &ctx).unwrap();
+        let mut instance = Instance::serve_in(dir.clone(), &ctx).unwrap();
         let project = folder.join("Project.dcproj");
         assert!(hand_off_in(&dir, Some(&project), later, allow));
         assert_eq!(
-            requests(&instance),
+            requests(&mut instance),
             [Request {
                 open: Some(project.clone())
             }]
@@ -295,7 +317,7 @@ mod tests {
         ));
         let expected = std::env::current_dir().unwrap().join("Relative.dcproj");
         assert_eq!(
-            requests(&instance),
+            requests(&mut instance),
             [Request {
                 open: Some(expected)
             }]
@@ -303,7 +325,7 @@ mod tests {
 
         // Without a file: only to the front.
         assert!(hand_off_in(&dir, None, later, allow));
-        assert_eq!(requests(&instance), [Request { open: None }]);
+        assert_eq!(requests(&mut instance), [Request { open: None }]);
 
         // A launch never hands off to itself.
         assert!(!hand_off_in(
@@ -313,6 +335,43 @@ mod tests {
             allow
         ));
         assert!(instance.take().is_empty());
+
+        // M6.1000: in DiscCraft's window. Minimized, it has no pass of its own: it comes forward, and the project opens
+        // with its next pass.
+        let mut window = crate::ui_test::Window::new();
+        let film = folder.join("Film.dcproj");
+        let _ = window.run("file.saveAs", serde_json::json!({ "path": film }));
+        let _ = window.run("file.saveAs", serde_json::json!({ "path": project }));
+        let _ = window.run("menu.create", serde_json::json!({ "name": "Kept" }));
+        window.app.instance = Some(instance);
+        let later_opens = |window: &mut crate::ui_test::Window, path: &std::path::Path| {
+            assert!(hand_off_in(&dir, Some(path), later, allow));
+            let mut commands = Vec::new();
+            for _ in 0..100 {
+                commands = window.hidden_pass();
+                if !commands.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let _ = window.settle();
+            commands
+        };
+        // The project that is open stays, with its unsaved change and its undo step.
+        let spelt = folder.join(".").join("Project.dcproj");
+        let forward = [
+            egui::ViewportCommand::Minimized(false),
+            egui::ViewportCommand::Focus,
+        ];
+        assert_eq!(later_opens(&mut window, &spelt), forward);
+        assert!(window.app.pending_action.is_none(), "asked to save it");
+        assert!(window.app.session.dirty && window.app.session.can_undo());
+        // Another one: after the question about the changes.
+        assert_eq!(later_opens(&mut window, &film), forward);
+        assert!(window.app.pending_action.is_some());
+        let _ = window.click(crate::i18n::tl!("No"));
+        assert_eq!(window.app.session.path.as_deref(), Some(film.as_path()));
+        let instance = window.app.instance.take();
 
         // Gone: the next launch starts by itself.
         drop(instance);

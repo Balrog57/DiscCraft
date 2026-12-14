@@ -22,6 +22,10 @@ const SEQ_END: [u8; 4] = [0x00, 0x00, 0x01, 0xB7];
 const AC3_SUBHEADER_LEN: usize = 4;
 /// LPCM private stream subheader length.
 const LPCM_SUBHEADER_LEN: usize = 7;
+/// The first access unit pointer of every LPCM packet (M6.911): counted from the pointer's last byte, over the three
+/// bytes LPCM has behind it (the frame number, the word length and channels, the dynamic range), to the first frame,
+/// with which the samples start.
+const LPCM_FIRST_FRAME: u16 = 4;
 /// PES optional header length for PTS only.
 const AUDIO_HDR_LEN: usize = 5;
 /// PES optional header length for PTS only.
@@ -38,7 +42,7 @@ const PES_FLAGS_NONE: u8 = 0x00;
 const AC3_DATA_CAPACITY: usize =
     SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - AUDIO_HDR_LEN - AC3_SUBHEADER_LEN;
 /// Maximum LPCM sample bytes in one pack.
-const LPCM_DATA_CAPACITY: usize =
+pub(crate) const LPCM_DATA_CAPACITY: usize =
     SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - AUDIO_HDR_LEN - LPCM_SUBHEADER_LEN;
 /// Maximum video elementary data bytes in one pack with no PES optional header.
 pub(crate) const VIDEO_NO_HDR_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE;
@@ -56,9 +60,18 @@ const SUB_FIRST_CAPACITY: usize =
 /// Maximum subpicture SPU bytes in a continuation PES packet without PTS.
 const SUB_CONT_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - SUB_ID_LEN;
 
+/// How long before it is decoded a video pack is sent at the most (27 MHz, 0.9 s; M6.912): data may stay in the
+/// decoder's buffer for a second (ITU-T H.222.0 2.5.2.3), except for still pictures.
+const VIDEO_LONGEST_WAIT: i64 = 24_300_000;
+
+/// What the decoder's buffer (P-STD) of a sound stream takes of it: of private stream 1 58 KiB, without the substream
+/// headers of the packets in it (7 bytes each), and of MPEG audio 4 KiB.
+const PRIVATE_AUDIO_BUFFER: usize = 58 * 1024 - 256;
+const MPEG_AUDIO_BUFFER: usize = 4 * 1024;
+
 /// The video packs in the decoder's buffer (P-STD), so video can be sent ahead of time without overflowing it: each
 /// pack counted whole, until the decoding time (27 MHz) of the picture its first byte belongs to.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VideoBuffer {
     packs: std::collections::VecDeque<i64>,
 }
@@ -132,10 +145,11 @@ enum AudioKind<'a> {
 /// The stream id of the first MPEG audio stream.
 const MPEG_AUDIO_STREAM_ID: u8 = 0xC0;
 /// Maximum MPEG audio elementary data bytes in one pack.
-const MPEG_AUDIO_DATA_CAPACITY: usize = SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - AUDIO_HDR_LEN;
+pub(crate) const MPEG_AUDIO_DATA_CAPACITY: usize =
+    SECTOR - PACK_HEADER_LEN - PES_HEADER_BASE - AUDIO_HDR_LEN;
 
 /// Scheduler state for one audio stream.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct AudioState<'a> {
     /// Audio source kind.
     kind: AudioKind<'a>,
@@ -145,10 +159,12 @@ pub(crate) struct AudioState<'a> {
     next_byte: usize,
     /// Audio start PTS in 27 MHz units.
     start_pts: i64,
+    /// A pack of the stream has been sent: the first one tells the decoder's buffer size.
+    started: bool,
 }
 
 /// Scheduler state for one subpicture stream.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SubpictureState<'a> {
     /// Subpicture units for this stream.
     units: &'a [SubpictureUnit],
@@ -156,6 +172,10 @@ pub(crate) struct SubpictureState<'a> {
     next_unit: usize,
     /// Bytes already emitted from the current unit.
     offset: usize,
+    /// A pack of the stream has been sent: the first one tells the decoder's buffer size.
+    started: bool,
+    /// For each unit sent, the NAV pack's sector of the VOBU its first pack is in.
+    pub(crate) starts: Vec<u32>,
 }
 
 /// Candidate stream for the next pack.
@@ -174,8 +194,6 @@ enum Candidate {
 struct VideoPlan {
     /// Payload length in bytes.
     payload_len: usize,
-    /// PES optional header length.
-    header_data_len: usize,
     /// PES flags2 byte.
     flags2: u8,
     /// PES optional header bytes.
@@ -210,6 +228,7 @@ pub(crate) fn init_audio_states<'a>(input: &MuxInput<'a>) -> Result<Vec<AudioSta
                     next_frame: 0,
                     next_byte: 0,
                     start_pts: input.audio_start_pts,
+                    started: false,
                 });
             }
             AudioSource::Dts { stream, data } => {
@@ -222,6 +241,7 @@ pub(crate) fn init_audio_states<'a>(input: &MuxInput<'a>) -> Result<Vec<AudioSta
                     next_frame: 0,
                     next_byte: 0,
                     start_pts: input.audio_start_pts,
+                    started: false,
                 });
             }
             AudioSource::Mpeg { stream, data } => {
@@ -233,6 +253,7 @@ pub(crate) fn init_audio_states<'a>(input: &MuxInput<'a>) -> Result<Vec<AudioSta
                     next_frame: 0,
                     next_byte: 0,
                     start_pts: input.audio_start_pts,
+                    started: false,
                 });
             }
             AudioSource::Lpcm(lpcm) => {
@@ -244,6 +265,7 @@ pub(crate) fn init_audio_states<'a>(input: &MuxInput<'a>) -> Result<Vec<AudioSta
                     next_frame: 0,
                     next_byte: 0,
                     start_pts: input.audio_start_pts,
+                    started: false,
                 });
             }
         }
@@ -266,6 +288,8 @@ pub(crate) fn init_subpicture_states<'a>(
             units,
             next_unit: 0,
             offset: 0,
+            started: false,
+            starts: Vec::new(),
         });
     }
 
@@ -292,7 +316,15 @@ fn validate_subpicture_units(units: &[SubpictureUnit]) -> Result<(), MuxError> {
     Ok(())
 }
 
-/// Mux one VOBU: placeholder NAV pack, then scheduled data packs.
+/// Whether one of the streams has a buffer in the decoder that is smaller than what is usually sent ahead of it.
+pub(crate) fn has_small_buffer(audio_states: &[AudioState<'_>]) -> bool {
+    audio_states
+        .iter()
+        .any(|audio| audio.small_buffer().is_some())
+}
+
+/// Mux one VOBU: placeholder NAV pack, then scheduled data packs. With `keep`, sound is not sent before its decoder's
+/// buffer has room for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mux_vobu(
     input: &MuxInput<'_>,
@@ -311,6 +343,7 @@ pub(crate) fn mux_vobu(
     rem: i128,
     first_nav: bool,
     video_buffer: &mut VideoBuffer,
+    keep: bool,
 ) -> Result<(VobuRecord, u32, i128, i128), MuxError> {
     let _ = cell_id;
     let gop = gops.get(gop_idx).ok_or_else(|| invalid("missing GOP"))?;
@@ -336,7 +369,6 @@ pub(crate) fn mux_vobu(
     };
     let mut ref_last = [None, None, None];
     let mut first_audio = [None; 8];
-    let mut first_subpicture = [None; SUBPICTURE_COUNT];
 
     let seq_end_len = if append_seq_end { SEQ_END.len() } else { 0 };
     let total_payload_len = gop
@@ -344,25 +376,35 @@ pub(crate) fn mux_vobu(
         .checked_add(seq_end_len)
         .ok_or_else(|| invalid("GOP payload overflow"))?;
 
-    while let Some((candidate, deadline)) = choose_candidate(
-        gop,
-        input.video,
-        &state,
-        total_payload_len,
-        audio_states,
-        subpicture_states,
-        next_gop_dts,
-    )? {
-        let (scr, new_rem) = match candidate {
-            Candidate::Video => {
-                let (earliest, _) = pack::next_scr(prev_scr, rem, None)?;
-                let room = video_buffer.room_at(earliest);
-                let timed = pack::next_video_scr(prev_scr, rem, deadline, room)?;
-                video_buffer.push(deadline);
-                timed
-            }
-            _ => pack::next_scr(prev_scr, rem, Some(deadline))?,
+    loop {
+        let (now, _) = pack::next_scr(prev_scr, rem, None)?;
+        let Some(chosen) = choose_candidate(
+            gop,
+            input.video,
+            &state,
+            total_payload_len,
+            audio_states,
+            subpicture_states,
+            next_gop_dts,
+            video_buffer,
+            (now, keep),
+        )?
+        else {
+            break;
         };
+        let Chosen {
+            candidate,
+            deadline,
+            ready,
+        } = chosen;
+        let what = match candidate {
+            Candidate::Video => {
+                video_buffer.push(deadline);
+                "video"
+            }
+            _ => "audio or subtitle",
+        };
+        let (scr, new_rem) = pack::timed_scr(what, prev_scr, rem, deadline, ready)?;
         let sector_idx = total_sectors;
         let mut sector = [0u8; SECTOR];
 
@@ -372,6 +414,7 @@ pub(crate) fn mux_vobu(
             sector_idx,
             gop,
             input,
+            first_nav,
             &mut state,
             total_payload_len,
             append_seq_end,
@@ -379,7 +422,7 @@ pub(crate) fn mux_vobu(
             subpicture_states,
             &mut ref_last,
             &mut first_audio,
-            &mut first_subpicture,
+            nav_sector,
             &mut sector,
         )?;
 
@@ -394,10 +437,14 @@ pub(crate) fn mux_vobu(
 
     let s_ptm = u32_from_i64(to_90k(gop.display_start))?;
     let next_gop = gop_idx.checked_add(1).and_then(|idx| gops.get(idx));
-    let e_ptm = if let Some(next) = next_gop {
-        u32_from_i64(to_90k(next.display_start))?
-    } else {
-        u32_from_i64(to_90k(gop.display_end))?
+    let picture_end = match next_gop {
+        Some(next) => u32_from_i64(to_90k(next.display_start))?,
+        None => u32_from_i64(to_90k(gop.display_end))?,
+    };
+    // Where the last one has less than 0.4 s of pictures, the last picture is held to fill them (M6.948).
+    let e_ptm = match next_gop {
+        Some(_) => picture_end,
+        None => picture_end.max(super::after_shortest_vobu(s_ptm, input.ntsc)?),
     };
 
     let info = VobuInfo {
@@ -412,14 +459,26 @@ pub(crate) fn mux_vobu(
         nav_scr,
         ref_last,
         first_audio,
-        first_subpicture,
         cell_start_ptm,
+        picture_end,
     };
 
     Ok((record, total_sectors, prev_scr, rem))
 }
 
-/// Choose the next stream to emit and its deadline.
+/// The stream the next pack is of.
+#[derive(Debug)]
+struct Chosen {
+    candidate: Candidate,
+    /// When the pack must be in (27 MHz).
+    deadline: i64,
+    /// When it may be sent at the earliest.
+    ready: i128,
+}
+
+/// Choose the next stream to emit: the one that is due first. Sound that its decoder's buffer has no room for yet
+/// (`now`, if that is to be `keep`t to; M6.919) lets the others go before it meanwhile.
+#[allow(clippy::too_many_arguments)]
 fn choose_candidate(
     gop: &GopInfo,
     video: &VideoStream,
@@ -428,11 +487,14 @@ fn choose_candidate(
     audio_states: &[AudioState<'_>],
     subpicture_states: &[SubpictureState<'_>],
     next_gop_dts: Option<i64>,
-) -> Result<Option<(Candidate, i64)>, MuxError> {
+    video_buffer: &mut VideoBuffer,
+    (now, keep): (i128, bool),
+) -> Result<Option<Chosen>, MuxError> {
     let mut best = video_deadline(gop, video, state, total_payload_len)?
         .map(|deadline| (Candidate::Video, deadline));
 
-    if let Some(candidate) = choose_audio(audio_states, next_gop_dts)?
+    let (audio, waiting) = choose_audio(audio_states, next_gop_dts, (now, keep))?;
+    if let Some(candidate) = audio
         && better_deadline(&best, candidate.1)
     {
         best = Some(candidate);
@@ -444,30 +506,61 @@ fn choose_candidate(
         best = Some(candidate);
     }
 
-    Ok(best)
+    let best = best.map(|(candidate, deadline)| {
+        let ready = match candidate {
+            Candidate::Video => video_buffer
+                .room_at(now)
+                .max(i128::from(video_earliest(gop, video, state, deadline))),
+            _ => i128::from(deadline) - pack::LEAD,
+        };
+        Chosen {
+            candidate,
+            deadline,
+            ready,
+        }
+    });
+    Ok(match (best, waiting) {
+        (Some(best), Some(waiting)) if waiting.ready < best.ready => Some(waiting),
+        (None, waiting) => waiting,
+        (best, _) => best,
+    })
 }
 
-/// Choose the best audio candidate.
+/// Choose the best audio candidate, and beside it the first of those whose buffer has no room `now`.
 fn choose_audio(
     audio_states: &[AudioState<'_>],
     next_gop_dts: Option<i64>,
-) -> Result<Option<(Candidate, i64)>, MuxError> {
+    (now, keep): (i128, bool),
+) -> Result<(Option<(Candidate, i64)>, Option<Chosen>), MuxError> {
     let mut best: Option<(Candidate, i64)> = None;
+    let mut waiting: Option<Chosen> = None;
 
     for (idx, audio) in audio_states.iter().enumerate() {
         if audio.remaining_frames()? == 0 {
             continue;
         }
         let pts = audio.next_pts()?;
-        if !audio_eligible(pts, next_gop_dts) {
+        let usual = i128::from(pts) - pack::LEAD;
+        let room = if keep { audio.room_at()? } else { None };
+        let ready = room.map_or(usual, i128::from).max(usual);
+        // (What waits for longer than the next VOBU can goes with that one.)
+        if next_gop_dts.is_some_and(|dts| ready >= i128::from(dts) - pack::LEAD) {
             continue;
         }
-        if better_deadline(&best, pts) {
+        if ready > usual && ready > now {
+            if waiting.as_ref().is_none_or(|first| ready < first.ready) {
+                waiting = Some(Chosen {
+                    candidate: Candidate::Audio(idx),
+                    deadline: pts,
+                    ready,
+                });
+            }
+        } else if better_deadline(&best, pts) {
             best = Some((Candidate::Audio(idx), pts));
         }
     }
 
-    Ok(best)
+    Ok((best, waiting))
 }
 
 /// Choose the best subpicture candidate.
@@ -484,7 +577,7 @@ fn choose_subpicture(
             continue;
         }
         let pts = state.next_pts()?;
-        if !partial && !audio_eligible(pts, next_gop_dts) {
+        if !partial && !subpicture_eligible(pts, next_gop_dts) {
             continue;
         }
         if better_deadline(&best, pts) {
@@ -513,8 +606,8 @@ fn subpicture_candidate_allowed(
     }
 }
 
-/// Whether an audio frame may be muxed in the current VOBU.
-fn audio_eligible(pts: i64, next_gop_dts: Option<i64>) -> bool {
+/// Whether a subpicture unit may be muxed in the current VOBU.
+fn subpicture_eligible(pts: i64, next_gop_dts: Option<i64>) -> bool {
     match next_gop_dts {
         Some(dts) => pts < dts,
         None => true,
@@ -556,6 +649,24 @@ fn video_deadline(
     }
 }
 
+/// When the next video pack may be sent at the earliest (27 MHz, M6.912), for its last picture not to wait longer than
+/// [`VIDEO_LONGEST_WAIT`]: a pack can hold many small pictures. Never less than 0.2 s before its first one is decoded
+/// (`deadline`).
+fn video_earliest(gop: &GopInfo, video: &VideoStream, state: &GopState, deadline: i64) -> i64 {
+    let end = state.sent.saturating_add(VIDEO_NO_HDR_CAPACITY);
+    let last = gop
+        .pic_starts
+        .iter()
+        .enumerate()
+        .skip(state.owner_idx)
+        .take_while(|(_, start)| **start < end)
+        .last()
+        .and_then(|(index, _)| video.pictures.get(gop.start_pic.saturating_add(index)))
+        .map_or(deadline, |picture| picture.dts);
+    last.saturating_sub(VIDEO_LONGEST_WAIT)
+        .min(deadline.saturating_sub(5_400_000))
+}
+
 /// Emit one scheduled pack into `sector`.
 #[allow(clippy::too_many_arguments)]
 fn emit_pack(
@@ -564,6 +675,7 @@ fn emit_pack(
     sector_idx: u32,
     gop: &GopInfo,
     input: &MuxInput<'_>,
+    first_vobu: bool,
     state: &mut GopState,
     total_payload_len: usize,
     append_seq_end: bool,
@@ -571,7 +683,7 @@ fn emit_pack(
     subpicture_states: &mut [SubpictureState<'_>],
     ref_last: &mut [Option<u32>; 3],
     first_audio: &mut [Option<u32>; 8],
-    first_subpicture: &mut [Option<u32>; SUBPICTURE_COUNT],
+    nav_sector: u32,
     sector: &mut [u8; SECTOR],
 ) -> Result<(), MuxError> {
     match candidate {
@@ -580,6 +692,7 @@ fn emit_pack(
             sector_idx,
             gop,
             input,
+            first_vobu,
             state,
             total_payload_len,
             append_seq_end,
@@ -594,14 +707,9 @@ fn emit_pack(
             first_audio,
             sector,
         ),
-        Candidate::Subpicture(stream_index) => emit_subpicture_pack(
-            scr,
-            sector_idx,
-            stream_index,
-            subpicture_states,
-            first_subpicture,
-            sector,
-        ),
+        Candidate::Subpicture(stream_index) => {
+            emit_subpicture_pack(scr, nav_sector, stream_index, subpicture_states, sector)
+        }
     }
 }
 
@@ -612,13 +720,20 @@ fn emit_video_pack(
     sector_idx: u32,
     gop: &GopInfo,
     input: &MuxInput<'_>,
+    first_vobu: bool,
     state: &mut GopState,
     total_payload_len: usize,
     append_seq_end: bool,
     ref_last: &mut [Option<u32>; 3],
     sector: &mut [u8; SECTOR],
 ) -> Result<(), MuxError> {
-    let plan = choose_video_payload(gop, input.video, state, total_payload_len)?;
+    // The stream's first packet tells the decoder's buffer size.
+    let capacity = if first_vobu && state.sent == 0 {
+        VIDEO_NO_HDR_CAPACITY - pack::BUFFER_SIZE_LEN
+    } else {
+        VIDEO_NO_HDR_CAPACITY
+    };
+    let plan = choose_video_payload(gop, input.video, state, total_payload_len, capacity)?;
     let payload = build_video_payload(
         gop,
         input.video_data,
@@ -627,13 +742,18 @@ fn emit_video_pack(
         plan.payload_len,
     )?;
 
+    let (flags2, optional) = if first_vobu && state.sent == 0 {
+        pack::with_buffer_size(VIDEO_STREAM_ID, plan.flags2, plan.optional)
+    } else {
+        (plan.flags2, plan.optional)
+    };
     pack::write_pes_pack(
         sector,
         scr,
         VIDEO_STREAM_ID,
-        plan.flags2,
-        plan.header_data_len,
-        &plan.optional,
+        flags2,
+        optional.len(),
+        &optional,
         &payload,
     )?;
 
@@ -666,16 +786,26 @@ fn emit_audio_pack(
     let state = audio_states
         .get_mut(stream_index)
         .ok_or_else(|| invalid("missing audio state"))?;
-    let (payload, pts, _count) = state.build_payload(stream_index)?;
-    let optional = pack::pts_bytes(pts, pts, false)?;
+    let tells_size = state.tells_buffer_size();
+    let (payload, pts, starts) = state.build_payload(stream_index, tells_size)?;
     let stream_id = state.pes_stream_id(stream_index)?;
+    // A PTS only where a frame starts in the packet (H.222.0 2.7.5).
+    let (mut flags2, mut optional) = if starts > 0 {
+        (PES_FLAGS_PTS, pack::pts_bytes(pts, pts, false)?)
+    } else {
+        (PES_FLAGS_NONE, Vec::new())
+    };
+    if tells_size {
+        (flags2, optional) = pack::with_buffer_size(stream_id, flags2, optional);
+    }
+    state.started = true;
 
     pack::write_pes_pack(
         sector,
         scr,
         stream_id,
-        PES_FLAGS_PTS,
-        AUDIO_HDR_LEN,
+        flags2,
+        optional.len(),
         &optional,
         &payload,
     )?;
@@ -691,10 +821,9 @@ fn emit_audio_pack(
 /// Emit one subpicture pack.
 fn emit_subpicture_pack(
     scr: i128,
-    sector_idx: u32,
+    nav_sector: u32,
     stream_index: usize,
     subpicture_states: &mut [SubpictureState<'_>],
-    first_subpicture: &mut [Option<u32>; SUBPICTURE_COUNT],
     sector: &mut [u8; SECTOR],
 ) -> Result<(), MuxError> {
     let state = subpicture_states
@@ -702,40 +831,35 @@ fn emit_subpicture_pack(
         .ok_or_else(|| invalid("missing subpicture state"))?;
     let (payload, pts, first) = state.build_payload(stream_index)?;
 
-    let (flags2, header_data_len, optional) = if first {
-        (
-            PES_FLAGS_PTS,
-            PTS_ONLY_LEN,
-            pack::pts_bytes(pts, pts, false)?,
-        )
+    let (mut flags2, mut optional) = if first {
+        state.starts.push(nav_sector);
+        (PES_FLAGS_PTS, pack::pts_bytes(pts, pts, false)?)
     } else {
-        (PES_FLAGS_NONE, 0, Vec::new())
+        (PES_FLAGS_NONE, Vec::new())
     };
+    if !state.started {
+        (flags2, optional) = pack::with_buffer_size(PRIVATE_STREAM_ID, flags2, optional);
+        state.started = true;
+    }
 
     pack::write_pes_pack(
         sector,
         scr,
         PRIVATE_STREAM_ID,
         flags2,
-        header_data_len,
+        optional.len(),
         &optional,
         &payload,
-    )?;
-
-    if let Some(slot) = first_subpicture.get_mut(stream_index)
-        && slot.is_none()
-    {
-        *slot = Some(sector_idx);
-    }
-    Ok(())
+    )
 }
 
-/// Choose video payload length and PES header.
+/// Choose video payload length and PES header, in a packet with room for `capacity` bytes of both.
 fn choose_video_payload(
     gop: &GopInfo,
     video: &VideoStream,
     state: &GopState,
     total_payload_len: usize,
+    capacity: usize,
 ) -> Result<VideoPlan, MuxError> {
     let remaining = total_payload_len
         .checked_sub(state.sent)
@@ -744,11 +868,11 @@ fn choose_video_payload(
         return Err(invalid("empty video payload"));
     }
 
-    let no_hdr_len = remaining.min(VIDEO_NO_HDR_CAPACITY);
+    let no_hdr_len = remaining.min(capacity);
     if let Some(pic_idx) = first_pic_start_at_or_after(gop, state)
         && let Some(header) = video_header(gop, video, state.sent, no_hdr_len, pic_idx)?
     {
-        let cap = VIDEO_NO_HDR_CAPACITY
+        let cap = capacity
             .checked_sub(header.header_len)
             .ok_or_else(|| invalid("PES header too large"))?;
         let with_hdr_len = remaining.min(cap);
@@ -759,7 +883,6 @@ fn choose_video_payload(
         if with_hdr_len > 0 && header.start < end {
             return Ok(VideoPlan {
                 payload_len: with_hdr_len,
-                header_data_len: header.header_len,
                 flags2: header.flags2,
                 optional: header.optional,
             });
@@ -768,7 +891,6 @@ fn choose_video_payload(
 
     Ok(VideoPlan {
         payload_len: no_hdr_len,
-        header_data_len: 0,
         flags2: PES_FLAGS_NONE,
         optional: Vec::new(),
     })
@@ -1001,15 +1123,96 @@ impl<'a> AudioState<'a> {
         }
     }
 
-    /// Build one audio PES payload and return its 90 kHz PTS.
-    fn build_payload(&mut self, stream_index: usize) -> Result<(Vec<u8>, i64, usize), MuxError> {
+    /// The decoder's buffer for the stream, when it does not hold the [`pack::LEAD`] of it that packs are sent ahead: MPEG
+    /// audio's, and that of LPCM above 2.3 Mbit/s.
+    fn small_buffer(&self) -> Option<usize> {
+        match self.kind {
+            AudioKind::Framed { .. } => None,
+            AudioKind::Mpeg { .. } => Some(MPEG_AUDIO_BUFFER),
+            AudioKind::Lpcm(lpcm) => {
+                let ahead = usize::try_from(pack::LEAD / i128::from(LPCM_FRAME_PTS)).unwrap_or(0);
+                let holds = ahead
+                    .saturating_mul(lpcm.frame_bytes)
+                    .saturating_add(LPCM_DATA_CAPACITY)
+                    <= PRIVATE_AUDIO_BUFFER;
+                (!holds).then_some(PRIVATE_AUDIO_BUFFER)
+            }
+        }
+    }
+
+    /// From when a [small buffer](Self::small_buffer) has room for the next pack (27 MHz): once the frame is heard that
+    /// ends the bytes there are too many of. `None` when it has room anyway.
+    fn room_at(&self) -> Result<Option<i64>, MuxError> {
+        let Some(size) = self.small_buffer() else {
+            return Ok(None);
+        };
+        let over = |sent: usize, pack: usize| {
+            let over = sent.saturating_add(pack).saturating_sub(size);
+            (over > 0).then_some(over)
+        };
+        match &self.kind {
+            AudioKind::Framed { frames, .. } | AudioKind::Mpeg { frames, .. } => {
+                let (first, next) = frames
+                    .first()
+                    .zip(frames.get(self.next_frame))
+                    .ok_or_else(|| invalid("missing audio frame"))?;
+                let sent = |offset: usize| offset.saturating_sub(first.offset);
+                // Whole frames, as many as a pack holds.
+                let len = next.len.max(1);
+                let pack = (MPEG_AUDIO_DATA_CAPACITY / len).saturating_mul(len);
+                Ok(over(sent(next.offset), pack).and_then(|over| {
+                    let heard = frames.partition_point(|frame| {
+                        sent(frame.offset).saturating_add(frame.len) < over
+                    });
+                    frames.get(heard).map(|frame| frame.pts)
+                }))
+            }
+            AudioKind::Lpcm(lpcm) => {
+                let sent = self.next_frame.saturating_mul(lpcm.frame_bytes);
+                over(sent, LPCM_DATA_CAPACITY)
+                    .map(|over| {
+                        let heard = over.div_ceil(lpcm.frame_bytes.max(1)).saturating_sub(1);
+                        lpcm_pts(self.start_pts, heard)
+                    })
+                    .transpose()
+            }
+        }
+    }
+
+    /// Whether the next packet tells the decoder's buffer size: the stream's first. (Not beside a DTS frame that fills
+    /// its packet to the last bytes: frames of 2,014 to 2,016 bytes, which some encoders make of the usual 2,013.)
+    fn tells_buffer_size(&self) -> bool {
+        let room = AC3_DATA_CAPACITY - pack::BUFFER_SIZE_LEN;
+        let fits = match self.kind {
+            AudioKind::Framed { frames, base, .. } if base != 0x80 => frames
+                .get(self.next_frame)
+                .is_none_or(|frame| frame.len <= room),
+            _ => true,
+        };
+        !self.started && fits
+    }
+
+    /// Build one audio PES payload and return its 90 kHz PTS. With `tells_size` the packet's header is longer by the
+    /// decoder's buffer size.
+    fn build_payload(
+        &mut self,
+        stream_index: usize,
+        tells_size: bool,
+    ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let kind = self.kind;
+        let capacity = |full: usize| match tells_size {
+            true => full - pack::BUFFER_SIZE_LEN,
+            false => full,
+        };
+        let framed = capacity(AC3_DATA_CAPACITY);
+        let lpcm_room = capacity(LPCM_DATA_CAPACITY);
+        let mpeg = capacity(MPEG_AUDIO_DATA_CAPACITY);
         let (payload, pts, count) = match kind {
             AudioKind::Framed { frames, data, base } => {
-                self.build_ac3_payload(frames, data, base, stream_index)?
+                self.build_ac3_payload(frames, data, base, stream_index, framed)?
             }
-            AudioKind::Lpcm(lpcm) => self.build_lpcm_payload(lpcm, stream_index)?,
-            AudioKind::Mpeg { frames, data } => self.build_mpeg_payload(frames, data)?,
+            AudioKind::Lpcm(lpcm) => self.build_lpcm_payload(lpcm, stream_index, lpcm_room)?,
+            AudioKind::Mpeg { frames, data } => self.build_mpeg_payload(frames, data, mpeg)?,
         };
         Ok((payload, to_90k(pts), count))
     }
@@ -1027,20 +1230,21 @@ impl<'a> AudioState<'a> {
         }
     }
 
-    /// Build one PES payload of whole MPEG audio frames (as many as fit), timed by the first of them.
+    /// Build one PES payload of whole MPEG audio frames (as many as fit in `capacity`), timed by the first of them.
     fn build_mpeg_payload(
         &mut self,
         frames: &[crate::es::Ac3Frame],
         data: &[u8],
+        capacity: usize,
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
-        let mut payload = Vec::with_capacity(MPEG_AUDIO_DATA_CAPACITY);
+        let mut payload = Vec::with_capacity(capacity);
         let mut index = self.next_frame;
         let pts = frames
             .get(index)
             .map(|frame| frame.pts)
             .ok_or_else(|| invalid("no MPEG audio frames"))?;
         while let Some(frame) = frames.get(index) {
-            if frame.len > MPEG_AUDIO_DATA_CAPACITY - payload.len() {
+            if frame.len > capacity - payload.len() {
                 break;
             }
             let end = frame
@@ -1072,20 +1276,21 @@ impl<'a> AudioState<'a> {
         data: &[u8],
         base: u8,
         stream_index: usize,
+        capacity: usize,
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let sub_id = sub_stream_id(base, stream_index)?;
         // DTS frames (substreams from 0x88) do not run on into the next pack: a pack holds whole frames.
         let whole_frames = base != 0x80;
-        let mut audio = Vec::with_capacity(AC3_DATA_CAPACITY);
+        let mut audio = Vec::with_capacity(capacity);
         let mut starts = 0usize;
         let mut first_start: Option<(usize, i64)> = None;
         let (mut index, mut byte) = (self.next_frame, self.next_byte);
 
-        while audio.len() < AC3_DATA_CAPACITY {
+        while audio.len() < capacity {
             let Some(frame) = frames.get(index) else {
                 break;
             };
-            if whole_frames && byte == 0 && frame.len > AC3_DATA_CAPACITY - audio.len() {
+            if whole_frames && byte == 0 && frame.len > capacity - audio.len() {
                 break;
             }
             if byte == 0 {
@@ -1101,7 +1306,7 @@ impl<'a> AudioState<'a> {
                 .len
                 .checked_sub(byte)
                 .ok_or_else(|| invalid("AC-3 frame offset out of range"))?
-                .min(AC3_DATA_CAPACITY - audio.len());
+                .min(capacity - audio.len());
             let from = frame
                 .offset
                 .checked_add(byte)
@@ -1120,7 +1325,7 @@ impl<'a> AudioState<'a> {
         if audio.is_empty() {
             return Err(invalid("no AC-3 data to send"));
         }
-        // The tail of the last frame alone: no frame starts here, so the pack is timed by that frame.
+        // A frame's middle or tail alone: no frame starts here, and the pack has no time of its own.
         let (pointer, pts) = match first_start {
             Some((offset, pts)) => (offset + 1, pts),
             None => (
@@ -1150,6 +1355,7 @@ impl<'a> AudioState<'a> {
         &mut self,
         lpcm: &LpcmStream,
         stream_index: usize,
+        capacity: usize,
     ) -> Result<(Vec<u8>, i64, usize), MuxError> {
         let sub_id = sub_stream_id(0xA0, stream_index)?;
         if lpcm.frame_bytes == 0 {
@@ -1164,7 +1370,7 @@ impl<'a> AudioState<'a> {
         let remaining = total_frames
             .checked_sub(self.next_frame)
             .ok_or_else(|| invalid("LPCM frame index overflow"))?;
-        let max_frames = LPCM_DATA_CAPACITY / lpcm.frame_bytes;
+        let max_frames = capacity / lpcm.frame_bytes;
         if max_frames == 0 {
             return Err(invalid("LPCM frame too large"));
         }
@@ -1214,8 +1420,7 @@ impl<'a> AudioState<'a> {
         );
         payload.push(sub_id);
         payload.push(count_u8);
-        payload.push(0x00);
-        payload.push(0x01);
+        payload.extend_from_slice(&LPCM_FIRST_FRAME.to_be_bytes());
         payload.push(frame_no);
         payload.push(attr);
         payload.push(0x80);
@@ -1256,7 +1461,9 @@ impl<'a> SubpictureState<'a> {
             .get(self.next_unit)
             .ok_or_else(|| invalid("missing subpicture unit"))?;
         let first = self.offset == 0;
-        let capacity = if first {
+        let capacity = if !self.started {
+            SUB_FIRST_CAPACITY - pack::BUFFER_SIZE_LEN
+        } else if first {
             SUB_FIRST_CAPACITY
         } else {
             SUB_CONT_CAPACITY

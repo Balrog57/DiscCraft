@@ -21,13 +21,13 @@ prints, made from DiscCraft's commands.
 ## 25.1 Projects (`file`)
 
 - `file.new` — New Project (File); Ctrl+N (Mac: ⌘N); not undoable  
-  `{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal"}`
+  `{"kind"?: "dvd"|"bluRay", "standard"?: "ntsc"|"pal", "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.open` — Open Project (File); Ctrl+O (Mac: ⌘O); not undoable  
-  `{"path": string}`
+  `{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.save` — Save (File); Ctrl+S (Mac: ⌘S); not undoable  
-  `{"path"?: string}`
+  `{"path"?: string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 - `file.saveAs` — Save As (File); Ctrl+Shift+S (Mac: ⇧⌘S); not undoable  
-  `{"path": string}`
+  `{"path": string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 
 ## 25.2 The Project panel and checking (`project`)
 
@@ -107,13 +107,13 @@ prints, made from DiscCraft's commands.
 ## 25.5 Timelines (`timeline`)
 
 - `timeline.import` — Import as Timeline (File ▸ Import)  
-  `{"paths": [string]}`
+  `{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives)}`
 - `timeline.create` — Create Timeline (Timeline)  
-  `{"asset"?: id (left out: an empty timeline), "name"?: string}`
+  `{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as DVB or ARIB, "nothing" for an empty or damaged one, "full" past 32)}`
 - `timeline.addChapter` — Add Chapter (Timeline); C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — Add Video Clip (Timeline)  
-  `{"timeline": id, "asset": id}`
+  `{"timeline": id, "asset": id} → {"clip", "chapter", "audioTrack": number or null, "time", "timecode", "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "soundNotJoined"?: true (its sound or that of the clips before is DTS, and the other is not)}`
 - `timeline.removeVideo` — Delete Video Clip (Timeline)  
   `{"timeline": id, "clip": index (1 = the second clip), "ripple"?: bool (false: its place is left empty)}`
 - `timeline.trimVideo` — Trim Video Clip (Timeline)  
@@ -151,7 +151,7 @@ prints, made from DiscCraft's commands.
 - `timeline.importSourceChapters` — Source Chapters to Chapter Points (Timeline)  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — Subtitles in the Video to Subtitle Tracks (Timeline)  
-  `{"timeline": id} → {"added", "extended", "there", "skipped"} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
+  `{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
 - `timeline.importFilmCraftMarkers` — FilmCraft Markers to Chapters (Timeline)  
   `{"timeline": id, "path": string (.fcproj), "sequence"?: string, "all"?: bool}`
 - `timeline.setSubtitleColors` — Set Timeline Color Set (Timeline)  
@@ -588,7 +588,7 @@ prints, made from DiscCraft's commands.
 - `preview.open` — Open Preview (Preview); not undoable  
   `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — Remote Control Key (Preview); not undoable  
-  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"}`
+  `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
 - `preview.chapter` — Go to Chapter (Preview); not undoable  
   `{"chapter": n}`
 - `preview.streams` — Choose Audio and Subtitles (Preview); not undoable  

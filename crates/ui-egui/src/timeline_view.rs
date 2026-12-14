@@ -161,8 +161,11 @@ pub(crate) fn frame_rate(standard: VideoStandard) -> (u32, u32) {
 
 /// Builds an egui temp-memory key for timeline state.
 fn timeline_key(name: &str, id: u64) -> Id {
-    Id::unique(name).with(id)
+    crate::view_memory::key(name).with(id)
 }
+
+/// How soon the viewer looks again for the length of a file still being opened.
+const MEDIA_LOOK: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Returns a fallback duration when a probe is unavailable.
 fn fallback_duration(chapters: &[ChapterSnapshot]) -> f64 {
@@ -187,7 +190,7 @@ fn marker_time(drag: Option<MarkerDrag>, index: usize, chapter_time: f64) -> f64
 
 /// Cached result of probing a timeline's video asset.
 #[derive(Clone)]
-struct DurationProbe {
+pub(crate) struct DurationProbe {
     /// The video clips that were probed (the first clip and the ones after it).
     videos: Vec<u64>,
     /// Whether the probe has already been attempted.
@@ -200,6 +203,19 @@ struct DurationProbe {
     spans: Vec<(f64, f64)>,
     /// Where each of those clips starts in its file, in seconds (its trimmed in point).
     sources: Vec<f64>,
+}
+
+impl DurationProbe {
+    /// Whether a file of `asset` was measured.
+    pub(crate) fn measured(&self, asset: u64) -> bool {
+        self.videos.contains(&asset)
+    }
+
+    /// The length measured, in seconds (0: unknown).
+    #[cfg(test)]
+    pub(crate) fn seconds(&self) -> f64 {
+        self.seconds
+    }
 }
 
 /// A chapter marker dragged out of the Timeline panel (M6.579; Encore): dropped on a menu's button in the menu
@@ -585,14 +601,15 @@ impl DiscCraftApp {
             }
         }
 
-        let duration = self.timeline_duration(ui, &mut snapshot);
+        let length = self.timeline_duration(&mut snapshot);
+        let duration = length.unwrap_or_else(|| fallback_duration(&snapshot.chapters));
         let view_key = timeline_key("timeline_view", id.0);
         let mut view = ui
             .data(|data| data.get_temp::<craft_timeline::View>(view_key))
             .unwrap_or_default();
         let mut interaction = TimelineInteraction {
             playhead: timeline_playhead(ui, id),
-            selected: timeline_selected(ui, id),
+            selected: selected_chapter(ui.ctx(), id),
             drag: timeline_drag(ui, id),
         };
         self.timeline_requests(id, &mut interaction, &mut view, duration);
@@ -630,7 +647,7 @@ impl DiscCraftApp {
                 // Timeline ▸ Move Track to View asked for a place to scroll to.
                 let wanted = ui.data_mut(|data| data.remove_temp::<f32>(track_view_key(id.0)));
                 let mut rows = egui::ScrollArea::vertical()
-                    .id_salt(("timeline_rows", id.0))
+                    .id_salt(timeline_key("timeline_rows", id.0))
                     .auto_shrink([false, false]);
                 if let Some(offset) = wanted {
                     rows = rows.vertical_scroll_offset(offset.max(0.0));
@@ -651,6 +668,11 @@ impl DiscCraftApp {
                     });
                 });
             });
+        if length.is_none() {
+            // Fitted to the window once the length is known.
+            view.fit_pending = true;
+            ui.ctx().request_repaint_after(MEDIA_LOOK);
+        }
         ui.data_mut(|data| data.insert_temp(view_key, view));
         timeline_store_state(ui, id, &interaction);
         self.accept_timeline_drop(ui, id, area);
@@ -1323,9 +1345,11 @@ impl DiscCraftApp {
         audio.chain(subtitles).collect()
     }
 
-    /// Returns the timeline duration, probing the video asset once per timeline.
-    fn timeline_duration(&mut self, ui: &mut Ui, snapshot: &mut TimelineSnapshot) -> f64 {
-        let key = timeline_key("timeline_duration", snapshot.id);
+    /// Returns the timeline duration, probing the video asset once per timeline (and again when the file of one of its
+    /// clips is another one, [`Self::forget_pictures`]; M6.1061: kept by the clips' numbers, it stayed the length of the
+    /// file before a Replace Asset…, and of the project open before this one). `None` while one of its files is still
+    /// being opened: the window does not stand still until a long recording on a slow disk is read.
+    fn timeline_duration(&mut self, snapshot: &mut TimelineSnapshot) -> Option<f64> {
         let videos: Vec<u64> = std::iter::once(snapshot.video)
             .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
             // A marker no asset id takes, then the trims: a different trim is a different measurement.
@@ -1335,8 +1359,8 @@ impl DiscCraftApp {
             .chain(std::iter::once(u64::MAX))
             .chain(snapshot.gaps.iter().copied())
             .collect();
-        let mut probe = match ui.data(|data| data.get_temp::<DurationProbe>(key)) {
-            Some(probe) if probe.videos == videos => probe,
+        let mut probe = match self.timeline_lengths.get(&snapshot.id) {
+            Some(probe) if probe.videos == videos => probe.clone(),
             _ => DurationProbe {
                 videos,
                 done: false,
@@ -1348,6 +1372,16 @@ impl DiscCraftApp {
         };
 
         if !probe.done {
+            let videos = std::iter::once(snapshot.video)
+                .chain(snapshot.more_video.iter().map(|(asset, _)| *asset))
+                .filter(|asset| *asset != disccraft_project::NO_VIDEO.0);
+            for asset in videos.collect::<Vec<u64>>() {
+                let params = json!({ "asset": asset, "wait": false });
+                let answer = self.run_query_quiet("asset.probe", params);
+                if crate::project_panel::is_pending(answer.as_ref()) {
+                    return None;
+                }
+            }
             probe.done = true;
             // M6.579: an empty timeline has no length until a video is put on it.
             if snapshot.video == disccraft_project::NO_VIDEO.0 {
@@ -1399,17 +1433,17 @@ impl DiscCraftApp {
                     .map(|(start, _)| *start)
                     .collect();
             }
-            ui.data_mut(|data| data.insert_temp(key, probe.clone()));
+            let _ = self.timeline_lengths.insert(snapshot.id, probe.clone());
         }
         snapshot.joins.clone_from(&probe.joins);
         snapshot.spans.clone_from(&probe.spans);
         snapshot.sources.clone_from(&probe.sources);
 
-        if probe.seconds > 0.0 {
+        Some(if probe.seconds > 0.0 {
             probe.seconds
         } else {
             fallback_duration(&snapshot.chapters)
-        }
+        })
     }
 
     /// Requests from the menus and shortcuts: View ▸ Zoom In / Zoom Out (about the playhead), Fit in Window, add a
@@ -2461,10 +2495,10 @@ pub(crate) fn set_selected_chapter(ctx: &egui::Context, id: TimelineId, index: O
     ctx.data_mut(|data| data.insert_temp(timeline_key("timeline_selected", id.0), index));
 }
 
-/// Reads the selected chapter index from egui temp memory.
-fn timeline_selected(ui: &Ui, id: TimelineId) -> Option<usize> {
+/// The chapter point chosen in the timeline viewer, from egui temp memory.
+pub(crate) fn selected_chapter(ctx: &egui::Context, id: TimelineId) -> Option<usize> {
     let key = timeline_key("timeline_selected", id.0);
-    ui.data(|data| data.get_temp::<Option<usize>>(key))
+    ctx.data(|data| data.get_temp::<Option<usize>>(key))
         .unwrap_or_default()
 }
 

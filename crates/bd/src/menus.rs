@@ -263,6 +263,16 @@ fn write_hd_motion_menu_clip(
             random_access: unit.keyframe,
         });
     }
+    if let Some(hrd) = units
+        .first()
+        .and_then(|first| crate::hd::menu_hrd(options.codec, &first.data, &motion.units))
+    {
+        for (number, unit) in units.iter_mut().enumerate() {
+            if let Some(data) = hrd.write(number, &unit.data) {
+                unit.data = data;
+            }
+        }
+    }
     let frame = i64::from(options.fps_den)
         .saturating_mul(90_000)
         .checked_div(i64::from(options.fps_num.max(1)))
@@ -447,6 +457,18 @@ fn prepare_hd_video(
     };
     let mut data = disccraft_transcode::hd::encode_h264_still(&rendered.rgb, &options)
         .map_err(|error| BdError::Unsupported(format!("HD menu: {error}")))?;
+    let picture = disccraft_transcode::hd::AccessUnit {
+        offset: 0,
+        len: u32::try_from(data.len()).map_err(|_| invalid("HD menu too large"))?,
+        pts: 0,
+        dts: 0,
+        keyframe: true,
+    };
+    if let Some(said) =
+        crate::hd::menu_hrd(options.codec, &data, &[picture]).and_then(|hrd| hrd.write(0, &data))
+    {
+        data = said;
+    }
     match options.codec {
         // End of sequence (NAL unit type 10): the still is shown at once instead of waiting for more pictures, as
         // an MPEG-2 still ends with a sequence end code.

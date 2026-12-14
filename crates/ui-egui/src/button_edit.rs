@@ -8,11 +8,12 @@ use crate::app::Selection;
 use crate::i18n::tl;
 
 use disccraft_project::{
-    Align, Arrange, Axis, Link, Menu, MenuId, Rect, arranged_order, bounds, frame_size,
+    Align, Arrange, Axis, Link, Menu, MenuId, Project, Rect, arranged_order, bounds, frame_size,
     free_offset, moved_order,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Shift を押しながら矢印キーで動かす量（押さないときは 1）。
 const BIG_NUDGE: i32 = 10;
@@ -37,27 +38,110 @@ pub(crate) struct ClipButton {
     pub(crate) button: Option<Box<disccraft_project::Button>>,
 }
 
-/// システムのクリップボードに書く JSON。別の DiscCraft のウィンドウにも貼り付けられる。
-#[derive(Serialize, Deserialize)]
+/// Buttons copied, and the project they are from. システムのクリップボードには、この JSON を書く。別の DiscCraft の
+/// ウィンドウにも貼り付けられる。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ClipboardText {
-    disccraft_buttons: Vec<ClipButton>,
+pub(crate) struct Clip {
+    /// The buttons.
+    #[serde(rename = "disccraftButtons")]
+    pub(crate) buttons: Vec<ClipButton>,
+    /// The project copied from (the DiscCraft and the document in it); empty from the versions before.
+    #[serde(default)]
+    document: String,
+    /// What the buttons' links and transitions go to: the names of the items and the files, by kind and number
+    /// (`timeline 2`). Another project's items have the same numbers.
+    #[serde(default)]
+    items: BTreeMap<String, String>,
+}
+
+impl Clip {
+    /// The buttons as `project` (the document `document`) takes them, and whether a link or a transition was left
+    /// out. One copied in another project goes where it went only when the item of that number has the same name here
+    /// too (the project opened again, a copy of it): else the next project's button played whatever had the number
+    /// (M6.1061).
+    fn for_project(&self, project: &Project, document: &str) -> (Vec<ClipButton>, bool) {
+        if self.document == document {
+            return (self.buttons.clone(), false);
+        }
+        let mut left_out = false;
+        let mut holds = |item: Option<(String, String)>, refers: bool| {
+            let same =
+                !refers || item.is_some_and(|(key, name)| self.items.get(&key) == Some(&name));
+            left_out |= !same;
+            same
+        };
+        let mut buttons = self.buttons.clone();
+        for copy in &mut buttons {
+            if !holds(link_item(project, &copy.target), link_number(&copy.target)) {
+                copy.target = Link::NotSet;
+            }
+            let Some(button) = copy.button.as_deref_mut() else {
+                continue;
+            };
+            // (The button's own link is the copy's `target`.)
+            button.link = copy.target.clone();
+            if let Some(link) = &button.override_link
+                && !holds(link_item(project, link), link_number(link))
+            {
+                button.override_link = None;
+            }
+            if let Some(asset) = button.transition
+                && !holds(asset_item(project, asset), true)
+            {
+                button.transition = None;
+            }
+            // The layer of the PSD its menu was made from.
+            button.psd_layer = None;
+        }
+        (buttons, left_out)
+    }
+}
+
+/// Whether `link` goes to an item, by its number.
+fn link_number(link: &Link) -> bool {
+    match link {
+        Link::NotSet | Link::Stop | Link::LastMenu | Link::Resume => false,
+        Link::Timeline { .. }
+        | Link::Menu { .. }
+        | Link::Playlist { .. }
+        | Link::ChapterPlaylist { .. }
+        | Link::Slideshow { .. } => true,
+    }
+}
+
+/// The item `link` goes to in `project`: its kind and number, and its name.
+fn link_item(project: &Project, link: &Link) -> Option<(String, String)> {
+    let (kind, id, name) = match link {
+        Link::NotSet | Link::Stop | Link::LastMenu | Link::Resume => return None,
+        Link::Timeline { id, .. } => ("timeline", id.0, &project.timeline(*id)?.name),
+        Link::Menu { id, .. } => ("menu", id.0, &project.menu(*id)?.name),
+        Link::Playlist { id } => ("playlist", *id, &project.playlists.get(id)?.name),
+        Link::ChapterPlaylist { id } => {
+            let list = project.chapter_playlists.get(id)?;
+            ("chapter playlist", *id, &list.name)
+        }
+        Link::Slideshow { id } => ("slideshow", *id, &project.slideshows.get(id)?.name),
+    };
+    Some((format!("{kind} {id}"), name.clone()))
+}
+
+/// The asset `id` of `project`: its kind and number, and its file.
+fn asset_item(project: &Project, id: disccraft_project::AssetId) -> Option<(String, String)> {
+    let asset = project.assets.get(&id)?;
+    Some((format!("asset {}", id.0), asset.path.clone()))
 }
 
 /// クリップボードの文字列が DiscCraft のボタンなら取り出す。
-pub(crate) fn parse_clipboard(text: &str) -> Option<Vec<ClipButton>> {
-    serde_json::from_str::<ClipboardText>(text)
+pub(crate) fn parse_clipboard(text: &str) -> Option<Clip> {
+    serde_json::from_str::<Clip>(text)
         .ok()
-        .map(|clip| clip.disccraft_buttons)
-        .filter(|buttons| !buttons.is_empty())
+        .filter(|clip| !clip.buttons.is_empty())
 }
 
 /// クリップボードに書く文字列。
-pub(crate) fn clipboard_text(buttons: &[ClipButton]) -> Option<String> {
-    serde_json::to_string(&ClipboardText {
-        disccraft_buttons: buttons.to_vec(),
-    })
-    .ok()
+pub(crate) fn clipboard_text(clip: &Clip) -> Option<String> {
+    serde_json::to_string(clip).ok()
 }
 
 /// 貼り付ける位置。DVD のボタンは重ねられないので、元の位置がふさがっていればいちばん近い空いている場所に
@@ -206,15 +290,47 @@ impl DiscCraftApp {
         let Some(menu) = self.edit_menu_target() else {
             return false;
         };
-        let clip = self.selected_clip(menu);
-        if clip.is_empty() {
+        let buttons = self.selected_clip(menu);
+        if buttons.is_empty() {
             return false;
         }
+        let clip = self.clip_of(buttons);
         if let Some(text) = clipboard_text(&clip) {
             ctx.copy_text(text);
         }
         self.button_clipboard = clip;
         true
+    }
+
+    /// The project in the window as a [`Clip`] names it.
+    fn clip_document(&self) -> String {
+        format!("{}:{}", std::process::id(), self.session.document())
+    }
+
+    /// `buttons` with where they are from.
+    fn clip_of(&self, buttons: Vec<ClipButton>) -> Clip {
+        let project = &self.session.project;
+        let items = buttons
+            .iter()
+            .flat_map(|copy| {
+                let button = copy.button.as_deref();
+                let links = std::iter::once(&copy.target)
+                    .chain(button.and_then(|button| button.override_link.as_ref()));
+                links
+                    .filter_map(|link| link_item(project, link))
+                    .chain(
+                        button
+                            .and_then(|button| button.transition)
+                            .and_then(|asset| asset_item(project, asset)),
+                    )
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        Clip {
+            buttons,
+            document: self.clip_document(),
+            items,
+        }
     }
 
     /// 編集 ▸ 切り取り。
@@ -232,11 +348,17 @@ impl DiscCraftApp {
             .take()
             .and_then(|text| parse_clipboard(&text));
         let clip = pasted.unwrap_or_else(|| self.button_clipboard.clone());
-        if clip.is_empty() {
+        if clip.buttons.is_empty() {
             return;
         }
         if let Some(menu) = self.edit_menu_target() {
-            self.add_button_copies(menu, &clip);
+            let (buttons, left_out) =
+                clip.for_project(&self.session.project, &self.clip_document());
+            if self.add_button_copies(menu, &buttons) && left_out {
+                self.status =
+                    tl!("Pasted from another project: the links to its items are not set here.")
+                        .to_owned();
+            }
         }
     }
 
@@ -247,12 +369,12 @@ impl DiscCraftApp {
         };
         let clip = self.selected_clip(menu);
         if !clip.is_empty() {
-            self.add_button_copies(menu, &clip);
+            let _ = self.add_button_copies(menu, &clip);
         }
     }
 
-    /// `clip` を `menu` の最後に足して、足したボタンを選ぶ。
-    fn add_button_copies(&mut self, menu: MenuId, clip: &[ClipButton]) {
+    /// `clip` を `menu` の最後に足して、足したボタンを選ぶ。足したら `true`。
+    fn add_button_copies(&mut self, menu: MenuId, clip: &[ClipButton]) -> bool {
         let existing: Vec<Rect> = self
             .session
             .project
@@ -262,7 +384,7 @@ impl DiscCraftApp {
         let frame = frame_size(&self.session.project.settings);
         let Some(placed) = paste_positions(clip, &existing, frame) else {
             self.status = tl!("There is no room for the buttons on this menu").to_string();
-            return;
+            return false;
         };
         let added = self.run_command(
             "menu.pasteButtons",
@@ -282,9 +404,11 @@ impl DiscCraftApp {
                     .collect()
             })
             .unwrap_or_default();
-        if !indexes.is_empty() {
+        let added = !indexes.is_empty();
+        if added {
             self.set_button_selection(menu, indexes);
         }
+        added
     }
 
     /// 編集 ▸ すべてを選択。
@@ -490,7 +614,9 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipButton, clipboard_text, moved, parse_clipboard, paste_positions, toggled};
+    use super::{
+        Clip, ClipButton, clipboard_text, moved, parse_clipboard, paste_positions, toggled,
+    };
     use disccraft_project::{Link, Rect};
 
     /// M6.519: while a list or a menu is open (a link field's), the arrow keys move through it and leave the
@@ -578,9 +704,12 @@ mod tests {
 
     #[test]
     fn clipboard_round_trips_and_ignores_other_text() {
-        let buttons = vec![clip(rect(10, 20, 100, 40))];
-        let text = clipboard_text(&buttons).unwrap_or_default();
-        assert_eq!(parse_clipboard(&text), Some(buttons));
+        let copied = Clip {
+            buttons: vec![clip(rect(10, 20, 100, 40))],
+            ..Clip::default()
+        };
+        let text = clipboard_text(&copied).unwrap_or_default();
+        assert_eq!(parse_clipboard(&text), Some(copied));
         assert_eq!(parse_clipboard("hello"), None);
         assert_eq!(parse_clipboard(r#"{"disccraftButtons": []}"#), None);
     }

@@ -6,7 +6,7 @@
 
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_project::{DiscKind, Link, Project};
-use disccraft_test_support::{ffmpeg, fixtures};
+use disccraft_test_support::{ffmpeg_dvd, fixtures};
 use disccraft_udf::browse::{ImageSource, list_all, list_files};
 use disccraft_udf::read::{list_iso9660, list_udf};
 use std::path::{Path, PathBuf};
@@ -141,7 +141,7 @@ fn a_dvd_image_holds_the_rom_content_beside_the_video() {
     assert_eq!(video(&udf), video(&list_udf(&plain_iso).unwrap()));
 
     // The disc still plays: ffmpeg's DVD reader (libdvdread's own UDF reader) decodes the title.
-    if let Some(ffmpeg) = ffmpeg() {
+    if let Some(ffmpeg) = ffmpeg_dvd() {
         let decode = Command::new(ffmpeg)
             .args(["-v", "error", "-f", "dvdvideo", "-i"])
             .arg(&iso)

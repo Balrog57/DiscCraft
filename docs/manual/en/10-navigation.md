@@ -10,7 +10,7 @@
 ## 10.1 First Play and Title Button
 
 The **First Play** is what runs first when you insert the disc, and the **Title Button** is where it goes when you press
-the title button. These are set automatically when you create the first timeline or menu. To change them, right-click an
+the title button. The first timeline you create becomes the First Play, and the first menu the Title Button. To change them, right-click an
 item in the Project panel or the Flowchart panel and choose **Set as First Play** (**Clear First Play** on the First
 Play item's right-click takes it off) (for the Title Button, specify it in
 Properties). In the Flowchart panel, you can also drag the disc onto the item's box.
@@ -63,9 +63,9 @@ from the disc.
   menu's box folds up its button rows
 - Hovering the pointer over a box shows the full name and the destination of any End Action hidden by lines (Stop, Last
   Menu).
-- **View ▸ Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images
-  remain in the Tray). This option is also available in the Flowchart's right-click menu, along with **Auto Layout
-  All**, **New**, **Import**, and **Preview**.
+- **Show All Thumbnails** displays images in the boxes. Turning this off leaves only names in the boxes (images
+  remain in the Tray). It is in the menu of a right-click on an empty part of the Flowchart, along with **Auto Layout
+  All**, **New**, **Import**, and **Preview**, and in the panel's **≡** menu.
 
 Reading the entire disc as pages (First Play, menus returning to higher levels, unlinked items) is described in
 [Using the Flowchart as a Disc Map](17-advanced.md#178-using-the-flowchart-as-a-disc-map).

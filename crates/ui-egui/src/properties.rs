@@ -24,20 +24,96 @@ const SWATCH_MARK_TEXT: f32 = 14.0;
 
 /// ラベルの列の幅。
 const LABEL_WIDTH: f32 = 130.0;
+/// The most of a narrow sheet's width the column of labels takes when its labels are short.
+const LABEL_SHARE: f32 = 0.4;
 /// 選択欄の幅。
 const FIELD_WIDTH: f32 = 130.0;
 /// リンクの欄の後ろの ▶ の幅（間を含む）。
 const LINK_BUTTON: f32 = 40.0;
 
+/// What the frame of a playlist's list takes beside the list.
+const LIST_FRAME: f32 = 8.0;
+/// The narrowest a playlist's list gets beside its buttons.
+const MIN_LIST: f32 = 110.0;
+/// What a color of a color set takes in its row: the well, the opacity and the gaps.
+const COLOR_AND_OPACITY: f32 = 95.0;
+/// The gap between the wells and the opacities of a color set: two colors fit beside each other in a panel as wide as
+/// DiscCraft opens it.
+const COLOR_GAP: f32 = 2.0;
+/// What a field keeps clear at the sheet's right edge.
+const FIELD_MARGIN: f32 = 8.0;
+/// The narrowest a field gets in a narrow panel.
+const MIN_FIELD: f32 = 64.0;
+
 /// 行の残りをパネルの右端まで埋める欄の幅（Encore の選択欄とリンクの欄は右端まで伸びる。M6.464）。`after` は
-/// その後ろに置くもの（リンクの欄の ▶）の幅。狭いパネルでも [`FIELD_WIDTH`] より狭くしない。
-fn field_width(ui: &Ui, after: f32) -> f32 {
-    (ui.available_width() - after - 8.0).max(FIELD_WIDTH)
+/// その後ろに置くもの（リンクの欄の ▶）の幅。狭いパネルでも [`MIN_FIELD`] より狭くしない。
+pub(crate) fn field_width(ui: &Ui, after: f32) -> f32 {
+    let row = ui.available_width();
+    let room = sheet_range(ui).map_or(row, |sheet| row.min(sheet.max - ui.cursor().min.x));
+    (room - after - FIELD_MARGIN).max(MIN_FIELD)
+}
+
+/// Where a sheet that begins here has its left and right edge. (egui's `available_width` grows with a row that ran out
+/// of the panel, and every field after it ran out too: M6.1004.)
+pub(crate) fn begin_sheet(ui: &Ui) {
+    let sheet = (
+        ui.ctx().cumulative_pass_nr(),
+        ui.clip_rect(),
+        ui.max_rect().x_range(),
+    );
+    ui.data_mut(|data| data.insert_temp(sheet_key(), sheet));
+}
+
+/// How wide a field is beside these buttons: what they leave of the row, and with too little left for the field the whole
+/// row (they go under it then, in a [`wrapped_rest`]).
+pub(crate) fn field_beside(ui: &Ui, buttons: &[&str]) -> f32 {
+    let taken: f32 = buttons
+        .iter()
+        .map(|text| crate::theme::button_room(ui, text))
+        .sum();
+    if ui.available_width() - taken < MIN_FIELD {
+        ui.available_width()
+    } else {
+        ui.available_width() - taken
+    }
+}
+
+/// The rest of a row: controls that go on in another line when the panel is too narrow for them.
+pub(crate) fn wrapped_rest(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let size = egui::vec2(field_width(ui, -FIELD_MARGIN), ui.spacing().interact_size.y);
+    let layout = Layout::left_to_right(Align::Center).with_main_wrap(true);
+    let _ = ui.allocate_ui_with_layout(size, layout, add);
+}
+
+/// Begins another line of a [`wrapped_rest`] when a color with its opacity has no room in this one.
+fn room_for_color(ui: &mut Ui) {
+    if ui.available_size_before_wrap().x < COLOR_AND_OPACITY {
+        ui.end_row();
+    }
+}
+
+fn sheet_key() -> egui::Id {
+    egui::Id::unique("property_sheet_range")
+}
+
+/// The edges of the sheet `ui` is in ([`begin_sheet`]); `None` outside of one (a dialog's rows).
+fn sheet_range(ui: &Ui) -> Option<egui::Rangef> {
+    ui.data(|data| data.get_temp::<(u64, egui::Rect, egui::Rangef)>(sheet_key()))
+        .filter(|(pass, clip, _)| *pass == ui.ctx().cumulative_pass_nr() && *clip == ui.clip_rect())
+        .map(|(_, _, range)| range)
+}
+
+/// What a button of a playlist's sheet asks for.
+enum PlaylistAct {
+    Add(disccraft_project::PlaylistItem),
+    Move(usize, usize),
+    Remove,
 }
 
 impl DiscCraftApp {
     /// プロパティのシート。
     pub(crate) fn property_sheet(&mut self, ui: &mut Ui) {
+        begin_sheet(ui);
         match self.selection {
             // 何も選んでいなければディスクの設定。ディスクのパネルが別のグループで見えているときは、同じ欄を
             // 2 つ出さない（欄の id が重なる）。
@@ -396,7 +472,24 @@ impl DiscCraftApp {
                     ui.label(dvd.setting_label());
                 }
             });
-            text_row(ui, tl!("DVD Transcode Status:"), dvd.status_label());
+            // Why it is converted rather than going on as it is, on the status's tooltip, as for a Blu-ray below.
+            let converted = |state: crate::project_panel::TranscodeState| {
+                matches!(
+                    state,
+                    crate::project_panel::TranscodeState::Untranscoded
+                        | crate::project_panel::TranscodeState::Transcoded
+                )
+            };
+            let dvd_reason = converted(dvd)
+                .then(|| dvd_reason_text(self.dvd_reasons.get(&id.0)?))
+                .flatten();
+            ui.horizontal(|ui| {
+                prop_label(ui, tl!("DVD Transcode Status:"));
+                let status = ui.add(egui::Label::new(dvd.status_label()).wrap());
+                if let Some(reason) = dvd_reason {
+                    let _ = status.tip(reason);
+                }
+            });
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Blu-ray Transcode:"));
                 if applies(bluray) {
@@ -413,13 +506,14 @@ impl DiscCraftApp {
             });
             // Why it is converted rather than going on as it is (M6.376: what a tester asked), on the status's
             // tooltip: Encore's sheet has no row for it (M6.384).
-            let reason = matches!(
-                bluray,
-                crate::project_panel::TranscodeState::Untranscoded
-                    | crate::project_panel::TranscodeState::Transcoded
-            )
-            .then(|| self.bd_mismatch(id, &asset))
-            .flatten();
+            let reason = converted(bluray)
+                .then(|| {
+                    let project = &self.session.project;
+                    disccraft_build::plays_other_kinds(project, &asset.media_file())
+                        .then_some(disccraft_build::BdMismatch::Changes)
+                        .or_else(|| self.bd_mismatch(id, &asset))
+                })
+                .flatten();
             ui.horizontal(|ui| {
                 prop_label(ui, tl!("Blu-ray Transcode Status:"));
                 let status = ui.add(egui::Label::new(bluray.status_label()).wrap());
@@ -812,7 +906,7 @@ impl DiscCraftApp {
                 .label(tl!("Name:"))
                 .id_source(name_id)
                 .edit_target((id.0, index))
-                .desired_width(200.0)
+                .desired_width(field_width(ui, 0.0))
                 .show(ui);
             if response.committed() && self.chapter_name_value.trim() != name.trim() {
                 let typed = self.chapter_name_value.clone();
@@ -839,7 +933,7 @@ impl DiscCraftApp {
                     .label(tl!("In:"))
                     .id_source(in_id)
                     .edit_target((id.0, index))
-                    .desired_width(FIELD_WIDTH)
+                    .desired_width(field_width(ui, 0.0).min(FIELD_WIDTH))
                     .show(ui);
                 if response.committed() && self.chapter_in_value.trim() != in_point {
                     let typed = self.chapter_in_value.trim().to_owned();
@@ -867,7 +961,7 @@ impl DiscCraftApp {
                 .label(tl!("Poster Frame:"))
                 .id_source(poster_id)
                 .edit_target((id.0, index))
-                .desired_width(FIELD_WIDTH)
+                .desired_width(field_width(ui, 0.0).min(FIELD_WIDTH))
                 .hint_text(in_point.as_str())
                 .show(ui);
             if response.committed() && self.chapter_poster_value.trim() != poster {
@@ -1885,7 +1979,7 @@ impl DiscCraftApp {
             // 編集 ▸ 名前の変更… とキャンバスの右クリックの「名前の変更…」はここに来る。
             let response = crate::widgets::Text::singleline(&mut self.button_label)
                 .label(tl!("Button text:"))
-                .desired_width(200.0)
+                .desired_width(field_width(ui, 0.0))
                 .request_focus(self.focus_rename)
                 .edit_target((id.0, index))
                 .show(ui);
@@ -2266,7 +2360,7 @@ impl DiscCraftApp {
                     .map(|kind| (Some(kind), crate::slideshow_view::transition_label(kind))),
             )
             .unlisted(current_text)
-            .width(200.0)
+            .width(field_width(ui, 0.0).min(200.0))
             .show(ui)
             .picked;
         });
@@ -2414,7 +2508,7 @@ impl DiscCraftApp {
                     disccraft_project::SlideScale::ALL
                         .map(|scale| (scale, slide_scale_label(scale))),
                 )
-                .width(200.0)
+                .width(field_width(ui, 0.0).min(200.0))
                 .show(ui)
                 .picked;
         });
@@ -2668,20 +2762,25 @@ impl DiscCraftApp {
         id: u64,
         playlist: &disccraft_project::Playlist,
     ) {
-        use disccraft_project::PlaylistItem;
         let pick = self
             .playlist_item_pick
             .filter(|(list, index)| *list == id && *index < playlist.items.len())
             .map(|(_, index)| index);
         let mut picked = None;
         let mut removed = None;
-        let mut added: Option<PlaylistItem> = None;
-        let mut moved = None;
+        let mut act = None;
         ui.horizontal_top(|ui| {
             prop_label(ui, tl!("Timelines:"));
+            // M6.1004: the buttons are beside the list, and under it where there is no room for both (squeezed, they
+            // showed "…" instead of ▶ ▲ ▼).
+            let buttons = crate::theme::button_room(ui, tl!("Remove"));
+            let beside = field_width(ui, buttons) > MIN_LIST;
+            let list = field_width(ui, if beside { buttons } else { LIST_FRAME });
+            let entries = playlist.items.len();
+            ui.vertical(|ui| {
             let frame = egui::Frame::group(ui.style()).inner_margin(crate::theme::TIGHT_GAP);
             frame.show(ui, |ui| {
-                ui.set_width((ui.available_width() - 64.0).max(160.0));
+                ui.set_width(list);
                 ui.set_min_height(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt(("playlist_items", id))
@@ -2708,62 +2807,82 @@ impl DiscCraftApp {
                         });
                     });
             });
-            ui.vertical(|ui| {
-                crate::theme::item_gap_y(ui, crate::theme::TIGHT_GAP);
-                self.pick_whip(ui, Port::PlaylistItems(id));
-                let _ = crate::widgets::menu_button(ui, "▶", |ui| {
-                    crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
-                        for (name, item) in playlist_candidates(&self.session.project) {
-                            if ui.menu_item(name).clicked() {
-                                added = Some(item);
-                            }
-                        }
-                    });
-                    if ui.menu_item_enabled(pick.is_some(), tl!("Delete")).clicked() {
-                        removed = pick;
-                    }
-                })
-                    .tip(tl!("Add an item or remove the selected one"));
-                let can_up = pick.is_some_and(|index| index > 0);
-                let can_down =
-                    pick.is_some_and(|index| index.saturating_add(1) < playlist.items.len());
-                if ui
-                    .add_enabled(can_up, crate::widgets::button("▲"))
-                    .tip(tl!("Up"))
-                    .clicked()
-                    && let Some(index) = pick
-                {
-                    moved = Some((index, index.saturating_sub(1)));
-                }
-                if ui
-                    .add_enabled(can_down, crate::widgets::button("▼"))
-                    .tip(tl!("Down"))
-                    .clicked()
-                    && let Some(index) = pick
-                {
-                    moved = Some((index, index.saturating_add(1)));
-                }
-                if ui
-                    .add_enabled(pick.is_some(), crate::widgets::button(tl!("Remove")))
-                    .tip(tl!("Remove the selected entry (or double-click it)"))
-                    .clicked()
-                {
-                    removed = pick;
-                }
+            if !beside {
+                wrapped_rest(ui, |ui| act = self.playlist_buttons(ui, id, (pick, entries)));
+            }
             });
+            if beside {
+                ui.vertical(|ui| {
+                    crate::theme::item_gap_y(ui, crate::theme::TIGHT_GAP);
+                    act = self.playlist_buttons(ui, id, (pick, entries));
+                });
+            }
         });
+        match act {
+            Some(PlaylistAct::Add(item)) => self.add_playlist_entry(id, item),
+            Some(PlaylistAct::Move(from, to)) => self.move_playlist_item(id, from, to),
+            Some(PlaylistAct::Remove) => removed = pick,
+            None => {}
+        }
         if let Some(index) = picked {
             self.playlist_item_pick = Some((id, index));
-        }
-        if let Some(item) = added {
-            self.add_playlist_entry(id, item);
-        }
-        if let Some((from, to)) = moved {
-            self.move_playlist_item(id, from, to);
         }
         if let Some(index) = removed {
             self.remove_playlist_item(id, index);
         }
+    }
+
+    /// The buttons of the playlist's list (pick whip, ▶, ▲, ▼, Remove), with the picked entry and how many there are.
+    fn playlist_buttons(
+        &mut self,
+        ui: &mut Ui,
+        id: u64,
+        (pick, entries): (Option<usize>, usize),
+    ) -> Option<PlaylistAct> {
+        let mut act = None;
+        self.pick_whip(ui, Port::PlaylistItems(id));
+        let _ = crate::widgets::menu_button(ui, "▶", |ui| {
+            crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
+                for (name, item) in playlist_candidates(&self.session.project) {
+                    if ui.menu_item(name).clicked() {
+                        act = Some(PlaylistAct::Add(item));
+                    }
+                }
+            });
+            if ui
+                .menu_item_enabled(pick.is_some(), tl!("Delete"))
+                .clicked()
+            {
+                act = Some(PlaylistAct::Remove);
+            }
+        })
+        .tip(tl!("Add an item or remove the selected one"));
+        let up = pick.filter(|index| *index > 0);
+        let down = pick.filter(|index| index.saturating_add(1) < entries);
+        if ui
+            .add_enabled(up.is_some(), crate::widgets::button("▲"))
+            .tip(tl!("Up"))
+            .clicked()
+            && let Some(index) = up
+        {
+            act = Some(PlaylistAct::Move(index, index.saturating_sub(1)));
+        }
+        if ui
+            .add_enabled(down.is_some(), crate::widgets::button("▼"))
+            .tip(tl!("Down"))
+            .clicked()
+            && let Some(index) = down
+        {
+            act = Some(PlaylistAct::Move(index, index.saturating_add(1)));
+        }
+        if ui
+            .add_enabled(pick.is_some(), crate::widgets::button(tl!("Remove")))
+            .tip(tl!("Remove the selected entry (or double-click it)"))
+            .clicked()
+        {
+            act = Some(PlaylistAct::Remove);
+        }
+        act
     }
 
     /// チャプター再生リスト（Encore のシート: 名前 / 説明 / エンドアクション / 上書き / カラーセット / ユーザー操作 /
@@ -2918,7 +3037,7 @@ impl DiscCraftApp {
                 .option(None, active_label.clone())
                 .options(names.iter().map(|name| (Some(name.clone()), name.clone())))
                 .unlisted(shown)
-                .width(220.0)
+                .width(field_width(ui, 0.0).min(220.0))
                 .show(ui)
                 .picked;
         });
@@ -3005,16 +3124,20 @@ impl DiscCraftApp {
         let (mut save, mut delete) = (false, false);
         ui.horizontal(|ui| {
             prop_label(ui, tl!("Name:"));
-            let _ = ui.add(crate::widgets::Text::singleline(&mut new_name).desired_width(120.0));
-            save = ui
-                .add_enabled(
-                    !new_name.trim().is_empty(),
-                    crate::widgets::button(tl!("New")),
-                )
-                .clicked();
-            delete = ui
-                .add_enabled(matching.is_some(), crate::widgets::button(tl!("Delete")))
-                .clicked();
+            wrapped_rest(ui, |ui| {
+                let width = field_beside(ui, &[tl!("New"), tl!("Delete")]);
+                let _ =
+                    ui.add(crate::widgets::Text::singleline(&mut new_name).desired_width(width));
+                save = ui
+                    .add_enabled(
+                        !new_name.trim().is_empty(),
+                        crate::widgets::button(tl!("New")),
+                    )
+                    .clicked();
+                delete = ui
+                    .add_enabled(matching.is_some(), crate::widgets::button(tl!("Delete")))
+                    .clicked();
+            });
         });
         if save {
             if self
@@ -3034,34 +3157,40 @@ impl DiscCraftApp {
         for (index, group) in edit.groups.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 prop_label(ui, &tlf!("Group {n}", n = index.saturating_add(1)));
-                for color in [&mut group.fill, &mut group.stroke] {
-                    let _ = ui.color_well_u8(tl!("Color:"), &mut color.rgb);
-                    let _ = ui.add(
-                        crate::widgets::Number::new(&mut color.opacity)
-                            .range(0..=100)
-                            .suffix(" %"),
-                    );
-                }
-                // アンチエイリアスの色: 自分の色を持つときだけ変えられる（持たないときは塗りとストロークの中間）。
-                let mut antialias = group.antialias_color();
-                ui.add_enabled_ui(group.antialias.is_some(), |ui| {
-                    let _ = ui.color_well_u8(tl!("Color:"), &mut antialias.rgb);
-                    let _ = ui.add(
-                        crate::widgets::Number::new(&mut antialias.opacity)
-                            .range(0..=100)
-                            .suffix(" %"),
-                    );
+                // M6.1004: a color that has no room in the row goes to the next line (the third was out of sight).
+                wrapped_rest(ui, |ui| {
+                    crate::theme::item_gap_x(ui, COLOR_GAP);
+                    for color in [&mut group.fill, &mut group.stroke] {
+                        room_for_color(ui);
+                        let _ = ui.color_well_u8(tl!("Color:"), &mut color.rgb);
+                        let _ = ui.add(
+                            crate::widgets::Number::new(&mut color.opacity)
+                                .range(0..=100)
+                                .suffix(" %"),
+                        );
+                    }
+                    // アンチエイリアスの色: 自分の色を持つときだけ変えられる（持たないときは塗りとストロークの中間）。
+                    let mut antialias = group.antialias_color();
+                    room_for_color(ui);
+                    ui.add_enabled_ui(group.antialias.is_some(), |ui| {
+                        let _ = ui.color_well_u8(tl!("Color:"), &mut antialias.rgb);
+                        let _ = ui.add(
+                            crate::widgets::Number::new(&mut antialias.opacity)
+                                .range(0..=100)
+                                .suffix(" %"),
+                        );
+                    });
+                    if group.antialias.is_some() {
+                        group.antialias = Some(antialias);
+                    }
                 });
-                if group.antialias.is_some() {
-                    group.antialias = Some(antialias);
-                }
             })
             .response
             .tip(tl!("Fill, stroke and anti-alias colors with their opacity"));
         }
         // Encore の「塗りおよびストロークからアンチエイリアスカラーを作成」。外すと今の中間の色から変えられる。
+        // M6.1004: from the edge of the sheet (under the fields the end of its text was cut).
         ui.horizontal(|ui| {
-            prop_label(ui, "");
             let mut derived = edit.groups.iter().all(|group| group.antialias.is_none());
             if ui
                 .check(
@@ -3747,7 +3876,7 @@ pub(crate) fn committed_text_focused(
         crate::widgets::Text::singleline(&mut buffer)
     };
     // Encore と同じく、パネルの右端まで広げる。
-    let width = (ui.available_width() - 8.0).max(FIELD_WIDTH);
+    let width = field_width(ui, 0.0);
     let shown = edit
         .id_source(id_source)
         .desired_width(width)
@@ -3883,16 +4012,24 @@ pub(crate) fn prop_label(ui: &mut Ui, text: &str) {
         .x;
     // 同じシートのいちばん長いラベルに幅をそろえる（Encore と同じく右寄せの列になる）。幅は前のフレームで
     // 測ったもの。
-    let wanted = text_width + ui.spacing().item_spacing.x;
+    let gap = ui.spacing().item_spacing.x;
+    // M6.1004: in a narrow panel the column is only as wide as its labels, and leaves the fields the room they need at
+    // least (a longer label ends in "…").
+    let (least, most) = sheet_range(ui).map_or((LABEL_WIDTH, f32::INFINITY), |sheet| {
+        let least = LABEL_WIDTH.min(sheet.span() * LABEL_SHARE);
+        let field = MIN_FIELD + FIELD_MARGIN + gap;
+        (least, (sheet.span() - field).max(least))
+    });
+    let wanted = (text_width + gap).min(most);
     let key = egui::Id::unique("prop_label_column");
     let pass = ui.ctx().cumulative_pass_nr();
     let (seen_pass, column, growing) = ui
         .data(|data| data.get_temp::<(u64, f32, f32)>(key))
-        .unwrap_or((pass, LABEL_WIDTH, LABEL_WIDTH));
+        .unwrap_or((pass, least, least));
     let (column, growing) = if seen_pass == pass {
         (column, growing.max(wanted))
     } else {
-        (growing, wanted.max(LABEL_WIDTH))
+        (growing, wanted.max(least))
     };
     ui.data_mut(|data| data.insert_temp(key, (pass, column, growing)));
     if wanted > column {
@@ -3900,7 +4037,11 @@ pub(crate) fn prop_label(ui: &mut Ui, text: &str) {
     }
     let size = egui::vec2(column.max(wanted), ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        ui.label(text);
+        if text_width > size.x {
+            ui.add(egui::Label::new(text).truncate());
+        } else {
+            ui.label(text);
+        }
     });
 }
 
@@ -3931,6 +4072,28 @@ pub(crate) fn bd_codec_name(codec: disccraft_project::BdCodec) -> &'static str {
         disccraft_project::BdCodec::H264 => tl!("H.264 (every format)"),
         disccraft_project::BdCodec::Mpeg2 => tl!("MPEG-2 (every format)"),
     }
+}
+
+/// Why a video that is otherwise a DVD's is converted for one, in words (`asset.transcodeStatus`'s "dvdReason").
+fn dvd_reason_text(reason: &serde_json::Value) -> Option<String> {
+    let number = |key: &str| reason.get(key).and_then(serde_json::Value::as_i64);
+    Some(match reason.get("code")?.as_str()? {
+        "longGop" => tlf!(
+            "A GOP of {n} frames at {time}: a DVD takes up to {most}",
+            n = number("frames")?,
+            time = reason.get("timecode")?.as_str()?,
+            most = number("most")?
+        ),
+        "shape" => {
+            tl!("Another shape (4:3 or 16:9) than its timeline's: black bars keep it").to_owned()
+        }
+        "changes" => mismatch_text(disccraft_build::BdMismatch::Changes),
+        "cut" => {
+            tl!("Trimmed inside a GOP: with its clips cut at GOPs, it would go on the DVD as it is")
+                .to_owned()
+        }
+        _ => return None,
+    })
 }
 
 /// Why `mismatch` keeps a video from going on a Blu-ray as it is, in words (M6.376).
@@ -3983,6 +4146,12 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
         }
         BdMismatch::Turned => {
             tl!("Shown turned (a phone held upright): turned as it is transcoded").to_owned()
+        }
+        BdMismatch::Mirrored => {
+            tl!("Shown mirrored (a phone's front camera): mirrored as it is transcoded").to_owned()
+        }
+        BdMismatch::Changes => {
+            tl!("The pictures change their size, shape, frame rate or scanning on the way").to_owned()
         }
     }
 }

@@ -10,7 +10,7 @@
 
 ## 8.1 Playlist
 
-Choose **File ▸ New ▸ Playlist…**, give it a name, and drag items (timelines, slideshows) into the Properties panel. You
+Choose **File ▸ New ▸ Playlist**, give it a name, and drag items (timelines, slideshows) into the Properties panel. You
 can move items up or down, delete them, or double-click to open them. Buttons in menus can link to playlists.
 
 ![Playlist properties](../images/en/playlists/properties-playlist.png)
@@ -47,7 +47,7 @@ timeline in the order they will play (allowing you to watch extras in any order)
   (in this case, at least one chapter button must be linked to a timeline, or you cannot create it).
 - Otherwise, create a menu with buttons arranged for each chapter of the selected timeline (DiscCraft specific).
 - **Create Multi-Page Chapter Index** splits the content into pages of 6 buttons and adds **Previous / Next** buttons.
-- The Library presets **Chapter Page** (text buttons) and **Scene Page** (video thumbnail buttons) are templates for
+- The Library presets **Chapter Pages** (text buttons) and **Scene Pages** (video thumbnail buttons) are templates for
   multi-page chapter indexes with six chapter buttons and **Previous / Main Menu / Next** buttons (DiscCraft specific).
   Create a new menu, link the first chapter button to a timeline, and use **Create Multi-Page Chapter Index** to
   generate the pages. The layout scales to fit the disc screen, so it works for both SD (4:3 / 16:9) and HD.

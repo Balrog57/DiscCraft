@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use craft_cms::Builtin;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
 use disccraft_photo::{
-    Image8, OwnStill, load_image, load_menu_background, own_still, picture_size,
+    Image8, OwnStill, load_image, load_menu_background, own_still, picture_size, small_picture,
 };
 use disccraft_test_support::TempDir;
 
@@ -435,6 +435,13 @@ fn hostile_pictures_do_not_panic() {
         &[segment(0xe1, &exif(false, 0xffff, b"R03\0"))],
     );
     let icc = profile(Builtin::AdobeRgbCompat).unwrap();
+    let primaries = [
+        31_270u32, 32_900, 64_000, 33_000, 21_000, 71_000, 15_000, 6_000,
+    ];
+    let primaries = primaries
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect();
     let files = [
         jpeg,
         camera,
@@ -444,6 +451,11 @@ fn hostile_pictures_do_not_panic() {
         document(&[(1039, b"", &icc)]),
         std::fs::read(data("four_colours.heic")).unwrap(),
         std::fs::read(data("four_colours.avif")).unwrap(),
+        png_with(
+            &[[200, 40, 40]; 8],
+            &[(b"gAMA", vec![0, 0, 217, 4]), (b"cHRM", primaries)],
+        ),
+        png_with(&[[200, 40, 40]; 8], &[(b"cICP", vec![9, 18, 0, 1])]),
     ];
     let mut state = 0x2545_f491_4f6c_dd1du64;
     let mut next = || {
@@ -468,6 +480,161 @@ fn hostile_pictures_do_not_panic() {
             std::fs::write(&path, &bytes).unwrap();
             if let Some(still) = own_still(&path) {
                 let _ = still.read(&path);
+            }
+        }
+    }
+}
+
+/// A PNG of one row of `colours`, with `chunks` before its data.
+fn png_with(colours: &[[u8; 3]], chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let check = |parts: &[&[u8]]| {
+        let mut sum = u32::MAX;
+        for byte in parts.concat() {
+            sum ^= u32::from(byte);
+            for _ in 0..8 {
+                sum = if sum & 1 == 1 {
+                    0xedb8_8320 ^ sum >> 1
+                } else {
+                    sum >> 1
+                };
+            }
+        }
+        !sum
+    };
+    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        file.extend((data.len() as u32).to_be_bytes());
+        file.extend(kind);
+        file.extend(data);
+        file.extend(check(&[kind, data]).to_be_bytes());
+    };
+    let width = (colours.len() as u32).to_be_bytes();
+    chunk(
+        b"IHDR",
+        &[&width[..], &[0, 0, 0, 1, 8, 2, 0, 0, 0]].concat(),
+    );
+    for (kind, data) in chunks {
+        chunk(kind, data);
+    }
+    let row = [&[0], colours.as_flattened()].concat();
+    chunk(
+        b"IDAT",
+        &miniz_oxide::deflate::compress_to_vec_zlib(&row, 6),
+    );
+    chunk(b"IEND", &[]);
+    file
+}
+
+/// M6.1081: a PNG that says its colours in numbers is shown in them, as a browser shows it (the expected values are
+/// Edge's); one that says sRGB, or no more than a video's curve, stays as it is.
+#[test]
+fn a_png_s_numbers_for_its_colours_count() {
+    const COLOURS: [[u8; 3]; 5] = [
+        [200, 40, 40],
+        [40, 180, 60],
+        [40, 60, 200],
+        [128, 128, 128],
+        [90, 150, 210],
+    ];
+    const SRGB: [u32; 8] = [
+        31_270, 32_900, 64_000, 33_000, 30_000, 60_000, 15_000, 6_000,
+    ];
+    let adobe = [
+        31_270, 32_900, 64_000, 33_000, 21_000, 71_000, 15_000, 6_000,
+    ];
+    let gamma = |value: u32| (b"gAMA", value.to_be_bytes().to_vec());
+    let primaries = |values: [u32; 8]| {
+        let bytes = values.iter().flat_map(|value| value.to_be_bytes());
+        (b"cHRM", bytes.collect::<Vec<u8>>())
+    };
+    let video = |primaries: u8, transfer: u8| (b"cICP", vec![primaries, transfer, 0, 1]);
+    let srgb = (b"sRGB", vec![0]);
+    let adobe_shown = [
+        [233, 35, 35],
+        [0, 181, 42],
+        [20, 57, 205],
+        [129, 129, 129],
+        [36, 151, 213],
+    ];
+    let mac_shown = [
+        [210, 53, 53],
+        [53, 193, 77],
+        [53, 77, 210],
+        [146, 146, 146],
+        [109, 167, 219],
+    ];
+    let linear_shown = [
+        [229, 110, 110],
+        [110, 219, 133],
+        [110, 133, 229],
+        [188, 188, 188],
+        [160, 202, 234],
+    ];
+    let p3_shown = [
+        [218, 0, 26],
+        [0, 183, 30],
+        [34, 61, 208],
+        [128, 128, 128],
+        [67, 152, 215],
+    ];
+    let dir = TempDir::new("photo-noted").unwrap();
+    for (name, chunks, expected) in [
+        (
+            "adobe",
+            vec![gamma(45_455), primaries(adobe)],
+            Some(adobe_shown),
+        ),
+        ("mac", vec![gamma(55_556), primaries(SRGB)], Some(mac_shown)),
+        ("gamma alone", vec![gamma(55_556)], Some(mac_shown)),
+        (
+            "linear",
+            vec![gamma(100_000), primaries(SRGB)],
+            Some(linear_shown),
+        ),
+        (
+            "display p3",
+            vec![video(12, 13), gamma(100_000)],
+            Some(p3_shown),
+        ),
+        ("srgb's", vec![gamma(45_455), primaries(SRGB)], None),
+        ("primaries alone", vec![primaries(adobe)], None),
+        (
+            "srgb first",
+            vec![srgb, gamma(55_556), primaries(adobe)],
+            None,
+        ),
+        (
+            "a video's frame",
+            vec![video(1, 1), primaries(SRGB), gamma(45_455)],
+            None,
+        ),
+        ("an sd video's frame", vec![video(6, 6)], None),
+        ("no gamma at all", vec![gamma(0), primaries(adobe)], None),
+        (
+            "no primaries at all",
+            vec![gamma(55_556), primaries([0; 8])],
+            None,
+        ),
+    ] {
+        let path = dir.path().join(format!("{name}.png"));
+        std::fs::write(&path, png_with(&COLOURS, &chunks)).unwrap();
+        let own = own_still(&path);
+        assert_eq!(own, expected.map(|_| OwnStill::Noted), "{name}");
+        let image = load_image(&path).unwrap();
+        // (A thumbnail's is read a row at a time.)
+        let small = small_picture(&path, 8).unwrap();
+        assert!(
+            image
+                .rgba
+                .iter()
+                .zip(&small.rgba)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+        let expected = expected.unwrap_or(COLOURS.map(|colour| colour.map(i32::from)));
+        for (pixel, expected) in image.rgba.as_chunks::<4>().0.iter().zip(expected) {
+            for (value, expected) in pixel.iter().zip(expected) {
+                let off = i32::from(*value) - expected;
+                assert!(off.abs() <= 2, "{name}: {pixel:?} for {expected:?}");
             }
         }
     }

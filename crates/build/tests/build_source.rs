@@ -579,7 +579,19 @@ fn a_dvd_folder_that_is_not_whole_says_what_is_missing() -> Result<(), Box<dyn E
     };
     let pair = ["VTS_01_0.IFO", "VTS_01_0.BUP"];
     let video = ["VTS_01_1.VOB", "VTS_01_2.VOB"];
-    let cases: [(&dyn Fn(&Path), &str); 7] = [
+    // M6.997: an address of terabytes: the image was filled up to it until the disk was full.
+    let far = |folder: &Path, at: usize| {
+        for name in pair {
+            let mut data = std::fs::read(folder.join(name)).unwrap();
+            data[at..at + 4].copy_from_slice(&0x7F00_0000_u32.to_be_bytes());
+            std::fs::write(folder.join(name), &data).unwrap();
+        }
+    };
+    let cases: [(&dyn Fn(&Path), &str); 8] = [
+        (
+            &|f| far(f, 0x0C4),
+            "VTS_01_1.VOB does not fit where VTS_01_0.IFO has it",
+        ),
         (
             &|f| remove(f, &video),
             "VTS_01_1.VOB is missing or empty, and VTS_01_0.IFO plays video from it",
@@ -621,6 +633,9 @@ fn a_dvd_folder_that_is_not_whole_says_what_is_missing() -> Result<(), Box<dyn E
         made(change)?;
         assert_places(&image, &expected, (16, 0));
     }
+    // Where the set ends, which says where its BUP is: that comes after the video.
+    made(&|f| far(f, 0x00C))?;
+    assert_places(&image, &dir.path().join("made/VIDEO_TS"), (16, 0));
     Ok(())
 }
 

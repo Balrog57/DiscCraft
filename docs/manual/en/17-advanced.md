@@ -44,6 +44,9 @@ Things to know:
 - For MPEG-2 that goes directly onto the disc, chapter points can only be placed at the start of a Group of Pictures
   (GOP). If you place one where you want, DiscCraft snaps it to the nearest available GOP start, so points placed inside
   a GOP do not stay there. Trimming uses the same snapping.
+- In H.264 that goes onto an HD Blu-ray as it is, a chapter stays on the frame where you put it, but a player can only
+  start at an I-picture: it starts the chapter at the last one before it, mostly less than a second early. When you add
+  or move such a chapter, the status bar says where that is.
 - In video that is converted, a chapter can be on any frame, and the disc gets an I-picture there, so a player starts
   exactly on it. Moving a chapter on an HD Blu-ray converts only the second or so around it again, not the whole video.
 - A still thumbnail without a poster frame displays the first bright (non-black) frame of the chapter. Even for scenes
@@ -63,7 +66,7 @@ from.
 
 1. In the **Library** panel, click the menu type toggle (first icon), select a set (**General**, or **User** for your
    own), choose a preset, and press **New Menu** (the button with a **+** icon at the bottom of the list). It opens in
-   the Menu Viewer and appears in both the Project panel and the Menu panel.
+   the Menu Viewer and appears in both the Project panel and the Menus panel.
 2. Name it using **Alt+Ctrl+R** (choose a name you will recognize later, such as "Menu #1" or "Scene Selection").
 3. Click the button type toggle (second icon), select a button, and press **Place** (the arrow entering the frame) for
    each instance you want in the menu. The buttons are placed on the canvas.
@@ -109,7 +112,9 @@ move to the contained buttons. For directions with no row or column, it moves to
 (up/down within about 68° of straight, or less than 400 px horizontally); if none exists, it moves to a horizontal
 button (prioritizing those at the same height, then closer gaps, then clockwise: right for up, left for down). Except
 when excluding "Next" and "Previous", the top and left of the leftmost button become "Previous", and the bottom and
-right of the rightmost button become "Next".
+right of the rightmost button become "Next". If the arrow keys still do not lead from every button to every other one
+(a row that only goes round in itself, for example), a route is added between the nearest buttons (DiscCraft
+specific).
 
 1. Click the menu background (not on a button or text) to show the menu sheet in Properties, and uncheck **Automatically
    Route Buttons** on the **Basic** tab.
@@ -184,8 +189,9 @@ with Selected and Activated colors and opacities. Buttons choose which group to 
    Colors** makes the pressed appearance identical to the hovered appearance.
 5. Most discs use a single color scheme throughout. Changing **Menu Default** once updates all menus using it.
 
-To carry colors to another project, save the menu as a template (Ctrl+Alt+M) and open it there. Menu color sets do not
-have files. Subtitle color sets do (`.dccolors`, [11.3](11-subtitles.md#113-appearance)).
+To carry colors to another project, use **Export…** in the color set's dialog, which writes a file (`.dcmenucolors`),
+and **Import…** there, or save the menu as a template (Ctrl+Alt+M). Subtitle color sets have files of their own
+(`.dccolors`, [11.3](11-subtitles.md#113-appearance)).
 
 ![Menu Color Set dialog](../images/en/advanced/color-set.png)
 
@@ -197,13 +203,15 @@ effort.
 **Placing Video Behind a Normal Menu**
 
 1. Import the video as an asset (**File ▸ Import ▸ Asset…**, Ctrl+I). Place video behind the menu, not a timeline.
-2. Select the menu and open the **Motion** tab on its sheet. Choose the video for **Background**. The first frame
+2. Select the menu and open the **Motion** tab on its sheet. Choose the video in **Video**. The first frame
    appears behind the buttons, and buttons and shapes remain intact. For menus created from PSDs, the video replaces the
    bottom-most layer of the PSD, with other layers remaining on top of the video.
-3. Set **Loop** (seconds of video used for the menu), **Loop #** (**None** to play once, a number, or **Infinite**),
-   and **Loop Point** if you do not want it to start from the beginning.
-4. Set **Duration** (maximum 254 seconds for menus) and the **End Action**, which is the destination when time runs out.
-   Without an End Action, motion menus repeat, and still menus stop on the last frame.
+3. Set **Loop** (seconds of video used for the menu, 1 to 30; 10 at first), **Loop #** (**None** to play once, a number,
+   or **Infinite**), and **Loop Point** if you do not want it to start from the beginning. The menu is as long as its
+   **Loop**; only a menu without a video has a **Duration** to set (up to 254 seconds).
+4. Set the **End Action**, which is the destination when the loops or the time run out. Without an End Action, a motion
+   menu repeats (with **Loop #** at **None** it stops on the last frame), and a still menu stays until a button is
+   pressed.
 5. **Audio** is sound that continues playing while the menu is displayed. A still menu repeats after its **Duration**
    (longer sound is cut there, and silence follows shorter sound). Without one (**Still** ticked) it repeats at the
    length of the sound, or after 120 seconds when the sound is longer.
@@ -213,7 +221,8 @@ effort.
 **Menu ▸ Create EffectCraft Composition…** exports the menu as a layered PSD, creates an EffectCraft project with the
 disc's frame rate and pixel format, and queues and opens a render for `<Menu Name> Motion.mp4`. Move layers there (slide
 in titles, slowly pan backgrounds), and DiscCraft reads the rendered movie and automatically sets it as the menu
-background. Then:
+background. The EffectCraft project, the PSD and the movie are in `<Project>.menus` beside the project; for a project
+that is not saved yet they are in a temporary folder, and the first save puts them there. Then:
 
 - Hide moved layers in the **Layers** panel. On disc, the layers start empty and appear with the movie, preventing
   double drawing.
@@ -226,22 +235,23 @@ background. Then:
 
 Enabling **Motion Buttons** on the **Motion** tab makes thumbnail buttons in the menu play video. This consumes bitrate
 and is the type of motion menu older players dislike most, so test on actual hardware players before mass production.
-After **File ▸ Render ▸ Motion Menu**, button videos play in Project Preview. Buttons linked to slideshows remain stuck
-on the first slide.
+After **File ▸ Render ▸ Motion Menu**, button videos play in Project Preview. They move as smoothly as a title, and a
+video shorter than the menu starts again where it began. Buttons linked to slideshows remain stuck on the first
+slide.
 
 ## 17.7 Five Ways to Link Buttons
 
 | Method | How To | Best For |
 |---|---|---|
-| Drag and drop | Drop a timeline, slideshow, playlist, or chapter playlist from the Project panel onto the canvas to add a button there with name and link attached. Drop a chapter marker from the Timeline panel onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
-| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), Return to Last Menu, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and Stop | When setting destinations for multiple buttons sequentially |
+| Drag and drop | Drop a timeline, slideshow, playlist, or chapter playlist from the Project panel onto the canvas to add a button there with name and link attached. Drop a chapter marker from the Timeline Viewer onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
+| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop** | When setting destinations for multiple buttons sequentially |
 | Pick whip | Drag the circle to the left of the field to an item in the Project panel, a box in the Flowchart, a chapter marker, or a menu button | When the destination is far down a long list |
 | **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, you can also set switching audio and subtitles | When viewing the whole project in one list, or setting tracks together |
 | Flowchart | Drag from a button port to another node, or right-click a node and choose **Specify Link…** | While drawing navigation, when wanting to see destinations |
 
 ![A link field's list: the filter box at the top, a heading for each kind, the current destination shown selected](../images/en/advanced/link-list.png)
 
-![A link field's ▶: Cut / Copy / Paste / Delete, a submenu for each menu and timeline, Link Back to Here, Return to Last Menu, Resume, Stop, Specify Link…](../images/en/advanced/link-menu.png)
+![A link field's ▶: Cut / Copy / Paste / Delete, a submenu for each menu and timeline, Link Back to Here, Last menu, Resume, Stop, Specify Link…](../images/en/advanced/link-menu.png)
 
 End Actions, Overrides, and Remote Menus can also be set using these same five methods. Two destinations are worth
 remembering: **Stop** ends playback, and **Last menu** returns to the menu just viewed. The latter is what makes a "Play
@@ -263,8 +273,8 @@ tree of boxes, with links becoming lines entering their respective boxes one by 
   press **Auto Layout** for that box.
 - Right-clicking a node offers **Open** / **Specify Link…** / **Rename…** / **Set as First Play** / **Preview from
   Here** (starts preview from that item).
-- Use **View ▸ Show All Thumbnails** to display images in boxes. This is the fastest way to identify which menu is
-  which.
+- Turn on **Show All Thumbnails** (right-click an empty part of the Flowchart) to display images in boxes. This is the
+  fastest way to identify which menu is which.
 
 Discs with broken playback are usually caused by missing End Actions or orphans. Both appear in the project check
 ([Chapter 12](12-check.md#12-checking-the-project)) and look like boxes without lines in the Flowchart.

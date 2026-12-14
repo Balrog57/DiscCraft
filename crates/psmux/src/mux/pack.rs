@@ -7,7 +7,8 @@ const PACK_HEADER_LEN: usize = 14;
 const PES_HEADER_BASE: usize = 9;
 const SCR_DEN: i128 = 7;
 const PACK_NUM: i128 = 307_200;
-const LEAD: i128 = 5_400_000;
+/// How long before they are due packs of sound and subpictures are sent at the most (27 MHz, 0.2 s).
+pub(crate) const LEAD: i128 = 5_400_000;
 
 /// Compute the next pack SCR and remainder.
 pub(crate) fn next_scr(
@@ -43,23 +44,24 @@ pub(crate) fn next_scr(
     Ok((scr, new_rem))
 }
 
-/// [`next_scr`] for a video pack: as soon after the previous pack as the mux rate allows and no earlier than
-/// `room` (when the decoder's video buffer has room for it), not held back to [`LEAD`] before its `deadline` as other
-/// packs are: a burst of large pictures goes ahead of time, as far as the buffer allows.
-pub(crate) fn next_video_scr(
+/// [`next_scr`] for a pack of `what`: as soon after the previous pack as the mux rate allows and no earlier than
+/// `ready`. For video that is when the decoder's buffer has room for it, not [`LEAD`] before its `deadline` as for other
+/// packs: a burst of large pictures goes ahead of time, as far as the buffer allows.
+pub(crate) fn timed_scr(
+    what: &str,
     prev_scr: i128,
     rem: i128,
     deadline: i64,
-    room: i128,
+    ready: i128,
 ) -> Result<(i128, i128), MuxError> {
     let (min_scr, min_rem) = next_scr(prev_scr, rem, None)?;
-    let (scr, new_rem) = if room > min_scr {
-        (room, 0)
+    let (scr, new_rem) = if ready > min_scr {
+        (ready, 0)
     } else {
         (min_scr, min_rem)
     };
     if scr > i128::from(deadline) {
-        return Err(rate_exceeded("video", i128::from(deadline), scr));
+        return Err(rate_exceeded(what, i128::from(deadline), scr));
     }
     Ok((scr, new_rem))
 }
@@ -81,6 +83,26 @@ pub(crate) fn pts_bytes(pts: i64, dts: i64, has_dts: bool) -> Result<Vec<u8>, Mu
     let mut out = Vec::with_capacity((nbits / 8) as usize);
     write_bits_vec(bits, nbits, &mut out)?;
     Ok(out)
+}
+
+/// The PES extension that tells the size of a stream's buffer in the decoder: its flags (P-STD_buffer_flag only), then
+/// P-STD_buffer_scale and P-STD_buffer_size (ITU-T H.222.0 2.4.3.6).
+pub(crate) const BUFFER_SIZE_LEN: usize = 3;
+/// PES_extension_flag, in the PES header's second flags byte.
+const PES_FLAGS_EXTENSION: u8 = 0x01;
+
+/// The PES optional header `flags2` and `optional` of the first packet of a stream (M6.910): H.222.0 2.7.7 has
+/// P-STD_buffer_size "in the first PES packet of each elementary stream", the sizes the system header bounds. Video
+/// 232 KiB, private stream 1 (AC-3, DTS, LPCM, subpictures) 58 KiB, MPEG audio 4 KiB.
+pub(crate) fn with_buffer_size(stream_id: u8, flags2: u8, mut optional: Vec<u8>) -> (u8, Vec<u8>) {
+    let size: [u8; 2] = match stream_id {
+        0xE0..=0xEF => [0x60, 0xE8],
+        0xC0..=0xDF => [0x40, 0x20],
+        _ => [0x60, 0x3A],
+    };
+    optional.push(0x1E);
+    optional.extend_from_slice(&size);
+    (flags2 | PES_FLAGS_EXTENSION, optional)
 }
 
 /// Write one complete data pack containing one PES packet and padding/stuffing.

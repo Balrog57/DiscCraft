@@ -214,6 +214,167 @@ fn timeline_of(dir: &std::path::Path, video: &std::path::Path, bluray: bool) -> 
     (session, timeline)
 }
 
+/// A short MKV `name` in `folder` (made if need be), whose subtitle tracks say `texts`.
+fn mkv_saying(
+    ffmpeg: &std::path::Path,
+    folder: &std::path::Path,
+    name: &str,
+    texts: &[&str],
+) -> std::path::PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let video = folder.join(name);
+    let mut command = Command::new(ffmpeg);
+    command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+    command.arg("testsrc2=size=320x240:rate=30000/1001:duration=2");
+    for (number, text) in texts.iter().enumerate() {
+        let file = folder.join(format!("{name}.{number}.srt"));
+        std::fs::write(
+            &file,
+            format!("1\n00:00:00,500 --> 00:00:01,500\n{text}\n\n"),
+        )
+        .unwrap();
+        command.arg("-i").arg(file);
+    }
+    for input in 0..=texts.len() {
+        command.arg("-map").arg(input.to_string());
+    }
+    command.args(["-c:v", "mpeg4", "-c:s", "copy"]).arg(&video);
+    assert!(command.status().unwrap().success());
+    video
+}
+
+/// The files of the subtitle tracks of every timeline, and what the first cue of each says.
+fn said(session: &mut Session) -> Vec<(std::path::PathBuf, String)> {
+    let timelines = session.project.timelines.values();
+    let tracks: Vec<_> = timelines
+        .flat_map(|timeline| &timeline.subtitles)
+        .map(|track| track.asset)
+        .collect();
+    tracks
+        .into_iter()
+        .map(|asset| {
+            let path = session.project.assets[&asset].path.clone().into();
+            (path, cues(session, asset.0)[0].2.clone())
+        })
+        .collect()
+}
+
+/// M6.1015: subtitles that were taken out for a project without a file and edited in another app (Edit Original opens
+/// them where they are) stay when the project is let go unsaved; the others go.
+#[test]
+fn subtitles_edited_in_another_app_are_not_thrown_away() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("embedded-subs-edited").unwrap();
+    let video = mkv_saying(&ffmpeg, &dir, "film.mkv", &["One", "Two"]);
+    let mut session = Session::new();
+    session
+        .execute("timeline.import", &json!({ "paths": [video] }))
+        .unwrap();
+    let files: Vec<_> = said(&mut session)
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect();
+    assert_eq!(files.len(), 2);
+    std::fs::write(&files[0], "1\n00:00:00,500 --> 00:00:01,500\nCorrected\n").unwrap();
+    drop(session);
+    assert!(files[0].is_file(), "what was edited is gone");
+    assert!(!files[1].exists());
+    let folder = files[0].parent().and_then(std::path::Path::parent).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// M6.1017: videos of one name in different folders (as a tool names every disc's film) each keep their own subtitles:
+/// those of the second one took the place of the first one's, whose title showed them too. And a file that was edited in
+/// another app is not written over when the video's subtitles are taken out again.
+#[test]
+fn videos_of_one_name_keep_their_own_subtitles() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("embedded-subs-one-name").unwrap();
+    let first = mkv_saying(&ffmpeg, &dir.join("a"), "title_t00.mkv", &["First film"]);
+    let second = mkv_saying(&ffmpeg, &dir.join("b"), "title_t00.mkv", &["Second film"]);
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    for video in [&first, &second, &first] {
+        session
+            .execute("timeline.import", &json!({ "paths": [video] }))
+            .unwrap();
+    }
+    let found = said(&mut session);
+    let texts: Vec<&str> = found.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts, ["First film", "Second film", "First film"]);
+    assert_eq!(found[0].0, found[2].0, "the same subtitles are one file");
+
+    // Edited, then the same video once more.
+    let edited = "1\n00:00:00,500 --> 00:00:01,500\nCorrected\n";
+    std::fs::write(&found[0].0, edited).unwrap();
+    session
+        .execute("timeline.import", &json!({ "paths": [&first] }))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&found[0].0).unwrap(), edited);
+    let found = said(&mut session);
+    assert_eq!(found[3].1, "First film");
+}
+
+/// M6.1058: a video that was exported once more with other subtitles: taken out again, they take the place of the ones
+/// before in the same track, also after the project was saved. They were a second track. One that was edited in another
+/// app stays, and the new ones are a track beside it.
+#[test]
+fn the_subtitles_of_a_new_export_take_the_place_of_the_old_ones() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("embedded-subs-again").unwrap();
+    let export = |texts: &[&str]| mkv_saying(&ffmpeg, &dir, "film.mkv", texts);
+    let video = export(&["One", "Two"]);
+    let mut session = Session::new();
+    let timeline = session
+        .execute("timeline.import", &json!({ "paths": [video] }))
+        .unwrap()["timelines"][0]
+        .clone();
+    let take_out = |session: &mut Session| {
+        let params = json!({ "timeline": timeline });
+        let done = session
+            .execute("timeline.importSourceSubtitles", &params)
+            .unwrap();
+        let texts = said(session).into_iter().map(|(_, text)| text);
+        (
+            [&done["added"], &done["extended"], &done["there"]]
+                .map(|count| count.as_u64().unwrap()),
+            texts.collect::<Vec<_>>(),
+        )
+    };
+    let is = |counts: [u64; 3], texts: &[&str]| {
+        (counts, texts.iter().map(|&text| text.to_owned()).collect())
+    };
+    assert_eq!(take_out(&mut session), is([0, 0, 2], &["One", "Two"]));
+    export(&["One more", "Two"]);
+    assert_eq!(take_out(&mut session), is([0, 1, 1], &["One more", "Two"]));
+    // Beside the project now.
+    session
+        .execute("file.save", &json!({ "path": dir.join("project.dcproj") }))
+        .unwrap();
+    export(&["Once again", "Two"]);
+    assert_eq!(
+        take_out(&mut session),
+        is([0, 1, 1], &["Once again", "Two"])
+    );
+    let edited = said(&mut session)[0].0.clone();
+    assert!(edited.starts_with(dir.join("project.subtitles")));
+    std::fs::write(&edited, "1\n00:00:00,500 --> 00:00:01,500\nCorrected\n").unwrap();
+    export(&["The last", "Two"]);
+    assert_eq!(
+        take_out(&mut session),
+        is([1, 0, 1], &["Corrected", "Two", "The last"])
+    );
+}
+
 /// M6.542: an MP4's text track (as ffmpeg's `mov_text` writes 3GPP timed text) becomes a subtitle track, taken out
 /// as a `.srt` with its times and text, in the language the file names.
 #[test]
@@ -934,4 +1095,87 @@ fn all_languages_of_a_vobsub_become_tracks() {
     let saved = serde_json::to_value(&session.project).unwrap();
     let track = &saved["timelines"][timeline.0.to_string()]["subtitles"][0];
     assert_eq!(track["stream"], 2);
+}
+
+/// M6.1041: the subtitle tracks of a video that its timeline does not get are named, with why: one of a kind that is not
+/// read, an empty one, and those past a disc's 32 (the empty one takes no place among them). Nothing was said.
+#[test]
+fn subtitle_tracks_left_out_are_named() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("subtitles-left-out").unwrap();
+    std::fs::write(dir.join("text.srt"), JAPANESE).unwrap();
+    std::fs::write(
+        dir.join("none.srt"),
+        "1\n00:00:09,000 --> 00:00:09,500\nLate\n",
+    )
+    .unwrap();
+    let video = dir.join("video.mkv");
+    let mut command = Command::new(&ffmpeg);
+    command.args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"]);
+    command.arg("testsrc2=size=160x120:rate=25:duration=4");
+    command.arg("-i").arg(dir.join("text.srt"));
+    command.arg("-i").arg(dir.join("none.srt"));
+    command.args(["-map", "0:v", "-map", "1", "-map", "2"]);
+    for _ in 0..33 {
+        command.args(["-map", "1"]);
+    }
+    let made = command
+        .args(["-t", "4", "-c:v", "mpeg4", "-c:s", "srt"])
+        .args(["-metadata:s:s:0", "language=fra"])
+        .args(["-metadata:s:s:1", "language=deu"])
+        .arg(&video)
+        .status();
+    assert!(made.unwrap().success());
+    // The first track's codec by a name nobody knows.
+    let mut bytes = std::fs::read(&video).unwrap();
+    let (known, unknown) = (b"S_TEXT/UTF8", b"S_TEXT/XTF8");
+    let at = bytes
+        .windows(known.len())
+        .position(|window| window == known)
+        .unwrap();
+    bytes[at..at + known.len()].copy_from_slice(unknown);
+    std::fs::write(&video, bytes).unwrap();
+
+    let left_out = |answer: &Value| -> Vec<(String, String, String)> {
+        let tracks = answer["subtitlesLeftOut"].as_array();
+        let text = |value: &Value| value.as_str().unwrap_or("-").to_owned();
+        tracks
+            .unwrap()
+            .iter()
+            .map(|track| {
+                let [format, language, why] = ["format", "language", "why"].map(|key| &track[key]);
+                (text(format), text(language), text(why))
+            })
+            .collect()
+    };
+    let expected = [
+        ("XTF8", "fr", "format"),
+        ("text", "de", "nothing"),
+        ("text", "-", "full"),
+    ]
+    .map(|(format, language, why)| (format.to_owned(), language.to_owned(), why.to_owned()));
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    let answer = session
+        .execute("timeline.import", &json!({ "paths": [video] }))
+        .unwrap();
+    assert_eq!(left_out(&answer), expected);
+    let timeline = answer["timelines"][0].as_u64().unwrap();
+    let tracks = |session: &Session| {
+        let timeline = disccraft_project::TimelineId(timeline);
+        session.project.timeline(timeline).unwrap().subtitles.len()
+    };
+    assert_eq!(tracks(&session), 32);
+    // Taken again: the same ones are missing.
+    let again = session
+        .execute(
+            "timeline.importSourceSubtitles",
+            &json!({ "timeline": timeline }),
+        )
+        .unwrap();
+    assert_eq!(left_out(&again), expected, "{again}");
+    assert_eq!(tracks(&session), 32);
 }

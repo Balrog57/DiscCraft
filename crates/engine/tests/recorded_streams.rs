@@ -114,4 +114,95 @@ fn an_hd_elementary_stream_is_cut_where_it_goes_on_a_bluray_as_it_is() {
         run("timeline.addChapter", params)["time"].clone()
     };
     assert_eq!(chapter(15), json!(10 * FRAME));
+
+    // M6.990: the same file beside it, cut where the first clip is, so that nothing is missing between the two (24 is that
+    // GOP's I picture).
+    for (first, second) in [(23, 24), (21, 21)] {
+        let timeline = run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let params = json!({"timeline": timeline, "asset": asset});
+        run("timeline.appendVideo", params);
+        let mut trim = |clip: u32, edge: &str, time: i64| {
+            let time = time * FRAME;
+            let params = json!({"timeline": timeline, "clip": clip, "edge": edge, "time": time});
+            run("timeline.trimVideo", params)
+        };
+        assert_eq!(trim(0, "out", first), json!({"start": 0, "end": 22}));
+        // (Its file starts on the timeline where the first clip ends.)
+        let cut = trim(1, "in", 22 + second);
+        assert_eq!(cut, json!({"start": 22, "end": null}));
+        // Taken back, and away from the other's: on the I picture after it.
+        assert_eq!(trim(1, "in", 0), json!({"start": 0, "end": null}));
+        assert_eq!(trim(0, "out", 47), json!({"start": 0, "end": 46}));
+        let cut = trim(1, "in", 46 + second);
+        assert_eq!(cut, json!({"start": 24, "end": null}));
+    }
+}
+
+/// M6.992: chapters in transport streams that go on a Blu-ray as they are. Those in MPEG-2 are on its GOPs, as an elementary
+/// stream's; those in H.264 stay where they are put, and where a player starts them is said.
+#[test]
+fn chapters_in_hd_transport_streams_say_where_they_start() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("recorded-hd-chapters").unwrap();
+    let source = "-v error -y -f lavfi -i testsrc2=size=1920x1080:rate=25 -t 3 -aspect 16:9 -pix_fmt yuv420p";
+    // Open GOPs of 12 and of 15 pictures, two of them shown before the I picture.
+    let mpeg2 = "-c:v mpeg2video -profile:v 4 -level:v 4 -b:v 18M -maxrate 25M -bufsize 9M -g 12 -bf 2 \
+                 -sc_threshold 1000000000 -flags +ildct+ilme";
+    let h264 = "-c:v libx264 -preset veryfast -level 4.1 -crf 24 -flags +ildct+ilme -x264-params \
+                tff=1:open-gop=1:keyint=15:min-keyint=15:bframes=2:b-adapt=0:ref=3:scenecut=0:aud=1";
+    for (name, coding) in [("mpeg2.m2ts", mpeg2), ("h264.ts", h264)] {
+        let video = dir.join(name);
+        let made = Command::new(&ffmpeg)
+            .args(source.split_whitespace())
+            .args(coding.split_whitespace())
+            .args(["-f", "mpegts"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        if !made.success() {
+            eprintln!("ffmpeg cannot make {name}; skipping");
+            continue;
+        }
+        let mut session = Session::new();
+        let mut run = |command: &str, params: Value| session.execute(command, &params).unwrap();
+        let _ = run("file.new", json!({"kind": "bluRay", "standard": "pal"}));
+        let _ = run("disc.setBlurayVideo", json!({"video": "1080i50"}));
+        let asset = run("asset.import", json!({"path": video.to_string_lossy()}))["asset"].clone();
+        let timeline = run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let mut chapter = |frame: i64| {
+            let params = json!({"timeline": timeline, "time": frame * FRAME});
+            let made = run("timeline.addChapter", params);
+            let early = (made["playsFrom"].clone(), made["framesEarly"].clone());
+            (made["time"].as_i64().unwrap() / FRAME, early)
+        };
+        let none = (Value::Null, Value::Null);
+        if name == "mpeg2.m2ts" {
+            assert_eq!(chapter(20), (10, none.clone()));
+            assert_eq!(chapter(40), (34, none));
+            continue;
+        }
+        assert_eq!(chapter(20), (20, (json!("00:00:00:15"), json!(5))));
+        assert_eq!(chapter(44), (44, none.clone()));
+        assert_eq!(chapter(45), (45, none));
+        let moved = run(
+            "timeline.moveChapter",
+            json!({"timeline": timeline, "chapter": 1, "time": 29 * FRAME}),
+        );
+        assert_eq!(moved["playsFrom"], Value::Null);
+        // The clip starts on the I picture before it.
+        let trimmed = run(
+            "timeline.trimVideo",
+            json!({"timeline": timeline, "clip": 0, "edge": "in", "time": 15 * FRAME}),
+        );
+        assert_eq!(trimmed["start"], json!(15));
+        let moved = run(
+            "timeline.moveChapter",
+            json!({"timeline": timeline, "chapter": 1, "time": 8 * FRAME}),
+        );
+        assert_eq!(moved["playsFrom"], json!("00:00:00:00"));
+        assert_eq!(moved["framesEarly"], json!(8));
+    }
 }

@@ -546,15 +546,17 @@ fn the_card_takes_other_shapes_rates_and_fields() {
         same_frames((&card, &cpu), 1920, (&[], &[]), name);
     }
 
-    // Mirrored: not on the card.
-    let mirrored = dir.join("mirrored.mp4");
-    turn(&ffmpeg, &side, &mirrored, &["-display_hflip"]);
+    // Mirrored: not on the card (M6.959: nor a Matroska file, which its projection mirrors).
     disccraft_platform::use_for_transcodes(true);
-    let before = disccraft_platform::gpu_transcodes();
-    let (es, index) = (dir.join("mirrored.h264"), dir.join("mirrored.idx"));
-    let frames = transcode_h264(&mirrored, &es, &index, &options(), &mut |_| {}).unwrap();
-    assert_eq!(disccraft_platform::gpu_transcodes(), before);
-    assert_eq!(frames, 24);
+    for name in ["mirrored.mp4", "mirrored.mkv"] {
+        let mirrored = dir.join(name);
+        turn(&ffmpeg, &side, &mirrored, &["-display_hflip"]);
+        let before = disccraft_platform::gpu_transcodes();
+        let (es, index) = (dir.join("mirrored.h264"), dir.join("mirrored.idx"));
+        let frames = transcode_h264(&mirrored, &es, &index, &options(), &mut |_| {}).unwrap();
+        assert_eq!(disccraft_platform::gpu_transcodes(), before, "{name}");
+        assert_eq!(frames, 24, "{name}");
+    }
     disccraft_platform::use_for_transcodes(false);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -814,8 +816,9 @@ type Case<'a> = (
 
 /// M6.785: a progressive source of about twice a 1080i stream's frames gives each field a picture of its own on the card
 /// too, as on the CPU's path: at the stream's size, scaled up and down, with black beside it, turned, and at a rate
-/// that is not twice the stream's. The picture scrolls, so that fields in the wrong order, or both of one picture, are
-/// far from the CPU's.
+/// that is not twice the stream's. M6.955: so does film, its pictures shown for three fields and two in turn, or for two
+/// and now and then three. The picture scrolls, so that fields in the wrong order, or both of one picture, are far from
+/// the CPU's.
 #[test]
 fn a_fast_progressive_source_gives_each_field_a_picture_on_the_card() {
     let _one = HARDWARE
@@ -859,13 +862,15 @@ fn a_fast_progressive_source_gives_each_field_a_picture_on_the_card() {
     let (ntsc, pal) = (interlaced(30_000, 1001), interlaced(25, 1));
     let bars = [0..238, 1682..1920];
     let upright = [0..654, 1266..1920];
-    let cases: [Case<'_>; 6] = [
+    let cases: [Case<'_>; 8] = [
         ("same.mp4", (1920, 1080, "60000/1001"), &ntsc, &[]),
         ("smaller.mp4", (1280, 720, "60000/1001"), &ntsc, &[]),
         ("larger.mp4", (2560, 1440, "60000/1001"), &ntsc, &[]),
         ("square.mp4", (1440, 1080, "50"), &pal, &bars),
         ("rate.mp4", (1920, 1080, "50"), &ntsc, &[]),
         ("side.mp4", (1080, 608, "60000/1001"), &ntsc, &upright),
+        ("film.mp4", (1920, 1080, "24000/1001"), &ntsc, &[]),
+        ("film50.mp4", (1280, 720, "24000/1001"), &pal, &[]),
     ];
     for (name, shape, options, columns) in cases {
         let mut source = scrolling(name, shape, 60);
@@ -879,12 +884,18 @@ fn a_fast_progressive_source_gives_each_field_a_picture_on_the_card() {
             eprintln!("no NVIDIA card here that codes fields; skipping");
             return;
         };
-        // 60 pictures at 59.94 or 50 a second for 29.97 or 25 frames: 36 of 50 for 29.97.
-        assert_eq!(frames, if name == "rate.mp4" { 36 } else { 30 }, "{name}");
+        // 60 pictures at 59.94 or 50 a second for 29.97 or 25 frames: 36 of 50 for 29.97; of film 75 and 63.
+        let (expected, split) = match name {
+            "rate.mp4" => (36, 12),
+            "film.mp4" => (75, 12),
+            "film50.mp4" => (63, 6),
+            _ => (30, 12),
+        };
+        assert_eq!(frames, expected, "{name}");
         same_frames((&card, &cpu), 1920, (columns, &[]), name);
         // The two fields of a frame are two pictures: neither a frame of the card's with its fields the other way
         // round nor one whose bottom field is its top one again is the CPU's.
-        let (a, b) = (&card[12], &cpu[12]);
+        let (a, b) = (&card[split], &cpu[split]);
         let line = |row: usize| &a[row * 1920..(row + 1) * 1920];
         let swapped: Vec<u8> = (0..1080).flat_map(|row| line(row ^ 1)).copied().collect();
         let doubled: Vec<u8> = (0..1080).flat_map(|row| line(row & !1)).copied().collect();
@@ -913,7 +924,8 @@ fn means(planes: &[Vec<u8>]) -> Vec<f64> {
 /// for (a frame of 720p59.94 each field in turn, of 23.976 the field shown at its time, a 480i frame's top and bottom
 /// fields the top and bottom fields' moments), the top field first or the bottom. (In the source's first and last
 /// frames, without a frame on each side, the deinterlacer keeps a small difference between the fields as it is: only
-/// the two paths are compared there.) A moving pattern's frames are the CPU's too.
+/// the two paths are compared there.) A moving pattern's frames are the CPU's too. M6.956: into 1080i of another rate
+/// (25), each field is the moment shown at its time.
 #[test]
 fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
     const FRAMES: usize = 20;
@@ -1041,6 +1053,35 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
             }
         } else {
             eprintln!("this card's encoder does not code fields; 480i skipped");
+        }
+        // 1080i25: field n, at n / 50 s (and a millisecond), shows moment n x 59.94 / 50.
+        let pal = HdOptions {
+            fps_num: 25,
+            fps_den: 1,
+            interlaced: true,
+            ..options()
+        };
+        if let Some((card, cpu, frames)) = on_card_and_cpu(&ffmpeg, &source, &pal, &dir) {
+            assert_eq!(frames, 17, "{order}");
+            for (at, (a, b)) in card.iter().zip(&cpu).enumerate() {
+                for parity in [0, 1] {
+                    let mean = |plane: &[u8]| {
+                        let lines = plane.as_chunks::<1920>().0.iter().skip(parity).step_by(2);
+                        let sum: f64 = lines.flatten().map(|v| f64::from(*v)).sum();
+                        sum / (plane.len() / 2) as f64
+                    };
+                    let moment = ((2 * at + parity) * 20 + 1) * 60 / 1001;
+                    let (a, b) = (mean(a), mean(b));
+                    assert!(
+                        (a - b).abs() < 1.5
+                            && (!inside(moment) || (near(a, moment) && near(b, moment))),
+                        "1080i25 ({order}) frame {at}, field {parity}: card {a:.1}, cpu {b:.1}, moment {}",
+                        level(moment)
+                    );
+                }
+            }
+        } else {
+            eprintln!("this card's encoder does not code fields; 1080i25 skipped");
         }
     }
     // A moving pattern into 720p59.94: the card's frames are the CPU's.

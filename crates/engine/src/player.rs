@@ -80,7 +80,8 @@ pub struct PlayerAudioPart {
 
 /// M6.574: whether the fields of a disc's frames, interlaced at `rate` (numerator, denominator) frames a second, are two
 /// moments of the video of asset `asset`, and which comes first (`true` the top one): interlaced at that rate, or (M6.785)
-/// progressive with about twice as many frames. Made film for an NTSC DVD, its frames are shown.
+/// progressive of another rate (M6.955: film is shown for three fields and two in turn). Made film for an NTSC DVD, other
+/// video's frames are shown.
 #[must_use]
 pub fn kept_fields(
     project: &disccraft_project::Project,
@@ -88,14 +89,15 @@ pub fn kept_fields(
     rate: (u32, u32),
 ) -> Option<bool> {
     let asset = project.assets.get(&asset)?;
+    let file = asset.media_file();
     let film = asset.transcode_film
         && asset.transcode_kbps.is_some()
         && project.settings.kind == disccraft_project::DiscKind::Dvd
         && project.settings.standard == disccraft_project::VideoStandard::Ntsc;
-    if film {
+    if film && !disccraft_transcode::is_film(&file) {
         return None;
     }
-    disccraft_transcode::kept_fields(&asset.media_file(), rate)
+    disccraft_transcode::kept_fields(&file, rate)
 }
 
 /// How many sound streams the file of asset `asset` has (M6.418): what an audio track of it can play.
@@ -412,8 +414,13 @@ impl FrameSource {
 }
 
 /// The name a Timeline viewer picture is remembered under (letters and digits, as the cache asks): its size and
-/// where it was looked for, in milliseconds.
-fn timeline_picture_kind(seconds: f64, until: f64, (width, height): (u32, u32)) -> String {
+/// where it was looked for, in milliseconds; and that the video at `path` is shown mirrored (M6.959: its pictures were
+/// remembered as they are coded).
+fn timeline_picture_kind(
+    path: &std::path::Path,
+    (seconds, until): (f64, f64),
+    (width, height): (u32, u32),
+) -> String {
     // `as` saturates; the times are a file's seconds.
     let ms = |value: f64| {
         if value.is_finite() {
@@ -422,7 +429,16 @@ fn timeline_picture_kind(seconds: f64, until: f64, (width, height): (u32, u32)) 
             0
         }
     };
-    format!("tlpic{width}x{height}a{}b{}", ms(seconds), ms(until))
+    let mirrored = if disccraft_transcode::is_mirrored(path) {
+        "m"
+    } else {
+        ""
+    };
+    format!(
+        "tlpic{width}x{height}a{}b{}{mirrored}",
+        ms(seconds),
+        ms(until)
+    )
 }
 
 /// A picture of the Timeline viewer ([`FrameSource::lit_frame`] at `seconds` before `until`, at `size`) remembered
@@ -434,8 +450,10 @@ pub fn remembered_timeline_picture(
     until: f64,
     size: (u32, u32),
 ) -> Option<PlayerFrame> {
-    let blob =
-        disccraft_transcode::cached_blob(&timeline_picture_kind(seconds, until, size), path)?;
+    let blob = disccraft_transcode::cached_blob(
+        &timeline_picture_kind(path, (seconds, until), size),
+        path,
+    )?;
     picture_from_blob(&blob, seconds, size)
 }
 
@@ -448,7 +466,7 @@ pub fn remember_timeline_picture(
     frame: &PlayerFrame,
 ) {
     disccraft_transcode::store_blob(
-        &timeline_picture_kind(seconds, until, size),
+        &timeline_picture_kind(path, (seconds, until), size),
         path,
         &picture_blob(frame),
     );
@@ -1256,17 +1274,18 @@ mod tests {
     /// taken (it is decoded again).
     #[test]
     fn timeline_pictures_are_kept_and_checked_when_read_back() {
+        let none = std::path::Path::new("no such video");
         for (seconds, until) in [
             (0.0, 1.5),
             (12.345, 99.9),
             (-3.0, f64::NAN),
             (f64::INFINITY, 1e300),
         ] {
-            let kind = timeline_picture_kind(seconds, until, (128, 72));
+            let kind = timeline_picture_kind(none, (seconds, until), (128, 72));
             assert!(kind.chars().all(|c| c.is_ascii_alphanumeric()), "{kind}");
         }
         assert_eq!(
-            timeline_picture_kind(1.5, 3.0, (128, 72)),
+            timeline_picture_kind(none, (1.5, 3.0), (128, 72)),
             "tlpic128x72a1500b3000"
         );
         let frame = PlayerFrame {

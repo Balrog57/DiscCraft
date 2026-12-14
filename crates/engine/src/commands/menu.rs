@@ -1799,6 +1799,7 @@ fn run_set_audio(session: &mut Session, params: &Value) -> CommandResult {
         if !is_audio {
             return Err(format!("asset {} is not an audio asset", asset.0));
         }
+        crate::undecoded::refuse_undecoded(&session.project, asset, 0)?;
     }
     set_on_pages(session, menu_id, &audio, |menu| &mut menu.audio)
 }
@@ -2530,7 +2531,7 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
         return Err(format!("menu {} does not exist", menu_id.0));
     }
     let probe = disccraft_transcode::probe_video(std::path::Path::new(&path))
-        .map_err(|error| format!("{path}: {error}"))?;
+        .map_err(|error| error.to_string())?;
     // Whole seconds, at least 1 and at most the longest loop; `as` saturates.
     let seconds = (probe.seconds.round().max(1.0) as u32).clamp(1, 30);
     let asset = match session

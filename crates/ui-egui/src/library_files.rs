@@ -251,7 +251,7 @@ impl crate::DiscCraftApp {
         self.start_library_import(sets, String::new());
     }
 
-    fn library_busy(&mut self) -> bool {
+    pub(crate) fn library_busy(&mut self) -> bool {
         if self.library_import.is_some() {
             self.status = tl!("The library is still adding files").to_owned();
         }
@@ -312,6 +312,8 @@ impl crate::DiscCraftApp {
         let mut skipped = imported.skipped;
         let mut shown = None;
         for taken in imported.items {
+            // M6.1000: the picture of a file of this name that was removed is not this one's.
+            let _ = self.library_previews.remove(&taken.file);
             let set = if taken.set.is_empty() {
                 set.to_owned()
             } else {
@@ -387,7 +389,10 @@ impl crate::DiscCraftApp {
         let ext = source.extension()?.to_string_lossy().into_owned();
         let target = crate::photocraft::unique_path(&folder, &stem, &ext);
         match std::fs::copy(&source, &target) {
-            Ok(_) => Some(target),
+            Ok(_) => {
+                self.session.made_file(&target);
+                Some(target)
+            }
             Err(error) => {
                 self.status = format!("{}: {error}", target.display());
                 None
@@ -497,9 +502,7 @@ impl crate::DiscCraftApp {
                 }
             }
         };
-        // Its size from the file itself: a new asset's is not known yet (it is measured in the background).
-        let size = disccraft_photo::picture_size(&path).ok();
-        if let Some(index) = self.place_document(menu, asset, (size, true), at) {
+        if let Some(index) = self.place_document(menu, asset, at) {
             self.select_menu_graphic(menu, index);
         }
     }
@@ -635,35 +638,18 @@ impl crate::DiscCraftApp {
         );
     }
 
-    /// Places the image asset of a Library file of `size` (`None`: not known): a picture (`picture`) fitting half the
-    /// frame, keeping its shape, as the Library's pictures are placed; a layered document at its own size, one as wide
-    /// or as tall as the frame (made for a disc's menu) stretched over the whole frame as a menu's PSD of another size
-    /// is. Its top left corner at `at` (moved in to stay in the frame), else centred: the new graphic's number.
+    /// Places the image asset of a Library file, fitting half the frame in the shape it is seen in
+    /// ([`DiscCraftApp::size_on_menu`]), as the Library's pictures are placed. Its top left corner at `at` (moved in to stay
+    /// in the frame), else centred: the new graphic's number.
     fn place_document(
         &mut self,
         menu: MenuId,
         asset: AssetId,
-        (size, picture): (Option<(u32, u32)>, bool),
         at: Option<(u16, u16)>,
     ) -> Option<usize> {
         let (frame_w, frame_h) = disccraft_project::frame_size(&self.session.project.settings);
-        let (image_w, image_h) = size
-            .or(self.asset_probe(asset).dimensions)
-            .filter(|(w, h)| *w > 0 && *h > 0)
-            .unwrap_or((u32::from(frame_w) / 3, u32::from(frame_h) / 3));
-        let (w, h) = if !picture && (image_w >= u32::from(frame_w) || image_h >= u32::from(frame_h))
-        {
-            (frame_w, frame_h)
-        } else {
-            let fit = if picture { 2.0 } else { 1.0 };
-            let scale = (f64::from(frame_w) / fit / f64::from(image_w))
-                .min(f64::from(frame_h) / fit / f64::from(image_h))
-                .min(1.0);
-            (
-                ((f64::from(image_w) * scale).round() as u16).clamp(1, frame_w.max(1)),
-                ((f64::from(image_h) * scale).round() as u16).clamp(1, frame_h.max(1)),
-            )
-        };
+        let size = self.size_on_menu(menu, asset);
+        let (w, h) = crate::menu_graphic::within_half((frame_w, frame_h), size);
         let (x, y) = match at {
             Some((x, y)) => (
                 x.min(frame_w.saturating_sub(w)),
@@ -1100,5 +1086,90 @@ mod tests {
             "{:?}",
             window.app.library_previews.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// M6.1000: the Library's folder put elsewhere (Preferences ▸ Media) takes its items' files and the user's styles
+    /// along, and their names where the new folder has other files of them; another file of the name of one removed is
+    /// previewed as it is, not as the removed one was.
+    #[test]
+    fn the_library_moves_with_its_files_and_styles() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::library_panel::LibraryPick;
+        use crate::user_library::{UserItemKind, UserLibrary};
+        let dir = disccraft_test_support::TempDir::new("library-move").unwrap();
+        let png = |path: &std::path::Path, value: u8| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let file = std::fs::File::create(path).unwrap();
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 4, 4);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[value; 48]).unwrap();
+        };
+        let mut window = crate::ui_test::Window::new();
+        let (first, second) = (dir.join("first"), dir.join("second"));
+        crate::workspace::save_library_dir(Some(&first)).unwrap();
+        window.app.user_library = UserLibrary::default();
+        window.app.styles.user = crate::styles_panel::UserStyles::default();
+        let add = |window: &mut crate::ui_test::Window, folder: &str, value: u8| {
+            let source = dir.join(folder).join("Star.png");
+            png(&source, value);
+            window.app.library_add_paths(vec![source.clone()]);
+            while window.app.library_import.is_some() {
+                let _ = window.pass(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            std::fs::read(source).unwrap()
+        };
+        // The file of the library's one item.
+        let file_of = |window: &crate::ui_test::Window| {
+            let items = &window.app.user_library.items;
+            assert_eq!(items.len(), 1);
+            match &items[0].kind {
+                UserItemKind::File(file) => Some(file.clone()),
+                _ => None,
+            }
+            .unwrap()
+        };
+        // The texture the preview of the one item is drawn with.
+        let preview = |window: &mut crate::ui_test::Window| {
+            window.app.library.selected = Some(LibraryPick::User(0));
+            window.app.show_panel(crate::workspace::Panel::Library);
+            let _ = window.settle();
+            let file = file_of(window).file;
+            window.app.library_previews[&file].as_ref().unwrap().id()
+        };
+        let _ = add(&mut window, "red", 10);
+        let red = preview(&mut window);
+        window.app.remove_user_item(0);
+        let blue = add(&mut window, "blue", 200);
+        assert_eq!(file_of(&window).file, "items/Star.png");
+        assert_ne!(preview(&mut window), red, "the removed picture is shown");
+
+        window
+            .app
+            .styles
+            .user
+            .styles
+            .push(crate::styles_panel::Style {
+                name: "Mine".to_owned(),
+                style: serde_json::json!({ "bold": true }),
+            });
+        png(&second.join("items").join("Star.png"), 99);
+        window.app.move_library(Some(&second));
+        let moved = file_of(&window);
+        assert_eq!(moved.file, "items/Star 2.png", "{}", window.app.status);
+        assert_eq!(moved.path(), Some(second.join("items").join("Star 2.png")));
+        assert_eq!(std::fs::read(moved.path().unwrap()).unwrap(), blue);
+        assert_eq!(UserLibrary::load().items.len(), 1);
+        let styles = crate::styles_panel::UserStyles::load().styles;
+        assert_eq!(styles.len(), 1);
+
+        // Back to the first folder, which has a library: it is opened as it was.
+        window.app.user_library.items.clear();
+        window.app.styles.user.styles.clear();
+        window.app.move_library(Some(&first));
+        assert_eq!(file_of(&window).path(), Some(first.join("items/Star.png")));
+        crate::workspace::save_library_dir(None).unwrap();
     }
 }

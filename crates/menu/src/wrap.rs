@@ -187,6 +187,23 @@ pub(crate) fn may_break(before: char, after: char, kinsoku: TextKinsoku) -> bool
     }
 }
 
+/// The start of `text` with at most `characters` characters and `lines` lines (M6.995): what is laid out of a text that
+/// a damaged file made far longer than any a frame holds, so that its size and the time do not grow with the file.
+pub(crate) fn drawn_part(text: &str, characters: usize, lines: usize) -> &str {
+    // Every character is a byte or more.
+    if text.len() <= characters.min(lines) {
+        return text;
+    }
+    let long = text.char_indices().nth(characters).map(|(at, _)| at);
+    let many = text.match_indices('\n').nth(lines.saturating_sub(1));
+    let end = match (long, many.map(|(at, _)| at)) {
+        (Some(long), Some(many)) => long.min(many),
+        (Some(end), None) | (None, Some(end)) => end,
+        (None, None) => return text,
+    };
+    text.get(..end).unwrap_or(text)
+}
+
 /// `text` with line breaks added so that no line is wider than `limit`, as far as the breaking rules allow
 /// (a word or a run of forbidden places longer than the limit is cut where the limit is). `measure` gives the
 /// width of one line. The spaces a line breaks at are left out. A `limit` that is not a positive number leaves

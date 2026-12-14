@@ -37,8 +37,10 @@ mod dock;
 mod document_reads;
 mod effects_dialog;
 mod extra_panels;
+mod failures;
 mod file_dialogs;
 mod file_drop;
+mod file_watch;
 mod filmcraft;
 mod flowchart;
 mod fonts;
@@ -46,6 +48,7 @@ pub mod framework;
 mod gui_params;
 mod guides;
 mod help;
+mod hidden_window;
 mod hot_text;
 mod i18n;
 mod icons;
@@ -72,6 +75,7 @@ mod monitor;
 mod monitor_controls;
 mod new_project;
 mod orient;
+mod panel_keys;
 mod panels;
 mod photocraft;
 mod pickwhip;
@@ -85,12 +89,15 @@ mod project_preview;
 mod properties;
 mod recovery;
 mod refresh;
+mod room_check;
 mod route_drag;
 mod sandbox;
 mod scroll_bars;
 mod select;
 mod shadow_dialog;
 mod slideshow_view;
+#[cfg(test)]
+mod small_window_tests;
 mod styles_panel;
 mod subtitle_edit;
 mod subtitles;
@@ -100,10 +107,12 @@ mod timeline_view;
 mod tool_icons;
 mod track_dialog;
 mod transcode_settings;
+mod undecoded;
 mod updates;
 mod user_library;
 mod user_ops;
 mod video_out;
+mod view_memory;
 mod waveforms;
 mod welcome;
 mod widgets;
@@ -116,6 +125,12 @@ pub use help::{enable_media_cache, install_crash_log};
 pub use theme::apply_theme;
 pub use updates::UPDATE_APP;
 
+#[cfg(test)]
+mod big_project_tests;
+#[cfg(test)]
+mod disc_writer_tests;
+#[cfg(test)]
+mod evening_tests;
 #[cfg(test)]
 mod sweep_tests;
 #[cfg(test)]

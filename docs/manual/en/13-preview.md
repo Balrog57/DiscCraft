@@ -37,7 +37,8 @@ The control bar at the bottom contains the following items, from left to right.
 
 - Closing the window with × is the same as choosing **Exit and Return**.
 - Titles play with video and audio. When they finish, the End Action runs. Use the arrow keys and Enter for remote
-  control functions, and Space to pause.
+  control functions, and Space to pause. The digits 1 to 9 press the menu's button of that number, and there are keys
+  for the chapters, Title, Menu and the end action ([19.7](19-shortcuts.md#197-project-preview)).
 - A Chapter Playlist plays entries in order (each chapter on the timeline up to the next chapter point). A Slideshow
   displays slides for their specified lengths while playing audio clips.
 
@@ -53,12 +54,12 @@ The control bar at the bottom contains the following items, from left to right.
   >   as subtitles, just like on disc.
   > - A Chapter Playlist set to **Shuffle** plays all items once each in a random order. **Random** selects a random
   >   item each time (up to 99 times here), playing them like a standard player.
-- Rendered Motion Menus (**File ▸ Rendering ▸ Motion Menu**) play the background video and Motion Buttons, looping from
+- Rendered Motion Menus (**File ▸ Render ▸ Motion Menu**) play the background video and Motion Buttons, looping from
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
   (the first frame of the background). HD Blu-ray Motion Menus also play here after rendering (or after building a disc
   using the same cache).
 - A title's picture is shown at the disc's size (SD for a DVD, HD for an HD Blu-ray). A clip converted by a build or
-  a transcode (**Transcode Now**) plays from the converted video in the cache of the Build panel's destination (or from
+  a transcode (**Transcode Now**) plays from the converted video in the build's cache ([14.6](14-build.md#146-about-output); or from
   its located transcoded file), so it looks as it will on the disc (the MPEG-2 of a DVD or an SD Blu-ray, and the
   H.264 of an HD Blu-ray; the sound is the source's). A clip not converted yet shows its source footage, and the status
   bar (and the box with the title's name and chapter, when the pointer is over it) says "Source footage (the build
@@ -66,8 +67,9 @@ The control bar at the bottom contains the following items, from left to right.
 - On an interlaced disc (a DVD, an SD Blu-ray, a 1080i Blu-ray), interlaced footage at the disc's frame rate (a
   camcorder's DV or 1080i, for example: what a build encodes with its fields kept apart) is shown as a TV shows it, one
   field at a time, 59.94 fields a second (50 for PAL). Motion is as smooth as when the disc plays, with no comb-like
-  stripes of two fields on top of each other. Progressive footage, and footage whose frame rate is converted, is shown
-  frame by frame.
+  stripes of two fields on top of each other. So is footage of another frame rate (59.94p from a phone, a 24p movie, 50i
+  on an NTSC disc, for example): each field shows the moment it has on the disc. Progressive footage of the disc's own
+  frame rate is shown frame by frame.
 
 ## 13.2 Monitor (Playing Build Output)
 
@@ -76,4 +78,5 @@ folder from your exported directory. An ISO image or a DDP image is read in plac
 Audio / Subtitles. A Blu-ray's playlist shows its items in turn, each as its own title (a timeline, a slideshow or a
 chapter playlist). The remote's chapter keys go through a timeline's chapters and on from its last chapter to the
 next item. If you have not built the project, it displays the video and audio of the selected timeline directly
-(press Space to play with sound. Subtitles also appear in their Color Set colors). DTS tracks do not play.
+(press Space to play with sound. Subtitles also appear in their Color Set colors). DTS tracks do not play; the status bar
+says so.

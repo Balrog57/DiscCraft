@@ -11,7 +11,9 @@
 
 use std::collections::BTreeSet;
 
-use disccraft_ifo::{IfoError, Pgc, VmCommand, Vmgi, Vtsi, read_vmgi, read_vtsi, vts_attr_block};
+use disccraft_ifo::{
+    IfoError, MAX_PGC_COMMANDS, Pgc, VmCommand, Vmgi, Vtsi, read_vmgi, read_vtsi, vts_attr_block,
+};
 use disccraft_psmux::mux::hli::read_hli;
 
 use super::{Out, be_u16, be_u32};
@@ -1337,6 +1339,18 @@ fn title_set_starts(
 
 /// A PGC's pre, post and cell commands.
 fn check_pgc_commands(out: &mut Out, file: &str, object: &str, pgc: &Pgc, ctx: &Ctx<'_>) {
+    // M6.945: a player keeps room for 128 of them.
+    let total = [&pgc.pre, &pgc.post, &pgc.cell_commands]
+        .iter()
+        .fold(0usize, |total, list| total.saturating_add(list.len()));
+    if total > MAX_PGC_COMMANDS {
+        out.error(
+            "range",
+            file,
+            object,
+            format!("{total} commands (pre, post and cell), more than {MAX_PGC_COMMANDS}"),
+        );
+    }
     for (which, list) in [
         ("pre command", &pgc.pre),
         ("post command", &pgc.post),

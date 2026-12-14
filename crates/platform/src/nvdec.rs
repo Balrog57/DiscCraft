@@ -1247,8 +1247,8 @@ mod imp {
                 );
             }
             // M12.70: from the size the taps are for only.
-            if place.pairs && (place.fields || place.moments.is_some()) {
-                return Err("GPU transcode: frames woven of progressive pictures only".to_string());
+            if place.pairs && place.fields {
+                return Err("GPU transcode: frames woven once only".to_string());
             }
             if place.scale.is_some() && place.shown.is_none() {
                 return Err("GPU transcode: pictures of a known size only are scaled".to_string());

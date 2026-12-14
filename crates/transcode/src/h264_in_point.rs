@@ -98,15 +98,15 @@ pub fn in_point(
             return None;
         }
         let bytes = read(unit)?;
-        let known = sets.pps.clone();
-        let coded = Coded::parse(&bytes, &mut sets, false)?;
-        if coded.is_idr() {
+        if sets.end_at(&bytes)? {
             return Some(InPoint {
                 changed: part.changed,
                 next: unit,
                 shift: None,
             });
         }
+        let known = sets.pps.clone();
+        let coded = Coded::parse(&bytes, &mut sets, false)?;
         if coded.resets() {
             return None;
         }

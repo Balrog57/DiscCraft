@@ -279,12 +279,14 @@ fn moving_bar(path: &Path, (width, height): (u32, u32), rate: (u32, u32), fields
 }
 
 /// 1080i and 720p of twice a DVD's frames behind a menu: the two fields of each of the menu's frames are two moments, the
-/// bottom one's bar further on than the top one's. They had been mixed, or every second frame left out.
+/// bottom one's bar further on than the top one's. They had been mixed, or every second frame left out. M6.955: film's
+/// pictures are shown for three fields and two in turn (one in four had been shown for four).
 #[test]
 fn a_background_moves_as_smoothly_as_its_video() {
     for (size, rate, fields) in [
         ((1920, 1080), (30_000, 1001), true),
         ((1280, 720), (60_000, 1001), false),
+        ((1280, 720), (24_000, 1001), false),
     ] {
         let dir = TempDir::new("moving-menus-fields").unwrap();
         let (mut project, menu, _) = project(&dir, VideoStandard::Ntsc, 1, 4);
@@ -300,27 +302,77 @@ fn a_background_moves_as_smoothly_as_its_video() {
             layers: None,
         };
         let (play, _) = encoded(&project, menu, &dir);
-        let mut decoder = craft_video::mpeg2::Decoder::new();
-        let mut frames = Vec::new();
-        for range in craft_video::mpeg2::access_units(&play.video) {
-            frames.extend(decoder.decode(&play.video[range], 0).unwrap());
+        each_field_has_its_moment(&play.video, size, rate, fields);
+    }
+}
+
+/// The two fields of each frame of the NTSC menu `video` show [`moving_bar`]'s bar where it is at their times.
+fn each_field_has_its_moment(video: &[u8], size: (u32, u32), rate: (u32, u32), fields: bool) {
+    let mut decoder = craft_video::mpeg2::Decoder::new();
+    let mut frames = Vec::new();
+    for range in craft_video::mpeg2::access_units(video) {
+        frames.extend(decoder.decode(&video[range], 0).unwrap());
+    }
+    assert!(frames.len() > 12);
+    // The bar's left edge in two lines at the top, above the buttons, one of each field.
+    let step = 24.0 * 720.0 / f64::from(size.0);
+    let moments = if fields { 2 * rate.0 } else { rate.0 } as usize;
+    for (index, frame) in frames.iter().enumerate().take(12) {
+        let left = |row: usize| {
+            let line = &frame.y[row * 720..(row + 1) * 720];
+            line.iter().position(|luma| *luma > 120).unwrap() as f64
+        };
+        for (row, moment) in [(20, 2 * index), (21, 2 * index + 1)] {
+            let expected = step * (moment * moments / 60_000) as f64;
+            assert!(
+                (left(row) - expected).abs() <= 2.0,
+                "{size:?} {index}, line {row}: {} for {expected}",
+                left(row)
+            );
         }
-        // The bar's left edge in two lines at the top, above the buttons, one of each field.
-        let step = 24.0 * 720.0 / f64::from(size.0);
-        for (index, frame) in frames.iter().enumerate().take(12) {
-            let left = |row: usize| {
-                let line = &frame.y[row * 720..(row + 1) * 720];
-                line.iter().position(|luma| *luma > 120).unwrap() as f64
-            };
-            for (row, moment) in [(20, 2 * index), (21, 2 * index + 1)] {
-                let expected = step * moment as f64;
-                assert!(
-                    (left(row) - expected).abs() <= 2.0,
-                    "{size:?} {index}, line {row}: {} for {expected}",
-                    left(row)
-                );
-            }
-        }
+    }
+}
+
+/// M6.958: so does the video of a button that plays in the menu: it had been drawn a whole frame at a time, every second
+/// moment of 1080i and 59.94p left out and one picture of film in four shown for four fields.
+#[test]
+fn a_buttons_video_moves_as_smoothly_as_a_title() {
+    for (size, rate, fields) in [
+        ((1920, 1080), (30_000, 1001), true),
+        ((1280, 720), (60_000, 1001), false),
+        ((1280, 720), (24_000, 1001), false),
+    ] {
+        let dir = TempDir::new("moving-menus-button-fields").unwrap();
+        let path = dir.join("bar.m2v");
+        moving_bar(&path, size, rate, fields);
+        let mut project = Project::default();
+        let asset = project.add_asset(&path).unwrap();
+        let title = project.add_timeline(asset, None).unwrap();
+        let menu = project.add_menu(None).unwrap();
+        let play = Link::Timeline {
+            id: title,
+            chapter: 0,
+        };
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: 720,
+            h: 480,
+        };
+        let button = project
+            .add_button(menu, String::new(), Some(all), play)
+            .unwrap();
+        let found = project.menu_mut(menu).unwrap();
+        found.buttons[button].thumbnail = Some(ThumbnailArea {
+            x: 0,
+            y: 0,
+            w: 10_000,
+            h: 10_000,
+        });
+        found.animate_buttons = true;
+        found.duration_seconds = Some(1);
+        let (play, _) = encoded(&project, menu, &dir);
+        each_field_has_its_moment(&play.video, size, rate, fields);
     }
 }
 

@@ -463,6 +463,7 @@ fn open_settings_in(dir: Option<&Path>) {
     }
 }
 
+/// The user's config folder: `%APPDATA%` on Windows, [`xdg_config_dir`] elsewhere.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -471,12 +472,23 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
 
     #[cfg(not(windows))]
     {
-        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-            return Some(PathBuf::from(dir));
-        }
-
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+        xdg_config_dir(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )
     }
+}
+
+/// The config folder of the XDG Base Directory Specification: `$XDG_CONFIG_HOME`, and `.config` in the home folder when
+/// that is not set, empty or not a whole path (M6.971: an empty one put the settings into whatever folder DiscCraft was
+/// started in).
+#[cfg(any(not(windows), test))]
+fn xdg_config_dir(
+    config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    chosen_dir(config_home.map(PathBuf::from))
+        .or_else(|| chosen_dir(home.map(PathBuf::from)).map(|home| home.join(".config")))
 }
 
 /// 保存された設定を読む。失敗時は既定（プリセットは初期設定、言語はシステム言語）。M9.62: `config.toml` から
@@ -492,7 +504,12 @@ fn load_settings_in(dir: Option<&Path>) -> Saved {
 /// 使っていたワークスペースとその並び、名前を付けて保存したワークスペースの名前を読む。並びが読めないとき
 /// （ないとき、壊れているとき、新しい版のもの）はそのワークスペースの初期の並び。
 pub(crate) fn load_workspace() -> (WorkspaceId, Dock, Vec<String>) {
-    let settings = load_settings();
+    // (The unit tests run side by side with one settings folder: the window of one began with the panels as another's
+    // had just been left, the Layers in front of the Library for example, M6.1060.)
+    let settings = match cfg!(test) {
+        true => Saved::default(),
+        false => load_settings(),
+    };
     let mut users = settings.user_workspaces.clone();
     users.truncate(USER_WORKSPACE_LIMIT);
     let mut id = settings
@@ -788,6 +805,10 @@ pub(crate) fn save_audio_device(name: Option<&str>) -> Result<(), String> {
 /// The folder the library content (`library.json`) is kept in: the one chosen in Preferences ▸ Media, else
 /// `disccraft` beside the settings. `None` when the system has no settings folder and none is chosen.
 pub(crate) fn library_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_LIBRARY_DIR.with(|chosen| chosen.borrow().clone()) {
+        return Some(dir);
+    }
     chosen_dir(load_settings().library_dir).or_else(default_library_dir)
 }
 
@@ -813,11 +834,27 @@ fn chosen_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     dir.filter(|dir| dir.is_absolute())
 }
 
-/// Saves the library's folder (`None`: back beside the settings); the other settings stay.
+// The library's folder a test chose, for its own thread: the tests side by side share one settings folder.
+#[cfg(test)]
+thread_local! {
+    static TEST_LIBRARY_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Saves the library's folder (`None`: back beside the settings); the other settings stay. (In the tests: for the
+/// test's own thread.)
 pub(crate) fn save_library_dir(dir: Option<&Path>) -> Result<(), String> {
-    let mut settings = load_settings();
-    settings.library_dir = dir.map(Path::to_path_buf);
-    save(&settings)
+    #[cfg(test)]
+    {
+        TEST_LIBRARY_DIR.with(|chosen| *chosen.borrow_mut() = dir.map(Path::to_path_buf));
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let mut settings = load_settings();
+        settings.library_dir = dir.map(Path::to_path_buf);
+        save(&settings)
+    }
 }
 
 /// Saves the media cache's folder (`None`: back beside the settings); the other settings stay.
@@ -1827,16 +1864,40 @@ mod tests {
         Ok(())
     }
 
+    /// M6.971: `$XDG_CONFIG_HOME` counts only as a whole path, as the XDG Base Directory Specification says: set but
+    /// empty, or relative, it made the settings' folder one of the folder DiscCraft was started in.
+    #[test]
+    fn an_empty_or_relative_xdg_config_home_is_not_used() {
+        let home = std::env::temp_dir().join("home");
+        let chosen = std::env::temp_dir().join("chosen");
+        let own = Some(home.join(".config"));
+        let folder = |config_home: Option<&str>| {
+            super::xdg_config_dir(
+                config_home.map(Into::into),
+                Some(home.clone().into_os_string()),
+            )
+        };
+        assert_eq!(folder(chosen.to_str()), Some(chosen));
+        for none in [None, Some(""), Some("settings")] {
+            assert_eq!(folder(none), own, "{none:?}");
+        }
+        assert_eq!(super::xdg_config_dir(None, None), None);
+        assert_eq!(super::xdg_config_dir(None, Some("".into())), None);
+    }
+
     /// M9.62: the settings stay in DiscCraft's folder of the user's config folder (on Windows `%APPDATA%`, which the
     /// manual's captures and the GUI checks point elsewhere), with no `config.toml` anywhere else; the unit tests keep
     /// theirs in a temporary folder.
     #[test]
     fn the_settings_folder_follows_the_config_folder() {
         #[cfg(windows)]
-        assert_eq!(
-            super::config_dir(),
-            std::env::var_os("APPDATA").map(PathBuf::from)
+        let wanted = std::env::var_os("APPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let wanted = super::xdg_config_dir(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
         );
+        assert_eq!(super::config_dir(), wanted);
         let dir = settings_folder("place");
         let (store, _) =
             craft_settings::SettingsStore::<Saved>::open_with(super::store_options(Some(&dir)));

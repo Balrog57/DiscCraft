@@ -34,7 +34,7 @@ What you cannot do (at this time):
   Windows, you can write directly to a disc from the Build panel.
 - Copy protection (CSS, AACS, etc.). You can only set the Region Code.
 - Blu-ray menus that run on Java programs (BD-J). DiscCraft's Blu-ray menus are built like DVD menus (HDMV).
-- Converting audio to DTS / Dolby TrueHD / DTS-HD (you can include DTS files as they are).
+- Converting audio to DTS / Dolby TrueHD / DTS-HD (you can include the DTS of files and videos as it is).
 - Editing video itself (perform editing in software like FilmCraft, then use DiscCraft for disc authoring).
 - 4K (Ultra HD Blu-ray)
 

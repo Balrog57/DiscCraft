@@ -18,7 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use disccraft_test_support::{TempDir, ffmpeg, fixtures};
+use disccraft_test_support::{TempDir, ffmpeg, ffmpeg_from, fixtures};
 
 /// The file `name` in the fixtures: three seconds of 997 Hz in stereo (mono when `mono`) at `rate` Hz, encoded by
 /// ffmpeg with `encode` (its codec and format arguments). Made once; made beside it and moved into place, as another
@@ -124,11 +124,25 @@ fn shift(ours: &[f32], reference: &[f32]) -> i64 {
         .unwrap()
 }
 
+/// The ffmpeg release from which on its decode of the fixture `name` is a reference at both ends, when not every one's is
+/// (M6.972): Matroska's sound begins after the encoder's delay, and its last Vorbis packet ends where the sound does, from
+/// 8.1 on; AAC in MP4 and MOV ends where its edit list does from 9.0 on (the padding of the last frame was played).
+fn reference_from(name: &str) -> Option<(u32, u32)> {
+    let (stem, kind) = name.split_once('.')?;
+    let codec = stem.split('-').next()?.trim_end_matches(char::is_numeric);
+    match kind {
+        "mp4" | "m4a" | "mov" if codec == "aac" => Some((9, 0)),
+        "mkv" | "webm" if !matches!(codec, "pcm" | "flac" | "opus") => Some((8, 1)),
+        _ => None,
+    }
+}
+
 /// Converts the fixture and compares it with ffmpeg's decode: no shift, a signal-to-error ratio of at least
 /// `least_db`, and not shorter than the reference (a few ms longer is the codec's last frame or padding).
 fn check(name: &str, rate: u32, mono: bool, encode: &[&str], least_db: f64) {
-    let Some(ffmpeg) = ffmpeg() else {
-        println!("skipped: ffmpeg not found");
+    let found = reference_from(name).map_or_else(ffmpeg, ffmpeg_from);
+    let Some(ffmpeg) = found else {
+        println!("skipped: no ffmpeg to compare {name} with");
         return;
     };
     let input = fixture(&ffmpeg, name, rate, mono, encode);

@@ -185,6 +185,9 @@ pub(crate) struct Usage {
     pub(crate) rom_bytes: u64,
     /// タイムラインごとのエンコード後のサイズの見積もり（バイト）。
     pub(crate) timelines: std::collections::BTreeMap<u64, u64>,
+    /// M6.930: the menus and the subtitles (parts of `estimated_bytes`).
+    pub(crate) menu_bytes: u64,
+    pub(crate) subtitle_bytes: u64,
     /// M6.498: what multiplexing adds to the streams (part of `estimated_bytes`).
     pub(crate) mux_bytes: u64,
     /// M6.498: a DVD9's layers at a manual layer break: (layer 0, the most layer 0 holds, layer 1), in bytes.
@@ -268,6 +271,8 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
         capacity_bytes,
         rom_bytes: get_u64(object, &["romBytes"]).unwrap_or(0),
         timelines,
+        menu_bytes: get_u64(object, &["menuBytes"]).unwrap_or(0),
+        subtitle_bytes: get_u64(object, &["subtitleBytes"]).unwrap_or(0),
         mux_bytes: get_u64(object, &["muxBytes"]).unwrap_or(0),
         layers,
     })
@@ -460,7 +465,7 @@ impl DiscCraftApp {
             .run_command("disc.setRomContent", serde_json::json!({ "path": path }))
             .is_some()
         {
-            self.refresh_usage();
+            let _ = self.refresh_usage();
         }
     }
 
@@ -470,7 +475,7 @@ impl DiscCraftApp {
             .run_command("disc.setRomContent", serde_json::json!({ "path": null }))
             .is_some()
         {
-            self.refresh_usage();
+            let _ = self.refresh_usage();
         }
     }
 
@@ -630,7 +635,7 @@ impl DiscCraftApp {
         }
         self.refresh_check();
         if self.problems.is_empty() {
-            self.start_build();
+            self.begin_build();
         } else {
             self.build_prompt = true;
         }
@@ -661,7 +666,7 @@ impl DiscCraftApp {
             }
             crate::widgets::DialogAnswer::Picked(1) => {
                 self.build_prompt = false;
-                self.start_build();
+                self.begin_build();
             }
             crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
                 self.build_prompt = false;
@@ -691,7 +696,6 @@ impl DiscCraftApp {
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .show(ui, |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     crate::theme::status_label(ui, crate::theme::Status::Error, error.as_str());
                 });
         });
@@ -712,6 +716,13 @@ impl DiscCraftApp {
         // Encore saves the project when a build starts.
         if self.session.path.is_some() && self.session.dirty {
             self.save_project(false);
+            if self.session.dirty {
+                // M6.1000: it could not be saved, which a dialog says: no build begins (it went on, and when it failed
+                // too, its dialog and that one lay over each other). No disc waits for an image then.
+                self.disc.building = false;
+                self.disc.image = None;
+                return;
+            }
         }
 
         let project = self.session.project.clone();
@@ -817,23 +828,13 @@ impl DiscCraftApp {
         if self.build_path.trim().is_empty() {
             self.build_path = self.default_build_path().to_string_lossy().into_owned();
         }
-        let path = self.build_path.trim().to_owned();
-        let Some(target) = build_target(
-            self.build_output,
-            Path::new(&path),
-            &self.session.project.settings.name,
-        ) else {
+        // M6.969: where the build looks for them. A Location that is not a whole path was taken from the folder
+        // DiscCraft was started from, here and in Revert to Original.
+        let Some(options) = self.cache_options() else {
             self.status = tl!("The destination path is not valid.").to_string();
             return;
         };
         let project = self.session.project.clone();
-        let options = BuildOptions {
-            output: self.build_output,
-            path: target,
-            cache: None,
-            audio_language: Some(crate::i18n::current().code().to_owned()),
-            project_cache: self.project_cache(),
-        };
         let runner = move |project: &Project,
                            options: &BuildOptions,
                            progress: &mut dyn FnMut(&str, f32)| {
@@ -875,21 +876,9 @@ impl DiscCraftApp {
             }
             return;
         }
-        let path = self.build_path.trim().to_owned();
-        let Some(target) = build_target(
-            self.build_output,
-            Path::new(&path),
-            &self.session.project.settings.name,
-        ) else {
+        let Some(options) = self.cache_options() else {
             self.status = tl!("The destination path is not valid.").to_string();
             return;
-        };
-        let options = BuildOptions {
-            output: self.build_output,
-            path: target,
-            cache: None,
-            audio_language: None,
-            project_cache: self.project_cache(),
         };
         self.status =
             match disccraft_build::revert_to_original(&self.session.project, &options, asset) {
@@ -1237,6 +1226,37 @@ mod location_tests {
         let whole = std::env::temp_dir().join("elsewhere");
         app.build_path = whole.display().to_string();
         assert_eq!(app.build_location(), whole);
+    }
+
+    /// M6.969: Transcode Now and File ▸ Render fill the cache the build looks in also when Location is not a whole
+    /// path and the project is not saved yet: they filled one in the folder DiscCraft was started from, and the build
+    /// made everything again.
+    #[test]
+    fn transcodes_made_ahead_are_where_the_build_looks() {
+        use std::sync::{Arc, Mutex};
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = crate::DiscCraftApp::new(&ctx);
+        app.build_output = disccraft_build::OutputKind::Folder;
+        for location in ["", "discs/film"] {
+            app.build_path = location.to_owned();
+            let asked = Arc::new(Mutex::new(None));
+            let heard = Arc::clone(&asked);
+            app.start_cache_job(move |_project, options, _progress| {
+                if let Ok(mut heard) = heard.lock() {
+                    *heard = Some(options.path.clone());
+                }
+                Ok(())
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while app.transcode_job.is_running() && std::time::Instant::now() < deadline {
+                let _ = app.transcode_job.poll();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let asked = asked.lock().ok().and_then(|mut asked| asked.take());
+            assert!(asked.is_some());
+            assert_eq!(asked, app.build_target_now(), "{location:?}");
+        }
     }
 }
 

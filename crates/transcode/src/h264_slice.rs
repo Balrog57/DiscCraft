@@ -12,21 +12,21 @@ const MOST_REFERENCES: u32 = 32;
 const MOST_OPERATIONS: usize = 67;
 
 /// Reads bits of bytes without emulation prevention.
-struct Reader<'a> {
-    data: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) data: &'a [u8],
     /// The next bit.
-    at: usize,
+    pub(crate) at: usize,
 }
 
 impl Reader<'_> {
-    fn bit(&mut self) -> Option<bool> {
+    pub(crate) fn bit(&mut self) -> Option<bool> {
         let byte = *self.data.get(self.at / 8)?;
         let bit = byte >> (7 - self.at % 8) & 1;
         self.at = self.at.checked_add(1)?;
         Some(bit == 1)
     }
 
-    fn read(&mut self, count: u8) -> Option<u32> {
+    pub(crate) fn read(&mut self, count: u8) -> Option<u32> {
         let mut value = 0_u32;
         for _ in 0..count.min(32) {
             value = value << 1 | u32::from(self.bit()?);
@@ -35,7 +35,7 @@ impl Reader<'_> {
     }
 
     /// An unsigned Exp-Golomb code (9.1).
-    fn ue(&mut self) -> Option<u32> {
+    pub(crate) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0_u8;
         while !self.bit()? {
             zeros = zeros.checked_add(1).filter(|zeros| *zeros <= 31)?;
@@ -54,14 +54,14 @@ impl Reader<'_> {
 
 /// Writes bits, without emulation prevention.
 #[derive(Default)]
-struct Writer {
-    bytes: Vec<u8>,
+pub(crate) struct Writer {
+    pub(crate) bytes: Vec<u8>,
     /// The bits used of the last byte (0: it is full, or there is none).
     used: u8,
 }
 
 impl Writer {
-    fn bit(&mut self, bit: bool) {
+    pub(crate) fn bit(&mut self, bit: bool) {
         if self.used == 0 {
             self.bytes.push(0);
         }
@@ -71,13 +71,13 @@ impl Writer {
         self.used = (self.used + 1) % 8;
     }
 
-    fn write(&mut self, value: u32, count: u8) {
+    pub(crate) fn write(&mut self, value: u32, count: u8) {
         for at in (0..count.min(32)).rev() {
             self.bit(value >> at & 1 == 1);
         }
     }
 
-    fn ue(&mut self, value: u32) {
+    pub(crate) fn ue(&mut self, value: u32) {
         let code = u64::from(value) + 1;
         let length = 64 - code.leading_zeros();
         for _ in 1..length {
@@ -98,7 +98,7 @@ impl Writer {
     }
 
     /// Bits `from` up to `to` of `data`.
-    fn copy(&mut self, data: &[u8], from: usize, to: usize) {
+    pub(crate) fn copy(&mut self, data: &[u8], from: usize, to: usize) {
         let mut reader = Reader { data, at: from };
         while reader.at < to
             && let Some(bit) = reader.bit()
@@ -108,7 +108,7 @@ impl Writer {
     }
 
     /// Fills the last byte with `bit`.
-    fn align(&mut self, bit: bool) {
+    pub(crate) fn align(&mut self, bit: bool) {
         while self.used != 0 {
             self.bit(bit);
         }
@@ -116,7 +116,7 @@ impl Writer {
 }
 
 /// Adds `bytes` to a NAL unit, with emulation prevention (7.4.1); `zeros` are the zero bytes it ends in.
-fn escape(out: &mut Vec<u8>, bytes: &[u8], zeros: &mut u8) {
+pub(crate) fn escape(out: &mut Vec<u8>, bytes: &[u8], zeros: &mut u8) {
     for &byte in bytes {
         if *zeros >= 2 && byte <= 3 {
             out.push(3);
@@ -132,13 +132,13 @@ fn escape(out: &mut Vec<u8>, bytes: &[u8], zeros: &mut u8) {
 }
 
 /// The first bytes of a NAL unit without emulation prevention, each with where it is and the zero bytes before it.
-struct Plain {
-    bytes: Vec<u8>,
+pub(crate) struct Plain {
+    pub(crate) bytes: Vec<u8>,
     places: Vec<(usize, u8)>,
 }
 
 /// `nal` (its header byte first) without emulation prevention, at most `limit` bytes of it.
-fn plain(nal: &[u8], limit: usize) -> Plain {
+pub(crate) fn plain(nal: &[u8], limit: usize) -> Plain {
     let mut found = Plain {
         bytes: Vec::with_capacity(nal.len().min(limit)),
         places: Vec::with_capacity(nal.len().min(limit)),

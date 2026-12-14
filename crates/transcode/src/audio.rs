@@ -63,9 +63,10 @@ pub(crate) fn extract_audio_samples(
     fold: Fold,
 ) -> Result<u64, TranscodeError> {
     if !source.has_audio() {
-        return Err(TranscodeError::Unsupported(
-            "input has no audio stream".to_string(),
-        ));
+        return Err(TranscodeError::Unsupported(format!(
+            "{}: the file has no sound",
+            source.path().display()
+        )));
     }
 
     write_audio_samples(source, sample_frames, output_path, fold)

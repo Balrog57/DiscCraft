@@ -14,11 +14,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
-use filmcraft_time::Tick;
+use filmcraft_time::{FrameRate, Tick};
 
 use crate::TranscodeError;
 use crate::plane_colour::{PlanePicture, full_chroma};
 use crate::source::Source;
+use crate::stream_fields::SLACK;
 
 /// Without the frame before or after (the source's ends, a one-frame source): a sample of the other field further
 /// than this outside the range of the kept lines above and below it is taken for a comb.
@@ -108,58 +109,129 @@ fn fill_plane(
             ) else {
                 return;
             };
-            let [_, above, below, _] = lines;
-            // The neighbouring frame's lines: the other field's at this line, the kept field's beside it; and the kept
-            // field's beside it in the frame on the other side.
-            let then = other.map(|other| {
-                (
-                    line_of(other, width, row),
-                    beside(other, (width, height), row),
-                )
+            // The neighbouring frame's lines: the other field's (its two moments around the kept field's are this frame's
+            // and that one's), the kept field's beside it; and the kept field's beside it in the frame on the other side.
+            let then = other.and_then(|other| {
+                Some(Around {
+                    lines,
+                    moments: [
+                        other_lines(plane, (width, height), row)?,
+                        other_lines(other, (width, height), row)?,
+                    ],
+                    kept: beside(other, (width, height), row)?,
+                    further: far.and_then(|far| beside(far, (width, height), row)),
+                })
             });
-            let further = far.and_then(|far| beside(far, (width, height), row));
-            // The other field's lines two above, here and two below, in this frame and in the neighbouring one: its two
-            // moments around the kept field's.
-            let moments = other.and_then(|other| {
-                Some([
-                    other_lines(plane, (width, height), row)?,
-                    other_lines(other, (width, height), row)?,
-                ])
+            let Some(around) = then else {
+                uncombed_line(lines, own, slot);
+                return;
+            };
+            #[cfg(target_arch = "x86_64")]
+            let done = crate::wide_sums::wide().map_or(0, |wide| {
+                crate::wide_sums::missing_line(wide, &around, slot)
             });
-            for (x, slot) in slot.iter_mut().enumerate() {
-                let sample = |line: &[u8]| i32::from(line.get(x).copied().unwrap_or(0));
-                let own_value = sample(own);
-                let moved = |[then_above, then_below]: [&[u8]; 2]| {
-                    ((sample(above) - sample(then_above)).abs()
-                        + (sample(below) - sample(then_below)).abs()
-                        + 1)
-                        / 2
-                };
-                let value = match then {
-                    Some((Some(field), Some(kept_then))) => {
-                        let earlier = sample(field);
-                        let estimate = (earlier + own_value + 1) / 2;
-                        let change = ((earlier - own_value).abs() / 2)
-                            .max(moved(kept_then))
-                            .max(further.map_or(0, moved));
-                        vertical_temporal(lines, moments, x)
-                            .clamp(estimate - change, estimate + change)
-                    }
-                    _ => {
-                        let (a, b) = (sample(above), sample(below));
-                        let outside = (a.min(b) - own_value).max(own_value - a.max(b));
-                        if outside > COMB {
-                            vertical_temporal(lines, None, x)
-                        } else {
-                            own_value
-                        }
-                    }
-                };
-                *slot = u8::try_from(value.clamp(0, 255)).unwrap_or(u8::MAX);
-            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let done = 0;
+            missing_line(&around, done, slot);
         },
     );
     out
+}
+
+/// What a line of the other field is made from ([`missing_line`]).
+pub(crate) struct Around<'a> {
+    /// The kept field's lines ([`kept_lines`]).
+    pub(crate) lines: [&'a [u8]; 4],
+    /// The other field's lines two above, here and two below, in this frame and in the neighbouring one that holds its
+    /// moment on the other side of the kept field's.
+    pub(crate) moments: [[&'a [u8]; 3]; 2],
+    /// The kept field's lines above and below in that frame, and in the frame on the other side.
+    pub(crate) kept: [&'a [u8]; 2],
+    pub(crate) further: Option<[&'a [u8]; 2]>,
+}
+
+/// The samples [`missing_line`] makes at a time.
+const TILE: usize = 16;
+
+/// M6.924: a line of the other field from sample `from` on, as [`fill_plane`] says: [`vertical_temporal`] kept within the
+/// time estimate plus or minus the change, in numbers of 16 bits and without branches, so that the compiler makes many
+/// samples at once. (In 64ths: every weight is even, and the sum of the halves fits 16 bits.)
+fn missing_line(around: &Around<'_>, from: usize, out: &mut [u8]) {
+    let [far_above, above, below, far_below] = around.lines;
+    let [[own_above, own, own_below], [then_above, then, then_below]] = around.moments;
+    let further = around.further.unwrap_or(around.kept);
+    let rest = out.get_mut(from..).unwrap_or_default();
+    for (tile, slots) in rest.chunks_mut(TILE).enumerate() {
+        let of = |line: [&[u8]; 2]| line.map(|line| samples(line, from + tile * TILE));
+        let ([above, below], [own, then]) = (of([above, below]), of([own, then]));
+        // Half the kept field's part and the other field's.
+        let mut sums = [32_i16; TILE];
+        add(&mut sums, 34, &[above, below]);
+        add(&mut sums, -2, &of([far_above, far_below]));
+        add(&mut sums, 10, &[own, then]);
+        add(&mut sums, -5, &of([own_above, own_below]));
+        add(&mut sums, -5, &of([then_above, then_below]));
+        // How much the place changes.
+        let mut change = [0_i16; TILE];
+        for ((change, own), then) in change.iter_mut().zip(&own).zip(&then) {
+            *change = (then - own).abs() >> 1;
+        }
+        for lines in [around.kept, further] {
+            let [line_above, line_below] = of(lines);
+            let now = above.iter().zip(&below);
+            let there = line_above.iter().zip(&line_below);
+            for ((change, (above, below)), (above_then, below_then)) in
+                change.iter_mut().zip(now).zip(there)
+            {
+                let moved = ((above - above_then).abs() + (below - below_then).abs() + 1) >> 1;
+                *change = moved.max(*change);
+            }
+        }
+        let parts = sums.iter().zip(&change).zip(own.iter().zip(&then));
+        for (slot, ((sum, change), (own, then))) in slots.iter_mut().zip(parts) {
+            let estimate = (own + then + 1) >> 1;
+            let value = (sum >> 6).max(estimate - change).min(estimate + change);
+            *slot = value.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// The samples of `line` from `at` on (0 past its end).
+#[inline(always)]
+fn samples(line: &[u8], at: usize) -> [i16; TILE] {
+    let line = line.get(at..).unwrap_or_default();
+    if let Some(line) = line.first_chunk::<TILE>() {
+        return line.map(i16::from);
+    }
+    let mut samples = [0; TILE];
+    for (sample, value) in samples.iter_mut().zip(line) {
+        *sample = i16::from(*value);
+    }
+    samples
+}
+
+/// Adds `weight` times the two lines' samples to `sums`.
+#[inline(always)]
+fn add(sums: &mut [i16; TILE], weight: i16, [one, other]: &[[i16; TILE]; 2]) {
+    for ((sum, one), other) in sums.iter_mut().zip(one).zip(other) {
+        *sum += weight * (one + other);
+    }
+}
+
+/// A line of the other field without the neighbouring frame that holds its other moment: a comb test.
+fn uncombed_line(lines: [&[u8]; 4], own: &[u8], out: &mut [u8]) {
+    let [_, above, below, _] = lines;
+    for (x, slot) in out.iter_mut().enumerate() {
+        let sample = |line: &[u8]| i32::from(line.get(x).copied().unwrap_or(0));
+        let (own, a, b) = (sample(own), sample(above), sample(below));
+        let outside = (a.min(b) - own).max(own - a.max(b));
+        let value = if outside > COMB {
+            vertical_temporal(lines, None, x)
+        } else {
+            own
+        };
+        *slot = u8::try_from(value.clamp(0, 255)).unwrap_or(u8::MAX);
+    }
 }
 
 /// Line `index` of a plane `width` samples wide.
@@ -221,7 +293,7 @@ fn other_lines(plane: &[u8], (width, height): (usize, usize), row: usize) -> Opt
 /// estimate plus or minus how much the place changes, so a combed estimate cannot pass. M6.661, measured on
 /// 1080i made from 1080p50 against the true frames (no encoding): VMAF 85.94 -> 87.70, 31.91 -> 32.22 dB, SSIM 0.8932
 /// -> 0.8980 (ffmpeg's bwdif, as a black box, 87.21, 32.14 dB, 0.8976). Without `moments` (no neighbouring frame),
-/// the kept field's part alone.
+/// the kept field's part alone. ([`missing_line`] has the same sum of both parts for a whole line.)
 fn vertical_temporal(
     [far_above, above, below, far_below]: [&[u8]; 4],
     moments: Option<[[&[u8]; 3]; 2]>,
@@ -253,7 +325,8 @@ pub(crate) fn field_order(source: &Source) -> Option<bool> {
 /// The frames of an interlaced source whose fields do not stay apart, each picture made the moment of one field
 /// ([`one_field`]) from the frame at its time and the ones before and after it, each decoded once as the pictures go
 /// forward. Frames are told apart by their number at the source's rate (a decoded frame's own time is not always
-/// filled in).
+/// filled in), or M6.1056 on its own timeline when they are not evenly spaced: clips joined by copying start up to a
+/// frame beside the places that even spacing has, and the field shown was up to half a frame from its time.
 pub(crate) struct Woven {
     top_first: bool,
     rate: filmcraft_time::FrameRate,
@@ -262,6 +335,16 @@ pub(crate) struct Woven {
 
 /// The decoded frames [`Woven`] keeps.
 const WOVEN_FRAMES: usize = 4;
+
+/// A frame of the source: its number, when it starts, how long its two fields are shown (the last one goes on where
+/// pictures are missing after it), and when the next one starts.
+#[derive(Clone, Copy)]
+struct Place {
+    index: i64,
+    start: Tick,
+    length: i64,
+    end: Tick,
+}
 
 impl Woven {
     /// For an interlaced `source`; none for a progressive one.
@@ -286,22 +369,39 @@ impl Woven {
 
     /// What the picture at `time` is made of.
     pub(crate) fn moment(&mut self, source: &Source, time: Tick) -> Result<Moment, TranscodeError> {
-        let index = self.rate.frame_at(time);
-        let (start, end) = (
-            self.rate.tick_of(index),
-            self.rate.tick_of(index.saturating_add(1)),
-        );
+        let place = self.place_at(source, time);
         let (frame, around) = self.around(source, time)?;
-        let keep_top = top_at(
-            time.0,
-            start.0,
-            end.0.saturating_sub(start.0),
-            self.top_first,
-        );
+        let keep_top = top_at(time.0, place.start.0, place.length, self.top_first);
         Ok(Moment {
             frame,
             field: Some((around, (keep_top, keep_top == self.top_first))),
         })
+    }
+
+    /// M6.956: the moment at `time` mixed, under Encore's frame blending, with the one after it where `time` falls
+    /// between the two (as whole frames are, [`crate::blend::picture_at`]): each rendered (RGB24) by `render`.
+    pub(crate) fn mixed(
+        &mut self,
+        source: &Source,
+        time: Tick,
+        render: &dyn Fn(&VideoFrame) -> Result<Vec<u8>, TranscodeError>,
+    ) -> Result<Vec<u8>, TranscodeError> {
+        let picture = render(&self.moment(source, time)?.frame())?;
+        let fields = FrameRate {
+            num: self.rate.num.saturating_mul(2),
+            den: self.rate.den,
+        };
+        let after = crate::source::nearness(fields, time)
+            .filter(|(after, _)| after.0 < source.info().duration.0);
+        // Past what can be decoded: the moment alone.
+        let next = after.and_then(|(after, weight)| {
+            let moment = self.moment(source, Tick(after.0.saturating_add(SLACK)));
+            Some((moment.ok()?, weight))
+        });
+        let Some((next, weight)) = next else {
+            return Ok(picture);
+        };
+        Ok(crate::blend::mix(&picture, &render(&next.frame())?, weight))
     }
 
     /// The source's frame at `time` and the frames before and after it (none past the source's ends).
@@ -310,16 +410,53 @@ impl Woven {
         source: &Source,
         time: Tick,
     ) -> Result<(Arc<VideoFrame>, [Option<Arc<VideoFrame>>; 2]), TranscodeError> {
-        let index = self.rate.frame_at(time);
-        let end = self.rate.tick_of(index.saturating_add(1));
-        let now = self.frame(source, index)?;
-        let before = (index > 0)
-            .then(|| self.frame(source, index - 1).ok())
+        let place = self.place_at(source, time);
+        let now = self.frame(source, place)?;
+        // (On a timeline of its own, the one shown up to this one's start, and from its end on.)
+        let before = match self.on_its_timeline(source, Tick(place.start.0.saturating_sub(1))) {
+            Some(before) => before,
+            None => self.evenly(place.index.saturating_sub(1)),
+        };
+        let before = (place.index > 0 && before.index < place.index)
+            .then(|| self.frame(source, before).ok())
             .flatten();
-        let after = (end.0 < source.info().duration.0)
-            .then(|| self.frame(source, index.saturating_add(1)).ok())
+        let after = self
+            .on_its_timeline(source, place.end)
+            .unwrap_or_else(|| self.evenly(place.index.saturating_add(1)));
+        let after = (place.end.0 < source.info().duration.0)
+            .then(|| self.frame(source, after).ok())
             .flatten();
         Ok((now, [before, after]))
+    }
+
+    /// The source's frame shown at `time`.
+    fn place_at(&self, source: &Source, time: Tick) -> Place {
+        self.on_its_timeline(source, time)
+            .unwrap_or_else(|| self.evenly(self.rate.frame_at(time)))
+    }
+
+    /// The frame shown at `time` of a source whose frames are not evenly spaced.
+    fn on_its_timeline(&self, source: &Source, time: Tick) -> Option<Place> {
+        let (index, start, end) = source.shown_at(time)?;
+        let shown = end.0.saturating_sub(start.0);
+        Some(Place {
+            index: i64::try_from(index).unwrap_or(i64::MAX),
+            start,
+            length: shown.min(self.rate.tick_of(1).0),
+            end,
+        })
+    }
+
+    /// Frame `index` of a source whose frames are.
+    fn evenly(&self, index: i64) -> Place {
+        let start = self.rate.tick_of(index);
+        let end = self.rate.tick_of(index.saturating_add(1));
+        Place {
+            index,
+            start,
+            length: end.0.saturating_sub(start.0),
+            end,
+        }
     }
 
     /// Whether the source's top field comes first in time.
@@ -327,15 +464,14 @@ impl Woven {
         self.top_first
     }
 
-    /// The source's frame number `index` (asked for at the middle of its time; one kept from before when it is).
-    fn frame(&mut self, source: &Source, index: i64) -> Result<Arc<VideoFrame>, TranscodeError> {
+    /// The source's frame at `place` (asked for at the middle of its time; one kept from before when it is).
+    fn frame(&mut self, source: &Source, place: Place) -> Result<Arc<VideoFrame>, TranscodeError> {
+        let Place {
+            index, start, end, ..
+        } = place;
         if let Some((_, frame)) = self.frames.iter().find(|(kept, _)| *kept == index) {
             return Ok(Arc::clone(frame));
         }
-        let (start, end) = (
-            self.rate.tick_of(index),
-            self.rate.tick_of(index.saturating_add(1)),
-        );
         let middle = Tick(start.0.saturating_add(end.0.saturating_sub(start.0) / 2));
         let frame = source.video_frame(middle)?;
         if self.frames.len() >= WOVEN_FRAMES {
@@ -533,6 +669,86 @@ mod tests {
                 &[20, 20, 20, 20, 220, 220],
                 "line {row}"
             );
+        }
+    }
+
+    /// M6.924: the lines made many samples at a time are those made a sample at a time, whatever the width, the kept
+    /// field and the frames there are.
+    #[test]
+    fn lines_made_at_once_are_their_samples() {
+        let mut seed = 0x2545_F491_u32;
+        let mut plane = |size: usize| -> Vec<u8> {
+            (0..size)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    // Far apart (0, 255), or near one another.
+                    match seed >> 30 {
+                        0 => 0,
+                        1 => 255,
+                        _ => 100 + (seed >> 8) as u8 % 24,
+                    }
+                })
+                .collect()
+        };
+        let height = 11;
+        for width in [1, 7, 32, 45, 100] {
+            let size = width * height;
+            let (now, before, after) = (plane(size), plane(size), plane(size));
+            for (keep_top, keep_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                for around in [
+                    [Some(&before[..]), Some(&after[..])],
+                    [Some(&before[..]), None],
+                    [None, Some(&after[..])],
+                ] {
+                    let made = fill_plane(&now, around, (width, height), (keep_top, keep_first));
+                    let [other, far] = if keep_first {
+                        around
+                    } else {
+                        [around[1], around[0]]
+                    };
+                    for row in 0..height {
+                        let of =
+                            |plane: &[u8], row: usize, x: usize| i32::from(plane[row * width + x]);
+                        let missing = row % 2 == usize::from(keep_top);
+                        // (Without the other field's other moment: the test below.)
+                        let Some(other) = other.filter(|_| missing) else {
+                            if !missing {
+                                let line = row * width..(row + 1) * width;
+                                assert_eq!(made[line.clone()], now[line]);
+                            }
+                            continue;
+                        };
+                        let size = (width, height);
+                        let lines = super::kept_lines(&now, size, row).expect("lines");
+                        let moments = [&now[..], other]
+                            .map(|plane| super::other_lines(plane, size, row).expect("lines"));
+                        let above = row.checked_sub(1).unwrap_or(row + 1);
+                        let below = if row + 1 < height { row + 1 } else { row - 1 };
+                        for x in 0..width {
+                            let (then, own) = (of(other, row, x), of(&now, row, x));
+                            let moved = |frame: &[u8]| {
+                                ((of(&now, above, x) - of(frame, above, x)).abs()
+                                    + (of(&now, below, x) - of(frame, below, x)).abs()
+                                    + 1)
+                                    / 2
+                            };
+                            let change = ((then - own).abs() / 2)
+                                .max(moved(other))
+                                .max(far.map_or(0, moved));
+                            let estimate = (then + own + 1) / 2;
+                            let value = super::vertical_temporal(lines, Some(moments), x)
+                                .clamp(estimate - change, estimate + change)
+                                .clamp(0, 255);
+                            let name = format!("{width}: line {row}, sample {x}");
+                            assert_eq!(i32::from(made[row * width + x]), value, "{name}");
+                        }
+                    }
+                }
+            }
         }
     }
 

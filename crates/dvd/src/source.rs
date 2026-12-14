@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use disccraft_project::{DiscKind, MAX_AUDIO_TRACKS, Project, Timeline, VideoStandard};
 use disccraft_psmux::es::{
-    Ac3Stream, LpcmStream, VideoStream, parse_ac3, parse_video_reader, parse_wav,
+    Ac3Stream, EsError, LpcmStream, VideoStream, WavSamples, open_wav, parse_ac3_from,
+    parse_video_reader, parse_wav,
 };
 
 use crate::cue_layout::Drawn;
@@ -42,6 +44,51 @@ pub(crate) struct LoadedTitle {
     pub(crate) cell_stills: Vec<u8>,
 }
 
+/// The bytes of a loaded sound: a DVD's in memory, a Blu-ray's still in their file until its clip is written (M6.1051: the
+/// sound of all its titles was in memory before the first clip was).
+pub(crate) enum SoundBytes {
+    Memory(Vec<u8>),
+    File(FileBytes),
+}
+
+impl SoundBytes {
+    fn open(path: &Path, kind: DiscKind) -> Result<Self, DvdError> {
+        match kind {
+            DiscKind::Dvd => read_path(path).map(Self::Memory),
+            DiscKind::BluRay => open_path(path).map(Self::File),
+        }
+    }
+
+    /// A DVD's, for its multiplexer (nothing of one that is still in its file).
+    pub(crate) fn in_memory(&self) -> &[u8] {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::File(_) => &[],
+        }
+    }
+
+    fn bytes(&self) -> &dyn VideoBytes {
+        match self {
+            Self::Memory(bytes) => bytes,
+            Self::File(file) => file,
+        }
+    }
+
+    fn rest(self) -> Self {
+        match self {
+            Self::File(file) => Self::File(file.rest()),
+            memory => memory,
+        }
+    }
+
+    pub(crate) fn shared(self) -> Arc<dyn VideoBytes + Send + Sync> {
+        match self {
+            Self::Memory(bytes) => Arc::new(bytes),
+            Self::File(file) => Arc::new(file),
+        }
+    }
+}
+
 /// One loaded audio stream.
 pub(crate) enum LoadedAudio {
     /// AC-3 stream and its elementary bytes.
@@ -49,7 +96,7 @@ pub(crate) enum LoadedAudio {
         /// Parsed AC-3 stream.
         stream: Ac3Stream,
         /// AC-3 elementary bytes.
-        data: Vec<u8>,
+        data: SoundBytes,
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
@@ -58,7 +105,7 @@ pub(crate) enum LoadedAudio {
         /// Parsed DTS stream.
         stream: disccraft_psmux::es::DtsStream,
         /// DTS elementary bytes.
-        data: Vec<u8>,
+        data: SoundBytes,
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
@@ -66,6 +113,8 @@ pub(crate) enum LoadedAudio {
     Lpcm {
         /// Parsed LPCM stream.
         stream: LpcmStream,
+        /// Its samples, when they are still in their file (a Blu-ray's) and not in `stream`.
+        samples: Option<WavSamples>,
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
@@ -74,7 +123,7 @@ pub(crate) enum LoadedAudio {
         /// Parsed MPEG audio stream.
         stream: disccraft_psmux::es::MpaStream,
         /// MPEG audio elementary bytes.
-        data: Vec<u8>,
+        data: SoundBytes,
         /// Optional ISO 639-1 language.
         language: Option<[u8; 2]>,
     },
@@ -146,6 +195,7 @@ pub(crate) fn load_title(
             path,
             first_pts + prepared.soundtrack_delay,
             disc_language,
+            project.settings.kind,
         )?);
     }
     if let Some(end) = end {
@@ -198,6 +248,7 @@ pub(crate) fn load_title_without_video(
             path,
             first_pts + prepared.soundtrack_delay,
             disc_language,
+            project.settings.kind,
         )?);
     }
     Ok(LoadedTitle {
@@ -545,11 +596,23 @@ pub(crate) fn load_video(
     let video = parse_video_reader(std::io::BufReader::new(file), START_DTS)
         .map_err(|err| DvdError::Invalid(format!("video parse error: {err}")))?;
     let bytes = FileBytes::open(path).map_err(|err| crate::io_error(path, err))?;
-    Ok((video, Box::new(bytes)))
+    Ok((video, Box::new(bytes.rest())))
+}
+
+/// Opens an input file (bounded by MAX_INPUT_BYTES) to read it a part at a time.
+fn open_path(path: &Path) -> Result<FileBytes, DvdError> {
+    check_path(path)?;
+    FileBytes::open(path).map_err(|err| crate::io_error(path, err))
 }
 
 /// Read a whole input file (bounded by MAX_INPUT_BYTES).
 fn read_path(path: &Path) -> Result<Vec<u8>, DvdError> {
+    check_path(path)?;
+    fs::read(path).map_err(|err| crate::io_error(path, err))
+}
+
+/// An input file is a file of at most MAX_INPUT_BYTES.
+fn check_path(path: &Path) -> Result<(), DvdError> {
     let metadata = fs::metadata(path).map_err(|err| crate::io_error(path, err))?;
 
     if !metadata.is_file() {
@@ -564,8 +627,7 @@ fn read_path(path: &Path) -> Result<Vec<u8>, DvdError> {
             path.display()
         )));
     }
-
-    fs::read(path).map_err(|err| crate::io_error(path, err))
+    Ok(())
 }
 
 /// The fastest MPEG-1 video a DVD carries, bit/s.
@@ -820,7 +882,9 @@ fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
         LoadedAudio::Ac3 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Dts { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
         LoadedAudio::Mp2 { stream, .. } => stream.frames.retain(|frame| frame.pts < end),
-        LoadedAudio::Lpcm { stream, .. } => {
+        LoadedAudio::Lpcm {
+            stream, samples, ..
+        } => {
             let bytes_per_second = u128::from(stream.sample_rate)
                 * u128::from(stream.channels)
                 * u128::from(stream.bits)
@@ -830,8 +894,9 @@ fn end_audio_at(audio: &mut LoadedAudio, start: i64, end: i64) {
             let frame = stream.frame_bytes.max(1);
             // Up to the frame the end falls in.
             let keep = keep.div_ceil(frame).saturating_mul(frame);
-            if keep < stream.data.len() {
-                stream.data.truncate(keep);
+            stream.data.truncate(keep);
+            if let Some(samples) = samples {
+                samples.truncate(keep);
             }
         }
     }
@@ -866,37 +931,41 @@ fn load_audio(
                     PreparedAudio::DelayedAc3 { delay, .. } => *delay,
                     _ => 0,
                 };
-                let data = read_path(path)?;
-                let stream = parse_ac3(&data, first_pts + delay)
+                let data = SoundBytes::open(path, kind)?;
+                let stream = parse_ac3_from(data.bytes(), first_pts + delay)
                     .map_err(|err| DvdError::Invalid(format!("AC-3 parse error: {err}")))?;
                 validate_ac3(&stream)?;
                 LoadedAudio::Ac3 {
                     stream,
-                    data,
+                    data: data.rest(),
                     language,
                 }
             }
-            PreparedAudio::Dts(path) => {
-                let data = read_path(path)?;
-                let stream = disccraft_psmux::es::parse_dts(&data, first_pts)
+            PreparedAudio::Dts(path) | PreparedAudio::DelayedDts { path, .. } => {
+                let delay = match prepared_audio {
+                    PreparedAudio::DelayedDts { delay, .. } => *delay,
+                    _ => 0,
+                };
+                let data = SoundBytes::open(path, kind)?;
+                let stream = disccraft_psmux::es::parse_dts_from(data.bytes(), first_pts + delay)
                     .map_err(|err| DvdError::Invalid(format!("DTS parse error: {err}")))?;
                 validate_dts(&stream)?;
                 LoadedAudio::Dts {
                     stream,
-                    data,
+                    data: data.rest(),
                     language,
                 }
             }
             PreparedAudio::Wav(path) => {
-                let data = read_path(path)?;
                 // A Blu-ray's LPCM is also 192 kHz and more than 6.144 Mbit/s (M6.347).
-                let stream = match kind {
-                    DiscKind::Dvd => parse_wav(&data),
-                    DiscKind::BluRay => disccraft_psmux::es::parse_wav_for_bd(&data),
-                }
-                .map_err(|err| DvdError::Invalid(format!("WAV parse error: {err}")))?;
+                let (stream, samples) = load_wav(path, kind, true)?
+                    .map_err(|err| DvdError::Invalid(format!("WAV parse error: {err}")))?;
                 validate_lpcm(&stream)?;
-                LoadedAudio::Lpcm { stream, language }
+                LoadedAudio::Lpcm {
+                    stream,
+                    samples,
+                    language,
+                }
             }
             PreparedAudio::Mp2(path) => {
                 let data = read_path(path)?;
@@ -910,7 +979,7 @@ fn load_audio(
                 }
                 LoadedAudio::Mp2 {
                     stream,
-                    data,
+                    data: SoundBytes::Memory(data),
                     language,
                 }
             }
@@ -922,30 +991,49 @@ fn load_audio(
     Ok(out)
 }
 
-/// A transcoded soundtrack: AC-3 (`.ac3`, as the build makes them) or LPCM from a WAV, in `language`.
+/// The LPCM of a WAV file for a disc of `kind`, and for a Blu-ray its samples, which stay in the file (with `its_own`, one
+/// that a Blu-ray alone takes too).
+fn load_wav(
+    path: &Path,
+    kind: DiscKind,
+    its_own: bool,
+) -> Result<Result<(LpcmStream, Option<WavSamples>), EsError>, DvdError> {
+    Ok(match kind {
+        DiscKind::Dvd => parse_wav(&read_path(path)?).map(|stream| (stream, None)),
+        DiscKind::BluRay => open_wav(open_path(path)?, its_own)
+            .map(|(stream, samples)| (stream, Some(samples.rest()))),
+    })
+}
+
+/// A transcoded soundtrack: AC-3 (`.ac3`, as the build makes them) or LPCM from a WAV, in `language`, for a disc of `kind`.
 pub(crate) fn load_soundtrack(
     path: &Path,
     first_pts: i64,
     language: Option<[u8; 2]>,
+    kind: DiscKind,
 ) -> Result<LoadedAudio, DvdError> {
-    let data = read_path(path)?;
     let ac3 = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ac3"));
     if ac3 {
-        let stream = parse_ac3(&data, first_pts)
+        let data = SoundBytes::open(path, kind)?;
+        let stream = parse_ac3_from(data.bytes(), first_pts)
             .map_err(|err| DvdError::Invalid(format!("transcoded audio: {err}")))?;
         validate_ac3(&stream)?;
         Ok(LoadedAudio::Ac3 {
             stream,
-            data,
+            data: data.rest(),
             language,
         })
     } else {
-        let stream = parse_wav(&data)
+        let (stream, samples) = load_wav(path, kind, false)?
             .map_err(|err| DvdError::Invalid(format!("transcoded audio: {err}")))?;
         validate_lpcm(&stream)?;
-        Ok(LoadedAudio::Lpcm { stream, language })
+        Ok(LoadedAudio::Lpcm {
+            stream,
+            samples,
+            language,
+        })
     }
 }
 
@@ -982,7 +1070,8 @@ fn validate_ac3(stream: &Ac3Stream) -> Result<(), DvdError> {
     Ok(())
 }
 
-/// A DTS stream a disc carries as it is ([`dts_problem`] of its largest frame).
+/// A DTS stream a disc carries as it is ([`disc_problem`](disccraft_psmux::es::dts::disc_problem) of its largest
+/// frame).
 fn validate_dts(stream: &disccraft_psmux::es::DtsStream) -> Result<(), DvdError> {
     let lengths = stream.frames.iter().map(|frame| frame.len);
     let frame = disccraft_psmux::es::DtsFrame {
@@ -990,28 +1079,8 @@ fn validate_dts(stream: &disccraft_psmux::es::DtsStream) -> Result<(), DvdError>
         sample_rate: stream.sample_rate,
         channels: stream.channels,
     };
-    dts_problem(frame).map_or(Ok(()), |problem| Err(DvdError::Unsupported(problem)))
-}
-
-/// Why DTS of such frames cannot go on a disc, which carries it as it is: at 48 kHz, up to 8 channels, every frame small
-/// enough for one pack (a DVD does not split DTS frames over packs; 2 013 bytes at 1 509.75 kbit/s is the largest in
-/// use, on a Blu-ray too).
-pub(crate) fn dts_problem(frame: disccraft_psmux::es::DtsFrame) -> Option<String> {
-    /// The frame bytes one pack holds behind its headers.
-    const PACK_ROOM: usize = 2016;
-    if frame.sample_rate != 48_000 {
-        return Some(format!(
-            "its DTS is at {} Hz, and a disc carries it at 48 kHz",
-            frame.sample_rate
-        ));
-    }
-    if frame.channels == 0 || frame.channels > 8 {
-        return Some("DTS channel count must be 1..=8".to_string());
-    }
-    (frame.len > PACK_ROOM).then(|| {
-        "its DTS is over 1 509.75 kbit/s, the most a disc carries (the frames are too large)"
-            .to_string()
-    })
+    disccraft_psmux::es::dts::disc_problem(frame)
+        .map_or(Ok(()), |problem| Err(DvdError::Unsupported(problem)))
 }
 
 fn validate_lpcm(stream: &LpcmStream) -> Result<(), DvdError> {
@@ -1342,8 +1411,10 @@ mod subtitle_tests {
 
 #[cfg(test)]
 mod audio_end_tests {
-    use super::{LoadedAudio, end_audio_at};
+    use super::{LoadedAudio, SoundBytes, end_audio_at, load_wav};
+    use disccraft_project::DiscKind;
     use disccraft_psmux::es::{Ac3Frame, Ac3Stream, LpcmStream};
+    use disccraft_psmux::mux::VideoBytes as _;
 
     /// Sound that goes on past the video is left off: AC-3 by frames, LPCM by its 1/600 s frames.
     #[test]
@@ -1362,7 +1433,7 @@ mod audio_end_tests {
                 acmod: 2,
                 frames: (0..10).map(frame).collect(),
             },
-            data: Vec::new(),
+            data: SoundBytes::Memory(Vec::new()),
             language: None,
         };
         // The video ends in the middle of the fourth frame: that frame stays, the rest go.
@@ -1382,6 +1453,7 @@ mod audio_end_tests {
                 frame_bytes: 320,
                 channel_mask: 0,
             },
+            samples: None,
             language: None,
         };
         end_audio_at(&mut lpcm, 0, 13_500_000);
@@ -1395,6 +1467,48 @@ mod audio_end_tests {
             panic!("not LPCM");
         };
         assert_eq!(stream.data.len(), 96_000);
+    }
+
+    /// M6.1051: a Blu-ray's LPCM stays in its file, and ends where a DVD's, which is in memory, does.
+    #[test]
+    fn the_sound_of_a_blu_ray_stays_in_its_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("sound-in-file")?;
+        let path = dir.path().join("sound.wav");
+        let samples: Vec<u8> = (0..192_000_u32).map(|byte| (byte % 251) as u8).collect();
+        let mut wav = b"RIFF\x24\xEE\x02\0WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xBB\0\0\0\xEE\x02\0\x04\0\x10\0data\0\xEE\x02\0".to_vec();
+        wav.extend_from_slice(&samples);
+        std::fs::write(&path, &wav)?;
+
+        let load = |kind| {
+            let (stream, samples) = load_wav(&path, kind, true)??;
+            let mut audio = LoadedAudio::Lpcm {
+                stream,
+                samples,
+                language: None,
+            };
+            end_audio_at(&mut audio, 0, 13_500_000);
+            Ok::<_, Box<dyn std::error::Error>>(audio)
+        };
+        let LoadedAudio::Lpcm {
+            stream: dvd,
+            samples: None,
+            ..
+        } = load(DiscKind::Dvd)?
+        else {
+            panic!("a DVD's is in memory");
+        };
+        let LoadedAudio::Lpcm {
+            stream,
+            samples: Some(samples),
+            ..
+        } = load(DiscKind::BluRay)?
+        else {
+            panic!("a Blu-ray's is in its file");
+        };
+        assert_eq!((dvd.data.len(), stream.data.len()), (96_000, 0));
+        assert_eq!(samples.len(), 96_000);
+        assert!(samples.bytes(0..96_000)? == dvd.data);
+        Ok(())
     }
 }
 

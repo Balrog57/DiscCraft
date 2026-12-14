@@ -1,6 +1,7 @@
 //! M6.856: sound whose channels change on the way: a broadcast goes from mono or stereo to 5.1 and back. Every part is
 //! heard from its own speakers, in a raw AAC file and in a transport stream (AAC and Dolby Digital). The parts after the
-//! first were silent, or had their channels in the wrong places. ffmpeg makes the transport streams; skipped without it.
+//! first were silent, or had their channels in the wrong places. M6.991: Dolby Digital in MP4 and Matroska files too, and MPEG
+//! audio that goes from mono to stereo and back, in each of them. ffmpeg makes the streams; skipped without it.
 
 #![allow(
     clippy::unwrap_used,
@@ -73,15 +74,24 @@ fn as_ac3(of: &[u32], dir: &Path) -> Vec<u8> {
     std::fs::read(out).unwrap()
 }
 
-/// The 5.1 a disc gets of the sound of `path`.
+/// The sound a disc gets of `path`, six interleaved channels: the last four silent when it is stereo.
 fn converted(path: &Path, out: &Path) -> Vec<f32> {
     disccraft_transcode::transcode_audio_stream(path, 0, out, None, Fold::FiveOne).unwrap();
     let bytes = std::fs::read(out).unwrap();
-    assert_eq!(bytes[22], 6, "{}", path.display());
+    let channels = usize::from(bytes[22]);
+    assert!(matches!(channels, 2 | 6), "{}", path.display());
     let data = bytes.windows(4).position(|tag| tag == b"data").unwrap() + 8;
     let samples = bytes[data..].as_chunks::<2>().0.iter();
-    samples
+    let samples: Vec<f32> = samples
         .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32_768.0)
+        .collect();
+    samples
+        .chunks_exact(channels)
+        .flat_map(|frame| {
+            let mut six = [0.0; 6];
+            six[..channels].copy_from_slice(frame);
+            six
+        })
         .collect()
 }
 
@@ -174,6 +184,108 @@ fn every_part_is_heard_from_its_own_speakers() {
         assert!(status.success());
         assert!(stream_was_misplayed(&stream));
         check(&format!("{name}.ts"), &converted(&stream, &made), &parts);
+        if name == "sound.ac3" {
+            in_other_files(&ffmpeg, &raw, &made, &|name, samples| {
+                check(name, samples, &parts)
+            });
+        }
+    }
+}
+
+/// Checks the sound of `raw` put as it is into an MP4 and a Matroska file beside a picture.
+fn in_other_files(ffmpeg: &Path, raw: &Path, made: &Path, check: &dyn Fn(&str, &[f32])) {
+    for extension in ["mp4", "mkv"] {
+        let file = raw.with_extension(extension);
+        let status = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=352x288:r=25:d=8", "-i"])
+            .arg(raw)
+            .args(["-map", "0", "-map", "1", "-c:v", "mpeg4", "-c:a", "copy"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(stream_was_misplayed(&file), "{name}");
+        check(&name, &converted(&file, made));
+    }
+}
+
+/// M6.991: MPEG audio whose frames have one channel in some parts and two in others, as a file of its own and in the files a
+/// broadcast is put in. The mono parts are heard on both sides, as a mono file is.
+#[test]
+fn mpeg_audio_goes_from_mono_to_stereo_and_back() {
+    let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    let dir = TempDir::new("changing-mpeg-audio").unwrap();
+    let made = dir.join("made.wav");
+    // A part of whole frames of 1152 samples.
+    let part = |channels: usize| -> Vec<u8> {
+        let wav = dir.join("part.wav");
+        let tones = if channels == 1 {
+            &[ALONE][..]
+        } else {
+            &TONES[..2]
+        };
+        let _ = as_ac3(tones, dir.path());
+        let out = dir.join("part.mp2");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&wav)
+            .args(["-c:a", "mp2", "-b:a", "192k"])
+            .arg(&out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(out).unwrap()
+    };
+    for parts in [[1, 2, 1], [2, 1, 2]] {
+        let raw = dir.join("sound.mp2");
+        std::fs::write(&raw, parts.map(part).concat()).unwrap();
+        let check = |name: &str, samples: &[f32]| {
+            for (number, part) in parts.iter().enumerate() {
+                for channel in 0..6 {
+                    for tone in [TONES[0], TONES[1], ALONE] {
+                        let own =
+                            channel < 2 && tone == if *part == 1 { ALONE } else { TONES[channel] };
+                        let found = level(samples, number * PART + 20_000, channel, tone);
+                        assert!(
+                            (found - f64::from(u8::from(own))).abs() < 0.05,
+                            "{name} {parts:?}, part {number}: {tone} Hz in channel {channel} at {found}"
+                        );
+                    }
+                }
+            }
+        };
+        check("sound.mp2", &converted(&raw, &made));
+        assert!(stream_was_misplayed(&raw));
+        let stream = raw.with_extension("ts");
+        let status = std::process::Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=352x288:r=25:d=6", "-i"])
+            .arg(&raw)
+            .args([
+                "-map",
+                "0",
+                "-map",
+                "1",
+                "-c:v",
+                "mpeg2video",
+                "-c:a",
+                "copy",
+            ])
+            .arg(&stream)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(stream_was_misplayed(&stream));
+        check("sound.ts", &converted(&stream, &made));
+        in_other_files(&ffmpeg, &raw, &made, &check);
+        // A file of one kind is left as it was.
+        std::fs::write(&raw, part(parts[0])).unwrap();
+        assert!(!stream_was_misplayed(&raw));
     }
 }
 

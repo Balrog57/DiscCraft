@@ -8,6 +8,7 @@
 use crate::app::DiscCraftApp;
 use crate::i18n::tl;
 
+use disccraft_platform::Display;
 use egui::{ViewportBuilder, ViewportId};
 
 /// Where the video goes out, as kept in the settings.
@@ -45,6 +46,43 @@ impl VideoOutput {
 /// The picture that goes out: the texture, the screen's aspect ratio (width over height), and whether the
 /// picture is fitted into that screen in its own shape (a slide) instead of filling it.
 pub(crate) type VideoFrame = (egui::TextureHandle, f32, bool);
+
+/// Display `number` (from 1, in the system's order); `None` when it is not there (unplugged).
+pub(crate) fn display(number: u32) -> Option<Display> {
+    let index = usize::try_from(number).ok()?.checked_sub(1)?;
+    disccraft_platform::displays().get(index).copied()
+}
+
+/// Where `display` is in the points of a window with `scale` pixels to the point. Each window has the scaling of the
+/// display it is on.
+pub(crate) fn in_points(display: Display, scale: f32) -> egui::Rect {
+    let scale = scale.max(0.1);
+    egui::Rect::from_min_size(
+        egui::pos2(display.x as f32 / scale, display.y as f32 / scale),
+        egui::vec2(display.width as f32 / scale, display.height as f32 / scale),
+    )
+}
+
+/// Where a window has to go to cover `display`, in its own points (`scale` pixels each); `None` when it covers it
+/// (`now`: where its inside is).
+fn to_cover(display: Display, scale: f32, now: Option<egui::Rect>) -> Option<egui::Rect> {
+    let wanted = in_points(display, scale);
+    let placed = now.is_some_and(|now| {
+        (now.min - wanted.min).length() < 2.0 && (now.size() - wanted.size()).length() < 2.0
+    });
+    (!placed).then_some(wanted)
+}
+
+/// Moves and sizes the window of the pass `ctx` is in to cover `display`, when it does not (just opened, another display
+/// chosen, one whose size changed). M6.1063: reckoned in the main window's points, with the two displays at different
+/// scalings the window went to the wrong place at the wrong size, over and over.
+pub(crate) fn cover(ctx: &egui::Context, display: Display) {
+    let now = ctx.input(|input| input.viewport().inner_rect);
+    if let Some(wanted) = to_cover(display, ctx.pixels_per_point(), now) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(wanted.min));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(wanted.size()));
+    }
+}
 
 /// The largest rectangle of `aspect` inside `area`, centred.
 fn fitted(area: egui::Rect, aspect: f32) -> egui::Rect {
@@ -106,30 +144,21 @@ impl DiscCraftApp {
         // A display was chosen and is there: a window without a frame that covers it exactly (in points). The
         // window system's own full screen is not used: asked for together with a position, it was not taken
         // (seen on Windows: the window stayed at its first size on the chosen display).
-        let mut cover: Option<(egui::Pos2, egui::Vec2)> = None;
+        let mut chosen = None;
         let mut on_top = false;
-        if let VideoOutput::Display(number) = output {
-            let displays = disccraft_platform::displays();
-            let found = usize::try_from(number)
-                .ok()
-                .and_then(|number| number.checked_sub(1))
-                .and_then(|index| displays.get(index).copied());
-            if let Some(display) = found {
-                let scale = ctx.pixels_per_point().max(0.1);
-                let position = egui::pos2(display.x as f32 / scale, display.y as f32 / scale);
-                let size = egui::vec2(display.width as f32 / scale, display.height as f32 / scale);
-                builder = builder
-                    .with_position(position)
-                    .with_inner_size(size)
-                    .with_decorations(false);
-                cover = Some((position, size));
-                // Above the other windows and the display's taskbar (M6.426), unless DiscCraft's own window is
-                // on that display: the picture would then hide it for good.
-                let main = ctx.input(|input| input.viewport().outer_rect);
-                on_top = !main.is_some_and(|main| {
-                    egui::Rect::from_min_size(position, size).contains(main.center())
-                });
-            }
+        if let VideoOutput::Display(number) = output
+            && let Some(found) = display(number)
+        {
+            let place = in_points(found, ctx.pixels_per_point());
+            builder = builder
+                .with_position(place.min)
+                .with_inner_size(place.size())
+                .with_decorations(false);
+            chosen = Some(found);
+            // Above the other windows and the display's taskbar (M6.426), unless DiscCraft's own window is on that
+            // display: the picture would then hide it for good.
+            let main = ctx.input(|input| input.viewport().outer_rect);
+            on_top = !main.is_some_and(|main| place.contains(main.center()));
         }
         if on_top {
             builder = builder.with_window_level(egui::WindowLevel::AlwaysOnTop);
@@ -148,18 +177,8 @@ impl DiscCraftApp {
                 let off = ui.ctx().input(|input| {
                     input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
                 });
-                // A display chosen while the window was up (or one whose size changed): moved and sized again.
-                if let Some((position, size)) = cover {
-                    let rect = ui.ctx().input(|input| input.viewport().inner_rect);
-                    let placed = rect.is_some_and(|rect| {
-                        (rect.min - position).length() < 2.0 && (rect.size() - size).length() < 2.0
-                    });
-                    if !placed {
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                    }
+                if let Some(display) = chosen {
+                    cover(ui.ctx(), display);
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(crate::theme::PICTURE_BLACK))
@@ -206,7 +225,51 @@ impl DiscCraftApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{VideoOutput, fitted};
+    use super::{VideoOutput, fitted, in_points, to_cover};
+    use disccraft_platform::Display;
+
+    /// M6.1063: from a notebook at 200 % to a television at 100 % beside it, and back: the window covers the display and
+    /// stays. (A window on Windows: moved to a display of another scaling it keeps its size in points.)
+    #[test]
+    fn the_picture_covers_a_display_of_another_scaling() {
+        let screen = |x, width, height| Display {
+            x,
+            y: 0,
+            width,
+            height,
+            primary: x == 0,
+        };
+        let displays = [
+            (screen(0, 2880, 1800), 2.0),
+            (screen(2880, 1920, 1080), 1.0),
+        ];
+        // Put at `to` (pixels) from a display of the scaling `from`: the size asked for, then what Windows makes of it
+        // where the display has another scaling, and that scaling.
+        let put = |to: egui::Rect, from: f32| {
+            let on = displays.iter().find(|(display, _)| {
+                in_points(*display, 1.0).contains(to.min + egui::vec2(1.0, 1.0))
+            });
+            let there = on.map_or(from, |(_, scale)| *scale);
+            (
+                egui::Rect::from_min_size(to.min, to.size() * there / from),
+                there,
+            )
+        };
+        let others = displays.iter().rev().map(|(_, scale)| *scale);
+        for ((display, _), main) in displays.iter().zip(others) {
+            // Opened as the main window's points say, which is on the other display.
+            let (mut window, mut scale) = put(in_points(*display, main) * main, main);
+            let mut moves = 0;
+            while moves < 8
+                && let Some(wanted) = to_cover(*display, scale, Some(window / scale))
+            {
+                moves += 1;
+                (window, scale) = put(wanted * scale, scale);
+            }
+            assert!(moves < 8, "{window:?}");
+            assert_eq!(window, in_points(*display, 1.0));
+        }
+    }
 
     #[test]
     fn the_output_is_kept_as_a_number_and_the_picture_fits_the_screen() {

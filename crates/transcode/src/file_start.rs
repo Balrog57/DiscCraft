@@ -315,6 +315,11 @@ impl CutStart {
         Tick(moved.max(ticks(self.first.saturating_add(self.slack))))
     }
 
+    /// Whether a picture is looked up later than asked for ([`SLACK`]), the file's times being rounded.
+    pub(crate) fn looks_later(&self) -> bool {
+        self.slack > 0
+    }
+
     /// When the picture whose time in the file is `time` (100 ns units) is shown.
     pub(crate) fn shown_at(&self, time: i64) -> i64 {
         time.saturating_sub(self.early.div_euclid(100))

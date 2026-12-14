@@ -12,6 +12,28 @@ pub struct EpEntry {
     pub pts: u64,
     /// Source packet number. Only bits 17..31 are stored in the coarse entry.
     pub spn: u32,
+    /// `I_end_position_offset`: how far behind the entry point its picture ends, as [`i_end_position`] tells it
+    /// (1 to 7; 0 says nothing).
+    pub i_end: u8,
+}
+
+/// Where the classes of `I_end_position_offset` 2 to 7 begin, in blocks of 64 KiB (a Blu-ray's error correction block).
+const I_END_BLOCKS: [u32; 6] = [2, 4, 6, 9, 14, 20];
+
+/// `I_end_position_offset` of an entry point whose picture ends in the `packets`-th source packet, counted from the one
+/// the entry point names: the class of what a player reads to have the whole picture, in blocks of 64 KiB of source
+/// packets. 1 is below 2 blocks, 2 below 4, 3 below 6, 4 below 9, 5 below 14, 6 below 20, 7 the rest.
+///
+/// The classes are in a public patent (US 7,493,016 B2, figure 3), and Encore CS6 writes them: 2,436 of 2,436 entry
+/// points of a disc it made agree, up to 830 KiB (docs/formats/bdmv.md).
+#[must_use]
+pub fn i_end_position(packets: u32) -> u8 {
+    let bytes = u64::from(packets).saturating_mul(192);
+    let reached = I_END_BLOCKS
+        .iter()
+        .filter(|blocks| bytes >= u64::from(**blocks) * 65_536)
+        .count();
+    u8::try_from(reached).map_or(7, |class| class + 1)
 }
 
 /// A whole clip information file.
@@ -503,7 +525,7 @@ fn write_fine_entries(buf: &mut Vec<u8>, entries: &[EpEntry]) -> Result<(), Bdmv
 
         let mut bw = BitWriter::new();
         bw.write(0, 1)?;
-        bw.write(1, 3)?;
+        bw.write(u64::from(entry.i_end), 3)?;
         bw.write(u64::from(pts_fine), 11)?;
         bw.write(u64::from(spn_fine), 17)?;
         buf.extend_from_slice(&bw.finish());
@@ -824,15 +846,15 @@ fn read_fine_entries(
         let bytes = r.bytes(4)?;
         let mut br = BitReader::at(bytes);
         br.skip(1)?;
-        br.skip(3)?;
-
+        let i_end = u8::try_from(br.read(3)?)
+            .map_err(|_| BdmvError("bit field out of range".to_string()))?;
         let pts_fine = u32_from_bits(br.read(11)?)?;
         let spn_fine = u32_from_bits(br.read(17)?)?;
 
         let pts = (u64::from(c.pts_coarse) << 19) | (u64::from(pts_fine) << 9);
         let spn = (c.spn_coarse & !0x1FFFFu32) | spn_fine;
 
-        out.push(EpEntry { pts, spn });
+        out.push(EpEntry { pts, spn, i_end });
     }
 
     Ok(out)
@@ -882,6 +904,10 @@ mod tests {
     use super::*;
     use crate::{Stream, StreamCoding};
 
+    fn entry(pts: u64, spn: u32, i_end: u8) -> EpEntry {
+        EpEntry { pts, spn, i_end }
+    }
+
     fn sample_clip() -> ClipInfo {
         let streams = vec![
             Stream {
@@ -907,17 +933,11 @@ mod tests {
         ];
 
         let ep_map = vec![
-            EpEntry { pts: 0, spn: 0 },
-            EpEntry { pts: 512, spn: 1 },
-            EpEntry { pts: 1024, spn: 2 },
-            EpEntry {
-                pts: 1u64 << 19,
-                spn: 3,
-            },
-            EpEntry {
-                pts: (1u64 << 19) + 512,
-                spn: 4,
-            },
+            entry(0, 0, 1),
+            entry(512, 1, 7),
+            entry(1024, 2, 4),
+            entry(1u64 << 19, 3, 2),
+            entry((1u64 << 19) + 512, 4, 5),
         ];
 
         ClipInfo {
@@ -1018,10 +1038,36 @@ mod tests {
 
     #[test]
     fn fine_bit_packing() {
-        let entry = EpEntry { pts: 0x400, spn: 3 };
         let mut out = Vec::new();
-        write_fine_entries(&mut out, &[entry]).unwrap();
-        assert_eq!(out, vec![0x10, 0x04, 0x00, 0x03]);
+        write_fine_entries(&mut out, &[entry(0x400, 3, 1), entry(0x400, 3, 5)]).unwrap();
+        assert_eq!(out, vec![0x10, 0x04, 0x00, 0x03, 0x50, 0x04, 0x00, 0x03]);
+    }
+
+    /// M6.940: the class an I picture's end falls into, at the limits measured on a disc Encore made (the packets on
+    /// both sides of each: 678 / 684, 1,347 / 1,382, 2,045 / 2,057 and 3,071 / 3,072) and those of the patent behind
+    /// them.
+    #[test]
+    fn the_end_of_an_i_picture_is_told_in_seven_classes() {
+        for (packets, class) in [
+            (0, 1),
+            (678, 1),
+            (684, 2),
+            (1_347, 2),
+            (1_382, 3),
+            (2_045, 3),
+            (2_048, 4),
+            (2_057, 4),
+            (3_071, 4),
+            (3_072, 5),
+            (4_429, 5),
+            (4_778, 5),
+            (4_779, 6),
+            (6_826, 6),
+            (6_827, 7),
+            (u32::MAX, 7),
+        ] {
+            assert_eq!(i_end_position(packets), class, "{packets} packets");
+        }
     }
 
     #[test]

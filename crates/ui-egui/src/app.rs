@@ -111,18 +111,25 @@ pub struct DiscCraftApp {
     pub(crate) chapter_entry_pick: Option<(u64, usize)>,
     /// アセットの `asset.probe` の結果（キーはアセット ID）。
     pub(crate) durations: BTreeMap<u64, crate::project_panel::ProbeInfo>,
+    /// The length measured of each timeline shown.
+    pub(crate) timeline_lengths: BTreeMap<u64, crate::timeline_view::DurationProbe>,
     /// アセットのサムネール（`asset.thumbnail` の結果。作れなかったものは `None`）。
     pub(crate) thumbnails: BTreeMap<u64, Option<egui::TextureHandle>>,
     /// 映像アセットの最後のフレーム（タイムラインのビデオトラックの末尾に描く）。
     pub(crate) last_frames: BTreeMap<u64, Option<egui::TextureHandle>>,
     /// オーディオトラックの波形（アセットごと、別のスレッドで作る）。
     pub(crate) waveforms: crate::waveforms::Waveforms,
+    /// The file each asset had, and the document and revision it was looked at ([`Self::follow_asset_files`]).
+    pub(crate) asset_files: BTreeMap<u64, AssetLook>,
+    pub(crate) asset_files_at: Option<(u64, u64)>,
+    /// Which of the assets' files are there.
+    pub(crate) file_watch: crate::file_watch::FileWatch,
     /// The pictures along the video clips in the Timeline viewer (M6.483).
     pub(crate) clip_thumbs: crate::clip_thumbs::ClipThumbs,
     /// 起動時のようこそ画面と新規プロジェクトダイアログ。
     pub(crate) welcome: Welcome,
     /// The file dialogs asked for and their answers (M9.64, [`crate::file_dialogs`]).
-    pub(crate) dialogs: craft_dialogs::Dialogs<Then>,
+    pub(crate) dialogs: craft_dialogs::Dialogs<(FileDialog, Then)>,
     /// 最近使ったプロジェクト（新しい順）。
     pub(crate) recent: Vec<PathBuf>,
     /// 「プロジェクトをチェック」のウィンドウ。
@@ -135,8 +142,12 @@ pub struct DiscCraftApp {
     pub(crate) after_stop: Option<crate::confirm::PendingAction>,
     /// ビルドの前のチェックで問題が見つかり、「表示 / 無視して続行 / キャンセル」を出しているか。
     pub(crate) build_prompt: bool,
+    /// A build that waits for an answer: a drive has too little room for it (M6.1064).
+    pub(crate) room_prompt: Option<disccraft_build::room::RoomShort>,
     /// 失敗したビルドのエラー。OK を押すまでダイアログに出す（M6.503）。
     pub(crate) build_failure: Option<String>,
+    /// The dialog of a project that could not be opened or saved (M6.966).
+    pub(crate) project_failure: Option<crate::failures::ProjectFailure>,
     /// タイムライン ▸ FilmCraft のマーカーを読み込み… のダイアログ（開いている間だけ）。
     pub(crate) film_marker_dialog: Option<crate::filmcraft::FilmMarkerDialog>,
     /// FilmCraft で書き出している最中のシーケンス（終わるとタイムラインになる）。
@@ -198,6 +209,8 @@ pub struct DiscCraftApp {
     pub(crate) menu_zoom: crate::monitor::MonitorZoom,
     /// ツールバーで選んでいるツール（選択 / テキスト / ズーム）。
     pub(crate) tool: crate::menu_text::Tool,
+    /// The tool's key held down (the tool before it comes back).
+    pub(crate) held_tool: Option<crate::menu_text::HeldTool>,
     /// メニュービューアで選んでいるテキスト（ビューアのメニューのテキストの番号）。
     pub(crate) selected_text: Option<usize>,
     /// ドラッグ中のテキスト。
@@ -344,6 +357,9 @@ pub struct DiscCraftApp {
     pub(crate) shown_subtitles: std::collections::HashMap<TimelineId, Option<usize>>,
     /// モニターで聞くオーディオトラック（タイムライン → 選んだときのトラック数と、選んだトラック）。
     pub(crate) heard_audio: std::collections::HashMap<TimelineId, (usize, usize)>,
+    /// Which audio tracks are DTS, by their files and their sound stream (M6.1040).
+    pub(crate) dts_tracks:
+        std::cell::RefCell<std::collections::HashMap<(Vec<std::path::PathBuf>, u32), bool>>,
     /// モニターで入力中の字幕（字幕を追加したあとと、モニターの字幕をダブルクリックしたとき）。
     pub(crate) subtitle_edit: Option<crate::subtitle_edit::SubtitleEdit>,
     /// タイムラインの再生（タイムライン ▸ 再生、Space）。
@@ -384,7 +400,7 @@ pub struct DiscCraftApp {
     /// M6.593: what is being typed in a name or button text field, until it is committed ([`PendingText`]).
     pub(crate) pending_text: Option<PendingText>,
     /// 編集 ▸ コピー / 切り取りしたボタン。
-    pub(crate) button_clipboard: Vec<crate::button_edit::ClipButton>,
+    pub(crate) button_clipboard: crate::button_edit::Clip,
     /// The graphic layer last copied or cut (Edit ▸ Paste as Subpicture makes it a button's subpicture).
     pub(crate) graphic_clipboard: Option<disccraft_project::MenuGraphic>,
     /// このフレームで Ctrl+V されたときのシステムのクリップボードの文字列。
@@ -478,6 +494,11 @@ pub struct DiscCraftApp {
     /// A media file is still being opened on its own thread (a long file takes seconds): the estimate, the check
     /// and the transcode status wait for it instead of holding up the window.
     pub(crate) media_pending: bool,
+    /// The assets whose files are being read, and what the status bar said before that (M6.1062).
+    pub(crate) media_waiting: std::collections::BTreeSet<u64>,
+    pub(crate) status_before_media: String,
+    /// What the last refresh after an edit could not work out, and why (said already).
+    pub(crate) refresh_error: Option<String>,
     pub(crate) usage_dirty: bool,
     pub(crate) check_dirty: bool,
     /// The estimate, check and transcode status being worked out after an edit, off this thread (M6.671).
@@ -503,6 +524,8 @@ pub struct DiscCraftApp {
     /// Whether each video asset would fit a DVD and a Blu-ray as it is (`asset.transcodeStatus`'s "fitsDvd" and
     /// "fitsBluray"), whether or not a preset of its own transcodes it all the same.
     pub(crate) transcode_fits: BTreeMap<u64, (bool, bool)>,
+    /// Why a video that is otherwise a DVD's is converted for one (`asset.transcodeStatus`'s "dvdReason", M6.1033).
+    pub(crate) dvd_reasons: BTreeMap<u64, Value>,
     /// トランスコードステータスを問い合わせたときのビルドの出力先。変わったら問い合わせ直す。
     pub(crate) transcode_for: Option<(String, OutputKind)>,
     pub(crate) transcode_dirty: bool,
@@ -516,6 +539,26 @@ pub struct DiscCraftApp {
     pub(crate) disc_label: Option<crate::disc_label::DiscLabelDialog>,
 }
 
+/// What an asset's length and pictures come from: its file, and how that is read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AssetLook {
+    path: String,
+    composition: Option<String>,
+    pixel_aspect: Option<(u32, u32)>,
+    ignore_alpha: bool,
+}
+
+impl AssetLook {
+    fn of(asset: &disccraft_project::Asset) -> Self {
+        Self {
+            path: asset.path.clone(),
+            composition: asset.composition.clone(),
+            pixel_aspect: asset.pixel_aspect,
+            ignore_alpha: asset.ignore_alpha,
+        }
+    }
+}
+
 impl DiscCraftApp {
     /// Creates a new application state.
     pub fn new(ctx: &Context) -> Self {
@@ -527,6 +570,7 @@ impl DiscCraftApp {
         disccraft_build::set_parallel_transcodes(
             usize::try_from(crate::workspace::load_parallel_transcodes()).unwrap_or(0),
         );
+        disccraft_platform::bound_transcodes_by_memory();
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
         disccraft_platform::set_hardware_speed(crate::workspace::load_hardware_speed());
         disccraft_platform::use_gpu_conversion(crate::workspace::load_gpu_conversion());
@@ -575,9 +619,13 @@ impl DiscCraftApp {
             chapter_playlist_picks: Vec::new(),
             chapter_entry_pick: None,
             durations: BTreeMap::new(),
+            timeline_lengths: BTreeMap::new(),
             thumbnails: BTreeMap::new(),
             last_frames: BTreeMap::new(),
             waveforms: crate::waveforms::Waveforms::default(),
+            asset_files: BTreeMap::new(),
+            asset_files_at: None,
+            file_watch: crate::file_watch::FileWatch::default(),
             clip_thumbs: crate::clip_thumbs::ClipThumbs::default(),
             welcome: Welcome::opened(),
             dialogs: {
@@ -590,7 +638,9 @@ impl DiscCraftApp {
             stop_prompt: None,
             after_stop: None,
             build_prompt: false,
+            room_prompt: None,
             build_failure: None,
+            project_failure: None,
             film_marker_dialog: None,
             film_export: None,
             allow_close: false,
@@ -624,6 +674,7 @@ impl DiscCraftApp {
             monitor_zoom: crate::monitor::MonitorZoom::Fit,
             menu_zoom: crate::monitor::MonitorZoom::Fit,
             tool: crate::menu_text::Tool::Selection,
+            held_tool: None,
             selected_text: None,
             text_drag: None,
             selected_graphic: None,
@@ -669,6 +720,7 @@ impl DiscCraftApp {
             timed_frames: std::collections::HashMap::new(),
             shown_subtitles: std::collections::HashMap::new(),
             heard_audio: std::collections::HashMap::new(),
+            dts_tracks: std::cell::RefCell::default(),
             subtitle_edit: None,
             font_families: None,
             external_edits: Vec::new(),
@@ -707,7 +759,7 @@ impl DiscCraftApp {
             popup_pages: crate::popup_prepare::PopupPages::default(),
             selected_buttons: Vec::new(),
             pending_text: None,
-            button_clipboard: Vec::new(),
+            button_clipboard: crate::button_edit::Clip::default(),
             graphic_clipboard: None,
             menu_texture_reading: false,
             pasted_text: None,
@@ -772,11 +824,15 @@ impl DiscCraftApp {
             usage: None,
             problems: Vec::new(),
             media_pending: false,
+            media_waiting: std::collections::BTreeSet::new(),
+            status_before_media: String::new(),
+            refresh_error: None,
             usage_dirty: true,
             transcode: BTreeMap::new(),
             transcode_queue: Vec::new(),
             transcode_queue_checked: None,
             transcode_fits: BTreeMap::new(),
+            dvd_reasons: BTreeMap::new(),
             transcode_for: None,
             transcode_dirty: true,
             disc: crate::disc_writer::DiscWriter::default(),
@@ -847,6 +903,7 @@ impl DiscCraftApp {
         // Strings are looked up per thread; set the language before anything is drawn. The words the project makes up
         // (default names, a menu's PSD and PhotoCraft layers) follow it too (M6.433), whatever project is open.
         crate::i18n::set_current(self.language);
+        crate::view_memory::follow(self.session.document());
         self.session
             .set_words(disccraft_project::Words::from_code(self.language.code()));
         // M9.66: the font stack orders its faces for the interface language.
@@ -891,6 +948,8 @@ impl DiscCraftApp {
         self.poll_library_import(ui.ctx());
 
         self.validate_selection();
+        self.follow_asset_files();
+        self.watch_files(ui.ctx());
 
         let target = (self.build_path.trim().to_owned(), self.build_output);
         let transcode_due = self.transcode_dirty || self.transcode_for.as_ref() != Some(&target);
@@ -906,6 +965,7 @@ impl DiscCraftApp {
         ui.painter()
             .rect_filled(ui.max_rect(), 0.0, crate::theme::APP_BG);
         self.menu_bar(ui);
+        self.tool_keys(ui.ctx());
         self.start_preloading_waveforms(ui.ctx());
         self.poll_playback(ui.ctx());
         self.poll_preview_playback(ui.ctx());
@@ -956,7 +1016,9 @@ impl DiscCraftApp {
         self.show_confirm(ui);
         self.show_stop_prompt(ui);
         self.show_build_prompt(ui);
+        self.show_room_prompt(ui);
         self.show_build_failure(ui);
+        self.show_project_failure(ui);
         self.show_writer_prompt(ui);
         self.show_build_progress(ui);
         self.show_film_marker_dialog(ui);
@@ -1067,7 +1129,7 @@ impl DiscCraftApp {
     }
 
     /// 最近使ったプロジェクトに足す（保存できなくても編集は止めない）。
-    fn remember(&mut self, path: &Path) {
+    pub(crate) fn remember(&mut self, path: &Path) {
         match crate::workspace::remember_recent(path) {
             Ok(recent) => self.recent = recent,
             Err(_) => {
@@ -1254,8 +1316,9 @@ impl DiscCraftApp {
             );
             return;
         }
+        let target = self.session.path.clone().unwrap_or_default();
         let result = self.session.save(None);
-        self.saved(result);
+        self.saved(&target, result);
     }
 
     /// Saves the project to `path` (the Save dialog's answer), then runs `after` when it was saved.
@@ -1269,7 +1332,7 @@ impl DiscCraftApp {
         let unsaved_cache = self.unsaved_cache();
         let result = self.session.save(Some(path));
         self.adopt_cache(unsaved_cache);
-        self.saved(result);
+        self.saved(path, result);
         if !self.session.dirty
             && let Some(action) = after
         {
@@ -1277,14 +1340,15 @@ impl DiscCraftApp {
         }
     }
 
-    /// Reports a save's result and remembers the file.
-    fn saved(&mut self, result: Result<PathBuf, String>) {
+    /// Reports the result of a save to `path` and remembers the file.
+    fn saved(&mut self, path: &Path, result: Result<PathBuf, String>) {
         match result {
             Ok(saved) => {
                 self.status = tlf!("Saved: {path}", path = saved.display());
                 self.remember(&saved);
+                self.tell_left_behind(&saved);
             }
-            Err(error) => self.status = error,
+            Err(error) => self.tell_not_saved(path, &error),
         }
     }
 
@@ -1293,23 +1357,17 @@ impl DiscCraftApp {
         if let Some(dir) = path.parent()
             && let Err(error) = std::fs::create_dir_all(dir)
         {
-            self.status = error.to_string();
+            self.tell_not_saved(path, &error.to_string());
             return;
         }
         let unsaved_cache = self.unsaved_cache();
         let result = self.session.save(Some(path));
         self.adopt_cache(unsaved_cache);
-        match result {
-            Ok(saved) => {
-                self.status = tlf!("Saved: {path}", path = saved.display());
-                self.remember(&saved);
-            }
-            Err(error) => self.status = error,
-        }
+        self.saved(path, result);
     }
 
     /// M6.636: the cache of a project not saved yet (beside the build's output), before its first save.
-    fn unsaved_cache(&self) -> Option<PathBuf> {
+    pub(crate) fn unsaved_cache(&self) -> Option<PathBuf> {
         if self.session.path.is_some() {
             return None;
         }
@@ -1319,7 +1377,7 @@ impl DiscCraftApp {
 
     /// M6.636: once saved, the project takes the transcodes its builds kept beside the output (`unsaved`) into its
     /// own cache beside the project file.
-    fn adopt_cache(&self, unsaved: Option<PathBuf>) {
+    pub(crate) fn adopt_cache(&self, unsaved: Option<PathBuf>) {
         let (Some(old), Some(new)) = (unsaved, self.project_cache()) else {
             return;
         };
@@ -1400,10 +1458,17 @@ impl DiscCraftApp {
         }
     }
 
+    /// Another project is in the window: what was shown, read or begun for the one before goes. Most of it is kept by
+    /// the numbers of its items, which another project's items have too.
     pub(crate) fn reset_state(&mut self) {
+        crate::view_memory::follow(self.session.document());
+        self.forget_begun();
         self.bluray_subtitles = None;
         self.selection = Selection::None;
         self.project_clipboard = Selection::None;
+        // (Copied buttons say which project they are from, `button_edit::Clip`.)
+        self.link_clipboard = None;
+        self.graphic_clipboard = None;
         self.last_menu = None;
         self.last_timeline = None;
         self.last_slideshow = None;
@@ -1415,9 +1480,23 @@ impl DiscCraftApp {
         self.durations.clear();
         self.thumbnails.clear();
         self.last_frames.clear();
+        self.first_frames.clear();
+        self.timed_frames.clear();
+        self.menu_thumbnails.clear();
+        self.bd_mismatch_cache.clear();
         self.waveforms.clear();
         self.clip_thumbs.clear();
+        self.timeline_lengths.clear();
         self.monitor_frame = None;
+        self.monitor_wanted = None;
+        // A frame it is still decoding is not taken for the new project's.
+        self.monitor_loader = disccraft_engine::FrameLoader::new();
+        self.asset_files.clear();
+        self.file_watch = crate::file_watch::FileWatch::default();
+        self.clip_cache = None;
+        self.shown_subtitles.clear();
+        self.heard_audio.clear();
+        self.dts_tracks.borrow_mut().clear();
         self.playback = None;
         self.preview_playback = None;
         self.preview_slides.clear();
@@ -1461,7 +1540,98 @@ impl DiscCraftApp {
         self.transcode_dirty = true;
     }
 
-    fn mark_dirty(&mut self) {
+    /// M6.969: what the project that was open had begun does not end in the one that takes its place: files open in
+    /// other apps (a save in PhotoCraft went into the new project's menu of the same number), documents being read or
+    /// written, dialogs about its items, and what was picked, typed or dragged.
+    fn forget_begun(&mut self) {
+        // M6.1061: its preview's window closes (it stayed, its remote answering from the new project).
+        self.project_preview = None;
+        self.preview = PreviewState::default();
+        self.preview_motion = None;
+        self.preview_order = None;
+        self.preview_resume = None;
+        self.preview_paused = false;
+        self.popup_pages = crate::popup_prepare::PopupPages::default();
+        self.build_failure = None;
+        self.room_prompt = None;
+        self.media_waiting.clear();
+        self.status_before_media.clear();
+        self.refresh_error = None;
+        self.external_edits.clear();
+        self.pending_reads.clear();
+        self.background.clear();
+        // Save Menu as File… still says where the file is.
+        self.psd_writes
+            .retain(crate::photocraft::PsdWrite::is_saving);
+        self.film_export = None;
+        self.film_marker_dialog = None;
+        self.chapter_interval = None;
+        self.subtitle_export = None;
+        self.user_ops_dialog = None;
+        self.playlist_name_dialog = None;
+        self.transcode_settings_dialog = None;
+        self.timeline_color_set_dialog = None;
+        self.image_script_import = None;
+        self.interpret_footage_dialog = None;
+        self.bluray_dialog = None;
+        self.link_dialog = None;
+        self.shadow_dialog = None;
+        self.effects_dialog = None;
+        self.color_set_dialog = None;
+        self.guide_dialog = None;
+        self.track_dialog = None;
+        self.disc_label = None;
+        self.clip_selection = None;
+        self.selected_text = None;
+        self.selected_graphic = None;
+        self.selected_part = None;
+        self.pending_text = None;
+        self.metadata_draft = None;
+        self.cue_focus = None;
+        self.text_drag = None;
+        self.graphic_drag = None;
+        self.part_drag = None;
+        self.rotate_drag = None;
+        self.route_drag = None;
+        self.guide_drag = None;
+        self.collapsed_layers.clear();
+        self.toggled_pages.clear();
+        self.collapsed_folders.clear();
+        self.renaming_folder = None;
+        self.new_item_folder = None;
+        self.flow_hidden_buttons.clear();
+    }
+
+    /// M6.969: forgets what was read of an asset whose file is another one now: Edit ▸ Undo of Replace Asset… put the
+    /// file back but the length and the pictures stayed the other's, and an asset imported after an undone import has
+    /// the number of the one undone.
+    fn follow_asset_files(&mut self) {
+        let now = (self.session.document(), self.session.revision);
+        if self.asset_files_at == Some(now) {
+            return;
+        }
+        self.asset_files_at = Some(now);
+        let assets = &self.session.project.assets;
+        let changed: Vec<u64> = self
+            .asset_files
+            .iter()
+            .filter(|(id, look)| {
+                assets
+                    .get(&AssetId(**id))
+                    .is_none_or(|asset| AssetLook::of(asset) != **look)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        self.asset_files = assets
+            .iter()
+            .map(|(id, asset)| (id.0, AssetLook::of(asset)))
+            .collect();
+        for id in changed {
+            self.forget_pictures(Some(AssetId(id)));
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
         self.usage_dirty = true;
         self.check_dirty = true;
         self.transcode_dirty = true;
@@ -1609,13 +1779,14 @@ impl DiscCraftApp {
                 {
                     self.subtitle_cache.clear();
                 }
-                self.status = summarize_result(&value);
+                self.status = crate::undecoded::source_words(&value)
+                    .unwrap_or_else(|| summarize_result(&value));
                 self.mark_dirty();
                 Ok(value)
             }
             Err(error) => {
                 crate::help::log(&format!("{id} failed: {error}"));
-                self.status = error.clone();
+                self.status = crate::undecoded::error_words(&error);
                 Err(error)
             }
         }
@@ -1638,7 +1809,7 @@ impl DiscCraftApp {
                 // M6.694: a document still being read (the pass does not wait for it) is no error: the window asks
                 // again once it is read.
                 if disccraft_photo::misses() == misses {
-                    self.status = error;
+                    self.status = crate::undecoded::error_words(&error);
                 }
                 None
             }
@@ -1650,13 +1821,12 @@ impl DiscCraftApp {
     /// last is open, what was shown without it (lengths, thumbnails) is asked for again.
     fn wait_for_media(&mut self, ctx: &egui::Context) -> bool {
         let answer = self.session.execute("asset.pending", &json!({})).ok();
-        let listed = |name: &str| {
-            answer
-                .as_ref()
-                .and_then(|value| value.get(name))
-                .and_then(Value::as_array)
-                .is_some_and(|ids| !ids.is_empty())
+        let ids = |name: &str| -> Vec<u64> {
+            let ids = answer.as_ref().and_then(|value| value.get(name));
+            let ids = ids.and_then(Value::as_array).into_iter().flatten();
+            ids.filter_map(Value::as_u64).collect()
         };
+        let listed = |name: &str| !ids(name).is_empty();
         let pending = listed("pending");
         // A file whose length is known but whose pictures are not open yet holds nothing back; the window is
         // drawn again now and then until its thumbnail and frames can be had.
@@ -1666,32 +1836,44 @@ impl DiscCraftApp {
             return false;
         }
         if pending {
-            if !self.media_pending {
-                self.status = tl!("Reading media…").to_string();
+            let reading = tl!("Reading media…");
+            if !self.media_pending && self.status != reading {
+                // M6.1062: what was said before (the files an import or the project is without) is said again once the
+                // files are read: it was gone before it could be seen.
+                self.status_before_media = std::mem::replace(&mut self.status, reading.to_owned());
             }
+            self.media_waiting.extend(ids("pending"));
             self.media_pending = true;
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         } else if self.media_pending {
             self.media_pending = false;
             // What the check says of a file can change once it is open (a picture that does not decode).
             self.check_dirty = true;
+            let before = std::mem::take(&mut self.status_before_media);
             if self.status == tl!("Reading media…") {
-                self.status = tl!("Media read").to_string();
+                self.status = match before.is_empty() {
+                    true => tl!("Media read").to_owned(),
+                    false => before,
+                };
             }
+            self.tell_unreadable();
             ctx.request_repaint();
         }
         pending
     }
 
     /// 編集のたびに自動で走る容量の見積もり。ステータスバーの表示は変えない（失敗したときはエラーを残す）。
-    pub(crate) fn refresh_usage(&mut self) {
+    /// 見積もれたかを返す。
+    pub(crate) fn refresh_usage(&mut self) -> bool {
         self.cancel_refresh();
         self.usage_dirty = false;
         // A query: through `run_command` it would mark the project edited and start the check, which started
         // this again, on every frame.
-        if let Some(value) = self.run_query("disc.usage", json!({})) {
-            self.usage = parse_usage(&value);
-        }
+        let Some(value) = self.run_query("disc.usage", json!({})) else {
+            return false;
+        };
+        self.usage = parse_usage(&value);
+        true
     }
 
     /// Starts working out what an edit left due (the estimate, the check, the transcode status) on a snapshot of the
@@ -1732,20 +1914,31 @@ impl DiscCraftApp {
         let Some(answers) = answers else {
             return;
         };
+        let mut failed = None;
         match answers.usage {
             Some(Ok(value)) => self.usage = parse_usage(&value),
-            Some(Err(error)) => self.status = error,
+            Some(Err(error)) => failed = Some(error),
             None => {}
         }
         match answers.check {
             Some(Ok(value)) => self.problems = parse_problems(&value),
-            Some(Err(error)) => self.status = error,
+            Some(Err(error)) => failed = Some(error),
             None => {}
         }
         match answers.transcode {
             Some(Ok(value)) => self.apply_transcode(&value),
-            Some(Err(error)) => self.status = error,
+            Some(Err(error)) => failed = Some(error),
             None => {}
+        }
+        // M6.1062: said once. It came after every edit, in place of what the edit said, for as long as a film's drive
+        // was away (and that files are gone or held is told by `file_watch`).
+        if failed != self.refresh_error {
+            if let Some(error) = &failed
+                && !self.files_amiss()
+            {
+                self.status = crate::undecoded::error_words(error);
+            }
+            self.refresh_error = failed;
         }
     }
 
@@ -1760,8 +1953,9 @@ impl DiscCraftApp {
 
     /// 利用者が頼んだ容量の更新。結果をステータスバーに出す。
     pub(crate) fn update_usage(&mut self) {
-        self.refresh_usage();
-        self.status = tl!("Usage updated").to_string();
+        if self.refresh_usage() {
+            self.status = tl!("Usage updated").to_string();
+        }
     }
 
     /// 編集のたびに自動で走るチェック。ステータスバーの表示（保存しました など）は変えない。
@@ -1790,11 +1984,14 @@ impl DiscCraftApp {
                     self.refresh_media();
                     self.start_writing();
                 }
-                Err(error) => self.end_writing(if disccraft_build::was_stopped(&error) {
-                    tl!("Build stopped").to_owned()
-                } else {
-                    error
-                }),
+                Err(error) if disccraft_build::was_stopped(&error) => {
+                    self.end_writing(tl!("Build stopped").to_owned());
+                }
+                // M6.1000: in the dialog, as any build that fails (M6.503): a disc's said so in the status bar only.
+                Err(error) => {
+                    self.end_writing(error.clone());
+                    self.build_failure = Some(error);
+                }
             }
             return;
         }
@@ -1846,13 +2043,7 @@ impl DiscCraftApp {
         ask(
             FileDialog::open_many()
                 .title(tl!("Import as Timeline"))
-                .filter(
-                    tl!("Video files"),
-                    &[
-                        "mp4", "mov", "m4v", "avi", "mkv", "mxf", "m2v", "m1v", "mpg", "mpeg",
-                        "vob", "m2ts", "ts", "dv", "dif",
-                    ],
-                ),
+                .filter(tl!("Video files"), &crate::file_drop::video_extensions()),
             Then::ImportTimelines,
         );
     }
@@ -1888,7 +2079,9 @@ impl DiscCraftApp {
         if let Some(last) = timelines.last() {
             self.select(Selection::Timeline(TimelineId(*last)));
         }
-        self.status = tl!("Imported as timelines").to_owned();
+        // (M6.1040: what could not be taken of them is said rather.)
+        self.status = crate::undecoded::source_words(&imported)
+            .unwrap_or_else(|| tl!("Imported as timelines").to_owned());
     }
 
     /// File ▸ Import ▸ Slideshow… (Encore's スライドショーとして読み込み): the chosen images become the slides of one
@@ -1962,12 +2155,9 @@ impl DiscCraftApp {
             .and_then(Value::as_array)
             .map(|found| found.iter().filter_map(Value::as_u64).collect())
             .unwrap_or_default();
-        for id in found.iter().chain(std::iter::once(&id.0)) {
-            let _ = self.durations.remove(id);
-            let _ = self.thumbnails.remove(id);
+        for id in found.iter().copied().chain(std::iter::once(id.0)) {
+            self.forget_pictures(Some(AssetId(id)));
         }
-        self.menu_thumbnails.clear();
-        self.monitor_frame = None;
         self.transcode_dirty = true;
         if !found.is_empty() {
             self.status = tlf!(
@@ -1984,6 +2174,7 @@ impl DiscCraftApp {
 
         let created =
             self.run_command("timeline.create", crate::gui_params::timeline_create(video));
+        let left_out = created.as_ref().and_then(crate::undecoded::source_words);
         let id = created.and_then(|value| value.get("timeline").and_then(Value::as_u64));
         if let Some(id) = id {
             self.place_new_item(id);
@@ -1997,6 +2188,10 @@ impl DiscCraftApp {
                 id: TimelineId(id),
                 chapter: 0,
             });
+        }
+        // M6.962: (making it the First Play said something else.)
+        if let Some(words) = left_out {
+            self.status = words;
         }
     }
 
@@ -2556,6 +2751,16 @@ fn summarize_result(value: &Value) -> String {
         return message.to_string();
     }
 
+    // M6.992: a chapter in a clip that goes on a Blu-ray as it is, which has no I picture there.
+    let text = |name: &str| value.get(name).and_then(Value::as_str);
+    if let (Some(time), Some(start)) = (text("timecode"), text("playsFrom")) {
+        return tlf!(
+            "Chapter at {time}: players start it at {start}, the last I-picture before it (the clip goes on the disc as it is)",
+            time = time,
+            start = start
+        );
+    }
+
     tl!("Command succeeded").to_string()
 }
 
@@ -2889,7 +3094,7 @@ mod refresh_tests {
             format!("{:?}", window.app.problems),
         );
         // What the window's own session works out now.
-        window.app.refresh_usage();
+        assert!(window.app.refresh_usage());
         window.app.refresh_check();
         assert_eq!(usage, format!("{:?}", window.app.usage));
         assert_eq!(problems, format!("{:?}", window.app.problems));
@@ -2923,7 +3128,7 @@ mod refresh_tests {
         app.usage_dirty = true;
         app.check_dirty = true;
         app.transcode_dirty = false;
-        app.refresh_usage();
+        assert!(app.refresh_usage());
         app.refresh_check();
         assert!(!app.usage_dirty, "the check asked for the estimate again");
         assert!(!app.check_dirty, "the estimate asked for the check again");

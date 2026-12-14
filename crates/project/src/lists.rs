@@ -3,9 +3,9 @@
 use crate::ids::{AssetId, TimelineId};
 use crate::io::ProjectError;
 use crate::link::Link;
-use crate::model::{AssetKind, Project};
+use crate::model::{AssetKind, DiscKind, Project};
 use crate::user_ops::UserOp;
-use filmcraft_time::Tick;
+use filmcraft_time::{TICKS_PER_SECOND, Tick};
 use serde::{Deserialize, Serialize};
 
 /// Default slide duration in seconds.
@@ -88,8 +88,16 @@ pub(crate) const MIN_SLIDE_DURATION: Tick = Tick(127_008_000_000); // 0.5 s
 /// Maximum slide duration.
 pub(crate) const MAX_SLIDE_DURATION: Tick = Tick(914_457_600_000_000); // 1 h
 
-/// Maximum slides in one slideshow.
-const MAX_SLIDES: usize = 99;
+/// The shortest a slide of a show fitted to its sounds is shown (M6.1048: three pictures. One shown for less than a picture
+/// left two chapters in one group of pictures, and the build stopped).
+pub const SHORTEST_FITTED: Tick = Tick(TICKS_PER_SECOND / 10);
+
+/// Maximum slides in one slideshow. (M6.1048: 99 before, the chapters of a DVD title. Encore CS6 takes more, and puts the
+/// slides past the last chapter there may be in that chapter: [`Project::most_chapters`].)
+const MAX_SLIDES: usize = 2_000;
+
+/// The most sounds of a slideshow.
+const MAX_SOUNDS: usize = 99;
 
 /// Maximum items in one playlist.
 const MAX_PLAYLIST_ITEMS: usize = 99;
@@ -331,13 +339,33 @@ pub struct SlideTransition {
 
 impl Slideshow {
     /// Which slides stay up until the viewer moves on: all of them with the show's Manual Advance, else the
-    /// slides that have their own.
+    /// slides that have their own. M6.1048: the slides of a longer show than a title may have chapters (`most`:
+    /// [`Project::most_chapters`]) play on from the last chapter's first one to the show's last one, as Encore's do (its
+    /// help: "you cannot use Manual Advance on your remote for individual slides in the last chapter").
     #[must_use]
-    pub fn held_slides(&self) -> Vec<bool> {
+    pub fn held_slides(&self, most: usize) -> Vec<bool> {
+        let last = self.slides.len().saturating_sub(1);
         self.slides
             .iter()
-            .map(|slide| self.manual_advance || slide.manual_advance)
+            .enumerate()
+            .map(|(index, slide)| {
+                let own_chapter = index.saturating_add(1) < most || index == last;
+                own_chapter && (self.manual_advance || slide.manual_advance)
+            })
             .collect()
+    }
+
+    /// [`Slideshow::held_slides`] by chapter: whether each chapter's last slide stays up.
+    #[must_use]
+    pub fn held_chapters(&self, most: usize) -> Vec<bool> {
+        let mut held = self.held_slides(most);
+        if held.len() > most
+            && let Some(last) = held.pop()
+        {
+            held.truncate(most.saturating_sub(1));
+            held.push(last);
+        }
+        held
     }
 
     /// The pan and zoom the slide at `index` plays with: its own, else a random one when the show asks for them.
@@ -347,6 +375,31 @@ impl Slideshow {
         slide
             .effect
             .or_else(|| self.random_pan_zoom.then(|| SlideEffect::random(index)))
+    }
+
+    /// The lengths the slides are shown for when the show's sounds together last `sound` seconds (`None` when that is not
+    /// known): their own, or with "Fit Slideshow to Audio Duration" equal ones that end with the sound. M6.1047: the
+    /// slides' own lengths do not count then, as Encore has it (its help: "adjusts the length of each slide in the slide
+    /// show equally ... overrides the individual slide duration settings"); they were stretched in proportion.
+    #[must_use]
+    pub fn lengths_shown(&self, sound: Option<f64>) -> Vec<Tick> {
+        let each = sound
+            .filter(|seconds| self.fit_to_audio && seconds.is_finite() && *seconds > 0.0)
+            // `as` saturates. (A show has at most some thousands of slides.)
+            .map(|seconds| seconds * TICKS_PER_SECOND as f64 / self.slides.len().max(1) as f64)
+            .map(|ticks| Tick(ticks.round() as i64).max(SHORTEST_FITTED));
+        self.slides
+            .iter()
+            .map(|slide| each.unwrap_or(slide.duration))
+            .collect()
+    }
+
+    /// Whether the slides have lengths of their own that differ from each other.
+    #[must_use]
+    pub fn lengths_differ(&self) -> bool {
+        let mut lengths = self.slides.iter().map(|slide| slide.duration);
+        let first = lengths.next();
+        lengths.any(|length| Some(length) != first)
     }
 
     /// The audio clips in playing order (the single `audio` of an older file counts as one clip).
@@ -440,7 +493,8 @@ pub struct Slideshow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_link: Option<Link>,
     /// Where the remote's Menu key goes while the slideshow plays from a DVD (M6.873; the last menu, as a new
-    /// timeline's, unless it is set).
+    /// timeline's, unless it is set). On a Blu-ray, the menu its Pop-up Menu key opens, when this is a pop-up menu
+    /// (M6.942, `Project::slideshow_popup`).
     #[serde(default = "last_menu", skip_serializing_if = "is_last_menu")]
     pub menu_remote: Link,
     /// Remote operations prohibited while the slideshow plays, besides the disc's (M6.873).
@@ -656,6 +710,16 @@ impl Project {
         );
 
         Ok(id)
+    }
+
+    /// The most chapters a title of the disc may have: the programs of a DVD's, the marks of a Blu-ray's. M6.1048: the
+    /// slides of a longer show that are more are in its last chapter, as Encore has them.
+    #[must_use]
+    pub fn most_chapters(&self) -> usize {
+        match self.settings.kind {
+            DiscKind::Dvd => 99,
+            DiscKind::BluRay => 999,
+        }
     }
 
     /// Borrows a slideshow.
@@ -888,7 +952,7 @@ impl Project {
             .slideshows
             .get_mut(&id)
             .ok_or_else(|| ProjectError::Invalid("slideshow does not exist".to_string()))?;
-        if slideshow.audio_clips.len() >= MAX_SLIDES {
+        if slideshow.audio_clips.len() >= MAX_SOUNDS {
             return Err(ProjectError::Invalid(
                 "slideshow has too many audio clips".to_string(),
             ));
@@ -1158,6 +1222,48 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1048: the slides of a show longer than a title's chapters are in the last chapter, and play on there to the
+    /// show's last one.
+    #[test]
+    fn the_slides_past_the_last_chapter_play_on() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        assert_eq!(project.most_chapters(), 99);
+        let image = project.add_asset(Path::new("slide.png"))?;
+        let id = project.add_slideshow(None)?;
+        for count in 1..=103_usize {
+            project.add_slide(id, image, Tick(super::TICKS_PER_SECOND))?;
+            let show = project.slideshow_mut(id).ok_or("slideshow")?;
+            show.manual_advance = true;
+            let held = show.held_slides(99);
+            let playing_on: Vec<usize> = (0..count)
+                .filter(|index| held.get(*index) == Some(&false))
+                .collect();
+            let expected: Vec<usize> = (98..count.max(99) - 1).collect();
+            assert_eq!(playing_on, expected, "{count}");
+            assert_eq!(show.held_chapters(99), vec![true; count.min(99)], "{count}");
+        }
+        // A slide's own choice: the 50th, the 100th (in the last chapter) and the last one.
+        let show = project.slideshow_mut(id).ok_or("slideshow")?;
+        show.manual_advance = false;
+        for index in [49, 99] {
+            show.slides.get_mut(index).ok_or("slide")?.manual_advance = true;
+        }
+        let held = |chapters: Vec<bool>| -> Vec<usize> {
+            (0..chapters.len())
+                .filter(|at| chapters.get(*at) == Some(&true))
+                .collect()
+        };
+        assert_eq!(held(show.held_slides(99)), [49]);
+        assert_eq!(held(show.held_chapters(99)), [49]);
+        assert_eq!(held(show.held_slides(999)), [49, 99]);
+        show.slides.last_mut().ok_or("slide")?.manual_advance = true;
+        assert_eq!(held(show.held_slides(99)), [49, 102]);
+        assert_eq!(held(show.held_chapters(99)), [49, 98]);
+        project.settings.kind = crate::DiscKind::BluRay;
+        assert_eq!(project.most_chapters(), 999);
+        Ok(())
+    }
+
     #[test]
     fn a_new_slideshow_counts_its_lengths_in_timecode() -> Result<(), Box<dyn Error>> {
         // NTSC: 00;00;06;00 is 180 frames, so three slides make 00;00;18;00 (as in Encore), not 00;00;17;29.
@@ -1184,6 +1290,35 @@ mod tests {
         let pal = project.add_slideshow(None)?;
         let pal_length = project.slideshow(pal).ok_or("slideshow")?.slide_duration;
         assert_eq!(pal_length, super::DEFAULT_SLIDE_DURATION);
+        Ok(())
+    }
+
+    /// M6.1047: with "Fit Slideshow to Audio Duration" each slide is up for the same time, whatever its own length is.
+    #[test]
+    fn a_fitted_shows_slides_have_one_length() -> Result<(), Box<dyn Error>> {
+        const SECOND: i64 = super::TICKS_PER_SECOND;
+        let mut project = Project::default();
+        let image = project.add_asset(Path::new("slide.png"))?;
+        let id = project.add_slideshow(None)?;
+        for seconds in [6, 10, 2] {
+            project.add_slide(id, image, Tick(seconds * SECOND))?;
+        }
+        let show = project.slideshow_mut(id).ok_or("slideshow")?;
+        let own = [6, 10, 2].map(|seconds| Tick(seconds * SECOND));
+        assert!(show.lengths_differ());
+        assert_eq!(show.lengths_shown(Some(30.0)), own);
+        show.fit_to_audio = true;
+        assert_eq!(show.lengths_shown(Some(30.0)), [Tick(10 * SECOND); 3]);
+        assert_eq!(show.lengths_shown(Some(4.5)), [Tick(SECOND * 3 / 2); 3]);
+        // M6.1048: but not for less than a picture, however short the sound is.
+        assert_eq!(show.lengths_shown(Some(0.05)), [Tick(SECOND / 10); 3]);
+        for unknown in [None, Some(0.0), Some(f64::NAN), Some(-1.0)] {
+            assert_eq!(show.lengths_shown(unknown), own);
+        }
+        show.slides.truncate(1);
+        assert!(!show.lengths_differ());
+        show.slides.clear();
+        assert!(!show.lengths_differ() && show.lengths_shown(Some(1.0)).is_empty());
         Ok(())
     }
 
@@ -1283,7 +1418,8 @@ mod tests {
         let image = project.add_asset(Path::new("slide.png"))?;
         let id = project.add_slideshow(None)?;
 
-        for _ in 0..99 {
+        // (M6.1048: 99 before.)
+        for _ in 0..super::MAX_SLIDES {
             project.add_slide(id, image, Tick(5000 * 254_016_000))?;
         }
 
@@ -1293,7 +1429,7 @@ mod tests {
                 .ok_or("missing slideshow")?
                 .slides
                 .len(),
-            99
+            2_000
         );
         assert!(
             project

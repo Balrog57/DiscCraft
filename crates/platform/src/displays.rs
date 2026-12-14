@@ -31,6 +31,7 @@ pub fn displays() -> Vec<Display> {
 }
 
 /// The most windows of this program [`keep_on_top`] raises at once.
+#[cfg(windows)]
 const MAX_RAISED: usize = 8;
 
 /// Puts this program's visible windows titled `title` above every other window, the taskbar included, without

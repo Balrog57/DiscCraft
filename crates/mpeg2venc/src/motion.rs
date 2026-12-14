@@ -1,4 +1,5 @@
 use crate::Frame420;
+use crate::pixels::{average, half_run, run, sad};
 
 fn clamp_i32(value: i32, len: usize) -> i32 {
     if len == 0 {
@@ -135,15 +136,9 @@ fn sad_inside(
     }
     let mut sum = 0u32;
     for row in 0..rows {
-        let at = (mby + row) * width + mbx;
-        let ref_at = (ref_y + row) * ref_width + ref_x;
-        let a: &[u8; 16] = cur.y.get(at..at + 16)?.try_into().ok()?;
-        let b: &[u8; 16] = reference.y.get(ref_at..ref_at + 16)?.try_into().ok()?;
-        sum += a
-            .iter()
-            .zip(b)
-            .map(|(x, y)| u32::from(x.abs_diff(*y)))
-            .sum::<u32>();
+        let line = run::<16>(&cur.y, (mby + row) * width + mbx)?;
+        let there = run(&reference.y, (ref_y + row) * ref_width + ref_x)?;
+        sum += sad(line, there);
     }
     Some(sum)
 }
@@ -157,22 +152,23 @@ struct Window {
 }
 
 impl Window {
-    /// The window of a block `rows` high.
+    /// The window of a block `rows` high: `across` pixels and `down` lines each way.
     fn rows(
         reference: &Frame420,
         (mbx, mby, rows): (usize, usize, usize),
-        range: i32,
+        (across, down): (i32, i32),
     ) -> Option<Self> {
+        let (across, down) = (across.max(0), down.max(0));
         let (w, h) = (usize::from(reference.width), usize::from(reference.height));
         if w < 16 || h < rows {
             return None;
         }
         let (x, y) = (i32::try_from(mbx).ok()?, i32::try_from(mby).ok()?);
         let win = Window {
-            dx_min: (-x).max(-range),
-            dy_min: (-y).max(-range),
-            dx_max: i32::try_from(w - 16).ok()?.saturating_sub(x).min(range),
-            dy_max: i32::try_from(h - rows).ok()?.saturating_sub(y).min(range),
+            dx_min: (-x).max(-across),
+            dy_min: (-y).max(-down),
+            dx_max: i32::try_from(w - 16).ok()?.saturating_sub(x).min(across),
+            dy_max: i32::try_from(h - rows).ok()?.saturating_sub(y).min(down),
         };
         (win.dx_min <= win.dx_max && win.dy_min <= win.dy_max).then_some(win)
     }
@@ -197,7 +193,7 @@ pub(crate) fn search_fast(
     range: i32,
     preds: &[(i32, i32)],
 ) -> (i32, i32, u32) {
-    search_fast_rows(cur, reference, (mbx, mby, 16), range, preds)
+    search_fast_rows(cur, reference, (mbx, mby, 16), (range, range), preds)
 }
 
 /// The bits a vector's coding takes, weighed against the prediction's error (M6.659: rate-constrained motion
@@ -239,6 +235,7 @@ pub(crate) fn search_costed(
     cost: &VectorCost,
 ) -> (i32, i32, u32) {
     let whole = |dx: i32, dy: i32| cost.of((dx.saturating_mul(2), dy.saturating_mul(2)));
+    let range = (range, range);
     let found = search_fast_cost(cur, reference, (mbx, mby, 16), range, preds, &whole);
     if half_pel {
         refine_half_cost(cur, reference, (mbx, mby, 16), found, range, &|vx, vy| {
@@ -253,12 +250,13 @@ pub(crate) fn search_costed(
     }
 }
 
-/// [`search_fast`] of a block `rows` high (8: one field of a macroblock, in field pictures made by [`field`]).
+/// [`search_fast`] of a block `rows` high (8: one field of a macroblock, in field pictures made by [`field`]), `range`
+/// pixels across and lines down.
 pub(crate) fn search_fast_rows(
     cur: &Frame420,
     reference: &Frame420,
     (mbx, mby, rows): (usize, usize, usize),
-    range: i32,
+    range: (i32, i32),
     preds: &[(i32, i32)],
 ) -> (i32, i32, u32) {
     search_fast_cost(cur, reference, (mbx, mby, rows), range, preds, &|_, _| 0)
@@ -269,7 +267,7 @@ fn search_fast_cost(
     cur: &Frame420,
     reference: &Frame420,
     (mbx, mby, rows): (usize, usize, usize),
-    range: i32,
+    range: (i32, i32),
     preds: &[(i32, i32)],
     cost: &dyn Fn(i32, i32) -> u32,
 ) -> (i32, i32, u32) {
@@ -284,7 +282,7 @@ fn search_fast_cost(
         (1, 1),
     ];
     const SMALL: [(i32, i32); 4] = [(0, -1), (0, 1), (-1, 0), (1, 0)];
-    let Some(win) = Window::rows(reference, (mbx, mby, rows), range.max(0)) else {
+    let Some(win) = Window::rows(reference, (mbx, mby, rows), range) else {
         return (0, 0, 0);
     };
     // `best` compares the error plus the vector's cost; `error` is the best one's error alone.
@@ -309,7 +307,7 @@ fn search_fast_cost(
     for pattern in [&LARGE[..], &SMALL[..]] {
         // The large diamond repeats while it moves; the small one runs once.
         let rounds = if pattern.len() == LARGE.len() {
-            2 * range.max(1)
+            2 * range.0.max(range.1).max(1)
         } else {
             1
         };
@@ -405,6 +403,22 @@ fn predict_chroma(
 ) -> [u8; 64] {
     let mut out = [0u8; 64];
 
+    // The usual case, all samples inside the picture: a negative half is the sample before averaged with this one.
+    let place = |at: i32, part: i32, size: usize, length: usize| {
+        let at = usize::try_from(at.checked_sub(i32::from(part < 0))?).ok()?;
+        let end = at.checked_add(length + usize::from(part != 0))?;
+        (end <= size).then_some(at)
+    };
+    if let (Some(left), Some(top)) = (place(x, fx, width, 8), place(y, fy, height, rows.min(8))) {
+        for (row, slots) in out.as_chunks_mut::<8>().0.iter_mut().take(rows).enumerate() {
+            let at = (top + row) * width + left;
+            if let Some(line) = half_run(plane, width, at, (fx != 0, fy != 0)) {
+                *slots = line;
+            }
+        }
+        return out;
+    }
+
     for row in 0..rows.min(8) {
         for col in 0..8 {
             let sx = x.saturating_add(i32::try_from(col).unwrap_or(0));
@@ -487,32 +501,17 @@ pub(crate) fn predict_luma_rows(
             x + 16 + usize::from(half_x) <= width && y + rows + usize::from(half_y) <= height
         });
     if let Some((x, y)) = inside {
-        let step = usize::from(half_x);
-        for row in 0..rows {
-            let top = (y + row) * width + x;
-            let bottom = top + if half_y { width } else { 0 };
-            let (Some(a), Some(b), Some(out)) = (
-                reference.y.get(top..top + 16 + step),
-                reference.y.get(bottom..bottom + 16 + step),
-                luma.get_mut(row * 16..row * 16 + 16),
-            ) else {
-                continue;
-            };
-            for (col, slot) in out.iter_mut().enumerate() {
-                let sum = match (half_x, half_y) {
-                    (false, false) => u16::from(a[col]),
-                    (true, false) => (u16::from(a[col]) + u16::from(a[col + 1]) + 1) >> 1,
-                    (false, true) => (u16::from(a[col]) + u16::from(b[col]) + 1) >> 1,
-                    (true, true) => {
-                        (u16::from(a[col])
-                            + u16::from(a[col + 1])
-                            + u16::from(b[col])
-                            + u16::from(b[col + 1])
-                            + 2)
-                            >> 2
-                    }
-                };
-                *slot = u8::try_from(sum).unwrap_or(255);
+        let start = y * width + x;
+        for (row, slots) in luma
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .take(rows)
+            .enumerate()
+        {
+            let at = start + row * width;
+            if let Some(line) = half_run(&reference.y, width, at, (half_x, half_y)) {
+                *slots = line;
             }
         }
         return luma;
@@ -553,17 +552,11 @@ pub(crate) fn sad_prediction_rows(
 ) -> u32 {
     let width = usize::from(cur.width);
     let mut sum = 0u32;
-    for row in 0..rows.min(16) {
-        let start = (mby + row) * width + mbx;
-        let (Some(line), Some(predicted)) = (
-            cur.y.get(start..start + 16),
-            prediction.get(row * 16..row * 16 + 16),
-        ) else {
+    for (row, predicted) in prediction.as_chunks::<16>().0.iter().take(rows).enumerate() {
+        let Some(line) = run(&cur.y, (mby + row) * width + mbx) else {
             return u32::MAX;
         };
-        for (a, b) in line.iter().zip(predicted) {
-            sum += u32::from(a.abs_diff(*b));
-        }
+        sum += sad(line, predicted);
     }
     sum
 }
@@ -578,16 +571,16 @@ pub(crate) fn refine_half(
     best: (i32, i32, u32),
     range: i32,
 ) -> (i32, i32, u32) {
-    refine_half_rows(cur, reference, (mbx, mby, 16), best, range)
+    refine_half_rows(cur, reference, (mbx, mby, 16), best, (range, range))
 }
 
-/// [`refine_half`] of a block `rows` high.
+/// [`refine_half`] of a block `rows` high, `range` pixels across and lines down.
 pub(crate) fn refine_half_rows(
     cur: &Frame420,
     reference: &Frame420,
     (mbx, mby, rows): (usize, usize, usize),
     best: (i32, i32, u32),
-    range: i32,
+    range: (i32, i32),
 ) -> (i32, i32, u32) {
     refine_half_cost(cur, reference, (mbx, mby, rows), best, range, &|_, _| 0)
 }
@@ -598,13 +591,13 @@ fn refine_half_cost(
     reference: &Frame420,
     (mbx, mby, rows): (usize, usize, usize),
     best: (i32, i32, u32),
-    range: i32,
+    range: (i32, i32),
     cost: &dyn Fn(i32, i32) -> u32,
 ) -> (i32, i32, u32) {
     let centre = (best.0.saturating_mul(2), best.1.saturating_mul(2));
     let mut found = (centre.0, centre.1, best.2);
     let mut total = best.2.saturating_add(cost(centre.0, centre.1));
-    let Some(win) = Window::rows(reference, (mbx, mby, rows), range.max(0)) else {
+    let Some(win) = Window::rows(reference, (mbx, mby, rows), range) else {
         return found;
     };
     // A half-pixel component reads one sample further right or down.
@@ -667,52 +660,51 @@ fn sad_half_rows(
         let prediction = predict_luma_rows(reference, (mbx, mby, rows), vx, vy);
         return sad_prediction_rows(cur, (mbx, mby, rows), &prediction);
     };
-    let step = usize::from(half_x);
     let mut sum = 0u32;
     for row in 0..rows {
-        let top = (y + row) * width + x;
-        let bottom = top + if half_y { width } else { 0 };
-        let start = (mby + row) * width + mbx;
-        let (Some(a), Some(b), Some(line)) = (
-            reference.y.get(top..top + 16 + step),
-            reference.y.get(bottom..bottom + 16 + step),
-            cur.y.get(start..start + 16),
+        let (Some(line), Some(predicted)) = (
+            run::<16>(&cur.y, (mby + row) * width + mbx),
+            half_run(&reference.y, width, (y + row) * width + x, (half_x, half_y)),
         ) else {
             return u32::MAX;
         };
-        let (a0, a1, b0, b1) = (a.iter(), a.iter().skip(step), b.iter(), b.iter().skip(step));
-        sum += match (half_x, half_y) {
-            (false, false) => line
-                .iter()
-                .zip(a0)
-                .map(|(c, p)| u32::from(c.abs_diff(*p)))
-                .sum::<u32>(),
-            (true, false) => line
-                .iter()
-                .zip(a0.zip(a1))
-                .map(|(c, (p, q))| {
-                    let predicted = (u16::from(*p) + u16::from(*q) + 1) >> 1;
-                    u32::from(u16::from(*c).abs_diff(predicted))
-                })
-                .sum::<u32>(),
-            (false, true) => line
-                .iter()
-                .zip(a0.zip(b0))
-                .map(|(c, (p, q))| {
-                    let predicted = (u16::from(*p) + u16::from(*q) + 1) >> 1;
-                    u32::from(u16::from(*c).abs_diff(predicted))
-                })
-                .sum::<u32>(),
-            (true, true) => line
-                .iter()
-                .zip(a0.zip(a1).zip(b0.zip(b1)))
-                .map(|(c, ((p, q), (r, t)))| {
-                    let predicted =
-                        (u16::from(*p) + u16::from(*q) + u16::from(*r) + u16::from(*t) + 2) >> 2;
-                    u32::from(u16::from(*c).abs_diff(predicted))
-                })
-                .sum::<u32>(),
+        sum += sad(line, &predicted);
+        if sum >= limit {
+            return sum;
+        }
+    }
+    sum
+}
+
+/// The error of the macroblock of `cur` at (`mbx`, `mby`) against the average of `other` (a prediction) and
+/// `reference` predicted at the vector `(vx, vy)` in half pixels, a place inside the reference: a sum of `limit` or
+/// more is not finished (M6.920: the candidates of [`refine_bidirectional`] without storing their predictions).
+fn sad_with_other(
+    cur: &Frame420,
+    reference: &Frame420,
+    (mbx, mby): (usize, usize),
+    (vx, vy): (i32, i32),
+    other: &[u8; 256],
+    limit: u32,
+) -> u32 {
+    let (width, ref_width) = (usize::from(cur.width), usize::from(reference.width));
+    let half = (vx & 1 != 0, vy & 1 != 0);
+    let place = |base: usize, half: i32| {
+        let at = i32::try_from(base).ok()?.checked_add(half >> 1)?;
+        usize::try_from(at).ok()
+    };
+    let (Some(x), Some(y)) = (place(mbx, vx), place(mby, vy)) else {
+        return u32::MAX;
+    };
+    let mut sum = 0u32;
+    for (row, other) in other.as_chunks::<16>().0.iter().enumerate() {
+        let (Some(line), Some(predicted)) = (
+            run(&cur.y, (mby + row) * width + mbx),
+            half_run(&reference.y, ref_width, (y + row) * ref_width + x, half),
+        ) else {
+            return u32::MAX;
         };
+        sum += sad(line, &average(&predicted, other));
         if sum >= limit {
             return sum;
         }
@@ -737,16 +729,9 @@ pub(crate) fn refine_bidirectional(
     (forward_cost, backward_cost): (&VectorCost, &VectorCost),
     rounds: usize,
 ) -> ((i32, i32), (i32, i32), u32) {
-    fn average(a: &[u8; 256], b: &[u8; 256]) -> [u8; 256] {
-        let mut out = [0u8; 256];
-        for ((slot, x), y) in out.iter_mut().zip(a).zip(b) {
-            *slot = u8::try_from((u16::from(*x) + u16::from(*y) + 1) >> 1).unwrap_or(u8::MAX);
-        }
-        out
-    }
     let windows = (
-        Window::rows(past, (mbx, mby, 16), range.max(0)),
-        Window::rows(future, (mbx, mby, 16), range.max(0)),
+        Window::rows(past, (mbx, mby, 16), (range, range)),
+        Window::rows(future, (mbx, mby, 16), (range, range)),
     );
     // A half-pixel vector inside a window: a half-pixel component reads one sample further right or down.
     let fits = |win: &Option<Window>, (vx, vy): (i32, i32)| {
@@ -784,34 +769,33 @@ pub(crate) fn refine_bidirectional(
             for _ in 0..4 {
                 let centre = vectors[side];
                 let mut step = None;
+                let other = predictions[1 - side];
+                let kept = costs[1 - side].of(vectors[1 - side]);
                 for oy in -1..=1 {
                     for ox in -1..=1 {
                         let candidate = (centre.0 + ox, centre.1 + oy);
                         if (ox, oy) == (0, 0) || !fits(win, candidate) {
                             continue;
                         }
-                        let prediction =
-                            predict_luma(reference, mbx, mby, candidate.0, candidate.1);
-                        let candidate_error = if side == 0 {
-                            error(&prediction, &predictions[1])
-                        } else {
-                            error(&predictions[0], &prediction)
+                        // What the two vectors cost: no better when that alone is no less than the best so far.
+                        let extra = kept.saturating_add(costs[side].of(candidate));
+                        let Some(limit) = best.checked_sub(extra) else {
+                            continue;
                         };
-                        let mut tried = vectors;
-                        tried[side] = candidate;
-                        let candidate_total = total(candidate_error, &tried);
-                        if candidate_total < best {
-                            best = candidate_total;
-                            best_error = candidate_error;
-                            step = Some((candidate, prediction));
+                        let found =
+                            sad_with_other(cur, reference, (mbx, mby), candidate, &other, limit);
+                        if found < limit {
+                            best = found.saturating_add(extra);
+                            best_error = found;
+                            step = Some(candidate);
                         }
                     }
                 }
-                let Some((vector, prediction)) = step else {
+                let Some(vector) = step else {
                     break;
                 };
                 vectors[side] = vector;
-                predictions[side] = prediction;
+                predictions[side] = predict_luma(reference, mbx, mby, vector.0, vector.1);
                 moved = true;
             }
         }
@@ -876,16 +860,11 @@ pub(crate) fn predict(
 pub(crate) fn field(frame: &Frame420, parity: usize) -> Frame420 {
     let (w, h) = (usize::from(frame.width), usize::from(frame.height));
     let lines = |plane: &[u8], width: usize, height: usize| -> Vec<u8> {
-        (parity..height)
-            .step_by(2)
-            .flat_map(|row| {
-                plane
-                    .get(row * width..(row + 1) * width)
-                    .unwrap_or(&[])
-                    .iter()
-                    .copied()
-            })
-            .collect()
+        let mut field = Vec::with_capacity(width * height.div_ceil(2));
+        for row in (parity..height).step_by(2) {
+            field.extend_from_slice(plane.get(row * width..(row + 1) * width).unwrap_or(&[]));
+        }
+        field
     };
     Frame420 {
         width: frame.width,
@@ -934,24 +913,17 @@ pub(crate) fn intra_cost(cur: &Frame420, mbx: usize, mby: usize) -> u32 {
     // A macroblock inside the picture (always, for the encoder's frames): its rows as slices.
     let width = usize::from(cur.width);
     if mbx + 16 <= width && mby + 16 <= usize::from(cur.height) {
-        let rows: Option<Vec<&[u8]>> = (0..16)
-            .map(|row| {
-                let at = (mby + row) * width + mbx;
-                cur.y.get(at..at + 16)
-            })
-            .collect();
-        if let Some(rows) = rows {
-            let sum: u32 = rows
-                .iter()
-                .flat_map(|row| row.iter())
-                .map(|&v| u32::from(v))
-                .sum();
-            let mean = sum / 256;
-            return rows
-                .iter()
-                .flat_map(|row| row.iter())
-                .map(|&v| u32::from(v).abs_diff(mean))
-                .sum();
+        let against = |level: u8| -> Option<u32> {
+            let mut sum = 0;
+            for row in 0..16 {
+                let line = run(&cur.y, (mby + row) * width + mbx)?;
+                sum += sad::<16>(line, &[level; 16]);
+            }
+            Some(sum)
+        };
+        // The mean of samples is one of their values.
+        if let Some(cost) = against(0).and_then(|sum| against((sum / 256) as u8)) {
+            return cost;
         }
     }
     let mut sum = 0u32;

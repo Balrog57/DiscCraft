@@ -57,7 +57,7 @@ path from the project file, so the label can be found even if the folder is move
 
 ## 15.4 Print
 
-Printing is done via DesignCraft's **File ▸ Print** (Ctrl+P), after placing the disc in the printer's tray.
+Printing is done via DesignCraft's **File ▸ Print…** (Ctrl+P), after placing the disc in the printer's tray.
 
 1. In the printer settings, select "Disc Label" as the paper type (choose a type suitable for glossy discs if
    applicable) and set the feed source to the disc tray.

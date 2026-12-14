@@ -21,6 +21,8 @@ craft-cms.workspace = true
 craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "avif-decode", "cms"] }
 # Inflates a PNG's colour profile.
 miniz_oxide.workspace = true
+# Reads a large PNG a row at a time (M6.1045).
+png.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

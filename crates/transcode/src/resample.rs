@@ -7,8 +7,13 @@
 //! here, is still averaged made smaller and interpolated linearly made larger ([`Enlarge`]). The rows of both passes
 //! are shared out between the CPU's cores.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 pub(crate) use disccraft_photo::taps::Enlarge;
 use disccraft_photo::taps::{LOBES, ONE, Taps, axis_taps_at, axis_taps_with, lanczos, settle};
+
+#[cfg(target_arch = "x86_64")]
+use crate::wide_sums;
 
 /// M6.767: an axis made smaller than half its size is filtered by the Lanczos kernel stretched by this times the scale,
 /// a little sharper than the whole scale (1.0, M6.656). Measured on seven natural clips made DVDs from 1080p (scales
@@ -112,6 +117,7 @@ pub(crate) fn tap_table(
 }
 
 /// M12.72: the weights of a line's output samples one after the other, the same number for each.
+#[derive(Debug)]
 pub(crate) struct Table {
     /// The weights of an output sample.
     count: usize,
@@ -126,6 +132,11 @@ impl Table {
     /// within the source's samples.
     pub(crate) fn new(taps: &[Taps], source: usize) -> Option<Self> {
         let count = taps.iter().map(|taps| taps.weights.len()).max()?;
+        Self::with_count(taps, source, count)
+    }
+
+    /// [`Table::new`] with `count` weights (at least as many as any output sample has) for each.
+    fn with_count(taps: &[Taps], source: usize, count: usize) -> Option<Self> {
         let mut table = Self {
             count,
             first: Vec::with_capacity(taps.len()),
@@ -144,63 +155,122 @@ impl Table {
         Some(table)
     }
 
-    /// The first source sample of each output sample, and its weights.
-    pub(crate) fn samples(&self) -> impl Iterator<Item = (usize, &[i16])> {
-        self.first
+    /// M6.921: [`Table::new`] with a multiple of eight weights for every output sample, where the source has as many
+    /// samples; the zeros at the ends of a kernel are not counted.
+    fn in_eights(taps: &[Taps], source: usize) -> Option<Self> {
+        let trimmed: Vec<Taps> = taps
             .iter()
-            .copied()
-            .zip(self.weights.chunks_exact(self.count.max(1)))
+            .map(|taps| {
+                let weights = &taps.weights;
+                let start = weights.iter().position(|weight| *weight != 0).unwrap_or(0);
+                let end = weights
+                    .iter()
+                    .rposition(|weight| *weight != 0)
+                    .map_or(weights.len().min(1), |last| last + 1);
+                Taps {
+                    first: taps.first + start,
+                    weights: weights.get(start..end).unwrap_or_default().to_vec(),
+                }
+            })
+            .collect();
+        let most = trimmed.iter().map(|taps| taps.weights.len()).max()?;
+        let eights = most.next_multiple_of(8);
+        Self::with_count(
+            &trimmed,
+            source,
+            if eights <= source { eights } else { most },
+        )
     }
-}
 
-/// M12.72: every row of `source` (`sw` x `sh` samples) across to `columns`' samples, with [`EXTRA`] more bits: the first
-/// pass of scaling a plane. The sums are made in 32 bits (a kernel's positive weights come to less than 1.3 times
-/// [`ONE`], its negative ones to less than 0.3), which the processor does several at a time.
-fn across_rows(source: &[u8], (sw, sh): (usize, usize), columns: &Table) -> Option<Vec<i32>> {
-    let width = columns.first.len();
-    let mut across = vec![0i32; sh.checked_mul(width)?];
-    in_rows(&mut across, width, |source_row, row| {
-        let Some(line) = source.get(source_row * sw..(source_row + 1) * sw) else {
+    /// M6.921: the first pass of two source lines: each output sample's two [`across_value`]s side by side, what is
+    /// over their [`LOW_BITS`] lowest bits into `high` and those bits into `low`.
+    fn across(&self, lines: (&[u8], &[u8]), out: (&mut [i16], &mut [i16])) {
+        match self.count {
+            8 => self.across_of::<8>(lines, out),
+            16 => self.across_of::<16>(lines, out),
+            24 => self.across_of::<24>(lines, out),
+            32 => self.across_of::<32>(lines, out),
+            40 => self.across_of::<40>(lines, out),
+            48 => self.across_of::<48>(lines, out),
+            count => self.across_from(0, self.weights.chunks_exact(count.max(1)), lines, out),
+        }
+    }
+
+    /// [`Table::across`] with `N` weights for each output sample.
+    fn across_of<const N: usize>(&self, lines: (&[u8], &[u8]), out: (&mut [i16], &mut [i16])) {
+        let weights = self.weights.as_chunks::<N>().0;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(wide) = wide_sums::wide() {
+            let (high, low) = out;
+            let done = wide_sums::across(wide, (&self.first, weights), lines, (high, low));
+            let rest = (high.get_mut(done * PAIR..), low.get_mut(done * PAIR..));
+            if let (Some(high), Some(low)) = rest {
+                self.across_from(done, weights.iter().skip(done), lines, (high, low));
+            }
             return;
-        };
-        for (slot, (first, weights)) in row.iter_mut().zip(columns.samples()) {
-            let samples = line.get(first..first + weights.len()).unwrap_or_default();
-            let total: i32 = samples
-                .iter()
-                .zip(weights)
-                .map(|(sample, weight)| i32::from(i16::from(*sample)) * i32::from(*weight))
-                .sum();
-            *slot = across_value(total);
         }
-    });
-    Some(across)
+        self.across_from(0, weights.iter(), lines, out);
+    }
+
+    /// [`Table::across`] from output sample `from` on, `weights` for them in turn, a tile of them at a time: the sums, then
+    /// what is kept of them all at once.
+    #[inline(always)]
+    fn across_from<'a, W: Weights + ?Sized + 'a>(
+        &self,
+        from: usize,
+        mut weights: impl Iterator<Item = &'a W>,
+        (first_line, second_line): (&[u8], &[u8]),
+        (high, low): (&mut [i16], &mut [i16]),
+    ) {
+        let tiles = high
+            .chunks_mut(TILE * PAIR)
+            .zip(low.chunks_mut(TILE * PAIR));
+        let first = self.first.get(from..).unwrap_or_default();
+        for (firsts, (high, low)) in first.chunks(TILE).zip(tiles) {
+            let mut sums = [[0i32; PAIR]; TILE];
+            for ((first, weights), sums) in firsts.iter().zip(&mut weights).zip(&mut sums) {
+                *sums = [
+                    weights.sum(first_line, *first),
+                    weights.sum(second_line, *first),
+                ];
+            }
+            keep_in_two(sums.as_flattened(), high, low);
+        }
+    }
 }
 
-/// M12.72: one output row of the second pass, down the rows `width` long of `across` ([`across_rows`]) by `taps`: a whole
-/// row's part at a time, in 32 bits too (what the first pass keeps is under 2^17, so the sums stay under 2^31).
-pub(crate) fn down_row(across: &[i32], width: usize, taps: &Taps, out: &mut [u8]) {
-    const SHIFT: u32 = 14 + EXTRA;
-    // Rounded.
-    let mut sums = vec![1i32 << (SHIFT - 1); width];
-    for (offset, weight) in taps.weights.iter().enumerate() {
-        // (An interlaced picture's other field's lines have none.)
-        if *weight == 0 {
-            continue;
-        }
-        let start = (taps.first + offset) * width;
-        let line = across.get(start..start + width).unwrap_or_default();
-        for (sum, value) in sums.iter_mut().zip(line) {
-            *sum = sum.wrapping_add(value.wrapping_mul(*weight));
-        }
+/// The weights of an output sample.
+trait Weights {
+    /// The sum of the samples of `line` from `first` on, each by its weight.
+    fn sum(&self, line: &[u8], first: usize) -> i32;
+}
+
+impl<const N: usize> Weights for [i16; N] {
+    #[inline(always)]
+    fn sum(&self, line: &[u8], first: usize) -> i32 {
+        let samples: Option<&[u8; N]> = line.get(first..).and_then(|line| line.first_chunk());
+        samples.map_or(0, |samples| products(samples, self))
     }
-    for (slot, sum) in out.iter_mut().zip(sums) {
-        // (A kernel's negative weights may take it past either end.)
-        *slot = u8::try_from((sum >> SHIFT).clamp(0, 255)).unwrap_or(u8::MAX);
+}
+
+impl Weights for [i16] {
+    fn sum(&self, line: &[u8], first: usize) -> i32 {
+        line.get(first..first + self.len())
+            .map_or(0, |samples| products(samples, self))
     }
+}
+
+#[inline(always)]
+fn products(samples: &[u8], weights: &[i16]) -> i32 {
+    samples
+        .iter()
+        .zip(weights)
+        .map(|(sample, weight)| i32::from(i16::from(*sample)) * i32::from(*weight))
+        .sum()
 }
 
 /// The extra bits the horizontal pass keeps for the vertical one.
-const EXTRA: u32 = 8;
+pub(crate) const EXTRA: u32 = 8;
 
 /// The fewest rows worth a thread of their own.
 const ROWS_PER_WORKER: usize = 48;
@@ -209,6 +279,16 @@ const ROWS_PER_WORKER: usize = 48;
 pub(crate) fn across_value(total: i32) -> i32 {
     let shift = 14 - EXTRA;
     (total + (1 << (shift - 1))) >> shift
+}
+
+/// The [`across_value`]s of `sums`, their higher bits and their [`LOW_BITS`] lowest apart.
+fn keep_in_two(sums: &[i32], high: &mut [i16], low: &mut [i16]) {
+    for ((sum, high), low) in sums.iter().zip(high).zip(low) {
+        let value = across_value(*sum);
+        // 18 bits with the sign: both parts fit.
+        *high = (value >> LOW_BITS) as i16;
+        *low = (value & ((1 << LOW_BITS) - 1)) as i16;
+    }
 }
 
 /// The source picture (RGBA, composited onto black) scaled with [`axis_taps`] into the rectangle `(x, y, width,
@@ -236,48 +316,54 @@ pub(crate) fn render_rgb_filtered(
     let (pixels, _) = rgba.as_chunks::<4>();
     let pixels = pixels.get(..sw.checked_mul(sh)?)?;
     let (cw, ch) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
-    let columns = Table::new(&axis_taps(sw, cw, Enlarge::Lanczos, Shrink::Sharp), sw)?;
+    let columns = axis_taps(sw, cw, Enlarge::Lanczos, Shrink::Sharp);
     let rows = axis_taps(sh, ch, Enlarge::Lanczos, Shrink::Sharp);
-
-    // Across: every source row to the picture's width, with EXTRA more bits.
-    let mut across = vec![0i32; sh.checked_mul(cw)?.checked_mul(3)?];
-    let across_row = |out: &mut [i32], source_row: usize| {
-        let Some(row) = pixels.get(source_row * sw..(source_row + 1) * sw) else {
-            return;
-        };
-        // Composited onto black.
-        let row: Vec<[i32; 3]> = row
-            .iter()
-            .map(|&[r, g, b, alpha]| {
-                [r, g, b].map(|channel| (i32::from(channel) * i32::from(alpha) + 127) / 255)
-            })
-            .collect();
-        let (out, _) = out.as_chunks_mut::<3>();
-        for (slot, (first, weights)) in out.iter_mut().zip(columns.samples()) {
-            let mut sum = [0i32; 3];
-            let pixels = row.get(first..first + weights.len()).unwrap_or_default();
-            for (pixel, weight) in pixels.iter().zip(weights) {
-                for (total, value) in sum.iter_mut().zip(pixel) {
-                    *total += value * i32::from(*weight);
-                }
-            }
-            *slot = sum.map(across_value);
-        }
-    };
-    in_rows(&mut across, cw * 3, |index, row| across_row(row, index));
-
-    // Down: the picture's rows from those, into the output.
+    // M6.925: each colour as a plane of its own, through the same sums as a video's planes.
+    let [red, green, blue] = &planes_by_taps(&on_black(pixels, sw), (sw, sh), &columns, &rows)?;
     let stride = ow * 3;
     let left = usize::try_from(x).ok()? * 3;
     let top = usize::try_from(y).ok()?;
     let content = rgb.get_mut(top * stride..(top + ch) * stride)?;
-    in_rows(content, stride, |index, row| {
-        let row = row.get_mut(left..left + cw * 3);
-        if let (Some(taps), Some(row)) = (rows.get(index), row) {
-            down_row(&across, cw * 3, taps, row);
-        }
-    });
+    for (index, row) in content.chunks_exact_mut(stride).enumerate() {
+        let line = index * cw..(index + 1) * cw;
+        let colours = [
+            red.get(line.clone())?,
+            green.get(line.clone())?,
+            blue.get(line)?,
+        ];
+        interleave(colours, row.get_mut(left..left + cw * 3)?);
+    }
     Some(rgb)
+}
+
+/// `pixels` (RGBA, `width` a line) on black: the red, the green and the blue of each.
+fn on_black(pixels: &[[u8; 4]], width: usize) -> [Vec<u8>; 3] {
+    use rayon::prelude::*;
+    let mut planes = [(); 3].map(|()| vec![0_u8; pixels.len()]);
+    let block = width.max(1).saturating_mul(ROWS_PER_WORKER);
+    let [red, green, blue] = &mut planes;
+    red.par_chunks_mut(block)
+        .zip(green.par_chunks_mut(block))
+        .zip(blue.par_chunks_mut(block))
+        .zip(pixels.par_chunks(block))
+        .for_each(|(((red, green), blue), pixels)| {
+            let out = red.iter_mut().zip(green).zip(blue);
+            for (((red, green), blue), [r, g, b, alpha]) in out.zip(pixels) {
+                // (At most 255 x 255 + 127: 16 bits.)
+                let over =
+                    |channel: u8| ((u16::from(channel) * u16::from(*alpha) + 127) / 255) as u8;
+                (*red, *green, *blue) = (over(*r), over(*g), over(*b));
+            }
+        });
+    planes
+}
+
+/// A line's red, green and blue samples as the pixels of `rgb`.
+pub(crate) fn interleave([red, green, blue]: [&[u8]; 3], rgb: &mut [u8]) {
+    let samples = red.iter().zip(green).zip(blue);
+    for (pixel, ((red, green), blue)) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(samples) {
+        *pixel = [*red, *green, *blue];
+    }
 }
 
 /// M12.49: [`render_rgb_filtered`] on one plane of 8-bit samples (a Y'CbCr picture's luma, or one of its chroma planes,
@@ -359,16 +445,371 @@ pub(crate) fn scale_plane_filtered(
         });
         return Some(());
     }
-    let columns = line_taps((sw, width), samples, enlarge, shrink);
-    let rows = axis_taps(sh, height, enlarge, shrink);
-    let across = across_rows(source, (sw, sh), &Table::new(&columns, sw)?)?;
+    let passes = passes(Scaling {
+        source: (sw, sh),
+        out: (width, height),
+        samples,
+        down: Down::Whole(enlarge),
+        enlarge,
+        shrink,
+    })?;
     let content = out.get_mut(y * stride..(y + height) * stride)?;
-    in_rows(content, stride, |index, row| {
-        if let (Some(taps), Some(row)) = (rows.get(index), row.get_mut(x..x + width)) {
-            down_row(&across, width, taps, row);
+    passes.run(source, content, stride, x)
+}
+
+/// M6.925: `planes` of `source` pixels each made as many samples as there are `columns` in as many lines as there are
+/// `rows`, by their weights: the sums a plane's scaling has ([`Passes`]).
+pub(crate) fn planes_by_taps(
+    planes: &[Vec<u8>; 3],
+    source: (usize, usize),
+    columns: &[Taps],
+    rows: &[Taps],
+) -> Option<[Vec<u8>; 3]> {
+    // The source's lines the rows take something of, from an even one on.
+    let used = |taps: &&Taps| taps.weights.iter().any(|weight| *weight != 0);
+    let from = rows.iter().filter(used).map(|taps| taps.first).min();
+    let from = from.map_or(0, |from| from - from % PAIR);
+    let to = rows
+        .iter()
+        .filter(used)
+        .map(|taps| taps.first + taps.weights.len())
+        .max()
+        .unwrap_or(source.1);
+    let rows: Vec<Taps> = rows
+        .iter()
+        .map(|taps| Taps {
+            first: taps.first.saturating_sub(from),
+            weights: taps.weights.clone(),
+        })
+        .collect();
+    let scaling = Scaling {
+        source: (source.0, to.min(source.1).checked_sub(from)?),
+        out: (columns.len(), rows.len()),
+        samples: Samples::Pixels,
+        down: Down::Whole(Enlarge::Lanczos),
+        enlarge: Enlarge::Lanczos,
+        shrink: Shrink::Whole,
+    };
+    let passes = Passes::of_taps(scaling, columns, &rows)?;
+    let (width, size) = (columns.len(), columns.len().checked_mul(rows.len())?);
+    let mut out = [vec![0_u8; size], vec![0_u8; size], vec![0_u8; size]];
+    let used = from.checked_mul(source.0)?..;
+    let run =
+        |plane: &Vec<u8>, out: &mut Vec<u8>| passes.run(plane.get(used.clone())?, out, width, 0);
+    let ([a, b, c], [out_a, out_b, out_c]) = (planes, &mut out);
+    let (first, (second, third)) = rayon::join(
+        || run(a, out_a),
+        || rayon::join(|| run(b, out_b), || run(c, out_c)),
+    );
+    first.and(second).and(third)?;
+    Some(out)
+}
+
+/// M6.921: what the weights of a plane's scaling depend on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scaling {
+    /// The source's samples across and lines.
+    source: (usize, usize),
+    /// What they are made.
+    out: (usize, usize),
+    samples: Samples,
+    down: Down,
+    enlarge: Enlarge,
+    shrink: Shrink,
+}
+
+/// How a plane's lines are scaled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Down {
+    /// Each output line from the source lines around it.
+    Whole(Enlarge),
+    /// Each from the lines of its own field ([`field_taps`]), the first output line of the field of this parity.
+    Fields(usize),
+}
+
+/// M6.921: the scalings of the last pictures: their weights were worked out again for every plane of every picture (a
+/// title's pictures are all scaled alike, its luma and chroma two or three ways).
+static PASSES: Mutex<Vec<(Scaling, Arc<Passes>)>> = Mutex::new(Vec::new());
+
+/// The most scalings [`PASSES`] keeps: those of a few transcodes side by side.
+const MOST_PASSES: usize = 32;
+
+/// What first passes were written into before, to be used again: megabytes, which the system had to find and clear for
+/// every plane of every picture.
+static SPARE: Mutex<Vec<Vec<i16>>> = Mutex::new(Vec::new());
+
+/// The most buffers [`SPARE`] keeps: a transcode needs one at a time, two where it makes two fields' pictures.
+const MOST_SPARE: usize = 4;
+
+/// The most numbers a buffer [`SPARE`] keeps can hold (32 MB; a 4K picture's made 1080p takes half): not a photo's.
+const MOST_SPARE_NUMBERS: usize = 1 << 24;
+
+/// The two passes of `scaling`, kept ones when they are.
+fn passes(scaling: Scaling) -> Option<Arc<Passes>> {
+    // What a thread that failed left is whole: an entry goes in in one step.
+    let lock = || PASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, kept)) = lock().iter().find(|(of, _)| *of == scaling) {
+        return Some(Arc::clone(kept));
+    }
+    let made = Arc::new(Passes::new(scaling)?);
+    let mut kept = lock();
+    if kept.len() >= MOST_PASSES {
+        kept.remove(0);
+    }
+    kept.push((scaling, Arc::clone(&made)));
+    Some(made)
+}
+
+/// M6.921: the two passes of a plane's scaling, across and down. The sums are M12.72's to the last bit (the first
+/// pass's of weights of [`ONE`], kept with [`EXTRA`] more bits than a sample; the second's of those, rounded once),
+/// put so that the processor makes them by its multiplications of 16 bits, of which it does four times as many at once
+/// as of 32 bits and adds the products of neighbours in the same step:
+///
+/// - across, every output sample has a multiple of eight weights, so that none is left over to be added on its own;
+/// - between the two passes the source lines lie in twos, the samples of the two side by side ([`PAIR`]), and a value
+///   (18 bits) is two numbers of 16: its lowest [`LOW_BITS`] bits, and the rest.
+#[derive(Debug)]
+struct Passes {
+    scaling: Scaling,
+    columns: Table,
+    rows: PairTable,
+}
+
+/// The source lines that are summed in one step.
+pub(crate) const PAIR: usize = 2;
+
+/// The output samples made at a time.
+const TILE: usize = 64;
+
+/// The bits of a value of the first pass in its lower number.
+pub(crate) const LOW_BITS: u32 = 8;
+
+/// The weights of the second pass: for each output line, those of `count` pairs of source lines.
+#[derive(Debug)]
+struct PairTable {
+    count: usize,
+    /// The first pair of each output line.
+    first: Vec<usize>,
+    /// `count` pairs' weights for each output line in turn.
+    weights: Vec<[i16; PAIR]>,
+}
+
+impl Passes {
+    fn new(scaling: Scaling) -> Option<Self> {
+        let Scaling {
+            source: (sw, sh),
+            out: (width, height),
+            samples,
+            down,
+            enlarge,
+            shrink,
+        } = scaling;
+        let columns = line_taps((sw, width), samples, enlarge, shrink);
+        let rows: Vec<Taps> = match down {
+            Down::Whole(enlarge) => axis_taps(sh, height, enlarge, shrink),
+            Down::Fields(top) => (0..height)
+                .map(|row| field_taps(row, (top, height), sh))
+                .collect(),
+        };
+        Self::of_taps(scaling, &columns, &rows)
+    }
+
+    /// The passes of `scaling`'s sizes and fields by `columns` across and `rows` down.
+    fn of_taps(scaling: Scaling, columns: &[Taps], rows: &[Taps]) -> Option<Self> {
+        let (sw, height) = (scaling.source.0, rows.len());
+        // The pairs of each output line that are not left out altogether, and the weights of their lines.
+        let mut lines: Vec<(usize, Vec<[i16; PAIR]>)> = Vec::with_capacity(height);
+        for taps in rows {
+            let mut pairs: Vec<(usize, [i16; PAIR])> = Vec::with_capacity(taps.weights.len());
+            for (line, weight) in (taps.first..).zip(&taps.weights) {
+                if *weight == 0 {
+                    continue;
+                }
+                let slot = scaling.slot_of(line);
+                let place = match pairs.iter().position(|(pair, _)| *pair == slot / PAIR) {
+                    Some(place) => place,
+                    None => {
+                        // (A pair whose two weights came to nothing between others: a faint edge of a moving slide.)
+                        if let Some((last, _)) = pairs.last().copied() {
+                            pairs.extend((last + 1..slot / PAIR).map(|pair| (pair, [0; PAIR])));
+                        }
+                        pairs.push((slot / PAIR, [0; PAIR]));
+                        pairs.len() - 1
+                    }
+                };
+                if let Some(weight_of) = pairs
+                    .get_mut(place)
+                    .and_then(|(_, weights)| weights.get_mut(slot % PAIR))
+                {
+                    *weight_of = i16::try_from(*weight).ok()?;
+                }
+            }
+            // A line's taps follow one another in its picture or field, so its pairs do too.
+            let first = pairs.first().map_or(0, |(pair, _)| *pair);
+            let follow = pairs
+                .iter()
+                .zip(first..)
+                .all(|((pair, _), wanted)| *pair == wanted);
+            if !follow {
+                return None;
+            }
+            lines.push((
+                first,
+                pairs.into_iter().map(|(_, weights)| weights).collect(),
+            ));
         }
-    });
-    Some(())
+        let count = lines.iter().map(|(_, weights)| weights.len()).max()?;
+        let pairs = scaling.pairs();
+        let mut table = PairTable {
+            count,
+            first: Vec::with_capacity(height),
+            weights: vec![[0; PAIR]; height.checked_mul(count)?],
+        };
+        for ((first, weights), slots) in lines
+            .iter()
+            .zip(table.weights.chunks_exact_mut(count.max(1)))
+        {
+            // At the source's end the pairs without weights come before.
+            let from = (*first).min(pairs.checked_sub(count)?);
+            let before = first.checked_sub(from)?;
+            slots
+                .get_mut(before..before.checked_add(weights.len())?)?
+                .copy_from_slice(weights);
+            table.first.push(from);
+        }
+        Some(Self {
+            scaling,
+            columns: Table::in_eights(columns, sw)?,
+            rows: table,
+        })
+    }
+
+    /// Scales `source` into the rows `content`, `stride` samples each, from sample `left` on.
+    fn run(&self, source: &[u8], content: &mut [u8], stride: usize, left: usize) -> Option<()> {
+        let (width, _) = self.scaling.out;
+        // Two numbers for each sample of two lines.
+        let wide = width.checked_mul(PAIR)?;
+        let length = self.scaling.pairs().checked_mul(wide)?.checked_mul(2)?;
+        let spare = || SPARE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pairs = spare().pop().unwrap_or_default();
+        pairs.resize(length, 0);
+        in_blocks(&mut pairs, wide * 2, ROWS_PER_WORKER / PAIR, |pair, out| {
+            let lines = self.scaling.lines_of(pair);
+            let (sw, _) = self.scaling.source;
+            let [first, second] =
+                lines.map(|line| line.and_then(|line| source.get(line * sw..(line + 1) * sw)));
+            // (The last line of an odd number has none beside it: its weight is zero, whatever stands there.)
+            if let Some(first) = first {
+                let (high, low) = out.split_at_mut(wide);
+                self.columns
+                    .across((first, second.unwrap_or(first)), (high, low));
+            }
+        });
+        in_rows(content, stride, |index, row| {
+            let (Some(first), Some(row)) =
+                (self.rows.first.get(index), row.get_mut(left..left + width))
+            else {
+                return;
+            };
+            let count = self.rows.count;
+            let weights = self.rows.weights.get(index * count..(index + 1) * count);
+            let lines = pairs.get(first * wide * 2..(first + count) * wide * 2);
+            if let (Some(weights), Some(lines)) = (weights, lines) {
+                #[cfg(target_arch = "x86_64")]
+                let done = wide_sums::wide()
+                    .map_or(0, |by| wide_sums::down(by, (lines, wide), weights, row));
+                #[cfg(not(target_arch = "x86_64"))]
+                let done = 0;
+                down_pairs(lines, wide, weights, (row, done));
+            }
+        });
+        let mut spare = spare();
+        if spare.len() < MOST_SPARE && pairs.capacity() <= MOST_SPARE_NUMBERS {
+            spare.push(pairs);
+        }
+        Some(())
+    }
+}
+
+impl Scaling {
+    /// The place of source line `line` among the lines as the first pass lays them out: in order, or with fields the
+    /// top field's lines and then the bottom one's, which starts a pair of its own.
+    fn slot_of(&self, line: usize) -> usize {
+        match self.down {
+            Down::Whole(_) => line,
+            Down::Fields(_) if line.is_multiple_of(2) => line / 2,
+            Down::Fields(_) => self.top_pairs() * PAIR + line / 2,
+        }
+    }
+
+    /// The pairs of the top field's lines.
+    fn top_pairs(&self) -> usize {
+        self.source.1.div_ceil(2).div_ceil(PAIR)
+    }
+
+    /// How many pairs the source's lines make.
+    fn pairs(&self) -> usize {
+        match self.down {
+            Down::Whole(_) => self.source.1.div_ceil(PAIR),
+            Down::Fields(_) => self.top_pairs() + (self.source.1 / 2).div_ceil(PAIR),
+        }
+    }
+
+    /// The two source lines of pair `pair`.
+    fn lines_of(&self, pair: usize) -> [Option<usize>; PAIR] {
+        let in_source = |line: usize| (line < self.source.1).then_some(line);
+        let (first, step) = match self.down {
+            Down::Whole(_) => (pair * PAIR, 1),
+            Down::Fields(_) => match pair.checked_sub(self.top_pairs()) {
+                None => (pair * PAIR * 2, 2),
+                Some(pair) => (pair * PAIR * 2 + 1, 2),
+            },
+        };
+        [in_source(first), in_source(first + step)]
+    }
+}
+
+/// M6.921: one output row of the second pass: `lines` are the first pass's pairs of lines, each two runs of `wide`
+/// numbers (the higher ones of the values and the lower ones, the two lines' side by side), one pair for each of
+/// `weights`. The first `done` samples are there already.
+fn down_pairs(
+    lines: &[i16],
+    wide: usize,
+    weights: &[[i16; PAIR]],
+    (out, done): (&mut [u8], usize),
+) {
+    const SHIFT: u32 = 14 + EXTRA;
+    let rest = out.get_mut(done..).unwrap_or_default();
+    for (tile, slots) in rest.chunks_mut(TILE).enumerate() {
+        let (at, length) = ((done + tile * TILE) * PAIR, slots.len() * PAIR);
+        let (mut high, mut low) = ([0i32; TILE], [0i32; TILE]);
+        for (pair, weights) in weights.iter().enumerate() {
+            let start = pair * wide * 2 + at;
+            let run = |start: usize| lines.get(start..start + length).unwrap_or_default();
+            // As many times as there are samples, as the samples lie: only so are the compiler's multiplications of 16
+            // bits (it made those by one number of 32).
+            let weights = [*weights; TILE];
+            add_products(&mut high, run(start), &weights);
+            add_products(&mut low, run(start + wide), &weights);
+        }
+        for ((slot, high), low) in slots.iter_mut().zip(&high).zip(&low) {
+            // Under 2^31: what the first pass keeps is under 2^17.
+            let sum = (high << LOW_BITS)
+                .wrapping_add(*low)
+                .wrapping_add(1 << (SHIFT - 1));
+            // (A kernel's negative weights may take it past either end.)
+            *slot = (sum >> SHIFT).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Adds to each sum the products of two neighbours of `values` and their weights.
+#[inline(never)]
+fn add_products(sums: &mut [i32; TILE], values: &[i16], weights: &[[i16; PAIR]; TILE]) {
+    let values = values.as_chunks::<PAIR>().0;
+    for ((sum, [a, b]), [first, second]) in sums.iter_mut().zip(values).zip(weights) {
+        *sum += i32::from(*a) * i32::from(*first) + i32::from(*b) * i32::from(*second);
+    }
 }
 
 /// M6.651: the taps of output line `row` (of `height`, its first at line `top` of the output frame, whose parity
@@ -462,18 +903,17 @@ pub(crate) fn scale_plane_fields_filtered(
     {
         return None;
     }
-    let columns = line_taps((sw, width), samples, Enlarge::Lanczos, Shrink::Whole);
-    let rows: Vec<Taps> = (0..height)
-        .map(|row| field_taps(row, (y, height), sh))
-        .collect();
-    let across = across_rows(source, (sw, sh), &Table::new(&columns, sw)?)?;
+    let passes = passes(Scaling {
+        source: (sw, sh),
+        out: (width, height),
+        samples,
+        // Where its first line is only says which field that is of.
+        down: Down::Fields(y % 2),
+        enlarge: Enlarge::Lanczos,
+        shrink: Shrink::Whole,
+    })?;
     let content = out.get_mut(y * stride..(y + height) * stride)?;
-    in_rows(content, stride, |index, row| {
-        if let (Some(taps), Some(row)) = (rows.get(index), row.get_mut(x..x + width)) {
-            down_row(&across, width, taps, row);
-        }
-    });
-    Some(())
+    passes.run(source, content, stride, x)
 }
 
 /// Runs `fill` on each `stride`-long row of `buffer` (with its index), the rows shared out between threads.
@@ -482,11 +922,21 @@ pub(crate) fn in_rows<T: Send>(
     stride: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
 ) {
-    if stride == 0 {
+    in_blocks(buffer, stride, ROWS_PER_WORKER, fill);
+}
+
+/// [`in_rows`] in blocks of `rows` rows.
+fn in_blocks<T: Send>(
+    buffer: &mut [T],
+    stride: usize,
+    rows: usize,
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) {
+    if stride == 0 || rows == 0 {
         return;
     }
     let count = buffer.len() / stride;
-    if count <= ROWS_PER_WORKER {
+    if count <= rows {
         for (index, row) in buffer.chunks_mut(stride).enumerate() {
             fill(index, row);
         }
@@ -496,11 +946,11 @@ pub(crate) fn in_rows<T: Send>(
     // transcodes side by side started them by the thousand a second, and waited on the system for them).
     use rayon::prelude::*;
     buffer
-        .par_chunks_mut(ROWS_PER_WORKER * stride)
+        .par_chunks_mut(rows * stride)
         .enumerate()
-        .for_each(|(block, rows)| {
-            for (offset, row) in rows.chunks_mut(stride).enumerate() {
-                fill(block * ROWS_PER_WORKER + offset, row);
+        .for_each(|(block, part)| {
+            for (offset, row) in part.chunks_mut(stride).enumerate() {
+                fill(block * rows + offset, row);
             }
         });
 }
@@ -877,25 +1327,17 @@ mod tests {
                         (false, value) => (value % 256) as u8,
                     })
                     .collect();
-                for (samples, enlarge) in [
-                    (Samples::Pixels, Enlarge::Lanczos),
-                    (Samples::Chroma, Enlarge::Lanczos),
-                    (Samples::ChromaToPixels, Enlarge::Linear),
-                ] {
-                    let how = (samples, enlarge, Shrink::Sharp);
-                    let mut scaled = vec![0u8; out.0 * out.1];
-                    let place = (0, 0, out.0, out.1);
-                    scale_plane_filtered(&plane, source, &mut scaled, out.0, place, how).unwrap();
-                    let columns =
-                        super::line_taps((source.0, out.0), samples, enlarge, Shrink::Sharp);
-                    let rows = axis_taps(source.1, out.1, enlarge, Shrink::Sharp);
-                    let weighed = |taps: &disccraft_photo::taps::Taps,
-                                   of: &dyn Fn(usize) -> i64| {
+                let weighed =
+                    |taps: &disccraft_photo::taps::Taps, of: &dyn Fn(usize) -> i64| -> i64 {
                         let weights = taps.weights.iter().enumerate();
                         weights
                             .map(|(at, weight)| of(taps.first + at) * i64::from(*weight))
-                            .sum::<i64>()
+                            .sum()
                     };
+                let check = |scaled: &[u8],
+                             columns: &[disccraft_photo::taps::Taps],
+                             rows: &[disccraft_photo::taps::Taps],
+                             what: &str| {
                     for (at, value) in scaled.iter().enumerate() {
                         let (column, row) = (&columns[at % out.0], &rows[at / out.0]);
                         let across = |line: usize| {
@@ -906,11 +1348,139 @@ mod tests {
                         assert_eq!(
                             i64::from(*value),
                             plain.clamp(0, 255),
-                            "{source:?} to {out:?}, {samples:?}, {enlarge:?}: {at}"
+                            "{source:?} to {out:?}, {what}: {at}"
                         );
                     }
+                };
+                let place = (0, 0, out.0, out.1);
+                for (samples, enlarge) in [
+                    (Samples::Pixels, Enlarge::Lanczos),
+                    (Samples::Chroma, Enlarge::Lanczos),
+                    (Samples::ChromaToPixels, Enlarge::Linear),
+                ] {
+                    let how = (samples, enlarge, Shrink::Sharp);
+                    let mut scaled = vec![0u8; out.0 * out.1];
+                    scale_plane_filtered(&plane, source, &mut scaled, out.0, place, how).unwrap();
+                    let columns =
+                        super::line_taps((source.0, out.0), samples, enlarge, Shrink::Sharp);
+                    let rows = axis_taps(source.1, out.1, enlarge, Shrink::Sharp);
+                    check(
+                        &scaled,
+                        &columns,
+                        &rows,
+                        &format!("{samples:?} {enlarge:?}"),
+                    );
+                }
+                // M6.925: a picture's colours, and weights that fade at its ends (a moving slide's), to nothing too.
+                let rgba: Vec<u8> = plane
+                    .iter()
+                    .flat_map(|value| [*value, 0, 255 - value, 255])
+                    .collect();
+                let size = |(width, height): (usize, usize)| (width as u32, height as u32);
+                let place = (0, 0, out.0 as u32, out.1 as u32);
+                let rgb = render_rgb_filtered(&rgba, size(source), place, size(out)).unwrap();
+                let red: Vec<u8> = rgb.chunks(3).map(|pixel| pixel[0]).collect();
+                let taps = |source, out| axis_taps(source, out, Enlarge::Lanczos, Shrink::Sharp);
+                let (mut columns, mut rows) = (taps(source.0, out.0), taps(source.1, out.1));
+                check(&red, &columns, &rows, "red");
+                assert!(rgb.chunks(3).all(|pixel| pixel[1] == 0));
+                for taps in [&mut columns, &mut rows] {
+                    for (at, taps) in taps.iter_mut().enumerate() {
+                        let part = [1.0, 0.4, 0.004, 0.0006, 0.0, 0.0002][at % 6];
+                        for weight in &mut taps.weights {
+                            *weight = (f64::from(*weight) * part).round() as i32;
+                        }
+                    }
+                }
+                let planes = [plane.clone(), plane.clone(), plane.clone()];
+                let faded = super::planes_by_taps(&planes, source, &columns, &rows).unwrap();
+                check(&faded[2], &columns, &rows, "faded");
+                // M6.921: a field at a time, each from its own lines, whichever field comes first in the rectangle.
+                for top in [0, 1] {
+                    let samples = Samples::Pixels;
+                    let mut scaled = vec![0u8; out.0 * (top + out.1)];
+                    let place = (0, top, out.0, out.1);
+                    scale_plane_fields_filtered(&plane, source, &mut scaled, out.0, place, samples)
+                        .unwrap();
+                    let how = (samples, Enlarge::Lanczos, Shrink::Whole);
+                    let columns = super::line_taps((source.0, out.0), how.0, how.1, how.2);
+                    let rows: Vec<_> = (0..out.1)
+                        .map(|row| super::field_taps(row, (top, out.1), source.1))
+                        .collect();
+                    let what = format!("fields from line {top}");
+                    check(&scaled[top * out.0..], &columns, &rows, &what);
                 }
             }
+        }
+    }
+
+    /// M6.923: what the sums give sixteen at a time is what the plain loops give, at every number of weights and at rows
+    /// that do not end on a whole register.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_wide_sums_are_the_plain_ones() {
+        use super::{PAIR, Table, down_pairs, wide_sums};
+        let Some(wide) = wide_sums::wide() else {
+            eprintln!("no AVX2 here");
+            return;
+        };
+        let mut seed = 0x9E37_79B9_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed >> 8
+        };
+        fn check<const N: usize>(
+            wide: wide_sums::Wide,
+            width: usize,
+            random: &mut dyn FnMut() -> u32,
+        ) {
+            let source = 2 * width + N;
+            let line: Vec<u8> = (0..source)
+                .map(|_| (random() % 3 * 127 + random() % 2) as u8)
+                .collect();
+            let other: Vec<u8> = (0..source).map(|_| (random() % 256) as u8).collect();
+            let table = Table {
+                count: N,
+                first: (0..width).map(|at| 2 * at).collect(),
+                weights: (0..width * N)
+                    .map(|_| (random() % 8000) as i16 - 3000)
+                    .collect(),
+            };
+            let weights = table.weights.as_chunks::<N>().0;
+            let (mut high, mut low) = (vec![0; width * PAIR], vec![0; width * PAIR]);
+            table.across_from(0, weights.iter(), (&line, &other), (&mut high, &mut low));
+            let (mut wide_high, mut wide_low) = (vec![0; width * PAIR], vec![0; width * PAIR]);
+            let of = (&table.first[..], weights);
+            let out = (&mut wide_high[..], &mut wide_low[..]);
+            let done = wide_sums::across(wide, of, (&line, &other), out);
+            assert_eq!(done, width - width % wide_sums::ACROSS);
+            let done = done * PAIR;
+            assert_eq!(high[..done], wide_high[..done], "{N} weights, {width}");
+            assert_eq!(low[..done], wide_low[..done], "{N} weights, {width}");
+
+            // Down a picture of `N` lines, in pairs.
+            let length = width * PAIR;
+            let lines: Vec<i16> = (0..N / PAIR)
+                .flat_map(|_| [high.clone(), low.clone()].concat())
+                .collect();
+            let weights: Vec<[i16; PAIR]> = (0..N / PAIR)
+                .map(|_| [0, 1].map(|_| (random() % 8000) as i16 - 3000))
+                .collect();
+            let (mut plain, mut quick) = (vec![0u8; width], vec![0u8; width]);
+            down_pairs(&lines, length, &weights, (&mut plain, 0));
+            let done = wide_sums::down(wide, (&lines, length), &weights, &mut quick);
+            assert_eq!(done, width - width % wide_sums::DOWN);
+            assert_eq!(plain[..done], quick[..done], "{N} lines, {width}");
+            down_pairs(&lines, length, &weights, (&mut quick, done));
+            assert_eq!(plain, quick, "{N} lines, {width}");
+        }
+        for width in [1, 7, 16, 37, 360] {
+            check::<8>(wide, width, &mut random);
+            check::<16>(wide, width, &mut random);
+            check::<24>(wide, width, &mut random);
+            check::<48>(wide, width, &mut random);
         }
     }
 
@@ -936,7 +1506,8 @@ mod tests {
         let (low, high) = bilinear.iter().fold((255u8, 0u8), |(low, high), value| {
             (low.min(*value), high.max(*value))
         });
-        assert!(high - low > 150, "{low}..{high}");
+        // (M6.951: 64 to 191 from the new pixels' middles; from the picture's ends on it went further.)
+        assert!(high - low > 100, "{low}..{high}");
 
         let flat = [200u8, 100, 50, 255].repeat(64 * 48);
         let rgb = render_rgb_filtered(&flat, (64, 48), (4, 2, 20, 10), (30, 14)).unwrap();

@@ -344,7 +344,7 @@ impl DiscCraftApp {
             let _ = ui
                 .check(&mut draft.with_menu, tl!("Make the disc's menu a menu too"))
                 .tip(tl!(
-                    "The first menu the disc shows becomes a motion menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further."
+                    "The first menu the disc shows becomes a menu with a button for each of its buttons that plays something, at the same place, linked to the timelines of what it plays. A draft to arrange further."
                 ));
             ui.add_space(crate::theme::TIGHT_GAP);
             ui.small(tl!(

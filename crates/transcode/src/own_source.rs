@@ -33,6 +33,42 @@ const MOST_SETUP: u32 = 1 << 20;
 /// The largest coded frame read from an Ogg file (its packets may span any number of pages).
 const MOST_PACKET: u64 = 64 << 20;
 
+/// `reader` read from its start on, as a file is (M6.991).
+pub(crate) struct Walk {
+    reader: SharedReader,
+    at: u64,
+}
+
+impl Walk {
+    pub(crate) fn new(reader: SharedReader) -> Self {
+        Self { reader, at: 0 }
+    }
+}
+
+impl io::Read for Walk {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.reader.len().saturating_sub(self.at);
+        let count = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        if let Some(buf) = buf.get_mut(..count).filter(|buf| !buf.is_empty()) {
+            self.reader.read_at(self.at, buf)?;
+        }
+        self.at = self.at.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
+impl io::Seek for Walk {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let at = match to {
+            io::SeekFrom::Start(at) => Some(at),
+            io::SeekFrom::Current(by) => self.at.checked_add_signed(by),
+            io::SeekFrom::End(by) => self.reader.len().checked_add_signed(by),
+        };
+        self.at = at.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
+}
+
 /// Where a file's coded frames are.
 enum Frames {
     /// An AVI stream's chunks: where each one's data is and its length (0: the frame before it repeated).

@@ -64,7 +64,7 @@ impl UserStyles {
         Self { styles, unread }
     }
 
-    fn save(&self) -> Result<(), String> {
+    pub(crate) fn save(&self) -> Result<(), String> {
         let path = styles_path().ok_or_else(|| "no library folder".to_string())?;
         self.save_to(&path)
     }

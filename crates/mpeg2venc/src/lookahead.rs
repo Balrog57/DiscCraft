@@ -5,11 +5,13 @@
 //! pictures' error weighed less (they are quantised coarser and nothing is predicted from them). The cheapest
 //! choice wins; the decision depends on the source pictures only, so both passes of a two-pass encode take the same.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rayon::prelude::*;
 
 use crate::Frame420;
+use crate::pixels;
 
 /// The small copies are at most this wide (a DVD's halved, an HD picture's quartered).
 const SMALL_WIDTH: usize = 480;
@@ -43,34 +45,48 @@ const MOST_REACH: i32 = 16;
 pub(crate) struct Small {
     width: usize,
     height: usize,
+    /// How many of the frame's samples across and down one of these is.
+    factor: usize,
     luma: Vec<u8>,
     intra: Vec<u32>,
+    /// M6.920: the search from the frame before it ([`Small::after`]), which a scene's start, a scan and the choice of
+    /// B pictures all need.
+    from_previous: Option<Motion>,
 }
 
 impl Small {
+    /// M6.920: the small copy of `frame`, and its motion from `previous`, the frame right before it.
+    pub(crate) fn after(previous: Option<&Small>, frame: &Frame420) -> Self {
+        let mut small = Self::of(frame);
+        small.from_previous = previous
+            .filter(|previous| small.is_as_large_as(previous))
+            .map(|previous| motion(&small, previous, reach(1)));
+        small
+    }
+
+    fn is_as_large_as(&self, other: &Small) -> bool {
+        (self.width, self.height) == (other.width, other.height)
+    }
+
     pub(crate) fn of(frame: &Frame420) -> Self {
         let (width, height) = (usize::from(frame.width), usize::from(frame.height));
         let factor = width.div_ceil(SMALL_WIDTH).max(1);
         let (small_width, small_height) = (width / factor, height / factor);
-        let area = (factor * factor) as u32;
-        let mut luma = Vec::with_capacity(small_width * small_height);
-        for row in 0..small_height {
-            for col in 0..small_width {
-                let mut sum = 0u32;
-                for y in row * factor..(row + 1) * factor {
-                    let start = y * width + col * factor;
-                    if let Some(samples) = frame.y.get(start..start + factor) {
-                        sum += samples.iter().map(|&v| u32::from(v)).sum::<u32>();
-                    }
-                }
-                luma.push(u8::try_from((sum + area / 2) / area).unwrap_or(u8::MAX));
-            }
-        }
+        let size = (small_width, small_height);
+        let luma = match factor {
+            1 => shrink::<1>(&frame.y, width, size),
+            2 => shrink::<2>(&frame.y, width, size),
+            3 => shrink::<3>(&frame.y, width, size),
+            4 => shrink::<4>(&frame.y, width, size),
+            _ => shrink_by(factor, &frame.y, width, size),
+        };
         let mut small = Self {
             width: small_width,
             height: small_height,
+            factor,
             luma,
             intra: Vec::new(),
+            from_previous: None,
         };
         small.intra = small.blocks().map(|at| small.intra_at(at)).collect();
         small
@@ -87,13 +103,13 @@ impl Small {
     }
 
     /// The block's row `row` at `(x, y)`, when the whole block is inside the picture.
-    fn row(&self, (x, y): (i32, i32), row: usize) -> Option<&[u8]> {
+    #[inline(always)]
+    fn row(&self, (x, y): (i32, i32), row: usize) -> Option<&[u8; BLOCK]> {
         let (x, y) = (usize::try_from(x).ok()?, usize::try_from(y).ok()?);
         if x + BLOCK > self.width || y + BLOCK > self.height {
             return None;
         }
-        let start = (y + row) * self.width + x;
-        self.luma.get(start..start + BLOCK)
+        pixels::run(&self.luma, (y + row) * self.width + x)
     }
 
     fn blocks(&self) -> impl Iterator<Item = (i32, i32)> + use<> {
@@ -120,18 +136,65 @@ impl Small {
     }
 
     fn intra_at(&self, at: (i32, i32)) -> u32 {
-        let rows: Vec<&[u8]> = (0..BLOCK).filter_map(|row| self.row(at, row)).collect();
-        let sum: u32 = rows
-            .iter()
-            .flat_map(|row| row.iter())
-            .map(|&v| u32::from(v))
-            .sum();
-        let mean = sum / (BLOCK * BLOCK) as u32;
-        rows.iter()
-            .flat_map(|row| row.iter())
-            .map(|&v| u32::from(v).abs_diff(mean))
-            .sum()
+        let against = |level: u8| -> u32 {
+            (0..BLOCK)
+                .filter_map(|row| self.row(at, row))
+                .map(|row| pixels::sad(row, &[level; BLOCK]))
+                .sum()
+        };
+        // The mean of samples is one of their values.
+        against((against(0) / (BLOCK * BLOCK) as u32) as u8)
     }
+}
+
+/// `plane`'s first `height` times `F` rows (`width` samples each) as `height` rows of `small_width` samples, each the
+/// mean of a square of `F` by `F`.
+fn shrink<const F: usize>(
+    plane: &[u8],
+    width: usize,
+    (small_width, height): (usize, usize),
+) -> Vec<u8> {
+    let mut small = Vec::with_capacity(small_width * height);
+    let area = (F * F) as u32;
+    let mut sums = vec![0u16; small_width];
+    for rows in plane.chunks_exact((width * F).max(1)).take(height) {
+        sums.fill(0);
+        for row in rows.chunks_exact(width.max(1)) {
+            for (sum, samples) in sums.iter_mut().zip(row.as_chunks::<F>().0) {
+                // At most 4 by 4 samples.
+                *sum += samples.iter().map(|&v| u16::from(v)).sum::<u16>();
+            }
+        }
+        small.extend(
+            sums.iter()
+                .map(|&sum| ((u32::from(sum) + area / 2) / area) as u8),
+        );
+    }
+    small
+}
+
+/// [`shrink`] by any factor.
+fn shrink_by(
+    factor: usize,
+    plane: &[u8],
+    width: usize,
+    (small_width, height): (usize, usize),
+) -> Vec<u8> {
+    let area = (factor * factor) as u32;
+    let mut small = Vec::with_capacity(small_width * height);
+    for row in 0..height {
+        for col in 0..small_width {
+            let mut sum = 0u32;
+            for y in row * factor..(row + 1) * factor {
+                let start = y * width + col * factor;
+                if let Some(samples) = plane.get(start..start + factor) {
+                    sum += samples.iter().map(|&v| u32::from(v)).sum::<u32>();
+                }
+            }
+            small.push(u8::try_from((sum + area / 2) / area).unwrap_or(u8::MAX));
+        }
+    }
+    small
 }
 
 /// The block at `at` of `current` against `reference` moved by `vector`: its sum of absolute differences.
@@ -141,11 +204,7 @@ fn sad(current: &Small, reference: &Small, at: (i32, i32), vector: (i32, i32)) -
         return (0..BLOCK)
             .map(
                 |row| match (current.row(at, row), reference.row(moved, row)) {
-                    (Some(a), Some(b)) => a
-                        .iter()
-                        .zip(b)
-                        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
-                        .sum(),
+                    (Some(a), Some(b)) => pixels::sad(a, b),
                     _ => 0,
                 },
             )
@@ -180,13 +239,7 @@ fn sad_both(
                     past.row(from_past, row),
                     future.row(from_future, row),
                 ) {
-                    (Some(c), Some(a), Some(b)) => c
-                        .iter()
-                        .zip(a.iter().zip(b))
-                        .map(|(&c, (&a, &b))| {
-                            u32::from(c).abs_diff((u32::from(a) + u32::from(b)).div_ceil(2))
-                        })
-                        .sum(),
+                    (Some(c), Some(a), Some(b)) => pixels::sad(c, &pixels::average(a, b)),
                     _ => 0,
                 }
             })
@@ -243,6 +296,126 @@ fn motion(current: &Small, reference: &Small, reach: i32) -> Motion {
     found
 }
 
+/// M6.952: how many frames after an I or P picture are looked at for what is predicted from it ([`Weights`]). Measured on
+/// the DVDs of seven clips at 4 and 7 Mbit/s: 15 gained 0.02 VMAF more than 8, 12 as much as 15.
+pub(crate) const FOLLOWED: usize = 12;
+
+/// M6.952: a block's quantiser scale goes by this power of what the pictures after it take from it and it holds itself,
+/// over what it holds. (The square root gained the same on the mean of the clips, and less on running water.)
+const WEIGHT_POWER: f64 = 1.0 / 3.0;
+
+/// M6.952: what a picture after it holds counts this much (many are B pictures, quantised coarser, and nothing is
+/// predicted from them).
+const FOLLOWER_SHARE: f64 = 0.8;
+
+/// M6.952: a block holds at least this much (a mean difference of one level from its mean): a flat one is not made ever
+/// finer for the noise after it.
+const LEAST_HELD: f64 = (BLOCK * BLOCK) as f64;
+
+/// M6.952: a block that holds less than this (a mean difference of two levels from its mean) is never quantised coarser
+/// than the picture: the steps of a sky's slopes show, and it costs little.
+const FLAT_HELD: u32 = 2 * (BLOCK * BLOCK) as u32;
+
+/// M6.952: how much finer or coarser than the picture each block of an I or P picture is quantised, from how much of the
+/// pictures after it is predicted from it: what stands still or moves as a whole is seen again in all of them, and its
+/// errors with it, while bits spent on a block that is gone in the next picture (running water, what something is about
+/// to cover) are seen once. What each frame holds (its blocks' distance from their means, as [`Small`] has them) is
+/// followed back along the frames' motion, less at each step by what the motion does not explain.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Weights {
+    /// Each block's factor of the quantiser scale, row by row; about 1 on average (of the logarithms).
+    factors: Vec<f32>,
+    /// Blocks a row.
+    cols: usize,
+    /// A block's side in the frame's samples.
+    side: usize,
+}
+
+impl Weights {
+    /// `picture`'s, from the frames right after it in display order, each with its motion from the one before
+    /// ([`Small::after`]); `None` without any, or when one is of another size or has no motion.
+    pub(crate) fn of(picture: &Small, after: &[&Small]) -> Option<Self> {
+        let (cols, rows) = (picture.width / BLOCK, picture.height / BLOCK);
+        if after.is_empty() || cols == 0 || rows == 0 {
+            return None;
+        }
+        // What the frames after the one at hand take from each of its blocks.
+        let mut taken = vec![0.0_f64; cols * rows];
+        for frame in after.iter().rev() {
+            if !frame.is_as_large_as(picture) {
+                return None;
+            }
+            let mut before = vec![0.0_f64; cols * rows];
+            let blocks = frame.from_previous.as_ref()?.iter().zip(&frame.intra);
+            for ((at, (&(vector, error), &held)), &passed) in frame.blocks().zip(blocks).zip(&taken)
+            {
+                let held = f64::from(held);
+                let explained = 1.0 - f64::from(error) / held.max(1.0);
+                let share = (FOLLOWER_SHARE * held + passed) * explained;
+                if share > 0.0 {
+                    picture.lay(at, vector, share, &mut before);
+                }
+            }
+            taken = before;
+        }
+        let logarithms: Vec<f64> = taken
+            .iter()
+            .zip(&picture.intra)
+            .map(|(taken, &held)| -(1.0 + taken / f64::from(held).max(LEAST_HELD)).log2())
+            .collect();
+        let mean = logarithms.iter().sum::<f64>() / logarithms.len().max(1) as f64;
+        Some(Self {
+            factors: logarithms
+                .iter()
+                .zip(&picture.intra)
+                .map(|(value, &held)| {
+                    let factor = ((value - mean) * WEIGHT_POWER).exp2() as f32;
+                    if held < FLAT_HELD {
+                        factor.min(1.0)
+                    } else {
+                        factor
+                    }
+                })
+                .collect(),
+            cols,
+            side: BLOCK * picture.factor,
+        })
+    }
+
+    /// The factor of the macroblock whose first sample is at `(x, y)` of the frame.
+    pub(crate) fn of_macroblock(&self, (x, y): (usize, usize)) -> f64 {
+        let side = self.side.max(1);
+        let col = ((x + 8) / side).min(self.cols.saturating_sub(1));
+        let row = (y + 8) / side;
+        self.factors
+            .get(row * self.cols + col)
+            .map_or(1.0, |&factor| f64::from(factor))
+    }
+}
+
+impl Small {
+    /// Lays `share` on the blocks of `sums` that the block at `at`, moved by `vector`, covers, each its part.
+    fn lay(&self, at: (i32, i32), vector: (i32, i32), share: f64, sums: &mut [f64]) {
+        let cols = self.width / BLOCK;
+        let place = |position: i32, blocks: usize| {
+            let last = blocks.saturating_sub(1) * BLOCK;
+            let position = usize::try_from(position).unwrap_or(0).min(last);
+            (position / BLOCK, position % BLOCK)
+        };
+        let (col, right) = place(at.0.saturating_add(vector.0), cols);
+        let (row, down) = place(at.1.saturating_add(vector.1), self.height / BLOCK);
+        for (row, tall) in [(row, BLOCK - down), (row + 1, down)] {
+            for (col, wide) in [(col, BLOCK - right), (col + 1, right)] {
+                if tall * wide > 0
+                    && let Some(sum) = sums.get_mut(row * cols + col)
+                {
+                    *sum += share * (tall * wide) as f64 / (BLOCK * BLOCK) as f64;
+                }
+            }
+        }
+    }
+}
+
 fn reach(distance: usize) -> i32 {
     (REACH_PER_PICTURE * i32::try_from(distance).unwrap_or(i32::MAX)).min(MOST_REACH)
 }
@@ -251,12 +424,29 @@ fn reach(distance: usize) -> i32 {
 /// choices need, each done once.
 struct Searches<'a> {
     pictures: Vec<&'a Small>,
-    found: HashMap<(usize, usize), Motion>,
+    found: HashMap<(usize, usize), Cow<'a, Motion>>,
 }
 
-impl Searches<'_> {
+impl<'a> Searches<'a> {
+    /// The searches `needed` (each the picture looked at and its reference) among `pictures`, which follow one another
+    /// in display order: the one from the picture before is done already when the picture has it ([`Small::after`]).
+    fn of(pictures: Vec<&'a Small>, needed: Vec<(usize, usize)>) -> Self {
+        let found = needed
+            .into_par_iter()
+            .filter_map(|(current, reference)| {
+                let (picture, from) = (*pictures.get(current)?, *pictures.get(reference)?);
+                let found = match &picture.from_previous {
+                    Some(found) if reference + 1 == current => Cow::Borrowed(found),
+                    _ => Cow::Owned(motion(picture, from, reach(current.abs_diff(reference)))),
+                };
+                Some(((current, reference), found))
+            })
+            .collect();
+        Self { pictures, found }
+    }
+
     fn motion(&self, current: usize, reference: usize) -> Option<&Motion> {
-        self.found.get(&(current, reference))
+        self.found.get(&(current, reference)).map(AsRef::as_ref)
     }
 
     /// A P picture's cost: each block's error from its reference, or its own when that is less.
@@ -338,15 +528,16 @@ fn pairs(count: usize, pictures: usize) -> Vec<(usize, usize)> {
 /// pictures, cost the least. Ties go to more B pictures.
 #[cfg(test)]
 pub(crate) fn b_pictures(reference: &Small, waiting: &[&Small]) -> usize {
-    plan(reference, waiting).0
+    plan(reference, waiting, waiting.len()).0
 }
 
-/// How many of `waiting` (in display order, after the reference `reference`) to code as B pictures before the next
+/// How many of `waiting` (in display order, right after the reference `reference`) to code as B pictures before the next
 /// P picture: the choice of 0 to `waiting.len() - 1` whose pictures, each choice's P picture and then the rest as P
 /// pictures, cost the least (ties go to more B pictures). With it, what each picture of the chosen group costs as it
-/// is coded (M6.740), in display order: its B pictures' error from their references, then its P picture's.
-pub(crate) fn plan(reference: &Small, waiting: &[&Small]) -> (usize, Vec<f64>) {
-    let most = waiting.len().saturating_sub(1);
+/// is coded (M6.740), in display order: its B pictures' error from their references, then its P picture's. M6.889: the
+/// chosen group, its P picture counted, is no larger than `room`.
+pub(crate) fn plan(reference: &Small, waiting: &[&Small], room: usize) -> (usize, Vec<f64>) {
+    let most = waiting.len().min(room).saturating_sub(1);
     let pictures: Vec<&Small> = std::iter::once(reference)
         .chain(waiting.iter().copied())
         .collect();
@@ -355,15 +546,7 @@ pub(crate) fn plan(reference: &Small, waiting: &[&Small]) -> (usize, Vec<f64>) {
         .collect();
     needed.sort_unstable();
     needed.dedup();
-    let found = needed
-        .into_par_iter()
-        .filter_map(|(current, reference)| {
-            let (picture, from) = (pictures.get(current)?, pictures.get(reference)?);
-            let found = motion(picture, from, reach(current.abs_diff(reference)));
-            Some(((current, reference), found))
-        })
-        .collect();
-    let searches = Searches { pictures, found };
+    let searches = Searches::of(pictures, needed);
     let mut best = (most, f64::INFINITY);
     for count in (0..=most).rev() {
         let cost = searches.choice_cost(count);
@@ -390,18 +573,7 @@ pub(crate) fn b_costs(past: &Small, future: &Small, pictures: &[&Small]) -> Vec<
     let needed: Vec<(usize, usize)> = (1..anchor)
         .flat_map(|picture| [(picture, 0), (picture, anchor)])
         .collect();
-    let found = needed
-        .into_par_iter()
-        .filter_map(|(current, reference)| {
-            let (picture, from) = (all.get(current)?, all.get(reference)?);
-            let found = motion(picture, from, reach(current.abs_diff(reference)));
-            Some(((current, reference), found))
-        })
-        .collect();
-    let searches = Searches {
-        pictures: all,
-        found,
-    };
+    let searches = Searches::of(all, needed);
     (1..anchor)
         .map(|picture| searches.b_cost(picture, (0, anchor)))
         .collect()
@@ -430,20 +602,16 @@ impl Small {
     /// reference): each inner block's error at its best vector, or its own cost when that is less. A picture of
     /// another size than `previous` costs as on its own.
     pub(crate) fn inter_cost(&self, previous: &Small) -> f64 {
-        if (self.width, self.height) != (previous.width, previous.height) {
+        if !self.is_as_large_as(previous) {
             return self.intra_cost();
         }
-        let searches = Searches {
-            pictures: vec![previous, self],
-            found: HashMap::from([((1, 0), motion(self, previous, reach(1)))]),
-        };
-        searches.p_cost(1, 0)
+        Searches::of(vec![previous, self], vec![(1, 0)]).p_cost(1, 0)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Small, b_costs, b_pictures, plan};
+    use super::{Small, Weights, b_costs, b_pictures, plan};
     use crate::Frame420;
 
     /// A smoothly textured picture moved `shift` pixels to the right.
@@ -464,6 +632,65 @@ mod tests {
             cb: vec![128; w * h / 4],
             cr: vec![128; w * h / 4],
         }
+    }
+
+    /// M6.952: what the next pictures take from a block makes it finer: the left part of a picture stands still, the one
+    /// beside it moves 8 pixels to the right every frame, the third is another one in each, and so is the flat strip at
+    /// the bottom, which still is not coarser than the picture.
+    #[test]
+    fn what_the_next_pictures_take_is_weighed() {
+        let (w, h) = (720_usize, 480_usize);
+        let noise = |x: usize, y: usize, t: usize| {
+            let mut n = (x as u32 / 8).wrapping_mul(0x9E37_79B1)
+                ^ (y as u32 / 8).wrapping_mul(0x85EB_CA77)
+                ^ (t as u32).wrapping_mul(0xC2B2_AE3D);
+            n = (n ^ (n >> 15)).wrapping_mul(0x2C1B_3C6D);
+            (n ^ (n >> 13)) % 81
+        };
+        let frame = |t: usize| Frame420 {
+            width: w as u16,
+            height: h as u16,
+            y: (0..w * h)
+                .map(|at| (at % w, at / w))
+                .map(|(x, y)| match (x, y) {
+                    (_, 384..) => 60 + (noise(x, y, t + 1) % 2) as u8,
+                    (..240, _) => 80 + noise(x, y, 0) as u8,
+                    (240..480, _) => 80 + noise(x + 800 - 8 * t, y, 0) as u8,
+                    _ => 80 + noise(x, y, t + 1) as u8,
+                })
+                .collect(),
+            cb: vec![128; w * h / 4],
+            cr: vec![128; w * h / 4],
+        };
+        let mut looks = vec![Small::of(&frame(0))];
+        for t in 1..=12 {
+            let look = Small::after(looks.last(), &frame(t));
+            looks.push(look);
+        }
+        let (picture, after) = looks.split_first().unwrap();
+        let after: Vec<&Small> = after.iter().collect();
+        let weights = Weights::of(picture, &after).unwrap();
+        let factor = |x: usize, y: usize| weights.of_macroblock((x, y));
+        for y in [64, 160, 304] {
+            assert!(factor(96, y) < 0.85, "still: {}", factor(96, y));
+            assert!(factor(304, y) < 0.85, "moving: {}", factor(304, y));
+            assert!(factor(608, y) > 1.1, "new: {}", factor(608, y));
+        }
+        assert!(factor(96, 448) <= 1.0, "flat: {}", factor(96, 448));
+        // Fewer frames after it tell less, and none nothing.
+        let next = Weights::of(picture, after.get(..1).unwrap()).unwrap();
+        assert!(next.of_macroblock((96, 160)) > factor(96, 160));
+        assert_eq!(Weights::of(picture, &[]), None);
+        // A frame that was not searched, or is of another size, cannot be followed.
+        assert_eq!(Weights::of(picture, &[picture]), None);
+        let large = Small::of(&Frame420 {
+            width: 1920,
+            height: 1088,
+            y: vec![90; 1920 * 1088],
+            cb: vec![128; 960 * 544],
+            cr: vec![128; 960 * 544],
+        });
+        assert_eq!(Weights::of(&large, &after), None);
     }
 
     #[test]
@@ -537,7 +764,7 @@ mod tests {
             .collect();
         let group = |frames: &[Small]| {
             let waiting: Vec<&Small> = frames.iter().skip(1).collect();
-            plan(&frames[0], &waiting)
+            plan(&frames[0], &waiting, waiting.len())
         };
         let (count, quiet) = group(&still);
         assert_eq!(quiet.len(), count + 1);

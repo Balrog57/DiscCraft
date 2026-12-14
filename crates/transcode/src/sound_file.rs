@@ -51,9 +51,9 @@ pub(crate) fn open(
     head: &[u8],
 ) -> Option<Arc<dyn MediaSource>> {
     let ext = path.extension().and_then(|ext| ext.to_str());
-    // M6.825: MP3 (or MP2) in a WAV file, read as the file of it that the WAV holds.
-    if let Some(mpeg) = crate::own_sound::mpeg_in_wave(reader, head) {
-        return SoundFile::open(name, Held::Part(Arc::new(mpeg), "mp3"))
+    // M6.825: MP3 (or MP2) in a WAV file, M6.961: or Dolby Digital, read as the file of it that the WAV holds.
+    if let Some((stream, extension)) = crate::own_sound::stream_in_wave(reader, head) {
+        return SoundFile::open(name, Held::Part(Arc::new(stream), extension))
             .ok()
             .map(|sound| Arc::new(sound) as Arc<dyn MediaSource>);
     }
@@ -107,6 +107,26 @@ impl Held {
             Self::Part(part, ext) => {
                 let source = crate::own_source::Shared(part.clone());
                 Decoder::open(source, Some(ext), &DecodeOptions::default()).map_err(decode_error)
+            }
+        }
+    }
+
+    /// What its Dolby Digital frames say.
+    fn dolby_digital(&self) -> Option<crate::raw_ac3::Told> {
+        match self {
+            Self::File(path, _) => crate::raw_ac3::told(path),
+            Self::Part(part, _) => {
+                crate::raw_ac3::told_in(crate::own_source::Walk::new(part.clone()), part.len())
+            }
+        }
+    }
+
+    /// Whether its MPEG audio goes from mono to stereo, or back.
+    fn has_mono_and_stereo(&self) -> bool {
+        match self {
+            Self::File(path, _) => crate::raw_mpa::file_has_both(path),
+            Self::Part(part, _) => {
+                crate::raw_mpa::has_both(crate::own_source::Walk::new(part.clone()), part.len())
             }
         }
     }
@@ -186,8 +206,7 @@ impl SoundFile {
         let mut changes = Vec::new();
         // M6.853: a Dolby Digital file with stereo and 5.1 one after the other has the most channels any of it does.
         if sound.container == Container::Ac3
-            && let Held::File(path, _) = &held
-            && let Some(told) = crate::raw_ac3::told(path).filter(|told| told.layouts.len() > 1)
+            && let Some(told) = held.dolby_digital().filter(|told| told.layouts.len() > 1)
         {
             let all = widest(&told.layouts);
             channels = all.len();
@@ -196,6 +215,10 @@ impl SoundFile {
                 .iter()
                 .map(|(from, speakers)| (*from, Mix::between(speakers, &all)))
                 .collect();
+        }
+        // M6.991: MPEG audio with mono and stereo one after the other.
+        if sound.container == Container::MpegAudio && channels == 1 && held.has_mono_and_stereo() {
+            channels = 2;
         }
         if sound.sample_rate == 0 || channels == 0 || channels > MAX_CHANNELS {
             return Err(MediaError::Unsupported(format!(
@@ -283,7 +306,8 @@ impl SoundFile {
 }
 
 impl SoundFile {
-    /// The channels of the decoded `block`, which starts at the frame `at`, as the file's (M6.853).
+    /// The channels of the decoded `block`, which starts at the frame `at`, as the file's (M6.853; M6.991: of MPEG audio each
+    /// block says itself how many it has).
     fn fitted(&self, at: u64, block: craft_audio::AudioBuffer) -> Vec<Vec<f32>> {
         let part = self
             .changes
@@ -292,6 +316,11 @@ impl SoundFile {
             .and_then(|part| self.changes.get(part));
         match part {
             Some((_, mix)) => mix.planar(&block.channels, block.frames()),
+            None if matches!((block.channels.len(), self.channels), (1, 2) | (2, 1)) => {
+                let usual = crate::speakers::usual;
+                Mix::between(&usual(block.channels.len()), &usual(self.channels))
+                    .planar(&block.channels, block.frames())
+            }
             None => block.channels,
         }
     }

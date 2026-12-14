@@ -22,6 +22,6 @@ pub use cmd::{
     set_gprm, set_hl_btnn, set_tmp_pml,
 };
 pub use compile::{
-    ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MenuNav, NavError, TitleNav, compile,
-    counted_loop_to_program,
+    ChapterPlaylistNav, CompiledNav, HiddenKind, HiddenPgc, MAX_PGC_COMMANDS, MenuNav, NavError,
+    TitleNav, compile, counted_loop_to_program,
 };

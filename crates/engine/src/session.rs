@@ -1,7 +1,7 @@
-use crate::CommandResult;
 use crate::commands::Preview;
 use crate::commands::find_command;
-use disccraft_project::{Project, Severity, has_errors, load, save as project_save};
+use crate::{CommandResult, CommandSpec};
+use disccraft_project::{Project, ProjectError, Severity, has_errors, load, save as project_save};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -45,8 +45,8 @@ pub struct Session {
     /// The language of the words DiscCraft makes up for the project (M6.433), kept on every project the session
     /// holds (an undo brings back a snapshot taken before the language changed).
     words: disccraft_project::Words,
-    /// The files that came beside the project file when it was saved (M6.886): where each was, and where it is now.
-    brought: Vec<(PathBuf, PathBuf)>,
+    /// The files made for the project before it had a file (M6.886, M6.968).
+    own_files: crate::own_files::OwnFiles,
     /// An undo group open ([`Session::begin_undo_group`], M6.697): what changes while it is open is one step.
     group: Option<UndoGroup>,
 }
@@ -79,8 +79,26 @@ impl Session {
     }
 
     /// Opens a project file.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read or is no project this version reads: which file, and what is wrong with it (M6.995; the
+    /// JSON reader's error alone named neither).
     pub fn open(path: &Path) -> Result<Self, String> {
-        let project = load(path).map_err(|error| error.to_string())?;
+        let project = load(path).map_err(|error| {
+            let file = path.display();
+            match error {
+                ProjectError::Json(_) | ProjectError::WrongFormat(_) => {
+                    format!("{file}: not a DiscCraft project, or a damaged one ({error})")
+                }
+                ProjectError::UnsupportedVersion(_) => {
+                    format!("{file}: saved by a newer version of DiscCraft ({error})")
+                }
+                // It names the file itself.
+                ProjectError::Io { .. } => error.to_string(),
+                _ => format!("{file}: {error}"),
+            }
+        })?;
         Ok(Self::of(project, Some(path.to_path_buf())))
     }
 
@@ -101,7 +119,7 @@ impl Session {
             redo_labels: Vec::new(),
             undo_details: Vec::new(),
             redo_details: Vec::new(),
-            brought: Vec::new(),
+            own_files: crate::own_files::OwnFiles::default(),
             words: disccraft_project::Words::default(),
             group: None,
         };
@@ -126,12 +144,11 @@ impl Session {
         };
 
         // M6.886: what was made for the project before it had a file (in the temporary folder) is kept beside it now.
-        let brought = crate::own_files::bring(&self.project, &target);
+        let brought = self.own_files.bring(&self.project, &target);
         let states = self.undo.iter_mut().chain(&mut self.redo);
         for project in states.chain(std::iter::once(&mut self.project)) {
             crate::own_files::point(project, &brought);
         }
-        self.brought.extend(brought);
         project_save(&self.project, &target).map_err(|error| error.to_string())?;
         // M6.636: saved elsewhere, the project takes its transcodes along.
         if let Some(old) = self.path.as_deref().filter(|old| *old != target) {
@@ -145,7 +162,58 @@ impl Session {
     /// The file to take in when the one at `path` was saved in another app: the project's own, when the app still has
     /// the one open that was made before the project had a file (M6.886), with what was saved in it.
     pub fn edited_outside(&self, path: &Path) -> PathBuf {
-        crate::own_files::edited_outside(&self.brought, path)
+        self.own_files.edited_outside(path)
+    }
+
+    /// Where the subtitles and the sound taken out of video files and discs go: `<project>.subtitles` beside the
+    /// project file; before it has one, a temporary folder of this session (M6.968).
+    pub fn subtitle_folder(&self) -> PathBuf {
+        self.own_files.subtitle_folder(self.path.as_deref())
+    }
+
+    /// Where the files made for the other apps go (a menu's PSD, an EffectCraft project, a picture of the Library):
+    /// `<project>.menus` beside the project file; before it has one, a temporary folder of this session (M6.968).
+    pub fn menu_folder(&self) -> PathBuf {
+        self.own_files.menu_folder(self.path.as_deref())
+    }
+
+    /// `file` in [`Session::menu_folder`] or [`Session::subtitle_folder`] is as DiscCraft made it: it goes with the
+    /// session's temporary folder. One another app saves there later stays.
+    pub fn made_file(&self, file: &Path) {
+        self.own_files.made(file);
+    }
+
+    /// `file` in [`Session::subtitle_folder`] is yet to be made: what there is of it goes with the session's temporary
+    /// folder, unless it is finished ([`Session::made_file`]) and another app saves it later.
+    pub(crate) fn making_file(&mut self, file: &Path) {
+        self.own_files.making(file);
+    }
+
+    /// Whether a file DiscCraft makes has the name of `file`, or will have it (M6.1018: [`Session::making_file`]).
+    pub(crate) fn has_file(&self, file: &Path) -> bool {
+        self.own_files.has(file)
+    }
+
+    /// Where the file made at `file` is for the project now (M6.1016): a save may have brought it beside the project.
+    pub(crate) fn place_of(&self, file: &Path) -> PathBuf {
+        let file = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
+        self.own_files.place_of(&file).to_path_buf()
+    }
+
+    /// The files the project saved last uses that could not be put beside it: they are in the temporary folder.
+    pub fn left_behind(&self) -> &[PathBuf] {
+        self.own_files.left_behind()
+    }
+
+    /// The project is the autosaved copy of a DiscCraft that did not end as it should: the temporary files made for
+    /// it are this session's now (M6.968).
+    pub fn adopt_files(&mut self) {
+        self.own_files.adopt(&self.project);
+    }
+
+    /// The temporary files made for the project go: DiscCraft quits, or another project takes its place.
+    pub fn release_files(&mut self) {
+        self.own_files = crate::own_files::OwnFiles::default();
     }
 
     /// Tells the media reader which composition each EffectCraft project asset shows, so that every use of the
@@ -167,9 +235,14 @@ impl Session {
 
     /// Executes a command by id.
     pub fn execute(&mut self, id: &str, params: &Value) -> CommandResult {
-        let Some(spec) = find_command(id) else {
-            return Err(format!("unknown command: {id}"));
-        };
+        match find_command(id) {
+            Some(spec) => self.execute_spec(spec, params),
+            None => Err(format!("unknown command: {id}")),
+        }
+    }
+
+    /// [`Session::execute`] of the command `spec`.
+    fn execute_spec(&mut self, spec: &CommandSpec, params: &Value) -> CommandResult {
         self.sync_compositions();
         self.project.words = self.words;
 
@@ -182,7 +255,7 @@ impl Session {
 
         if spec.journal {
             let snapshot = self.project.clone();
-            let result = (spec.run)(self, params);
+            let result = self.run_guarded(spec, params);
 
             match result {
                 Ok(value) => {
@@ -256,8 +329,25 @@ impl Session {
                 }
             }
         } else {
-            (spec.run)(self, params)
+            self.run_guarded(spec, params)
         }
+    }
+
+    /// Runs `spec`. M6.998: a fault in it (a reader of other programs' files that a damaged file leads astray) is its
+    /// error. Commands run in the window's own thread, so DiscCraft ended there, with the project as it was last saved.
+    fn run_guarded(&mut self, spec: &CommandSpec, params: &Value) -> CommandResult {
+        let run = std::panic::AssertUnwindSafe(|| (spec.run)(self, params));
+        std::panic::catch_unwind(run).unwrap_or_else(|fault| {
+            let what = fault
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| fault.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            Err(format!(
+                "{}: stopped by an internal error, the project is as it was before ({what})",
+                spec.id
+            ))
+        })
     }
 
     /// Opens an undo group (M6.697): the commands run until [`Session::end_undo_group`] that change the project make
@@ -432,6 +522,7 @@ impl Session {
         self.redo_details.clear();
         self.end_group_step();
         self.document = next_document();
+        self.release_files();
     }
 }
 
@@ -446,6 +537,44 @@ mod tests {
     use super::Session;
     use disccraft_project::{FrameRate, Link};
     use serde_json::{Map, Value};
+
+    /// M6.998: a command that panics reports it, the project and its history stay, and the next command runs.
+    #[test]
+    fn a_command_that_panics_is_an_error_and_changes_nothing() -> Result<(), String> {
+        fn change_and_panic(session: &mut Session, _: &Value) -> crate::CommandResult {
+            session.project.menus.clear();
+            panic!("a damaged file");
+        }
+        let mut session = Session::new();
+        let _ = session.execute("menu.create", &serde_json::json!({ "name": "Main" }))?;
+        let project = session.project.clone();
+        for journal in [true, false] {
+            let spec = crate::CommandSpec {
+                id: "test.panic",
+                label: "Panic",
+                menu: &[],
+                shortcut: None,
+                params: "",
+                enabled: |_| Ok(()),
+                run: if journal {
+                    change_and_panic
+                } else {
+                    |_, _| panic!("a damaged file")
+                },
+                journal,
+            };
+            let error = session.execute_spec(&spec, &Value::Null).err();
+            assert!(
+                error.is_some_and(|e| e.contains("test.panic") && e.contains("a damaged file")),
+                "{journal}"
+            );
+            assert!(session.project == project, "{journal}");
+            assert_eq!(session.undo_labels().len(), 1);
+        }
+        session.undo()?;
+        assert!(session.project.menus.is_empty());
+        Ok(())
+    }
 
     /// M6.530: a step can be named after it is done; the name goes with the step through undo and redo, and a new
     /// step starts without one.

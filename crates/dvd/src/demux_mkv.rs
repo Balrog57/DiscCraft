@@ -573,7 +573,6 @@ impl H264Samples {
     ///
     /// When it cannot be read, or the file is no longer what was indexed.
     pub fn read(&self, file: &mut fs::File, unit: usize) -> std::io::Result<Vec<u8>> {
-        use std::io::{Read, Seek, SeekFrom};
         let changed = || std::io::Error::other(format!("{} has changed", self.path.display()));
         let (Some(place), Some(wanted)) = (self.samples.get(unit), self.units.get(unit)) else {
             return Err(std::io::Error::new(
@@ -593,9 +592,7 @@ impl H264Samples {
             sps: None,
         };
         let mut read = |(offset, len): (u64, u32), keyframe| {
-            file.seek(SeekFrom::Start(offset))?;
-            let mut sample = vec![0u8; len as usize];
-            file.read_exact(&mut sample)?;
+            let sample = disccraft_transcode::hd::read_unit(file, offset, len)?;
             annex_b_with(&sample, &config, &self.parameter_sets, keyframe).ok_or_else(changed)
         };
         let mut bytes = read(place.first, wanted.keyframe)?;

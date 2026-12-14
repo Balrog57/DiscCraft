@@ -3972,6 +3972,7 @@ name = "disccraft"
 version = "0.1.0"
 dependencies = [
  "craft-update",
+ "disccraft-platform",
  "disccraft-ui-egui",
  "eframe",
  "mimalloc",
@@ -4006,6 +4007,7 @@ dependencies = [
 name = "disccraft-bd"
 version = "0.1.0"
 dependencies = [
+ "craft-video",
  "disccraft-bdmv",
  "disccraft-dvd",
  "disccraft-m2tsmux",
@@ -4017,6 +4019,7 @@ dependencies = [
  "disccraft-test-support",
  "disccraft-transcode",
  "disccraft-vm",
+ "png 0.18.1",
  "thiserror 2.0.21",
 ]
 
@@ -4036,6 +4039,7 @@ dependencies = [
  "disccraft-ddp",
  "disccraft-dvd",
  "disccraft-ifo",
+ "disccraft-mpeg2venc",
  "disccraft-project",
  "disccraft-spu",
  "disccraft-test-support",
@@ -4051,6 +4055,7 @@ version = "0.1.0"
 dependencies = [
  "disccraft-dvd",
  "disccraft-menu",
+ "disccraft-mpeg2venc",
  "disccraft-nav",
  "disccraft-project",
  "disccraft-test-support",
@@ -4152,6 +4157,7 @@ dependencies = [
 name = "disccraft-film"
 version = "0.1.0"
 dependencies = [
+ "disccraft-test-support",
  "filmcraft-format",
  "filmcraft-project 0.21.1",
  "filmcraft-time 0.21.1",
@@ -4207,6 +4213,7 @@ dependencies = [
 name = "disccraft-motion"
 version = "0.1.0"
 dependencies = [
+ "disccraft-test-support",
  "effectcraft-engine",
  "effectcraft-host",
  "serde_json",
@@ -4253,6 +4260,7 @@ dependencies = [
  "photocraft-io",
  "photocraft-raster",
  "photocraft-text",
+ "png 0.18.1",
  "resvg",
  "thiserror 2.0.21",
 ]
@@ -4342,6 +4350,7 @@ dependencies = [
  "filmcraft-time 0.21.1",
  "miniz_oxide 0.8.9",
  "png 0.18.1",
+ "pulp",
  "rayon",
  "thiserror 2.0.21",
 ]

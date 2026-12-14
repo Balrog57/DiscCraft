@@ -1,7 +1,8 @@
 //! M6.847 check: H.264 that fits a Blu-ray title but is shown turned (a phone held upright: the matrix of an MP4's
 //! track, the projection of a Matroska's) is converted, turned, rather than put on the disc lying on its side; the same
-//! video not turned goes on as it is (ffmpeg makes the files and decodes the disc). Skipped when ffmpeg is not
-//! available.
+//! video not turned goes on as it is (ffmpeg makes the files and decodes the disc). M6.959: one that is shown mirrored
+//! (a phone's front camera), turned a quarter too or not, is mirrored: it had gone on the disc as it is coded, its
+//! writing backwards. Skipped when ffmpeg is not available.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -104,24 +105,66 @@ fn video_shown_turned_is_turned_on_the_disc() {
     let whole = (0, 1280);
     // As wide as 720 lines are high in a picture 9 wide and 16 high.
     let upright = (438, 842);
-    for (name, turn, across, expected) in [
-        ("plain.mp4", None, whole, [true, false, false, false]),
+    let plain = (&[][..], None);
+    let left = (&["-display_rotation:v", "90"][..], Some(BdMismatch::Turned));
+    let over = (
+        &["-display_rotation:v", "180"][..],
+        Some(BdMismatch::Turned),
+    );
+    let mirrored = Some(BdMismatch::Mirrored);
+    let across = (&["-display_hflip:v"][..], mirrored);
+    let down = (&["-display_vflip:v"][..], mirrored);
+    // Mirrored left to right and then turned: the upper left corner comes to be the lower right one.
+    let left_across = (
+        &["-display_rotation:v", "90", "-display_hflip:v"][..],
+        mirrored,
+    );
+    let left_down = (
+        &["-display_rotation:v", "90", "-display_vflip:v"][..],
+        mirrored,
+    );
+    for (name, (how, mismatch), across, expected) in [
+        ("plain.mp4", plain, whole, [true, false, false, false]),
         // Counter-clockwise: the upper left corner comes to be the lower left one.
-        ("left.mp4", Some("90"), upright, [false, false, true, false]),
-        ("over.mp4", Some("180"), whole, [false, false, false, true]),
-        ("left.mkv", Some("90"), upright, [false, false, true, false]),
-        ("over.mkv", Some("180"), whole, [false, false, false, true]),
+        ("left.mp4", left, upright, [false, false, true, false]),
+        ("over.mp4", over, whole, [false, false, false, true]),
+        ("left.mkv", left, upright, [false, false, true, false]),
+        ("over.mkv", over, whole, [false, false, false, true]),
+        ("across.mp4", across, whole, [false, true, false, false]),
+        ("down.mp4", down, whole, [false, false, true, false]),
+        (
+            "left-across.mp4",
+            left_across,
+            upright,
+            [false, false, false, true],
+        ),
+        (
+            "left-down.mp4",
+            left_down,
+            upright,
+            [true, false, false, false],
+        ),
+        ("across.mkv", across, whole, [false, true, false, false]),
+        ("down.mkv", down, whole, [false, false, true, false]),
+        (
+            "left-across.mkv",
+            left_across,
+            upright,
+            [false, false, false, true],
+        ),
+        (
+            "left-down.mkv",
+            left_down,
+            upright,
+            [true, false, false, false],
+        ),
     ] {
         let video = dir.path().join(name);
-        let mut arguments = turn.map_or_else(Vec::new, |turn| vec!["-display_rotation:v", turn]);
+        let mut arguments = how.to_vec();
         let (from, to) = (coded.to_string_lossy(), video.to_string_lossy());
         arguments.extend(["-i", &from, "-c", "copy", &to]);
         assert!(run(&ffmpeg, &arguments), "{name}");
-        assert_eq!(
-            bd_mismatch(&video, p720),
-            turn.map(|_| BdMismatch::Turned),
-            "{name}"
-        );
+        assert_eq!(bd_mismatch(&video, p720), mismatch, "{name}");
         let probe = disccraft_transcode::probe_video(&video).unwrap();
         let shown = (probe.width, probe.height, probe.wide);
         let on_its_side = across == upright;
@@ -134,6 +177,6 @@ fn video_shown_turned_is_turned_on_the_disc() {
         let out = dir.path().join(format!("{name}-disc"));
         let (found, encoded) = quarters(&ffmpeg, &video, &out, across);
         assert_eq!(found, expected, "{name}");
-        assert_eq!(encoded, turn.is_some(), "{name}");
+        assert_eq!(encoded, mismatch.is_some(), "{name}");
     }
 }

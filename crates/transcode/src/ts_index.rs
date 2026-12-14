@@ -51,7 +51,7 @@ fn kept() -> &'static Mutex<Kept> {
     KEPT_INDEXES.get_or_init(Mutex::default)
 }
 
-/// How many times a file was read through to make its index (for tests and logs).
+/// How many times a file was read through to make its index (for tests, in a process of their own, and logs).
 static SCANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The number of whole-file readings made so far in this process.
@@ -169,69 +169,4 @@ fn made(path: &Path) -> Option<(ReadSeekSource<fs::File>, Made)> {
         })
         .clone()?;
     Some((source, made))
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    use super::{open, scans};
-    use std::io::Write;
-
-    /// A transport stream of `packets` null packets (PID 0x1FFF): a file the scanner reads through.
-    fn null_stream(path: &std::path::Path, packets: usize) {
-        let mut file = std::fs::File::create(path).unwrap();
-        let mut packet = [0xFF_u8; 188];
-        packet[0] = 0x47;
-        packet[1] = 0x1F;
-        packet[2] = 0xFF;
-        packet[3] = 0x10;
-        for _ in 0..packets {
-            file.write_all(&packet).unwrap();
-        }
-    }
-
-    #[test]
-    fn a_file_is_read_through_once_until_it_changes() {
-        let dir = std::env::temp_dir().join(format!("disccraft-ts-index-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("nulls.ts");
-        null_stream(&path, 64);
-        let before = scans();
-        let first = open(&path).map(|(_, index)| index);
-        let again = open(&path).map(|(_, index)| index);
-        assert_eq!(scans() - before, 1);
-        // The same index, not another like it.
-        match (&first, &again) {
-            (Some(first), Some(again)) => assert!(std::sync::Arc::ptr_eq(first, again)),
-            (None, None) => {}
-            other => panic!("{other:?}"),
-        }
-        // Several threads asking at once share one reading of another file.
-        let other = dir.join("more.ts");
-        null_stream(&other, 128);
-        let before = scans();
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                let _ = scope.spawn(|| {
-                    let _ = open(&other);
-                });
-            }
-        });
-        assert_eq!(scans() - before, 1);
-        // A file that changed is read again.
-        null_stream(&path, 96);
-        let before = scans();
-        let _ = open(&path);
-        assert_eq!(scans() - before, 1);
-        // What is not there, and what is not such a stream, is no index (and asked again, not read again).
-        assert!(open(&dir.join("none.ts")).is_none());
-        let text = dir.join("text.ts");
-        std::fs::write(&text, b"not a transport stream at all").unwrap();
-        let before = scans();
-        assert!(open(&text).is_none());
-        assert!(open(&text).is_none());
-        assert_eq!(scans() - before, 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

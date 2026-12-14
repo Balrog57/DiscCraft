@@ -1,10 +1,12 @@
 //! Prepared elementary streams of every title, for multiplexers other than the DVD one (Blu-ray).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use disccraft_menu::subtitle::CueBitmap;
 use disccraft_project::{Project, Tick, Timeline, VideoStandard};
 use disccraft_psmux::es::{Ac3Stream, LpcmStream, VideoStream};
+use disccraft_psmux::mux::VideoBytes;
 
 use crate::cue_shown::{cue_colors, draw};
 use crate::source::{self, LoadedAudio, LoadedTitle};
@@ -19,15 +21,16 @@ pub enum TitleSource {
     Slideshow(u64),
 }
 
-/// One audio track of a title.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One audio track of a title. Its bytes are read from their file when they are asked for (M6.1051: every title's were in
+/// memory at once, 0.7 GB for an hour of stereo PCM).
+#[derive(Debug, Clone)]
 pub enum TitleAudio {
     /// AC-3 frames and the elementary stream bytes.
     Ac3 {
         /// Parsed frames (27 MHz time stamps).
         stream: Ac3Stream,
         /// Elementary stream bytes.
-        data: Vec<u8>,
+        data: Arc<dyn VideoBytes + Send + Sync>,
         /// ISO 639-1 language code, when set.
         language: Option<[u8; 2]>,
     },
@@ -36,14 +39,16 @@ pub enum TitleAudio {
         /// Parsed frames (27 MHz time stamps).
         stream: disccraft_psmux::es::DtsStream,
         /// Elementary stream bytes.
-        data: Vec<u8>,
+        data: Arc<dyn VideoBytes + Send + Sync>,
         /// ISO 639-1 language code, when set.
         language: Option<[u8; 2]>,
     },
-    /// LPCM samples (big-endian, 16-bit, 48 kHz).
+    /// LPCM samples.
     Lpcm {
-        /// Parsed samples.
+        /// What they are like (without them).
         stream: LpcmStream,
+        /// The samples: big-endian, one after another.
+        samples: Arc<dyn VideoBytes + Send + Sync>,
         /// ISO 639-1 language code, when set.
         language: Option<[u8; 2]>,
     },
@@ -77,14 +82,15 @@ pub struct SubtitleTrack {
 }
 
 /// Elementary streams of one title, in the DVD-compatible encoding (MPEG-2 video, LPCM / AC-3 audio).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TitleStreams {
     /// Where the title comes from.
     pub source: TitleSource,
     /// Parsed video (27 MHz time stamps).
     pub video: VideoStream,
-    /// Video elementary stream bytes.
-    pub video_data: Vec<u8>,
+    /// Video elementary stream bytes, read from their file when they are asked for (M6.1014: every title's were in
+    /// memory at once, a disc's worth of them). None of an HD title's.
+    pub video_data: Arc<dyn VideoBytes + Send + Sync>,
     /// Audio tracks in timeline order.
     pub audio: Vec<TitleAudio>,
     /// Chapter start offsets from the first picture, 27 MHz.
@@ -140,7 +146,7 @@ fn load_titles(
         let title = if timeline_video {
             let prepared = prepare::prepare_title(project, timeline, cache_dir, &budget, progress)?;
             let loaded = source::load_title(project, timeline, standard, &prepared)?;
-            let mut title = convert(source, loaded)?;
+            let mut title = convert(source, loaded);
             title.subtitles = subtitle_tracks(project, timeline, title.first_pts)?;
             title
         } else {
@@ -160,7 +166,7 @@ fn load_titles(
         };
         let loaded =
             load_slideshow_title(project, slideshow, project.settings.standard, &prepared)?;
-        let mut title = convert(TitleSource::Slideshow(id), loaded)?;
+        let mut title = convert(TitleSource::Slideshow(id), loaded);
         title.subtitles = slide_subtitles_sized(project, slideshow, &title, None)?;
         titles.push(title);
     }
@@ -179,28 +185,24 @@ pub fn load_timeline_for_hd(
     cache_dir: &Path,
 ) -> Result<TitleStreams, DvdError> {
     let prepared = prepare::prepare_title_sound(project, timeline, cache_dir)?;
-    convert(
+    Ok(convert(
         TitleSource::Timeline(timeline.id.0),
         source::load_title_without_video(project, timeline, project.settings.standard, &prepared)?,
-    )
+    ))
 }
 
-/// A loaded title as the Blu-ray build takes it: its SD video (none for an HD title's) read into memory.
-fn convert(source: TitleSource, loaded: LoadedTitle) -> Result<TitleStreams, DvdError> {
-    let video_data = loaded
-        .video_data
-        .bytes(0..loaded.video_data.len())
-        .map_err(|err| DvdError::Invalid(format!("video read error: {err}")))?;
-    Ok(TitleStreams {
+/// A loaded title as the Blu-ray build takes it.
+fn convert(source: TitleSource, loaded: LoadedTitle) -> TitleStreams {
+    TitleStreams {
         source,
         video: loaded.video,
-        video_data,
+        video_data: loaded.video_data.into(),
         audio: loaded.audio.into_iter().map(convert_audio).collect(),
         chapter_starts: loaded.cell_starts,
         first_pts: loaded.first_pts,
         wide: loaded.wide,
         subtitles: Vec::new(),
-    })
+    }
 }
 
 /// Parse and render every subtitle track of a timeline; cue times become 27 MHz presentation times.
@@ -632,7 +634,7 @@ fn convert_audio(audio: LoadedAudio) -> TitleAudio {
             language,
         } => TitleAudio::Ac3 {
             stream,
-            data,
+            data: data.shared(),
             language,
         },
         LoadedAudio::Dts {
@@ -641,10 +643,21 @@ fn convert_audio(audio: LoadedAudio) -> TitleAudio {
             language,
         } => TitleAudio::Dts {
             stream,
-            data,
+            data: data.shared(),
             language,
         },
-        LoadedAudio::Lpcm { stream, language } => TitleAudio::Lpcm { stream, language },
+        LoadedAudio::Lpcm {
+            stream,
+            samples,
+            language,
+        } => TitleAudio::Lpcm {
+            stream,
+            samples: samples.map_or_else(
+                || Arc::new(Vec::new()) as Arc<dyn VideoBytes + Send + Sync>,
+                |samples| Arc::new(samples),
+            ),
+            language,
+        },
         LoadedAudio::Mp2 { .. } => TitleAudio::Mp2,
     }
 }

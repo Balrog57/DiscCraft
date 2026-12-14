@@ -11,6 +11,9 @@ const MAX_VTGM_PGCN: usize = 999;
 /// Maximum number of titles.
 const MAX_TITLES: usize = 99;
 
+/// The most commands a program chain may have: pre, post and cell commands together.
+pub const MAX_PGC_COMMANDS: usize = 128;
+
 /// GPRM0: requested chapter for the next `JumpTT`.
 const GPRM_REQUESTED: u8 = 0;
 
@@ -215,6 +218,9 @@ pub enum HiddenKind {
         /// Button number, one-based.
         button: u8,
     },
+    /// Hidden PGC with the next commands of the hidden PGC before it, whose own would be more than
+    /// [`MAX_PGC_COMMANDS`] (M6.945: a disc of more than 127 menus, say).
+    GoesOn,
 }
 
 /// Compiled hidden VMGM PGC.
@@ -1273,7 +1279,7 @@ fn ensure_last_menu(ctx: &mut Context) -> Result<u16, NavError> {
         ));
     }
 
-    let pgcn = next_hidden_pgcn(ctx)?;
+    let (pgcn, index) = push_hidden(ctx, HiddenKind::LastMenu)?;
     let menu_count = u16::try_from(ctx.menu_count)
         .map_err(|_| NavError::Invalid("too many menus".to_string()))?;
 
@@ -1282,11 +1288,7 @@ fn ensure_last_menu(ctx: &mut Context) -> Result<u16, NavError> {
         .collect();
     pre.push(cmd::link_pgcn(1));
 
-    ctx.hidden.push(HiddenPgc {
-        kind: HiddenKind::LastMenu,
-        pgcn,
-        pre,
-    });
+    set_hidden_table(ctx, index, pre)?;
     ctx.last_menu = Some(pgcn);
 
     Ok(pgcn)
@@ -1353,7 +1355,7 @@ fn ensure_playlist_dispatch(ctx: &mut Context) -> Result<u16, NavError> {
         ));
     }
     pre.extend(fallback_commands(ctx));
-    set_hidden_pre(ctx, index, pre)?;
+    set_hidden_table(ctx, index, pre)?;
 
     Ok(pgcn)
 }
@@ -1376,7 +1378,7 @@ fn ensure_playlist_router(ctx: &mut Context, id: u64) -> Result<u16, NavError> {
         }
     }
     pre.extend(fallback_commands(ctx));
-    set_hidden_pre(ctx, index, pre)?;
+    set_hidden_table(ctx, index, pre)?;
 
     Ok(pgcn)
 }
@@ -1609,7 +1611,7 @@ fn ensure_override_dispatch(ctx: &mut Context, targets: &[Link]) -> Result<Optio
         .collect();
     pre.push(cmd::set_gprm(GPRM_OVERRIDE, 0));
     pre.extend(fallback_commands(ctx));
-    set_hidden_pre(ctx, slot, pre)?;
+    set_hidden_table(ctx, slot, pre)?;
     Ok(Some(pgcn))
 }
 
@@ -1655,6 +1657,25 @@ fn set_hidden_pre(ctx: &mut Context, index: usize, pre: Vec<Cmd>) -> Result<(), 
 
     hidden.pre = pre;
     Ok(())
+}
+
+/// Sets the pre commands of a previously pushed hidden PGC that picks among many (a conditional link for each, then what
+/// runs when none applies; no Goto). What is past [`MAX_PGC_COMMANDS`] goes on in further hidden PGCs, each reached by the
+/// last command of the one before.
+fn set_hidden_table(
+    ctx: &mut Context,
+    index: usize,
+    mut commands: Vec<Cmd>,
+) -> Result<(), NavError> {
+    let mut index = index;
+    while commands.len() > MAX_PGC_COMMANDS {
+        let rest = commands.split_off(MAX_PGC_COMMANDS.saturating_sub(1));
+        let (pgcn, next) = push_hidden(ctx, HiddenKind::GoesOn)?;
+        commands.push(cmd::link_pgcn(pgcn));
+        set_hidden_pre(ctx, index, commands)?;
+        (index, commands) = (next, rest);
+    }
+    set_hidden_pre(ctx, index, commands)
 }
 
 /// Returns the next hidden VMGM PGCN.

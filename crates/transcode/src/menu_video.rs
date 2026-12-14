@@ -1,9 +1,9 @@
 //! M6.815: the frames of a moving menu's background video, for the menu to be drawn over. They are made as a title's
-//! are: a disc whose frames are two fields keeps the two moments of an interlaced source's fields, or takes two frames
-//! of a faster one's ([`FieldsFrom`]); any other interlaced source gives each frame the moment of one field; and the
-//! pictures are scaled by the filter of "Use Maximum Render Quality". Before, each frame was scaled as it was stored, two
-//! by two pixels, so an interlaced video's two fields were mixed, and every second frame of a 59.94p or 50p one left
-//! out.
+//! are: a disc whose frames are two fields keeps the two moments of an interlaced source's fields, or gives each field
+//! the picture of a progressive one of another rate shown at its time ([`FieldsFrom`]; M6.955: film's too); any other
+//! interlaced source gives each frame the moment of one field; and the pictures are scaled by the filter of "Use Maximum
+//! Render Quality". Before, each frame was scaled as it was stored, two by two pixels, so an interlaced video's two
+//! fields were mixed, and every second frame of a 59.94p or 50p one left out.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use filmcraft_time::Tick;
 use crate::deinterlace::{Moment, Woven, both_moments, weave_lines};
 use crate::hd::HdOptions;
 use crate::source::Source;
-use crate::stream_fields::{FieldsFrom, moments};
+use crate::stream_fields::{FieldsFrom, moments, picture_times};
 use crate::{Standard, TranscodeError};
 
 /// What the frames are made for.
@@ -85,7 +85,7 @@ impl MenuVideo {
     pub fn dvd(input: &Path, standard: Standard, wide: bool) -> Result<Self, TranscodeError> {
         // M6.828: with each picture at the time it really has, as in a title.
         let rate = crate::picture::disc_rate(standard);
-        let source = Source::open(input)?.on_a_disc_of(rate);
+        let source = Source::open(input)?.on_a_disc_of(rate).with_same_times();
         let fields = FieldsFrom::of(&source, rate);
         Ok(Self::new(source, Shape::Dvd(standard, wide), fields))
     }
@@ -96,7 +96,9 @@ impl MenuVideo {
     ///
     /// When the video cannot be read.
     pub fn hd(input: &Path, options: &HdOptions) -> Result<Self, TranscodeError> {
-        let source = Source::open(input)?.on_a_disc_of((options.fps_num, options.fps_den));
+        let source = Source::open(input)?
+            .on_a_disc_of((options.fps_num, options.fps_den))
+            .with_same_times();
         let fields = crate::hd::fields_from(&source, options);
         let mut options = options.clone();
         options.rendering.max_quality = true;
@@ -131,10 +133,15 @@ impl MenuVideo {
         };
         let parts = match (self.fields, self.woven.as_mut()) {
             (Some(FieldsFrom::Frames), _) => {
-                let duration = self.source.info().duration;
-                let [top, bottom] = moments(time, self.shape.rate(), duration)
+                let [top, bottom] = picture_times(&self.source, time, self.shape.rate())
                     .map(|time: Tick| self.source.video_frame(time));
                 Parts::Pair(top?, bottom?)
+            }
+            (Some(FieldsFrom::Moments), Some(woven)) => {
+                let duration = self.source.info().duration;
+                let [top, bottom] = moments(time, self.shape.rate(), duration)
+                    .map(|time: Tick| woven.moment(&self.source, time));
+                Parts::Moments(top?, bottom?)
             }
             (Some(FieldsFrom::Fields(top_first)), Some(woven)) => {
                 let (frame, around) = woven.around(&self.source, time)?;
@@ -164,8 +171,10 @@ enum Parts {
     /// An interlaced source's frame whose fields stay apart, with the frames before and after it, and whether its top
     /// field comes first.
     Fields(Arc<VideoFrame>, [Option<Arc<VideoFrame>>; 2], bool),
-    /// The two frames of a faster source the top field and the bottom one are taken from.
+    /// The frames of a source of another rate the top field and the bottom one are taken from.
     Pair(Arc<VideoFrame>, Arc<VideoFrame>),
+    /// M6.956: the same of an interlaced source of another rate: the moments of its fields.
+    Moments(Moment, Moment),
 }
 
 impl MenuVideoFrame {
@@ -184,7 +193,9 @@ impl MenuVideoFrame {
                     None => shape.render_fields(frame),
                 }
             }
+            Parts::Pair(top, bottom) if Arc::ptr_eq(top, bottom) => shape.render(top),
             Parts::Pair(top, bottom) => woven(top, bottom, shape),
+            Parts::Moments(top, bottom) => woven(&top.frame(), &bottom.frame(), shape),
         }
     }
 }

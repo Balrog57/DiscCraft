@@ -92,6 +92,27 @@ pub fn has_lost_pictures(path: &Path) -> bool {
     lost
 }
 
+/// M6.1019: whether `path`, a program or transport stream, is of clips joined by copying that are up to a picture apart, or
+/// that start on the last picture of the one before. Before M6.1019 its pictures were shown evenly spread over the whole
+/// file: what was made of it is made again. So is (M6.1056) what was made of interlaced ones of all codecs: the fields
+/// shown on a progressive disc were up to half a picture from their times. The answer is remembered.
+#[must_use]
+pub fn is_joined_apart(path: &Path) -> bool {
+    const FACT: &str = "joined apart, fields too";
+    if !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let Ok(source) = crate::source::Source::open(path) else {
+        return false;
+    };
+    let apart = source.is_joined_apart();
+    crate::media_cache::remember(FACT, path, if apart { "1" } else { "0" });
+    apart
+}
+
 #[cfg(test)]
 mod tests {
     use super::{rate_beside_gaps, steps_beside_gaps};

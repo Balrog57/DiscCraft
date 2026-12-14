@@ -2,7 +2,7 @@
 //! FLAC's sample widths and channel ordering are documented in RFC 9639, sections 8.2 and 9.1.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use craft_audio::pcm_export::{self, PcmContainer, SampleFormat as WavFormat};
@@ -10,6 +10,32 @@ use craft_audio::{CodecId, Container, Decoder, SampleFormat, Speaker};
 use disccraft_m2tsmux::{LpcmSource, bd_lpcm_layout};
 
 use crate::{TranscodeError, check_stop, io_error, sound_file::open_decoder};
+
+/// Whether the file at `path` is a native FLAC file, whatever its name (M6.1089), as the import goes by what is in a file: it
+/// starts with `fLaC` (RFC 9639, section 6), after an ID3v2 tag where a tagging program wrote one.
+#[must_use]
+pub fn is_flac(path: &Path) -> bool {
+    starts_with_flac(path).unwrap_or(false)
+}
+
+fn starts_with_flac(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut marker = [0; 4];
+    file.read_exact(&mut marker)?;
+    if marker.starts_with(b"ID3") {
+        // The rest of the tag's header: its version, its flags, and the size of what follows in 7 bits a byte.
+        let mut rest = [0; 6];
+        file.read_exact(&mut rest)?;
+        let [_, flags, size @ ..] = rest;
+        let size = size
+            .iter()
+            .fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F));
+        let footer = if flags & 0x10 == 0 { 0 } else { 10 };
+        file.seek(SeekFrom::Start(10 + size + footer))?;
+        file.read_exact(&mut marker)?;
+    }
+    Ok(marker == *b"fLaC")
+}
 
 /// A whole FLAC track that can be represented exactly by the current Blu-ray LPCM writer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,11 +52,10 @@ impl BluRayFlac {
     /// Probe a standalone FLAC. Sources that need resampling, mixing or RF64 use the ordinary audio path.
     #[must_use]
     pub fn probe(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?;
-        if !ext.eq_ignore_ascii_case("flac") {
+        if !is_flac(path) {
             return None;
         }
-        Self::from_decoder(&open_decoder(path, Some(ext)).ok()?)
+        Self::from_decoder(&open_decoder(path, Some("flac")).ok()?)
     }
 
     fn from_decoder(decoder: &Decoder<'_>) -> Option<Self> {

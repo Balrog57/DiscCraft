@@ -23,6 +23,15 @@ pub const MOTION_BUTTONS_SECONDS: u32 = 15;
 /// length (1 to 30 seconds) and the audio follows it.
 pub const MAX_MENU_AUDIO_SECONDS: u32 = 120;
 
+/// The longest side a rectangle or a content box is read with from a file (over twice the largest frame's, 1920): a
+/// damaged project's 65,535 would ask the drawing for buffers of gigabytes (M6.995).
+pub const MAX_RECT_SIDE: u16 = 4096;
+
+/// A side read from a file, at most [`MAX_RECT_SIDE`].
+pub(crate) fn side_in_reason<'de, D: serde::Deserializer<'de>>(from: D) -> Result<u16, D::Error> {
+    Ok(u16::deserialize(from)?.min(MAX_RECT_SIDE))
+}
+
 /// Rectangle in menu frame coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,8 +41,10 @@ pub struct Rect {
     /// Top edge.
     pub y: u16,
     /// Width.
+    #[serde(deserialize_with = "side_in_reason")]
     pub w: u16,
     /// Height.
+    #[serde(deserialize_with = "side_in_reason")]
     pub h: u16,
 }
 
@@ -222,8 +233,10 @@ pub struct ContentBox {
     /// Top edge from the rectangle's top edge.
     pub y: i16,
     /// Width.
+    #[serde(deserialize_with = "side_in_reason")]
     pub w: u16,
     /// Height.
+    #[serde(deserialize_with = "side_in_reason")]
     pub h: u16,
 }
 
@@ -2193,11 +2206,45 @@ mod orientation_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BUTTONS, Rect, auto_button_rect, frame_size};
+    use super::{
+        Button, ContentBox, MAX_BUTTONS, MAX_RECT_SIDE, Rect, auto_button_rect, frame_size,
+    };
     use crate::ids::MenuId;
     use crate::link::Link;
     use crate::model::{DiscSettings, Project, VideoStandard};
     use std::error::Error;
+
+    /// M6.995: the sides a damaged project gives a button are read in reason, and what it says is kept otherwise.
+    #[test]
+    fn a_side_no_frame_has_is_read_in_reason() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let menu = project.add_menu(None)?;
+        project.add_button(menu, "Play".to_string(), None, Link::Stop)?;
+        let button = project.menu(menu).and_then(|menu| menu.buttons.first());
+        let mut value = serde_json::to_value(button.ok_or("button")?)?;
+        value["rect"] = serde_json::json!({"x": 7, "y": 8, "w": 65_535, "h": 1_080});
+        value["body"] = serde_json::json!({"x": -7, "y": 8, "w": 1_920, "h": 32_767});
+        let read: Button = serde_json::from_value(value)?;
+        assert_eq!(
+            read.rect,
+            Rect {
+                x: 7,
+                y: 8,
+                w: MAX_RECT_SIDE,
+                h: 1_080
+            }
+        );
+        assert_eq!(
+            read.body,
+            Some(ContentBox {
+                x: -7,
+                y: 8,
+                w: 1_920,
+                h: MAX_RECT_SIDE
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn add_menu_and_buttons() -> Result<(), Box<dyn Error>> {

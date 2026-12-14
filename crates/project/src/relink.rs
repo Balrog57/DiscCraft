@@ -3,7 +3,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::{AssetId, AssetKind, Project};
+use crate::{AssetId, Project};
 
 /// Whether two parts of a path are the same one (Windows paths do not care about case).
 fn same(one: Component<'_>, other: Component<'_>) -> bool {
@@ -62,7 +62,7 @@ impl Project {
         for asset in self.assets.values_mut() {
             if let Some(found) = find(&asset.path)
                 && found.is_file()
-                && AssetKind::of_file(&found) == asset.kind
+                && asset.kind.may_be(&found)
             {
                 asset.path = text(found);
                 asset.offline = false;
@@ -150,6 +150,11 @@ mod tests {
             .map(|file| project.add_asset(&old.join(file)).unwrap());
         let other = project.add_asset(&stays).unwrap();
         let subtitle = project.add_asset(&old.join("s.srt")).unwrap();
+        // M6.1044: sound alone in an MP4: its first bytes do not say that it is no video.
+        let mp4 = b"\0\0\0\x10ftypisom\0\0\0\0";
+        std::fs::write(old.join("sound.mp4"), mp4).unwrap();
+        let sound = project.add_asset(&old.join("sound.mp4")).unwrap();
+        project.assets.get_mut(&sound).unwrap().kind = crate::AssetKind::Audio;
         project.assets.get_mut(&subtitle).unwrap().cues = Some(vec![SubtitleCue {
             start: Tick::ZERO,
             end: Tick::ZERO,
@@ -181,6 +186,7 @@ mod tests {
         assert_eq!(path(&project, c), new.join("sub").join("c.png"));
         assert_eq!(path(&project, other), stays);
         assert!(found.contains(&b) && found.contains(&c) && found.contains(&subtitle));
+        assert!(found.contains(&sound));
         assert!(!found.contains(&other) && !found.contains(&a));
         let cues = project.assets[&subtitle].cues.as_ref().unwrap();
         let picture = cues[0].image.as_ref().unwrap();

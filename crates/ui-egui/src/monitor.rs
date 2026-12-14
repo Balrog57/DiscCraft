@@ -282,13 +282,19 @@ impl DiscCraftApp {
                             tlf!("The picture cannot be shown: {message}", message = note),
                             tl!("Play to hear the sound.")
                         );
-                        let _ = ui.painter().with_clip_rect(shown).text(
-                            shown.center(),
-                            egui::Align2::CENTER_CENTER,
+                        // M6.1004: in as many lines as it takes (a message with a file's path was cut at both
+                        // sides).
+                        let mut note = egui::text::LayoutJob::simple(
                             text,
                             egui::FontId::proportional(NOTE_TEXT),
                             crate::theme::PICTURE_NOTE,
+                            (shown.width() - 2.0 * crate::theme::GROUP_GAP).max(1.0),
                         );
+                        note.halign = egui::Align::Center;
+                        let painter = ui.painter().with_clip_rect(shown);
+                        let galley = painter.layout_job(note);
+                        let top = shown.center() - egui::vec2(0.0, galley.size().y / 2.0);
+                        painter.galley(top, galley, crate::theme::PICTURE_NOTE);
                     }
                     if self.subtitle_edit.is_some() {
                         // 字幕を追加したあと / ダブルクリックしたあとは、字幕の場所で入力する（Encore と同じ）。
@@ -886,7 +892,7 @@ impl DiscCraftApp {
 }
 
 impl RemoteKey {
-    /// キーボードで操作できるキー。
+    /// モニターのプレビューをキーボードで操作するキー。
     pub(crate) const ALL: [RemoteKey; 5] = [
         RemoteKey::Up,
         RemoteKey::Down,

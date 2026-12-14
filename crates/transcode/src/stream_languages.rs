@@ -95,13 +95,22 @@ fn matroska(path: &Path) -> Option<Vec<String>> {
 }
 
 /// A transport stream's audio streams' languages, in the order the stream's index lists them (its programme's),
-/// from the index DiscCraft keeps of the file (`crate::ts_index`).
+/// from the index DiscCraft keeps of the file (`crate::ts_index`). M6.1040: without those the media reader does not list
+/// (with them, the languages of a file with DTS or Dolby TrueHD were none), then those DiscCraft lists ([`crate::listed`]).
 fn transport_stream(path: &Path) -> Option<Vec<String>> {
+    use craft_media::mpegts::{Codec, Kind, StreamId};
     let (_, file) = crate::ts_index::open(path)?;
+    let read = file.streams.iter().filter(|stream| {
+        let is_private = matches!(stream.codec, Codec::Dts | Codec::TrueHd);
+        stream.kind() == Kind::Audio && !is_private
+    });
+    let own = crate::undecoded::listed_sound(path);
+    let own = own.iter().filter_map(|(pid, _)| {
+        let mut streams = file.streams.iter();
+        streams.find(|stream| matches!(stream.id, StreamId::Pid(found) if found == *pid))
+    });
     Some(
-        file.streams
-            .iter()
-            .filter(|stream| stream.kind() == craft_media::mpegts::Kind::Audio)
+        read.chain(own)
             .map(|stream| stream.language.clone().unwrap_or_default())
             .collect(),
     )

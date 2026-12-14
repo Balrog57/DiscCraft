@@ -26,6 +26,7 @@ use crate::{DvdError, output, vm_commands};
 
 mod hd_cache;
 mod play;
+pub(crate) use play::DVD_BITRATE;
 use play::{Play, PlayFormat};
 
 const START_DTS: i64 = 8_100_000;
@@ -415,7 +416,12 @@ pub fn encode_hd_motion_menu(
     let first = play.first().map_err(|err| unsupported_menu(menu, err))?;
     let loop_frame = play::loop_frame(menu, rate, frames);
     let cache = hd_motion_cache(&context, menu, options);
-    let (data, units) = match cache.as_ref().and_then(hd_cache::HdMotionCache::read) {
+    // M6.1029: one from before with pictures a Blu-ray player gets late is made again.
+    let kept = cache
+        .as_ref()
+        .and_then(hd_cache::HdMotionCache::read)
+        .filter(|(_, units)| disccraft_transcode::hd::fits_the_buffer(units, options));
+    let (data, units) = match kept {
         Some(kept) => kept,
         None => {
             let (data, units) = play
@@ -560,6 +566,12 @@ fn motion_cache_key(
         {
             "in srgb".hash(&mut hasher);
         }
+        // M6.1049: a PNG stored turned or mirrored was drawn as it is stored.
+        if asset.kind == disccraft_project::AssetKind::Image
+            && disccraft_transcode::is_turned_png(&file)
+        {
+            "upright".hash(&mut hasher);
+        }
     }
     // M6.899: a still menu with audio was as long as the audio whatever its duration.
     if menu.audio.is_some()
@@ -572,6 +584,10 @@ fn motion_cache_key(
     if menu.effective_loop_point().is_some() {
         "from its picture".hash(&mut hasher);
     }
+    let rate = hd.map_or_else(
+        || crate::prepare::disc_rate(context.project.settings.standard),
+        |options| (options.fps_num, options.fps_den),
+    );
     // M6.815: the two fields of an interlaced video in the menu were mixed.
     for asset in menu_videos(context.project, menu) {
         let scan = disccraft_transcode::field_type(&asset.media_file());
@@ -579,10 +595,6 @@ fn motion_cache_key(
             (asset.id.0, "its fields").hash(&mut hasher);
         }
         // M6.828: pictures whose times are rounded, and film with 3:2 pulldown, were taken at the wrong times.
-        let rate = hd.map_or_else(
-            || crate::prepare::disc_rate(context.project.settings.standard),
-            |options| (options.fps_num, options.fps_den),
-        );
         if disccraft_transcode::times_are_rounded(&asset.media_file(), rate) {
             (asset.id.0, "rounded times").hash(&mut hasher);
         }
@@ -593,23 +605,16 @@ fn motion_cache_key(
         if disccraft_transcode::seconds_without_the_last_pictures(&asset.media_file()).is_some() {
             (asset.id.0, "last pictures").hash(&mut hasher);
         }
+        // M6.959: pictures the file says are shown mirrored were drawn as they are coded.
+        if disccraft_transcode::is_mirrored(&asset.media_file()) {
+            (asset.id.0, "mirrored").hash(&mut hasher);
+        }
         // M6.859: the last picture of an AVI was held for as long as its sound ran on.
         if disccraft_transcode::seconds_with_the_sound_after(&asset.media_file()).is_some() {
             (asset.id.0, "held picture").hash(&mut hasher);
         }
     }
-    // M6.863: a button's video was the timeline's first whatever clip plays at the chapter, from its file's head.
-    for thumbnail in menu_thumbnails(context.project, menu) {
-        let source = thumbnail.source;
-        let before = source.on_timeline.and_then(|(timeline, time)| {
-            let first = context.project.timeline(timeline)?.video;
-            Some((first, time, None))
-        });
-        let now = (source.asset, source.start, source.end);
-        if before.is_some_and(|before| before != now) {
-            (thumbnail.button, "its clip").hash(&mut hasher);
-        }
-    }
+    hash_button_videos(context.project, menu, rate, &mut hasher);
     // M6.836: a background between black bars at its left and right (a 4:3 video in a 16:9 menu) was too narrow on an SD
     // disc.
     if hd.is_none()
@@ -630,8 +635,62 @@ fn motion_cache_key(
     {
         "cut start".hash(&mut hasher);
     }
+    // M6.955: a background of film, or of another rate than the disc's, was drawn a whole frame at a time, one of its
+    // pictures in a few shown twice as long as the others.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && matches!(rate, (30_000, 1001) | (25, 1))
+        && disccraft_transcode::is_paced_by_fields(&asset.media_file(), rate)
+    {
+        "by fields".hash(&mut hasher);
+    }
+    // M6.956: an interlaced background of another rate than the disc's was drawn one moment a frame.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && matches!(rate, (30_000, 1001) | (25, 1))
+        && disccraft_transcode::has_moments_of_another_rate(&asset.media_file(), rate)
+    {
+        "moments".hash(&mut hasher);
+    }
     MOTION_CACHE_VERSION.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// Adds to a play's name what makes the videos in `menu`'s buttons others than they were drawn before, on a disc of `rate`
+/// (numerator, denominator) frames a second.
+fn hash_button_videos(
+    project: &Project,
+    menu: &Menu,
+    rate: (u32, u32),
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+    let plays = menu.plays_buttons();
+    let seconds = menu.motion_seconds().unwrap_or(u32::MAX);
+    for thumbnail in menu_thumbnails(project, menu) {
+        let source = &thumbnail.source;
+        // M6.863: a button's video was the timeline's first whatever clip plays at the chapter, from its file's head.
+        let before = source.on_timeline.and_then(|(timeline, time)| {
+            let first = project.timeline(timeline)?.video;
+            Some((first, time, None))
+        });
+        let now = (source.asset, source.start, source.end);
+        if before.is_some_and(|before| before != now) {
+            (thumbnail.button, "its clip").hash(hasher);
+        }
+        // M6.957: one that starts again in the menu did so by the seconds, not after a whole number of frames.
+        if plays && crate::thumbnails::starts_again(project, &thumbnail, f64::from(seconds)) {
+            (thumbnail.button, "whole plays").hash(hasher);
+        }
+        // M6.958: it was drawn a whole frame at a time.
+        let moves = || {
+            let asset = project.assets.get(&source.asset)?;
+            disccraft_transcode::kept_fields(&asset.media_file(), rate)
+        };
+        if plays && !source.still && matches!(rate, (30_000, 1001) | (25, 1)) && moves().is_some() {
+            (thumbnail.button, "its fields").hash(hasher);
+        }
+    }
 }
 
 /// The video thumbnails of `menu`, each from the clip that plays at its chapter.

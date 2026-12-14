@@ -244,7 +244,7 @@ impl PathGuard {
         if SUBTITLE_WRITERS.contains(&command)
             && let Some(own) = project.get()?
         {
-            let folder = disccraft_engine::subtitle_folder_of(Some(own.as_path()));
+            let folder = disccraft_engine::subtitle_folder_of(&own);
             self.check_path(&folder, Access::Write, "the folder subtitles taken out of videos go to")
                 .map_err(|error| {
                     format!("{error}. {command} may take subtitles out into it; save the project inside a write root first (file.saveAs)")

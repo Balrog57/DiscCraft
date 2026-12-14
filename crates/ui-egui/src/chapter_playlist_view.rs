@@ -12,8 +12,16 @@ use crate::widgets::CraftWidgets as _;
 use disccraft_project::{ChapterPlaylist, PlaybackOrder, Timeline, format_time};
 use egui::{Ui, vec2};
 
-/// 2 つの表の間の列の幅。
-const MIDDLE_WIDTH: f32 = 72.0;
+/// The timeline's table's part of the tables' width (it has three columns, the playlist's four).
+const MASTER_SHARE: f32 = 0.44;
+/// The room of a column of numbers or times.
+const NUMBER_COLUMN: f32 = 84.0;
+
+/// The room a chapter's name has in a table of `columns` columns, the others being numbers and times.
+fn name_room(ui: &Ui, columns: u8) -> f32 {
+    let others = f32::from(columns.saturating_sub(1)) * NUMBER_COLUMN;
+    (ui.available_width() - others).max(60.0)
+}
 
 impl DiscCraftApp {
     /// チャプター再生リストビューア。
@@ -32,22 +40,30 @@ impl DiscCraftApp {
         let total = entry_seconds(&playlist, &spans);
         let footer = ui.spacing().interact_size.y + 16.0;
         let table_height = (ui.available_height() - footer).max(80.0);
-        let table_width = ((ui.available_width() - MIDDLE_WIDTH - 24.0) / 2.0).max(160.0);
+        // M6.1004: the playlist's table has a column more than the timeline's, and gets more of the width (in two
+        // halves its last column was cut off in a window 1600 wide, in Japanese).
+        let middle_width = [tl!("Add →"), tl!("Remove"), tl!("Up"), tl!("Down")]
+            .map(|text| crate::theme::button_room(ui, text))
+            .into_iter()
+            .fold(0.0, f32::max);
+        let tables = ui.available_width() - middle_width - 24.0;
+        let master_width = (tables * MASTER_SHARE).max(160.0);
+        let entry_width = (tables - master_width).max(160.0);
 
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(vec2(table_width, table_height), |ui| {
+            ui.allocate_ui(vec2(master_width, table_height), |ui| {
                 ui.vertical(|ui| {
                     ui.strong(tlf!("Master Timeline: {name}", name = timeline.name));
                     self.master_chapter_table(ui, id, &timeline);
                 });
             });
-            ui.allocate_ui(vec2(MIDDLE_WIDTH, table_height), |ui| {
+            ui.allocate_ui(vec2(middle_width, table_height), |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(table_height * 0.4);
                     self.middle_buttons(ui, id, &playlist);
                 });
             });
-            ui.allocate_ui(vec2(table_width, table_height), |ui| {
+            ui.allocate_ui(vec2(entry_width, table_height), |ui| {
                 ui.vertical(|ui| {
                     ui.strong(tlf!("Chapter Playlist: {name}", name = playlist.name));
                     self.entry_table(ui, id, &playlist, &timeline);
@@ -85,7 +101,8 @@ impl DiscCraftApp {
         let picks = self.picked_chapters(id);
         let mut clicked = None;
         let mut added = None;
-        let scroll = egui::ScrollArea::vertical()
+        let room = name_room(ui, 3);
+        let scroll = egui::ScrollArea::both()
             .id_salt(("master_chapters", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -99,8 +116,8 @@ impl DiscCraftApp {
                         ui.end_row();
                         for (index, chapter) in timeline.chapters.iter().enumerate() {
                             let first = ui.label(index.saturating_add(1).to_string()).rect;
-                            let _ =
-                                ui.label(crate::timeline_view::chapter_label(&chapter.name, index));
+                            let name = crate::timeline_view::chapter_label(&chapter.name, index);
+                            let _ = crate::theme::label_within(ui, &name, room);
                             let last = ui.label(format_time(chapter.time, &settings)).rect;
                             let row = crate::theme::table_row(
                                 ui,
@@ -177,7 +194,8 @@ impl DiscCraftApp {
             .map(|(_, entry)| entry);
         let mut picked = None;
         let mut removed = None;
-        egui::ScrollArea::vertical()
+        let room = name_room(ui, 4);
+        egui::ScrollArea::both()
             .id_salt(("playlist_entries", id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -198,10 +216,11 @@ impl DiscCraftApp {
                         let point = timeline.chapters.get(index);
                         let first = ui.label(entry.saturating_add(1).to_string()).rect;
                         let _ = ui.label(index.saturating_add(1).to_string());
-                        let _ = ui.label(point.map_or_else(
+                        let name = point.map_or_else(
                             || tl!("(missing chapter)").to_string(),
                             |point| crate::timeline_view::chapter_label(&point.name, index),
-                        ));
+                        );
+                        let _ = crate::theme::label_within(ui, &name, room);
                         let last = ui
                             .label(point.map_or_else(String::new, |point| {
                                 format_time(point.time, &settings)

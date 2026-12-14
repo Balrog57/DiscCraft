@@ -264,6 +264,9 @@ fn run_usage(session: &mut Session, _params: &Value) -> CommandResult {
         "estimatedBytes": e.estimated_bytes,
         "passthroughBytes": e.passthrough_bytes,
         "romBytes": e.rom_bytes,
+        // M6.930: the menus and the subtitles (in estimatedBytes).
+        "menuBytes": e.menu_bytes,
+        "subtitleBytes": e.subtitle_bytes,
         "transcodeSeconds": e.transcode_seconds,
         "videoBitrate": e.video_bitrate,
         "fits": e.estimated_bytes <= e.capacity_bytes,

@@ -1,12 +1,15 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, GopStart};
 use disccraft_mpeg2venc::{Standard, rgb_to_frame420, rgb_to_frame420_fields};
 use filmcraft_frame::VideoFrame;
 use filmcraft_time::{FrameRate, Tick};
 
+use crate::dvd_planes::Wanted;
 use crate::resample::Shrink;
 use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
@@ -26,10 +29,6 @@ pub(crate) const FOUR_THREE: Target = Target { num: 4, den: 3 };
 /// difference between 4:3 and 16:9.
 const SAME_FRAME_SHARE: u128 = 30;
 pub(crate) const SIXTEEN_NINE: Target = Target { num: 16, den: 9 };
-#[cfg(test)]
-const FIXED_POINT_SHIFT: u32 = 16;
-#[cfg(test)]
-const FIXED_POINT_ONE: u64 = 1 << FIXED_POINT_SHIFT;
 
 /// Rectangle where source content is placed in the DVD frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +64,10 @@ pub(crate) fn frame_count(duration: Tick, standard: Standard, film: bool) -> Opt
 pub type TakePicture<'a> =
     dyn FnMut(u64, &disccraft_mpeg2venc::Frame420) -> Result<(), TranscodeError> + 'a;
 
+/// What gives the frames of a video to a [`TakePicture`], as much of each as is wanted, each time they are gone over.
+pub(crate) type Pictures<'a> =
+    dyn FnMut(Wanted, &mut TakePicture<'_>) -> Result<(), TranscodeError> + 'a;
+
 /// Encode all output frames of a video into an MPEG-2 video elementary stream ([`encode_pictures`]).
 pub(crate) fn encode_video(
     source: &Source,
@@ -76,11 +79,7 @@ pub(crate) fn encode_video(
 ) -> Result<(), TranscodeError> {
     let fields = interlaced_output(source, options);
     encode_pictures(
-        &mut |take| {
-            each_picture((source, fields), options, frames, &mut |index, frame| {
-                take(index, &frame)
-            })
-        },
+        &mut |wanted, take| each_picture((source, fields), (options, wanted), 0..frames, take),
         fields.map(FieldsFrom::top_first),
         output_path,
         options,
@@ -90,9 +89,34 @@ pub(crate) fn encode_video(
     )
 }
 
+/// [`encode_video`]'s output frames `range` as a stream of their own ([`crate::transcode_pictures`]).
+pub(crate) fn encode_part(
+    source: &Source,
+    range: Range<u64>,
+    options: &crate::TranscodeOptions,
+    buffer: Option<u64>,
+) -> Result<Vec<u8>, TranscodeError> {
+    let fields = interlaced_output(source, options);
+    let frames = range.end.saturating_sub(range.start);
+    let mut data = Vec::new();
+    encode_pictures_to(
+        &mut |piece| {
+            data.extend_from_slice(piece);
+            Ok(())
+        },
+        &mut |wanted, take| each_picture((source, fields), (options, wanted), range.clone(), take),
+        fields.map(FieldsFrom::top_first),
+        options,
+        (options.max_bitrate, buffer),
+        frames,
+        &mut |_| (),
+    )?;
+    Ok(data)
+}
+
 /// [`encode_pictures_to`] into the file `output_path`.
 pub(crate) fn encode_pictures(
-    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    pictures: &mut Pictures<'_>,
     top_first: Option<bool>,
     output_path: &Path,
     options: &crate::TranscodeOptions,
@@ -111,7 +135,7 @@ pub(crate) fn encode_pictures(
         pictures,
         top_first,
         options,
-        max_bitrate,
+        (max_bitrate, None),
         frames,
         progress,
     )?;
@@ -119,15 +143,16 @@ pub(crate) fn encode_pictures(
 }
 
 /// Encodes `frames` frames as an MPEG-2 video elementary stream, given to `write` in pieces. `pictures` gives them to
-/// what it is called with, and is called once for each pass. VBR 2 pass ([`crate::RateMode::Vbr2Pass`]) goes over the
+/// what it is called with, and is called once for each pass, with what that looks at of them. VBR 2 pass ([`crate::RateMode::Vbr2Pass`]) goes over the
 /// pictures twice: the first pass only measures them, the second codes them by what it measured. `top_first`: of frames
-/// whose two fields are two moments, whether the top one comes first.
+/// whose two fields are two moments, whether the top one comes first. `buffer`: how many bits of it can have come when the
+/// first picture is decoded (`None`: the buffer is full; M6.1036).
 pub(crate) fn encode_pictures_to(
     write: &mut dyn FnMut(&[u8]) -> Result<(), TranscodeError>,
-    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    pictures: &mut Pictures<'_>,
     top_first: Option<bool>,
     options: &crate::TranscodeOptions,
-    max_bitrate: u32,
+    (max_bitrate, buffer): (u32, Option<u64>),
     frames: u64,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
@@ -138,6 +163,8 @@ pub(crate) fn encode_pictures_to(
             Encoder::new(config.clone()).map_err(|e| TranscodeError::Encode(e.to_string()))?;
         encoder.set_quality(options.quality);
         encoder.set_b_frames(B_FRAMES);
+        // M6.952: as the second pass quantises its macroblocks.
+        encoder.set_look_ahead(true);
         // M6.740: the first pass measures with Test Model 5's rate control, as before.
         encoder.set_first_pass();
         encoder.set_open_gops(true);
@@ -184,6 +211,8 @@ pub(crate) fn encode_pictures_to(
     let mut encoder = Encoder::new(config).map_err(|e| TranscodeError::Encode(e.to_string()))?;
     encoder.set_quality(options.quality);
     encoder.set_b_frames(B_FRAMES);
+    // M6.952: what stays in the picture is quantised finer than what is soon gone.
+    encoder.set_look_ahead(true);
     // M6.740: one-pass VBR pays back what it spent beyond the target by the title's last picture.
     encoder.set_frame_count(frames);
     if let Some(scan) = scan {
@@ -200,6 +229,9 @@ pub(crate) fn encode_pictures_to(
     }
     if let Some(first) = &first {
         encoder.plan_second_pass(first);
+    }
+    if let Some(bits) = buffer {
+        encoder.set_buffer_start(bits);
     }
     let (from, span) = if two_pass {
         (0.5, 0.5)
@@ -228,8 +260,8 @@ pub(crate) fn encode_pictures_to(
 
 /// Whether the fields of the DVD made from `source` are two moments, and where they come from ([`FieldsFrom`]):
 /// interlaced video (by its MPEG-2 or H.264 headers) at the disc's own frame rate (1080i 59.94 or 480i for NTSC,
-/// 1080i 50 or 576i for PAL; M12.26), or progressive video of about twice as many frames (59.94p, 50p; M6.785), not
-/// made as film. The pictures are then marked interlaced; anything else is scaled as whole frames.
+/// 1080i 50 or 576i for PAL; M12.26), or video of another rate (59.94p, 50p; M6.785; film; M6.955; interlaced;
+/// M6.956), not made as film. The pictures are then marked interlaced; anything else is scaled as whole frames.
 fn interlaced_output(source: &Source, options: &crate::TranscodeOptions) -> Option<FieldsFrom> {
     if options.film && options.standard == Standard::Ntsc {
         return None;
@@ -256,19 +288,20 @@ pub(crate) const SCAN_SHARE: f32 = 0.2;
 /// of their own, a few ahead of `encoder`, which runs here, its slices on threads of their own): each coded picture
 /// goes to `sink` in decoding order.
 fn encode_pass(
-    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    pictures: &mut Pictures<'_>,
     options: &crate::TranscodeOptions,
     frames: u64,
     encoder: &mut Encoder,
     sink: &mut dyn FnMut(&disccraft_mpeg2venc::encoder::CodedPicture) -> Result<(), TranscodeError>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
-    let mut gops = gop_planner(options);
+    let mut gops = gop_planner(options, frames);
     let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
-    pictures(&mut |index, frame420| {
-        let start = gops.starts(index, cuts.push(frame420));
+    pictures(Wanted::Picture, &mut |index, frame420| {
+        let look = cuts.look(frame420);
+        let start = gops.starts(index, look.new_scene);
         let coded = encoder
-            .push(frame420, start)
+            .push_look(frame420, &look, start)
             .map_err(|error| TranscodeError::Encode(error.to_string()))?;
         for picture in &coded {
             sink(picture)?;
@@ -286,8 +319,9 @@ fn encode_pass(
     Ok(())
 }
 
-/// Where [`encode_pass`]'s GOPs start ([`GopPlanner`]).
-fn gop_planner(options: &crate::TranscodeOptions) -> GopPlanner {
+/// Where [`encode_pass`]'s GOPs start ([`GopPlanner`]): the video's end, after its `frames`, as a forced start (M6.889:
+/// the last GOP ends there as one before a chapter does).
+fn gop_planner(options: &crate::TranscodeOptions, frames: u64) -> GopPlanner {
     let standard = options.standard;
     let film = options.film && standard == Standard::Ntsc;
     let gop_size = u64::from(encoder_config(options, options.max_bitrate).gop_size);
@@ -296,16 +330,19 @@ fn gop_planner(options: &crate::TranscodeOptions) -> GopPlanner {
     } else {
         disccraft_mpeg2venc::encoder::max_gop_frames(standard)
     };
-    // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP
-    // stretched to a forced start stays that much shorter, so that it is still at most `most` frames.
+    // An open GOP takes up to B_FRAMES frames of the GOP before it as its leading B pictures (M6.658): a GOP that ends
+    // at a forced start stays that much shorter, so that it is still at most `most` frames. (One that ends at a regular
+    // start may be `most`: the encoder leaves enough frames for the next one's leading B pictures, M6.889.)
     let stretch = most.saturating_sub(u64::from(B_FRAMES));
-    GopPlanner::new(gop_size, stretch, &options.gop_starts)
+    let mut forced = options.gop_starts.clone();
+    forced.push(frames);
+    GopPlanner::new(gop_size, stretch, &forced)
 }
 
 /// M6.741: one-pass VBR's scan ([`disccraft_mpeg2venc::encoder::Scan`]): the frames [`encode_pass`] will code, made
 /// the same way, measured on the encoder's small copies before it codes them.
 fn scan_pass(
-    pictures: &mut dyn FnMut(&mut TakePicture<'_>) -> Result<(), TranscodeError>,
+    pictures: &mut Pictures<'_>,
     options: &crate::TranscodeOptions,
     frames: u64,
     progress: &mut dyn FnMut(f32),
@@ -313,10 +350,12 @@ fn scan_pass(
     let mut scan = disccraft_mpeg2venc::encoder::Scan::new();
     // M6.744: its GOPs as the encode's, so that it foretells which pictures the frames are coded as.
     scan.set_open_gops(true);
-    let mut gops = gop_planner(options);
+    let mut gops = gop_planner(options, frames);
     let mut cuts = disccraft_mpeg2venc::encoder::SceneCuts::new();
-    pictures(&mut |index, frame420| {
-        scan.push(frame420, gops.starts(index, cuts.push(frame420)));
+    // M6.922: on the small copies of their luma.
+    pictures(Wanted::Luma, &mut |index, frame420| {
+        let look = cuts.look(frame420);
+        scan.push_look(&look, gops.starts(index, look.new_scene));
         report_progress(progress, index, frames);
         crate::check_stop()
     })?;
@@ -357,13 +396,13 @@ pub(crate) fn keep_scan(path: &Path, scan: &disccraft_mpeg2venc::encoder::Scan) 
     }
 }
 
-/// The output frames of a pass, in display order, to `picture` with their numbers: each decoded, scaled and
-/// converted on a thread of its own, a few ahead of `picture`.
+/// The output frames `range` of a pass, as much of each as is `wanted`, in display order, to `picture` with their numbers
+/// (from 0): each decoded, scaled and converted on a thread of its own, a few ahead of `picture`.
 fn each_picture(
     (source, fields): (&Source, Option<FieldsFrom>),
-    options: &crate::TranscodeOptions,
-    frames: u64,
-    picture: &mut dyn FnMut(u64, disccraft_mpeg2venc::Frame420) -> Result<(), TranscodeError>,
+    (options, wanted): (&crate::TranscodeOptions, Wanted),
+    range: Range<u64>,
+    picture: &mut TakePicture<'_>,
 ) -> Result<(), TranscodeError> {
     let standard = options.standard;
     let target = if options.wide {
@@ -383,12 +422,14 @@ fn each_picture(
     let out_height = u16::try_from(output_height)
         .map_err(|_| TranscodeError::Unsupported("output height too large".to_string()))?;
 
+    let _room = crate::decoded_room::DecodedRoom::of(source)?;
     let (decoded_sender, decoded) = std::sync::mpsc::sync_channel::<Stage>(PIPELINE_DEPTH);
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
-        Result<disccraft_mpeg2venc::Frame420, TranscodeError>,
+        Result<Arc<disccraft_mpeg2venc::Frame420>, TranscodeError>,
     >(PIPELINE_DEPTH);
     let size = (out_width, out_height);
     let rendering = options.rendering;
+    let frames = range.end.saturating_sub(range.start);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         // M6.576: decoding on a thread of its own, and the conversion on another, so that the next frame decodes while
         // this one is converted (each took half of a 1080p source's 3.5 milliseconds a picture, one after the other).
@@ -397,21 +438,45 @@ fn each_picture(
             // the moment of one field.
             // M6.662: an interlaced source whose fields stay apart, under "Use Maximum Render Quality": each frame
             // with the frames around it, for the moments of its two fields.
-            let mut woven = (fields.is_none() || rendering.max_quality)
+            // M6.956: one of another rate, each field the moment of one of its.
+            let moments = fields == Some(FieldsFrom::Moments);
+            let mut woven = (fields.is_none() || moments || rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
                 .flatten();
-            for index in 0..frames {
+            for index in range {
                 let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
                     if fields == Some(FieldsFrom::Frames) {
-                        // M6.785: the two fields two of a faster progressive source's frames.
+                        // M6.785: each field the picture of a progressive source of another rate shown at its time.
+                        let rate = disc_rate(standard);
+                        let times = crate::stream_fields::picture_times(source, time, rate);
+                        let pair = || frame_pair(source, times, (size, target), rendering);
+                        return picture_pool().map_or_else(pair, |pool| pool.install(pair));
+                    }
+                    if let Some(woven) = woven.as_mut().filter(|_| moments) {
                         let times = crate::stream_fields::moments(
                             time,
                             disc_rate(standard),
                             source.info().duration,
                         );
-                        let pair = || frame_pair(source, times, (size, target), rendering);
-                        return picture_pool().map_or_else(pair, |pool| pool.install(pair));
+                        let mut pair =
+                            || moment_pair(source, (woven, times), (size, target), rendering);
+                        return match picture_pool() {
+                            Some(pool) => pool.install(pair),
+                            None => pair(),
+                        };
+                    }
+                    if let Some(woven) = woven
+                        .as_mut()
+                        .filter(|_| fields.is_none() && rendering.frame_blend)
+                    {
+                        // M6.956: two moments mixed, not two frames of two moments each.
+                        let mut make =
+                            || mixed_moment(source, (woven, time), (size, target), rendering);
+                        return Ok(Stage::Ready(match picture_pool() {
+                            Some(pool) => pool.install(make),
+                            None => make(),
+                        }));
                     }
                     if rendering.frame_blend && source.between(time).is_some() {
                         // Two frames mixed (Encore's frame blending): made here, where the source is.
@@ -454,6 +519,11 @@ fn each_picture(
         let _ = scope.spawn(move || {
             // Owned here, so that the decoding thread sees the channel closed when this one stops.
             let decoded = decoded;
+            // M6.922: the last frame and the picture made of it, for a source of fewer frames than the disc: the frame
+            // that is shown again was converted again.
+            let mut last: Option<(Arc<VideoFrame>, Arc<disccraft_mpeg2venc::Frame420>)> = None;
+            // M6.955: the same of the last two pictures fields were taken from: film's is in up to four.
+            let mut pair: [Option<MadeFrame>; 2] = [None, None];
             while let Ok(stage) = decoded.recv() {
                 let picture = match stage {
                     Stage::Ready(picture) => picture,
@@ -462,42 +532,79 @@ fn each_picture(
                             &frame,
                             [around[0].as_deref(), around[1].as_deref()],
                             top_first,
-                            (size, target),
+                            (size, target, wanted),
                         ) {
                             Some(frame420) => Ok(frame420),
                             None => convert_frame(
                                 &frame,
-                                (size, target),
+                                (size, target, wanted),
                                 (rendering.max_quality, true, Shrink::Sharp),
                             ),
                         };
                         picture_pool().map_or_else(make, |pool| pool.install(make))
                     }
                     Stage::Pair(top, bottom) => {
-                        let make = || {
+                        let convert = |frame: &Arc<VideoFrame>| {
+                            let known = pair.iter().flatten();
+                            let mut known = known.filter(|(made, _)| Arc::ptr_eq(made, frame));
+                            if let Some((_, picture)) = known.next() {
+                                return Ok(Arc::clone(picture));
+                            }
                             let whole = (rendering.max_quality, false, Shrink::Whole);
-                            let (top, bottom) = rayon::join(
-                                || convert_frame(&top, (size, target), whole),
-                                || convert_frame(&bottom, (size, target), whole),
-                            );
-                            weave_pictures(&top?, &bottom?)
+                            convert_frame(frame, (size, target, wanted), whole).map(Arc::new)
                         };
-                        picture_pool().map_or_else(make, |pool| pool.install(make))
+                        let make = || {
+                            if Arc::ptr_eq(&top, &bottom) {
+                                let picture = convert(&top)?;
+                                let both = [Arc::clone(&picture), Arc::clone(&picture)];
+                                return Ok((picture, both));
+                            }
+                            let (top, bottom) = rayon::join(|| convert(&top), || convert(&bottom));
+                            let (top, bottom) = (top?, bottom?);
+                            weave_pictures(&top, &bottom)
+                                .map(|picture| (Arc::new(picture), [top, bottom]))
+                        };
+                        let made = picture_pool().map_or_else(make, |pool| pool.install(make));
+                        let picture = made.map(|(picture, [first, second])| {
+                            pair = [Some((top, first)), Some((bottom, second))];
+                            picture
+                        });
+                        let failed = picture.is_err();
+                        if sender.send(picture).is_err() || failed {
+                            break;
+                        }
+                        continue;
                     }
                     Stage::Frame(frame) => {
+                        let again = last
+                            .as_ref()
+                            .filter(|(before, _)| Arc::ptr_eq(before, &frame));
+                        if let Some((_, made)) = again {
+                            if sender.send(Ok(Arc::clone(made))).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
                         let make = || {
                             convert_frame(
                                 &frame,
-                                (size, target),
+                                (size, target, wanted),
                                 (rendering.max_quality, fields.is_some(), Shrink::Sharp),
                             )
                         };
                         // M6.575: on threads of its own, not the shared pool the encoder's slices run on: sharing it,
                         // the two waited on each other's work and a 1080p source's DVD went now 100, now 275 frames a
                         // second.
-                        picture_pool().map_or_else(make, |pool| pool.install(make))
+                        let made = picture_pool().map_or_else(make, |pool| pool.install(make));
+                        let made = made.map(Arc::new);
+                        last = made.as_ref().ok().map(|made| (frame, Arc::clone(made)));
+                        if sender.send(made).is_err() || last.is_none() {
+                            break;
+                        }
+                        continue;
                     }
-                };
+                }
+                .map(Arc::new);
                 let failed = picture.is_err();
                 // A closed channel: the encoder stopped (an error); nothing more to do.
                 if sender.send(picture).is_err() || failed {
@@ -512,11 +619,14 @@ fn each_picture(
             let frame420 = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            picture(index, frame420)?;
+            picture(index, &frame420)?;
         }
         Ok(())
     })
 }
+
+/// A source's picture and what it was converted to.
+type MadeFrame = (Arc<VideoFrame>, Arc<disccraft_mpeg2venc::Frame420>);
 
 /// What the decoding thread hands the conversion (M6.576): a decoded frame, or a picture made already (frames mixed,
 /// or a failure).
@@ -529,7 +639,8 @@ enum Stage {
         [Option<std::sync::Arc<VideoFrame>>; 2],
         bool,
     ),
-    /// M6.785: the two progressive frames a frame's top field and its bottom one are taken from.
+    /// M6.785: the two progressive frames a frame's top field and its bottom one are taken from (M6.955: often the same;
+    /// M6.956: or the moments of an interlaced source, made whole pictures).
     Pair(std::sync::Arc<VideoFrame>, std::sync::Arc<VideoFrame>),
     Ready(Result<disccraft_mpeg2venc::Frame420, TranscodeError>),
 }
@@ -551,6 +662,37 @@ fn frame_pair(
     }
     let [top, bottom] = times.map(|time| source.video_frame(time));
     Ok(Stage::Pair(top?, bottom?))
+}
+
+/// M6.956: the moments of an interlaced source of another rate (`woven`) the two fields of a DVD's frame are taken from,
+/// the ones shown at `times`; the one picture made of them already under Encore's frame blending.
+fn moment_pair(
+    source: &Source,
+    (woven, times): (&mut crate::deinterlace::Woven, [Tick; 2]),
+    place: ((u16, u16), Target),
+    rendering: crate::Rendering,
+) -> Result<Stage, TranscodeError> {
+    if rendering.frame_blend {
+        let [top, bottom] = times.map(|time| mixed_moment(source, (woven, time), place, rendering));
+        return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
+    }
+    let [top, bottom] = times.map(|time| woven.moment(source, time));
+    let (top, bottom) = (top?, bottom?);
+    let (top, bottom) = rayon::join(|| top.frame(), || bottom.frame());
+    Ok(Stage::Pair(top, bottom))
+}
+
+/// M6.956: the DVD picture at `time` of an interlaced `source`, its moments mixed ([`crate::deinterlace::Woven::mixed`]).
+fn mixed_moment(
+    source: &Source,
+    (woven, time): (&mut crate::deinterlace::Woven, Tick),
+    (size, target): ((u16, u16), Target),
+    rendering: crate::Rendering,
+) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
+    let rgb = woven.mixed(source, time, &|frame| {
+        render_frame_with(frame, u32::from(size.1), target, rendering.max_quality)
+    })?;
+    rgb_to_420(size, &rgb, false)
 }
 
 /// The picture whose top field is `top`'s and whose bottom field is `bottom`'s, the two of the same size.
@@ -582,7 +724,7 @@ fn convert_moments(
     frame: &VideoFrame,
     around: [Option<&VideoFrame>; 2],
     top_first: bool,
-    (size, target): ((u16, u16), Target),
+    (size, target, wanted): ((u16, u16), Target, Wanted),
 ) -> Option<disccraft_mpeg2venc::Frame420> {
     let geometry = target_geometry(
         frame.width,
@@ -596,7 +738,7 @@ fn convert_moments(
     }
     let [top, bottom] = crate::deinterlace::both_moments(frame, around, top_first)?;
     // M6.767: by the kernel of the whole scale, as the lines of the two moments are woven.
-    let whole = Shrink::Whole;
+    let whole = (Shrink::Whole, wanted);
     let (top, bottom) = rayon::join(
         || crate::dvd_planes::plane_frame420_as(&top, size, target, (true, false), whole),
         || crate::dvd_planes::plane_frame420_as(&bottom, size, target, (true, false), whole),
@@ -606,18 +748,18 @@ fn convert_moments(
 
 /// `frame` as the DVD's picture of `size` at the display aspect `target`: on the graphics card when the conversion is
 /// on (whole frames, M12.52), from the decoded planes (M6.575; made smaller as `shrink` says), or rendered through RGB;
-/// fields kept apart with `fields`.
+/// fields kept apart with `fields`. The chroma may be left out where only the luma is `wanted`.
 fn convert_frame(
     frame: &VideoFrame,
-    (size, target): ((u16, u16), Target),
+    (size, target, wanted): ((u16, u16), Target, Wanted),
     (max_quality, fields, shrink): (bool, bool, Shrink),
 ) -> Result<disccraft_mpeg2venc::Frame420, TranscodeError> {
     if !fields && let Some(frame420) = gpu_frame420(frame, size, target) {
         return Ok(frame420);
     }
     let quality = (max_quality, fields);
-    if let Some(frame420) =
-        crate::dvd_planes::plane_frame420_as(frame, size, target, quality, shrink)
+    let how = (shrink, wanted);
+    if let Some(frame420) = crate::dvd_planes::plane_frame420_as(frame, size, target, quality, how)
     {
         return Ok(frame420);
     }
@@ -702,7 +844,9 @@ fn gpu_frame420(
 /// forced start or before a forced one. Just after a regular start it does start one: that start's I picture is the
 /// scene before's, and the GOP before could not stretch to the scene (a film DVD's GOPs are as long as they may be).
 pub(crate) struct GopPlanner {
+    /// From a regular start to the next.
     gop: u64,
+    /// The most frames from a start to a forced one.
     max: u64,
     forced: Vec<u64>,
     next_forced: usize,
@@ -721,7 +865,7 @@ impl GopPlanner {
         forced.dedup();
         Self {
             gop: gop.max(1),
-            max: max.max(gop.max(1)),
+            max: max.max(1),
             forced,
             next_forced: 0,
             since_start: 0,
@@ -741,13 +885,19 @@ impl GopPlanner {
             self.next_forced += 1;
         }
         let next_forced = self.forced.get(self.next_forced).copied();
-        let start = if index == 0 || next_forced == Some(index) {
+        // From the last start to the forced one.
+        let whole = next_forced.map(|frame| (frame - index).saturating_add(self.since_start));
+        let regular = match whole {
+            // M6.889: near a forced start, one GOP up to it when that is not too long, else two of about the same length
+            // (the first a whole number of I B B P groups), rather than a tiny one before it.
+            Some(whole) if whole <= self.max => false,
+            Some(whole) if whole <= self.gop.max(self.max).saturating_add(SHORT_GOP) => {
+                self.since_start >= whole.div_ceil(2).next_multiple_of(3).min(self.gop)
+            }
+            _ => self.since_start >= self.gop,
+        };
+        let start = if index == 0 || next_forced == Some(index) || regular {
             true
-        } else if self.since_start >= self.gop {
-            // Stretch the GOP to a forced start a few frames away, rather than start a tiny one.
-            !next_forced.is_some_and(|frame| {
-                frame - index <= SHORT_GOP && self.since_start + (frame - index) <= self.max
-            })
         } else {
             // M6.758: a new scene, not just after a new scene's or a forced start nor just before a forced one (just
             // after a regular start too: its I picture is the scene before's, and a GOP cannot stretch to the scene).
@@ -805,64 +955,65 @@ pub(crate) fn target_geometry(
         && source_height == output_height
         && left.abs_diff(right).checked_mul(SAME_FRAME_SHARE)? <= right;
 
-    let (width, height) = if left == right || same_frame {
-        (OUTPUT_WIDTH, output_height)
-    } else if left > right {
-        let height = scaled_height(output_height, aspect_num, aspect_den, target)?;
-        (OUTPUT_WIDTH, height)
-    } else {
-        let width = scaled_width(aspect_num, aspect_den, target)?;
-        (width, output_height)
+    if same_frame {
+        return Some(Geometry {
+            x: 0,
+            y: 0,
+            width: OUTPUT_WIDTH,
+            height: output_height,
+        });
+    }
+    fitted(
+        (source_width, source_height),
+        (OUTPUT_WIDTH, output_height),
+        (left, right),
+    )
+}
+
+/// Where a picture of `source` pixels goes in a frame of `output` pixels, between black bars where its shape, over the
+/// frame's `left` to `right`, leaves them: its share of the frame's width (or height) is its shape over the frame's,
+/// whatever the frame's pixels are. M6.836: the width was that share of the frame's height, two thirds of the right one on an
+/// NTSC disc and four fifths on a PAL one: a 4:3 video on a 16:9 title, and a phone's upright one on any, was drawn too
+/// narrow ([`was_drawn_narrow`]). M6.845: the width to the nearest four pixels, so that both its sides are between two
+/// samples of the colour and it is made from the decoded planes. M6.953: the height too, and on a Blu-ray both: 355
+/// lines from line 62 (a film of 2.4:1) went through RGB, and its colours came out a little coarser and to one side. A
+/// picture that is as many pixels already stays so (nothing is scaled that way), from an even one on.
+pub(crate) fn fitted(
+    source: (u32, u32),
+    output: (u32, u32),
+    (left, right): (u128, u128),
+) -> Option<Geometry> {
+    let size = |source: u32, output: u32, (share, whole): (u128, u128)| {
+        // `output * share / whole`, to the nearest pixel and the nearest four of them.
+        let nearest = |by: u128| {
+            let exact = u128::from(output).checked_mul(share)?;
+            let units = exact
+                .checked_mul(2)?
+                .checked_add(whole.checked_mul(by)?)?
+                .checked_div(whole.checked_mul(by)?.checked_mul(2)?)?;
+            Some(clamp_u128(units.max(1).checked_mul(by)?, output))
+        };
+        match nearest(1)? {
+            kept if kept == source && kept.is_multiple_of(2) => Some(kept),
+            _ => nearest(4),
+        }
     };
-
-    let width = width.clamp(1, OUTPUT_WIDTH.max(1));
-    let height = height.clamp(1, output_height.max(1));
-    let x = OUTPUT_WIDTH.saturating_sub(width) / 2;
-    let y = output_height.saturating_sub(height) / 2;
-
+    let (width, height) = if left > right {
+        (output.0, size(source.1, output.1, (right, left))?)
+    } else {
+        (size(source.0, output.0, (left, right))?, output.1)
+    };
+    let start = |size: u32, output: u32| (output.saturating_sub(size) / 2) & !1;
     Some(Geometry {
-        x,
-        y,
+        x: start(width, output.0),
+        y: start(height, output.1),
         width,
         height,
     })
 }
 
-fn scaled_height(
-    output_height: u32,
-    aspect_num: u128,
-    aspect_den: u128,
-    target: Target,
-) -> Option<u32> {
-    let numerator = u128::from(output_height)
-        .checked_mul(target.num)?
-        .checked_mul(aspect_den)?;
-    let denominator = target.den.checked_mul(aspect_num)?;
-    if denominator == 0 {
-        return Some(output_height);
-    }
-
-    Some(clamp_u128(numerator / denominator, output_height))
-}
-
-/// The width of a picture as tall as the frame: its share of the frame's width is its shape over the frame's shown
-/// shape (`target`), whatever the frame's pixels are. M6.836: it was that share of the frame's height, two thirds of the
-/// right width on an NTSC disc and four fifths on a PAL one: a 4:3 video on a 16:9 title, and a phone's upright one on
-/// any, was drawn too narrow ([`was_drawn_narrow`]). M6.845: to the nearest four pixels, so that both its sides are
-/// between two samples of the colour and it is made from the decoded planes.
-fn scaled_width(aspect_num: u128, aspect_den: u128, target: Target) -> Option<u32> {
-    let numerator = u128::from(OUTPUT_WIDTH)
-        .checked_mul(aspect_num)?
-        .checked_mul(target.den)?;
-    let denominator = aspect_den.checked_mul(target.num)?;
-    let fours = numerator
-        .checked_add(denominator.checked_mul(2)?)?
-        .checked_div(denominator.checked_mul(4)?)?;
-    Some(clamp_u128(fours.max(1).saturating_mul(4), OUTPUT_WIDTH))
-}
-
 /// Whether a picture of `size` pixels of the shape `par` stands between black bars at its left and right in the frame
-/// of `standard`, shown 16:9 when `wide`: it was drawn too narrow there before M6.836 ([`scaled_width`]).
+/// of `standard`, shown 16:9 when `wide`: it was drawn too narrow there before M6.836 ([`fitted`]).
 pub(crate) fn was_drawn_narrow(
     (width, height): (u32, u32),
     par: (u32, u32),
@@ -876,6 +1027,18 @@ pub(crate) fn was_drawn_narrow(
         && target_geometry(width, height, par, lines, target)
             .is_some_and(|geometry| geometry.width == OUTPUT_WIDTH);
     across < frame && !fills
+}
+
+/// Whether a picture of `size` pixels of the shape `par` is another size in the frame of a disc of `standard`, on a title
+/// that is 16:9 when `wide` (M6.951).
+pub(crate) fn is_resized(
+    (width, height): (u32, u32),
+    par: (u32, u32),
+    (standard, wide): (Standard, bool),
+) -> bool {
+    let target = if wide { SIXTEEN_NINE } else { FOUR_THREE };
+    target_geometry(width, height, par, output_height(standard), target)
+        .is_some_and(|geometry| (geometry.width, geometry.height) != (width, height))
 }
 
 fn clamp_u128(value: u128, max: u32) -> u32 {
@@ -908,11 +1071,15 @@ fn encoder_config(options: &crate::TranscodeOptions, max_bitrate: u32) -> Encode
     let film = options.film && options.standard == Standard::Ntsc;
     EncoderConfig {
         standard: options.standard,
-        // Film: 12 pictures (half a second, 30 fields), as film DVDs commonly have.
+        // Film: 12 pictures (half a second, 30 fields), as film DVDs commonly have. M6.889: video the longest GOP a DVD
+        // allows, six I B B P groups for NTSC (36 fields) and five for PAL (30): fewer I pictures, the costliest ones. At 4
+        // and 7 Mbit/s VMAF rose by 0.23 and 0.12 from 15 on a 29-second NTSC clip of six scenes, by 0.10 and 0.03 on
+        // average over seven clips of five seconds; by 0.05 from PAL's 12. Film's longest, 14, is no whole number of groups
+        // and measured no better than 12.
         gop_size: match (options.standard, film) {
             (Standard::Ntsc, true) => 12,
-            (Standard::Ntsc, false) => 15,
-            (Standard::Pal, _) => 12,
+            (Standard::Ntsc, false) => 18,
+            (Standard::Pal, _) => 15,
         },
         bitrate: options.video_bitrate,
         max_bitrate,
@@ -1027,139 +1194,14 @@ fn render_rgb_one_by_one(
 
     for y in geometry.y..end_y {
         for x in geometry.x..end_x {
-            let sx = source_coordinate(x, geometry.x, geometry.width, source_width);
-            let sy = source_coordinate(y, geometry.y, geometry.height, source_height);
-            let pixel = sample_bilinear(rgba, source_width, source_height, sx, sy)?;
+            let sx = crate::hd::source_coordinate(x, geometry.x, geometry.width, source_width);
+            let sy = crate::hd::source_coordinate(y, geometry.y, geometry.height, source_height);
+            let pixel = crate::hd::sample_bilinear(rgba, source_width, source_height, sx, sy)?;
             write_rgb(&mut rgb, output_width, y, x, pixel)?;
         }
     }
 
     Some(rgb)
-}
-
-#[cfg(test)]
-fn source_coordinate(output_pos: u32, origin: u32, content_size: u32, source_size: u32) -> u64 {
-    if content_size <= 1 || source_size <= 1 {
-        return 0;
-    }
-
-    let offset = output_pos.saturating_sub(origin);
-    let max_source = source_size.saturating_sub(1);
-    let denom = content_size.checked_sub(1).unwrap_or(1);
-    if max_source == 0 || denom == 0 {
-        return 0;
-    }
-
-    let scaled = u64::from(offset)
-        .checked_mul(u64::from(max_source))
-        .and_then(|value| value.checked_mul(FIXED_POINT_ONE))
-        .unwrap_or(0);
-
-    scaled / u64::from(denom)
-}
-
-#[cfg(test)]
-fn sample_bilinear(
-    rgba: &[u8],
-    source_width: u32,
-    source_height: u32,
-    sx: u64,
-    sy: u64,
-) -> Option<[u8; 3]> {
-    let width = usize::try_from(source_width).ok()?;
-    let height = usize::try_from(source_height).ok()?;
-    if width == 0 || height == 0 {
-        return None;
-    }
-
-    let x0 = usize::try_from(sx >> FIXED_POINT_SHIFT)
-        .ok()?
-        .min(width.saturating_sub(1));
-    let y0 = usize::try_from(sy >> FIXED_POINT_SHIFT)
-        .ok()?
-        .min(height.saturating_sub(1));
-    let x1 = x0.checked_add(1).unwrap_or(x0).min(width.saturating_sub(1));
-    let y1 = y0
-        .checked_add(1)
-        .unwrap_or(y0)
-        .min(height.saturating_sub(1));
-
-    let fx = u32::try_from(sx & (FIXED_POINT_ONE - 1)).ok()?;
-    let fy = u32::try_from(sy & (FIXED_POINT_ONE - 1)).ok()?;
-
-    let p00 = pixel_at(rgba, width, x0, y0)?;
-    let p01 = pixel_at(rgba, width, x1, y0)?;
-    let p10 = pixel_at(rgba, width, x0, y1)?;
-    let p11 = pixel_at(rgba, width, x1, y1)?;
-
-    let c00 = composite_pixel(p00);
-    let c01 = composite_pixel(p01);
-    let c10 = composite_pixel(p10);
-    let c11 = composite_pixel(p11);
-
-    Some(interpolate_rgb(c00, c01, c10, c11, fx, fy))
-}
-
-#[cfg(test)]
-fn pixel_at(rgba: &[u8], width: usize, x: usize, y: usize) -> Option<[u8; 4]> {
-    let index = y.checked_mul(width)?.checked_add(x)?.checked_mul(4)?;
-    let end = index.checked_add(4)?;
-    let slice = rgba.get(index..end)?;
-    if slice.len() != 4 {
-        return None;
-    }
-
-    let mut pixel = [0u8; 4];
-    pixel.copy_from_slice(slice);
-    Some(pixel)
-}
-
-#[cfg(test)]
-fn composite_pixel(pixel: [u8; 4]) -> [u8; 3] {
-    let [r, g, b, a] = pixel;
-    [
-        composite_channel(r, a),
-        composite_channel(g, a),
-        composite_channel(b, a),
-    ]
-}
-
-#[cfg(test)]
-fn composite_channel(color: u8, alpha: u8) -> u8 {
-    let value = (u32::from(color) * u32::from(alpha) + 127) / 255;
-    u8::try_from(value).unwrap_or(255)
-}
-
-#[cfg(test)]
-fn interpolate_rgb(
-    c00: [u8; 3],
-    c01: [u8; 3],
-    c10: [u8; 3],
-    c11: [u8; 3],
-    fx: u32,
-    fy: u32,
-) -> [u8; 3] {
-    let [r00, g00, b00] = c00;
-    let [r01, g01, b01] = c01;
-    let [r10, g10, b10] = c10;
-    let [r11, g11, b11] = c11;
-
-    [
-        interpolate_channel(r00, r01, r10, r11, fx, fy),
-        interpolate_channel(g00, g01, g10, g11, fx, fy),
-        interpolate_channel(b00, b01, b10, b11, fx, fy),
-    ]
-}
-
-#[cfg(test)]
-fn interpolate_channel(c00: u8, c01: u8, c10: u8, c11: u8, fx: u32, fy: u32) -> u8 {
-    let top =
-        (u32::from(c00) * (FIXED_POINT_ONE as u32 - fx) + u32::from(c01) * fx) >> FIXED_POINT_SHIFT;
-    let bottom =
-        (u32::from(c10) * (FIXED_POINT_ONE as u32 - fx) + u32::from(c11) * fx) >> FIXED_POINT_SHIFT;
-    let value = (top * (FIXED_POINT_ONE as u32 - fy) + bottom * fy) >> FIXED_POINT_SHIFT;
-
-    u8::try_from(value).unwrap_or(255)
 }
 
 #[cfg(test)]
@@ -1236,7 +1278,7 @@ pub(crate) fn rgb_picture(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
-    use super::{FOUR_THREE, GopPlanner, SIXTEEN_NINE, output_height, target_geometry};
+    use super::{FOUR_THREE, GopPlanner, SHORT_GOP, SIXTEEN_NINE, output_height, target_geometry};
     use disccraft_mpeg2venc::Standard;
     use disccraft_mpeg2venc::encoder::GopStart;
 
@@ -1277,9 +1319,27 @@ mod tests {
         assert_eq!(starts(15, 18, &[37], 70), vec![0, 15, 30, 37, 52, 67]);
         // 47 is two frames after the regular start at 45: GOP 30 stretches to 17 frames instead.
         assert_eq!(starts(15, 18, &[47], 70), vec![0, 15, 30, 47, 62]);
-        // Too far to stretch within 18 frames: the regular start stays.
-        assert_eq!(starts(15, 16, &[47], 50), vec![0, 15, 30, 45, 47]);
+        // Too far to stretch within 16 frames: two GOPs of about the same length (M6.889), not one of two frames.
+        assert_eq!(starts(15, 16, &[47], 50), vec![0, 15, 30, 39, 47]);
         assert_eq!(starts(15, 18, &[37, 0, 37], 40), vec![0, 15, 30, 37]);
+    }
+
+    /// M6.889: GOPs of the longest length a DVD allows (18 from one regular start to the next), but 16 frames at most
+    /// up to a forced start, as the frames that lead the GOP's I picture count too; and no GOP of a few frames before one.
+    #[test]
+    fn the_longest_gops_leave_room_before_a_forced_start() {
+        assert_eq!(starts(18, 16, &[90], 90), vec![0, 18, 36, 54, 72, 81]);
+        assert_eq!(starts(18, 16, &[88], 88), vec![0, 18, 36, 54, 72]);
+        for end in 1..200 {
+            let starts = starts(18, 16, &[end], end);
+            for (index, start) in starts.iter().enumerate() {
+                let next = starts.get(index + 1).copied();
+                let most = if next.is_some() { 18 } else { 16 };
+                let length = next.unwrap_or(end) - start;
+                assert!(length <= most, "{end}: {starts:?}");
+                assert!(length > SHORT_GOP || end <= SHORT_GOP, "{end}: {starts:?}");
+            }
+        }
     }
 
     /// M6.758: a new scene starts an open GOP and the count starts again from it; not within three frames after a new
@@ -1483,7 +1543,22 @@ mod tests {
 
 #[cfg(test)]
 mod scaler_tests {
-    use super::{Geometry, OUTPUT_WIDTH, render_rgb, render_rgb_one_by_one};
+    use super::{Geometry, OUTPUT_WIDTH, is_resized, render_rgb, render_rgb_one_by_one};
+    use crate::Standard;
+
+    /// M6.951: only a picture of the frame's own size and shape is not scaled.
+    #[test]
+    fn a_picture_of_the_frames_size_is_not_resized() {
+        let ntsc = |wide| (Standard::Ntsc, wide);
+        assert!(!is_resized((720, 480), (8, 9), ntsc(false)));
+        assert!(!is_resized((720, 480), (32, 27), ntsc(true)));
+        assert!(!is_resized((720, 576), (16, 15), (Standard::Pal, false)));
+        // Letterboxed or pillarboxed, another size, another standard's.
+        assert!(is_resized((720, 480), (32, 27), ntsc(false)));
+        assert!(is_resized((720, 480), (8, 9), ntsc(true)));
+        assert!(is_resized((1920, 1080), (1, 1), ntsc(true)));
+        assert!(is_resized((720, 576), (16, 15), ntsc(false)));
+    }
 
     /// M12.24: the scaler the DVD transcode uses now gives, byte for byte, what the one-pixel-at-a-time scaler
     /// gave: enlarged, reduced, letterboxed, pillarboxed, with see-through pixels, and one pixel large.
@@ -1557,7 +1632,8 @@ mod plane_route_tests {
     )]
 
     use super::{FOUR_THREE, SIXTEEN_NINE, Target, convert_moments, render_frame_with};
-    use crate::dvd_planes::plane_frame420;
+    use crate::dvd_planes::{Wanted, plane_frame420, plane_frame420_as};
+    use crate::resample::Shrink;
     use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
     use filmcraft_frame::{Chroma, PixelData, VideoFrame};
     use std::sync::Arc;
@@ -1659,6 +1735,33 @@ mod plane_route_tests {
         }
     }
 
+    /// M6.953: a picture between black bars above and below it (a film of 2.4:1, 1.85:1) is as many lines high, from such
+    /// a line on, that its colour's lines are whole: it is made from the decoded planes (through RGB its colours came out
+    /// coarser and to one side), in the middle of the frame, its shape off by less than 1 %.
+    #[test]
+    fn a_letterboxed_picture_is_made_from_its_planes() {
+        for size in [(480, 200), (444, 240), (640, 272), (854, 360), (1366, 768)] {
+            for (lines, target, shown) in [
+                (480, SIXTEEN_NINE, 16.0 / 9.0),
+                (576, SIXTEEN_NINE, 16.0 / 9.0),
+                (480, FOUR_THREE, 4.0 / 3.0),
+                (576, FOUR_THREE, 4.0 / 3.0),
+            ] {
+                let g = super::target_geometry(size.0, size.1, (1, 1), lines, target).unwrap();
+                let name = format!("{size:?} on {lines} lines: {g:?}");
+                assert_eq!((g.x, g.width), (0, 720), "{name}");
+                assert_eq!((g.y % 2, g.y * 2 + g.height), (0, lines), "{name}");
+                let shape = shown * f64::from(lines) / f64::from(g.height);
+                let own = f64::from(size.0) / f64::from(size.1);
+                assert!((shape / own - 1.0).abs() < 0.01, "{name}: {shape}");
+                let flat = |_: usize, _: usize, _: usize| 128;
+                let frame = picture(size, Chroma::C420, Matrix::Bt709, flat);
+                let made = plane_frame420(&frame, (720, lines as u16), target, true, false);
+                assert!(made.is_some(), "{name} through RGB");
+            }
+        }
+    }
+
     /// M6.662: an interlaced picture made a DVD picture of another height through its fields' moments. Where nothing
     /// moves (the frames around it the same) each moment is the frame as it is, so the DVD's picture is the frame scaled
     /// whole, both its fields from every line; a picture that keeps its height is left to the field-wise scaling.
@@ -1678,7 +1781,7 @@ mod plane_route_tests {
                 &frame,
                 [Some(&frame), Some(&frame)],
                 top_first,
-                (size, SIXTEEN_NINE),
+                (size, SIXTEEN_NINE, Wanted::Picture),
             )
             .expect("the planes take it");
             // M6.767: by the kernel of the whole scale, as a picture shown as fields is.
@@ -1687,7 +1790,7 @@ mod plane_route_tests {
                 size,
                 SIXTEEN_NINE,
                 (true, false),
-                crate::resample::Shrink::Whole,
+                (Shrink::Whole, Wanted::Picture),
             )
             .expect("the planes take it");
             assert!(
@@ -1702,7 +1805,52 @@ mod plane_route_tests {
             );
         }
         let sd = picture((720, 480), Chroma::C420, Matrix::Bt601, detail);
-        assert!(convert_moments(&sd, [Some(&sd), Some(&sd)], true, (size, FOUR_THREE)).is_none());
+        assert!(
+            convert_moments(
+                &sd,
+                [Some(&sd), Some(&sd)],
+                true,
+                (size, FOUR_THREE, Wanted::Picture)
+            )
+            .is_none()
+        );
+    }
+
+    /// M6.922: the luma made on its own, for the scan before the encode, is the whole picture's: with its colours moved
+    /// before (made larger) or after (made smaller), filtered or bilinear, its fields apart or not.
+    #[test]
+    fn the_luma_on_its_own_is_the_pictures() {
+        let detail = |plane: usize, x: usize, y: usize| -> u8 {
+            match plane {
+                0 => (16 + (x * 5 + y * 11) % 220) as u8,
+                1 => (40 + (x * 3 + y * 2) % 170) as u8,
+                _ => (30 + (x * 2 + y * 7) % 190) as u8,
+            }
+        };
+        for (from, matrix) in [
+            ((1920, 1080), Matrix::Bt709),
+            ((352, 288), Matrix::Bt709),
+            ((720, 576), Matrix::Bt601),
+        ] {
+            for chroma in [Chroma::C420, Chroma::C422, Chroma::C444] {
+                let frame = picture(from, chroma, matrix, detail);
+                for (max_quality, fields) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let made = |wanted| {
+                        let how = (Shrink::Sharp, wanted);
+                        let quality = (max_quality, fields);
+                        plane_frame420_as(&frame, (720, 480), SIXTEEN_NINE, quality, how)
+                    };
+                    let (whole, luma) = (made(Wanted::Picture), made(Wanted::Luma));
+                    assert_eq!(whole.is_some(), luma.is_some());
+                    assert!(
+                        whole.map(|whole| whole.y) == luma.map(|luma| luma.y),
+                        "{from:?} {chroma:?}, filtered {max_quality}, fields {fields}"
+                    );
+                }
+            }
+        }
     }
 
     /// M6.662: an interlaced picture whose fields are two moments of different colours, the frames around it with the
@@ -1730,7 +1878,7 @@ mod plane_route_tests {
                 &frame,
                 [Some(&around), Some(&around)],
                 true,
-                ((720, 480), SIXTEEN_NINE),
+                ((720, 480), SIXTEEN_NINE, Wanted::Picture),
             )
             .expect("the planes take it");
             for (plane, data, width, expected) in [

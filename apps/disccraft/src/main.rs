@@ -39,8 +39,10 @@ impl AppWrapper {
         app.install_native_menu(&cc.egui_ctx);
 
         if let Some(path) = launch.path {
-            let _ = app.open_path(&path);
+            app.open_or_tell(&path);
         }
+        // M6.968: what a DiscCraft that crashed left in the temporary folder.
+        app.clean_up_left_files();
         // M9.74: the control channel, only when it was asked for (`--control <PORT>`, with DISCCRAFT_CONTROL_TOKEN).
         if let Some(port) = launch.control
             && let Err(error) = app.start_control(&cc.egui_ctx, port)
@@ -58,6 +60,8 @@ impl eframe::App for AppWrapper {
         // The window's close goes through the UI runtime, which asks whether it may close (unsaved work, a disc being
         // written).
         framework::close_path(ctx, || self.app.close_decision());
+        // M6.1000: a minimized window has no `ui`: its job goes on here, and what asks for it brings it back.
+        self.app.while_hidden(ctx);
     }
 
     fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
@@ -148,6 +152,17 @@ usage: disccraft [PROJECT] [--control <PORT>]"
     // A launch with a control channel (M9.74) keeps its own window: an agent asked for this one.
     if launch.control.is_none() && disccraft_ui_egui::instance::hand_off(launch.path.as_deref()) {
         return ExitCode::SUCCESS;
+    }
+
+    // M6.1091: what the window is opened with is looked for first. Without it winit panics, or names no package.
+    #[cfg(target_os = "linux")]
+    if let Some(missing) = disccraft_platform::window_libraries::missing_for_a_window() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "DiscCraft cannot open its window.\n{missing}"
+        );
+        return ExitCode::FAILURE;
     }
 
     let options = eframe::NativeOptions {

@@ -113,21 +113,23 @@ fn fixture(ffmpeg: &Path, name: &str, encode: &[&str]) -> PathBuf {
 const BT709: &str = "setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
 
 /// The PSNR of each plane (Y, Cb, Cr) of `ours` (through the filter `as_ours`) against `source` (through `as_source`)
-/// over the first 50 frames, frame by frame in order.
+/// over the first 50 frames, frame by frame in order. (Each is cut to them before they meet: told to stop after 50,
+/// ffmpeg 6.1 measured two more, mispaired, and the PSNR came out 11 dB lower, M6.972.)
 fn psnr(
     ffmpeg: &Path,
     (ours, as_ours): (&Path, &str),
     (source, as_source): (&Path, &str),
 ) -> [f64; 3] {
     let graph = format!(
-        "[0:v]{as_ours},format=yuv420p,setpts=N/TB[a];[1:v]{as_source},format=yuv420p,setpts=N/TB[b];[a][b]psnr"
+        "[0:v]{as_ours},format=yuv420p,trim=end_frame=50,setpts=N/TB[a];\
+         [1:v]{as_source},format=yuv420p,trim=end_frame=50,setpts=N/TB[b];[a][b]psnr"
     );
     let out = Command::new(ffmpeg)
         .args(["-v", "info", "-i"])
         .arg(ours)
         .arg("-i")
         .arg(source)
-        .args(["-lavfi", &graph, "-frames:v", "50", "-f", "null", "-"])
+        .args(["-lavfi", &graph, "-f", "null", "-"])
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stderr);

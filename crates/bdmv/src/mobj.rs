@@ -174,6 +174,19 @@ impl NavCommand {
         Self::new(op, dst, 0)
     }
 
+    /// [`NavCommand::set_stream`] of the primary audio stream `audio` alone, for a player whose subtitles are on
+    /// (`subtitles_shown`) or off. M6.1023: libbluray (VLC) takes the display flag (bit 14) of a command without the PG
+    /// flag too, so one that chose a sound turned the subtitles off.
+    pub fn set_audio(audio: u16, subtitles_shown: bool) -> Self {
+        let shown = if subtitles_shown { 0x4000 } else { 0 };
+        let op = opcode(2, SET_GROUP, 1, true, true, 1, OptionKind::Set);
+        Self::new(
+            op,
+            BUTTON_PAGE_FLAG | (u32::from(audio & 0x0FFF) << 16) | shown,
+            0,
+        )
+    }
+
     /// Branch_GoTo: group 0, sub-group 0, branch option 1, immediate destination.
     pub fn goto_line(line: u32) -> Self {
         let op = opcode(1, 0, 0, true, false, 1, OptionKind::Branch);
@@ -184,6 +197,13 @@ impl NavCommand {
     pub fn if_eq(gpr: u32, value: u32) -> Self {
         let op = opcode(2, 1, 0, false, true, 2, OptionKind::Compare);
         Self::new(op, gpr, value)
+    }
+
+    /// Compare_GE (M6.1023): as [`NavCommand::if_lt`], compare option 4: the next command runs only when `register` is
+    /// `value` or above.
+    pub fn if_ge(register: u32, value: u32) -> Self {
+        let op = opcode(2, 1, 0, false, true, 4, OptionKind::Compare);
+        Self::new(op, register, value)
     }
 
     /// Compare_LT (M6.543): group 1, compare option 7 (the BluRay wiki's NavigationCommand table): the next command

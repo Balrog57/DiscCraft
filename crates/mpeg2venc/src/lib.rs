@@ -21,6 +21,7 @@ mod held;
 mod lookahead;
 mod motion;
 mod opening;
+mod pixels;
 mod quant;
 mod trellis;
 mod vlc;
@@ -29,7 +30,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use held::{HeldPicture, hold_start};
-pub use opening::close_start;
+pub use opening::{close_start, without_leading};
 
 /// Error returned by the encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]

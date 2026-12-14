@@ -48,7 +48,7 @@ pub(crate) fn build(menu: &Menu, artwork: bool) -> Result<HighlightLayer, MenuEr
     let mut pixels = vec![0u8; len];
     let mut coverage = vec![0u8; len];
 
-    for button in &menu.buttons {
+    for button in menu.buttons.iter().take(crate::draw::MOST_ITEMS) {
         // A button's own subpicture (a PSD button's subpicture layers) comes first.
         // Over the content box, or its own area of it (a pasted layer that reaches past the button, M6.329); turned
         // with the content about the box's centre.
@@ -127,6 +127,10 @@ fn button_bounds(menu: &Menu) -> Result<(u16, u16, u16, u16), MenuError> {
     if !any {
         return Ok((0, 0, 1, 1));
     }
+    // No frame reaches that far: buttons a damaged project puts at 65,535 do not make a layer of gigabytes (M6.995).
+    let last = u32::from(disccraft_project::MAX_RECT_SIDE) - 1;
+    let (min_x, max_x) = (min_x.min(last), max_x.min(last));
+    let (min_y, max_y) = (min_y.min(last), max_y.min(last));
 
     let width = max_x
         .checked_sub(min_x)
@@ -425,7 +429,10 @@ fn layer_over_button(
         let colours = rgba.as_chunks::<4>().0;
         let mut out = vec![0_u8; sources.len().checked_mul(4)?];
         for (pixel, source) in out.as_chunks_mut::<4>().0.iter_mut().zip(&sources) {
-            if let Some(colour) = source.and_then(|source| colours.get(source)) {
+            if let Some(colour) = usize::try_from(*source)
+                .ok()
+                .and_then(|source| colours.get(source))
+            {
                 *pixel = *colour;
             }
         }
@@ -433,15 +440,19 @@ fn layer_over_button(
     })
 }
 
+/// No subpicture pixel (a subpicture has at most 8,192 x 8,192).
+const NO_SOURCE: u32 = u32::MAX;
+
 /// For each pixel of `rect` (row by row), the subpicture pixel (`sub_w` x `sub_h`, row by row) drawn there when
-/// the subpicture is stretched over `area` and turned by `angle` about `pivot`, as [`paint_subpicture`] draws it.
+/// the subpicture is stretched over `area` and turned by `angle` about `pivot`, as [`paint_subpicture`] draws it;
+/// [`NO_SOURCE`] where it draws none.
 fn subpicture_sources(
     rect: Rect,
     (area, angle, (cx, cy)): (Rect, i16, (f32, f32)),
     (sub_w, sub_h): (usize, usize),
-) -> Option<Vec<Option<usize>>> {
+) -> Option<Vec<u32>> {
     let (rect_w, rect_h) = (usize::from(rect.w), usize::from(rect.h));
-    let mut sources = vec![None; rect_w.checked_mul(rect_h)?];
+    let mut sources = vec![NO_SOURCE; rect_w.checked_mul(rect_h)?];
     if area.w == 0 || area.h == 0 || sub_w == 0 || sub_h == 0 {
         return Some(sources);
     }
@@ -489,7 +500,9 @@ fn subpicture_sources(
                 .and_then(|n| n.checked_add(col))
                 .and_then(|n| sources.get_mut(n))
             {
-                *slot = source;
+                *slot = source
+                    .and_then(|source| u32::try_from(source).ok())
+                    .unwrap_or(NO_SOURCE);
             }
         }
     }

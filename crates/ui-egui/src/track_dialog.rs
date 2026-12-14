@@ -144,14 +144,13 @@ impl DiscCraftApp {
         // and its sound goes with it (M6.579: a video with sound added only its sound as a track before, so an empty
         // timeline got no picture); on an empty timeline it becomes the first clip.
         if kind == disccraft_project::AssetKind::Video {
-            if self
-                .run_command(
-                    "timeline.appendVideo",
-                    serde_json::json!({ "timeline": timeline.0, "asset": item }),
-                )
-                .is_some()
-            {
-                self.status = tl!("Added a video clip").to_string();
+            if let Some(answer) = self.run_command(
+                "timeline.appendVideo",
+                serde_json::json!({ "timeline": timeline.0, "asset": item }),
+            ) {
+                // (M6.1040: what could not be taken of it is said rather.)
+                self.status = crate::undecoded::source_words(&answer)
+                    .unwrap_or_else(|| tl!("Added a video clip").to_string());
             }
             return;
         }
@@ -165,7 +164,14 @@ impl DiscCraftApp {
                 tl!("Drop audio, a video with sound or subtitles onto a timeline").to_string();
             return;
         };
-        let language = self.default_track_language(track);
+        // M6.1000: subtitles whose file name says their language are in it, as through Import Subtitles.
+        let named = (track == TrackKind::Subtitle)
+            .then(|| self.session.project.assets.get(&asset))
+            .flatten()
+            .and_then(|found| {
+                crate::subtitles::language_from_name(std::path::Path::new(&found.path))
+            });
+        let language = named.unwrap_or_else(|| self.default_track_language(track));
         let (command, params) = track.add_command(timeline.0, item, &language);
         if self.run_command(command, params).is_some() {
             self.status = match track {
@@ -375,5 +381,37 @@ mod tests {
         assert!(window.app.track_dialog.is_none());
         assert_eq!(tracks(&window).0, audio + 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M6.1040: the sound of a video that its timeline did not get is named, however the video came there. (Its drop on an
+    /// empty timeline and File ▸ Import ▸ Timeline… said over it that all went well.)
+    #[test]
+    fn sound_left_out_of_a_dropped_video_is_said() {
+        let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = disccraft_test_support::TempDir::new("drop-true-hd").unwrap();
+        let video = dir.join("a.mkv");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=320x240:rate=30000/1001:duration=1", "-f"])
+            .args(["lavfi", "-i", "sine=sample_rate=48000:duration=1"])
+            .args(["-c:v", "mpeg2video", "-c:a", "truehd", "-strict", "-2"])
+            .arg(&video)
+            .status();
+        assert!(made.unwrap().success());
+        let mut window = crate::ui_test::Window::new();
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let made = window.run("timeline.create", json!({ "name": "Feature Film" }));
+        let timeline = TimelineId(made["timeline"].as_u64().unwrap());
+        let is_said = |status: &str| status.contains("Dolby TrueHD");
+        window
+            .app
+            .drop_on_timeline(timeline, asset.as_u64().unwrap());
+        assert!(is_said(&window.app.status), "{}", window.app.status);
+        window.app.status.clear();
+        window.app.import_timeline_paths(&[video]);
+        assert!(is_said(&window.app.status), "{}", window.app.status);
     }
 }

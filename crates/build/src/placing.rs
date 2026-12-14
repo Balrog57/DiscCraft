@@ -14,7 +14,8 @@ use std::path::Path;
 const MAX_IFO_BYTES: u64 = 64 * 1024 * 1024;
 /// The most VOB files of a title set's video.
 const MAX_VOB_PARTS: u8 = 9;
-/// The most unused sectors (1 GiB) the title sets' starts may leave: more is no padding but wrong addresses.
+/// The most unused sectors (1 GiB) the title sets' starts, or the places of a set's files, may leave: more is no
+/// padding but wrong addresses.
 const MAX_UNUSED_SECTORS: u64 = 524_288;
 
 /// The files in the image's order, each with the unused sectors before it.
@@ -90,6 +91,12 @@ fn ifo_and_bup<T>(
     }
 }
 
+/// Whether `place` leaves more than any padding behind `end`: the address of a damaged IFO. (M6.997: the image was
+/// filled up to it with zeros, to 8 TB at most, until the disk was full.)
+fn far_behind(end: u64, place: u32) -> bool {
+    u64::from(place).saturating_sub(end) > MAX_UNUSED_SECTORS
+}
+
 /// The VOB files `names` (in order) of a VOBS that starts at `start` of its set and has `needed` sectors by its IFO.
 fn vobs(
     folder: &Path,
@@ -101,7 +108,7 @@ fn vobs(
     let Some(first) = names.first() else {
         return Ok(());
     };
-    if set.end > u64::from(start) {
+    if set.end > u64::from(start) || far_behind(set.end, start) {
         return Err(format!(
             "{}: {first} does not fit where {ifo} has it: the files are not those the IFO was made for",
             folder.display()
@@ -172,8 +179,9 @@ fn set_files(
             &mut set,
         )?;
     }
-    // A BUP whose place is taken (a VOB file with more than the IFO knows of) goes after it, in an ECC block of its own.
-    let at = if u64::from(places.bup) < set.end {
+    // A BUP whose place is taken (a VOB file with more than the IFO knows of) goes after it, in an ECC block of its own;
+    // so does one whose place is gigabytes on.
+    let at = if u64::from(places.bup) < set.end || far_behind(set.end, places.bup) {
         set.end.saturating_add(u64::from(ECC_BLOCK_SECTORS))
     } else {
         u64::from(places.bup)
@@ -251,9 +259,11 @@ pub(crate) fn place_files(folder: &Path, files: &[ImageFile]) -> Result<Placing,
         moved,
     };
     let mut next = 0_u64;
+    let mut unused = 0_u64;
     for (set, start) in sets.into_iter().zip(starts) {
         for (file, place) in set.files {
             let at = start.saturating_add(place);
+            unused = unused.saturating_add(at.saturating_sub(next));
             placing.before.push(
                 u32::try_from(at.saturating_sub(next))
                     .map_err(|_| "the title sets are too large")?,
@@ -261,6 +271,14 @@ pub(crate) fn place_files(folder: &Path, files: &[ImageFile]) -> Result<Placing,
             next = at.saturating_add(sectors_of(&file.source)?.0);
             placing.files.push(file);
         }
+    }
+    // Each set within the limit, but all of them together not.
+    if unused > MAX_UNUSED_SECTORS.saturating_mul(2) {
+        return Err(format!(
+            "{}: the IFOs leave {} GB unused between the files: they are damaged",
+            folder.display(),
+            unused.saturating_mul(2048) / 1_000_000_000
+        ));
     }
     for file in files {
         if !placing.files.iter().any(|placed| placed.name == file.name) {

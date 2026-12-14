@@ -31,7 +31,7 @@ DiscCraft は映像・音声・静止画から DVD-Video と Blu-ray（BDMV）�
   Windows ではビルドパネルからそのままディスクに書き込める
 - コピーガード（CSS、AACS など）。リージョンコードの設定だけはできる
 - Java のプログラムで動く Blu-ray のメニュー（BD-J）。DiscCraft の Blu-ray のメニューは DVD と同じ作りのもの（HDMV）
-- DTS / Dolby TrueHD / DTS-HD の音への変換（DTS のファイルをそのまま入れることはできる）
+- DTS / Dolby TrueHD / DTS-HD の音への変換（ファイルやビデオの DTS をそのまま入れることはできる）
 - 動画の編集そのもの（編集は FilmCraft などで行い、DiscCraft でディスクにする）
 - 4K（Ultra HD Blu-ray）
 

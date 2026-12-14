@@ -61,6 +61,31 @@ pub(crate) fn counted(shift: &Shift, bytes: &[u8]) -> Option<Vec<u8>> {
 /// How many units before a joint are looked through for the last one decoded.
 const BEFORE_A_JOINT: usize = 8;
 
+/// M6.1057: how many frames the last pictures of a recording may be decoded after the first one of the next
+/// ([`decoded_in_turn`]): no picture of a Blu-ray's H.264 waits for more others than its player holds.
+const DECODED_LATE: i64 = 4;
+
+/// M6.1057: gives the recording that starts at `first` of `units`, and what is before it, decode times one frame of `rate`
+/// after the other. A recording whose pictures wait for fewer others to be shown than the next one's do has its last ones
+/// decoded with that one's first: those, and as many before them as it takes, are decoded earlier. `None` for times that
+/// cannot be.
+pub(crate) fn decoded_in_turn(
+    units: &mut [AccessUnit],
+    first: usize,
+    rate: (u32, u32),
+) -> Option<()> {
+    let frame = frame_to_90k(1, rate)?;
+    for at in (1..=first.min(units.len().checked_sub(1)?)).rev() {
+        let [before, after] = units.get_mut(at - 1..)?.first_chunk_mut::<2>()?;
+        // (Times are rounded, and a file's are not always even.)
+        if after.dts.checked_sub(before.dts)? > frame / 2 {
+            break;
+        }
+        before.dts = after.dts.checked_sub(frame)?;
+    }
+    Some(())
+}
+
 /// How the recordings in stream `index` of the transport stream `file`, H.264 whose coded frames are `frames`, start in
 /// a Blu-ray title of `format` whose time 0 is `origin`: the first one, and one at each of the units `joints`. `None`
 /// when one of them cannot.
@@ -116,12 +141,13 @@ pub(crate) fn opened(
             unit.pts = unit.pts.checked_add(begins)?;
             unit.dts = unit.dts.checked_add(begins)?;
         }
-        // Its first picture is decoded after the last one of the recording before it.
+        // Its first picture is decoded after the last one of the recording before it, or only a little before that.
         let first = match made.first() {
             Some((_, unit)) => unit.dts,
             None => times.get(replaced)?.1,
         };
-        if before.is_some_and(|before| before >= first) {
+        let late = frame_to_90k(DECODED_LATE, format.rate)?;
+        if before.is_some_and(|before| before >= first.saturating_add(late)) {
             return None;
         }
         before = times
@@ -206,6 +232,7 @@ pub(crate) fn start(
     in_time(
         made.iter().map(|(_, unit)| (unit.dts, unit.len)),
         BUFFER_BITS,
+        MOST_BITS_A_SECOND,
     )
     .then_some(Opened {
         made,
@@ -255,24 +282,32 @@ pub fn fits_the_buffer(units: &[AccessUnit]) -> bool {
 /// [`fits_the_buffer`], or (`mpeg2`) the smaller one of MPEG-2 video.
 #[must_use]
 pub fn fits_a_buffer(units: &[AccessUnit], mpeg2: bool) -> bool {
-    let buffer = if mpeg2 {
+    in_time(
+        units.iter().map(|unit| (unit.dts, unit.len)),
+        buffer_bits(mpeg2),
+        MOST_BITS_A_SECOND,
+    )
+}
+
+/// The bits a player's buffer holds of H.264 video, or (`mpeg2`) of MPEG-2.
+pub(crate) fn buffer_bits(mpeg2: bool) -> i64 {
+    if mpeg2 {
         MPEG2_BUFFER_BITS
     } else {
         BUFFER_BITS
-    };
-    in_time(units.iter().map(|unit| (unit.dts, unit.len)), buffer)
+    }
 }
 
-/// Whether the first pictures of a stream, each decoded at a time (90 kHz) and that many bytes long, are in a player's
-/// buffer (of `buffer` bits) when they are decoded: the I picture that opens the stream is there twice.
-fn in_time(pictures: impl Iterator<Item = (i64, u32)>, buffer: i64) -> bool {
+/// Whether pictures, each decoded at a time (90 kHz) and that many bytes long, are in a player's buffer (of `buffer` bits)
+/// when they are decoded, if `rate` bits come a second (the I picture that opens a stream may be there twice).
+pub(crate) fn in_time(pictures: impl Iterator<Item = (i64, u32)>, buffer: i64, rate: i64) -> bool {
     let mut held = buffer;
     let mut before = None;
     for (decoded, bytes) in pictures {
         let passed = decoded
             .saturating_sub(before.unwrap_or(decoded))
             .clamp(0, 90_000);
-        held = (held + passed * MOST_BITS_A_SECOND / 90_000).min(buffer) - i64::from(bytes) * 8;
+        held = (held + passed * rate / 90_000).min(buffer) - i64::from(bytes) * 8;
         if held < 0 {
             return false;
         }
@@ -283,14 +318,46 @@ fn in_time(pictures: impl Iterator<Item = (i64, u32)>, buffer: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUFFER_BITS, in_time};
+    use super::{BUFFER_BITS, MOST_BITS_A_SECOND, decoded_in_turn, in_time};
+    use disccraft_transcode::hd::AccessUnit;
+
+    /// M6.1057: only as many pictures as it takes are decoded earlier, up to a place where there is time.
+    #[test]
+    fn pictures_before_a_joint_make_room_for_the_next_recording() {
+        let in_turn = |times: &[i64], first: usize| {
+            let units = times.iter().map(|&dts| AccessUnit {
+                offset: 0,
+                len: 1,
+                pts: 99_999,
+                dts,
+                keyframe: false,
+            });
+            let mut units: Vec<_> = units.collect();
+            decoded_in_turn(&mut units, first, (25, 1))?;
+            Some(units.iter().map(|unit| unit.dts).collect::<Vec<_>>())
+        };
+        let even = [0, 3600, 7200, 10_800];
+        assert_eq!(in_turn(&even, 2), Some(even.to_vec()));
+        assert_eq!(in_turn(&even, 9), Some(even.to_vec()));
+        assert_eq!(in_turn(&[], 1), None);
+        assert_eq!(
+            in_turn(&[0, 7200, 10_800, 10_801, 14_401], 3),
+            Some(vec![0, 3601, 7201, 10_801, 14_401])
+        );
+        assert_eq!(
+            in_turn(&[0, 3600, 7200, 3600, 7200], 3),
+            Some(vec![-7200, -3600, 0, 3600, 7200])
+        );
+        assert_eq!(in_turn(&[0, i64::MIN], 1), None);
+    }
 
     #[test]
     fn an_i_picture_twice_at_the_start_fits_when_it_is_no_larger_than_half_the_buffer() {
         // 1.5 MB (12 Mbit) twice, a frame of 25 a second apart (1.6 Mbit come in between), then small ones.
         let pictures =
             |first: u32| [(0, first), (3600, first), (7200, 20_000), (10_800, 20_000)].into_iter();
-        assert!(in_time(pictures(1_500_000), BUFFER_BITS));
-        assert!(!in_time(pictures(2_100_000), BUFFER_BITS));
+        let fits = |first| in_time(pictures(first), BUFFER_BITS, MOST_BITS_A_SECOND);
+        assert!(fits(1_500_000));
+        assert!(!fits(2_100_000));
     }
 }

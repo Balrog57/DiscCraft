@@ -20,10 +20,12 @@ use photocraft_geom::Rect;
 
 use crate::PhotoError;
 
-/// A document as read: the document and its canvas.
+/// A document as read: the document and its canvas, and the size of the picture it was made of.
 pub(crate) struct Loaded {
     pub(crate) doc: Document,
     pub(crate) canvas: Rect,
+    /// A picture's own size, where it was not read as a document (M6.1045: a large one is made smaller).
+    pub(crate) size: Option<(u32, u32)>,
 }
 
 /// The most documents kept (M6.775: 16 before, fewer than a menu may have on it).
@@ -299,6 +301,7 @@ mod tests {
             Ok(super::Loaded {
                 doc: imported.document,
                 canvas,
+                size: None,
             })
         })
     }

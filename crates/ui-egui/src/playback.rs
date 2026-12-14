@@ -7,7 +7,7 @@ use crate::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 
 use disccraft_engine::{Player, PlayerAudio, PlayerFrame, PlayerStatus};
-use disccraft_project::{AssetId, TimelineId};
+use disccraft_project::{AssetId, AudioTrack, TimelineId};
 
 /// 再生ヘッドを利用者が動かしたとみなすずれ（秒）。これより動いていたら再生を止める。
 const MOVED_BY_USER: f64 = 0.25;
@@ -266,6 +266,9 @@ impl DiscCraftApp {
         let stream = heard_track
             .as_ref()
             .map_or(0, |track| track.stream as usize);
+        let is_dts = heard_track
+            .as_ref()
+            .is_some_and(|track| self.is_dts_track(track));
         let track = heard_track.map(|track| track.asset);
         let Some(path) = self
             .session
@@ -296,7 +299,12 @@ impl DiscCraftApp {
         };
         // Faster than the sound is played (M6.427): silent.
         let speed = self.playback_speed;
-        let heard = speed <= disccraft_engine::MAX_HEARD_SPEED;
+        let mut heard = speed <= disccraft_engine::MAX_HEARD_SPEED;
+        // M6.1040: DTS is not decoded.
+        if heard && is_dts {
+            self.status = crate::undecoded::not_heard_words();
+            heard = false;
+        }
         let device = if heard {
             match crate::audio_out::AudioDevice::open_default() {
                 Ok(device) => Some(device),
@@ -613,23 +621,52 @@ mod clip_tests {
 
 /// The audio track heard in the monitor, as in Encore CS6: the last track (a track just added is the one heard)
 /// until another track's speaker is clicked; a choice made for a different number of tracks no longer counts.
-pub(crate) fn heard_track(choice: Option<(usize, usize)>, count: usize) -> Option<usize> {
+/// M6.1040: a track that is not decoded (DTS, `is_silent`) is heard only when no other is there, or it is chosen.
+pub(crate) fn heard_track(
+    choice: Option<(usize, usize)>,
+    count: usize,
+    is_silent: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let last = count.checked_sub(1)?;
     Some(match choice {
         Some((tracks, track)) if tracks == count && track < count => track,
-        _ => last,
+        _ if last == 0 => last,
+        _ => (0..count)
+            .rev()
+            .find(|track| !is_silent(*track))
+            .unwrap_or(last),
     })
 }
 
 impl DiscCraftApp {
     /// The audio track of `timeline` that plays in the monitor (`None` without audio tracks).
     pub(crate) fn heard_audio(&self, timeline: TimelineId) -> Option<usize> {
-        let count = self
-            .session
-            .project
-            .timeline(timeline)
-            .map_or(0, |timeline| timeline.audio.len());
-        heard_track(self.heard_audio.get(&timeline).copied(), count)
+        let tracks = self.session.project.timeline(timeline);
+        let tracks = tracks.map_or(&[][..], |timeline| &timeline.audio);
+        heard_track(
+            self.heard_audio.get(&timeline).copied(),
+            tracks.len(),
+            |track| {
+                tracks
+                    .get(track)
+                    .is_some_and(|track| self.is_dts_track(track))
+            },
+        )
+    }
+
+    /// Whether `track` is DTS ([`disccraft_engine::is_dts_track`]); asked for every picture of the window, so it is kept.
+    fn is_dts_track(&self, track: &AudioTrack) -> bool {
+        let files = track.assets().filter_map(|asset| {
+            let asset = self.session.project.assets.get(&asset)?;
+            Some(asset.media_file().into_owned())
+        });
+        let key = (files.collect::<Vec<_>>(), track.stream);
+        if let Some(known) = self.dts_tracks.borrow().get(&key) {
+            return *known;
+        }
+        let is_dts = disccraft_engine::is_dts_track(&self.session.project, track);
+        let _ = self.dts_tracks.borrow_mut().insert(key, is_dts);
+        is_dts
     }
 
     /// The speaker on an audio track's header: that track is the one heard.
@@ -650,15 +687,24 @@ mod heard_tests {
     /// Encore CS6: a new audio track becomes the one heard; a click on another track's header moves it.
     #[test]
     fn the_newest_audio_track_is_heard_until_another_is_chosen() {
-        assert_eq!(heard_track(None, 0), None);
-        assert_eq!(heard_track(None, 1), Some(0));
-        assert_eq!(heard_track(None, 2), Some(1));
+        let heard = |choice, count| heard_track(choice, count, |_| false);
+        assert_eq!(heard(None, 0), None);
+        assert_eq!(heard(None, 1), Some(0));
+        assert_eq!(heard(None, 2), Some(1));
         // Track 1 chosen among two tracks.
-        assert_eq!(heard_track(Some((2, 0)), 2), Some(0));
+        assert_eq!(heard(Some((2, 0)), 2), Some(0));
         // A third track was added since: it is heard.
-        assert_eq!(heard_track(Some((2, 0)), 3), Some(2));
+        assert_eq!(heard(Some((2, 0)), 3), Some(2));
         // The chosen track is gone.
-        assert_eq!(heard_track(Some((2, 1)), 1), Some(0));
+        assert_eq!(heard(Some((2, 1)), 1), Some(0));
+    }
+
+    /// M6.1040: the DTS of a film is not decoded: the sound beside it is heard, unless the DTS is chosen.
+    #[test]
+    fn dts_is_not_chosen_where_there_is_other_sound() {
+        assert_eq!(heard_track(None, 3, |track| track == 2), Some(1));
+        assert_eq!(heard_track(None, 2, |_| true), Some(1));
+        assert_eq!(heard_track(Some((2, 1)), 2, |track| track == 1), Some(1));
     }
 }
 

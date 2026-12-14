@@ -11,7 +11,7 @@ Below the menu bar is the toolbar. At the very bottom is the status bar. The spa
 (docked tab groups). The status bar shows the result of the previous operation and the progress during a build (a
 DiscCraft-only feature not found in Encore).
 
-![Screen layout: 1 Menu Bar, 2 Toolbar, 3 Project / Menu / Timeline / Build Panels, 4 Monitor / Menu Viewer / Flowchart, 5 Properties / Disc etc., 6 Library / Layers, 7 Timeline Viewer / Slideshow Viewer, 8 Status Bar](../images/en/screen/window-parts.png)
+![Screen layout: 1 Menu Bar, 2 Toolbar, 3 Project / Menus / Timelines / Build Panels, 4 Monitor / Menu Viewer / Flowchart, 5 Properties / Disc etc., 6 Library / Layers, 7 Timeline Viewer / Slideshow Viewer, 8 Status Bar](../images/en/screen/window-parts.png)
 
 ## 4.1 Menu Bar
 
@@ -19,7 +19,7 @@ There are 8 menus: **File / Edit / Object / Menu / Timeline / View / Window / He
 Encore's defaults by default. Commonly used items:
 
 - **File ▸ New ▸** (Project / Menu / Timeline / Slideshow / Playlist / Chapter Playlist)
-- **File ▸ Import ▸** (Asset… / Menu… / Pop-up Menu… / Menu Page… / Timeline… / Slideshow…)
+- **File ▸ Import ▸** (Asset… / Menu… / Pop-up Menu… / Menu Page… / Timeline… / Blu-ray… / Slideshow…)
 - **File ▸ Preview / Check Project… / Build ▸ Folder… / Image…**
 - **Edit ▸ Preferences…**, **Edit ▸ History ▸** (rewind multiple operations from the list of undoable actions)
 - **Object ▸** (Convert to Button / Convert to Replacement Layer / Convert to Object, Create Subpicture, Thread Text into New Frame / Remove Text Threading, Specify Link…,
@@ -28,7 +28,7 @@ Encore's defaults by default. Commonly used items:
   Menu as File…, Save Menu as Template…, Set End Action…)
 - **Timeline ▸** (New Timeline / New Slideshow / New Chapter Playlist, add and remove tracks, import and export
   subtitles, add chapter points)
-- **View ▸** (Zoom, Subpicture 3 states, Safe Areas, Button Routing, Guides, Chapter Name)
+- **View ▸** (Zoom, the menu alone or with one of its three subpictures, Safe Areas, Button Routing, Guides, Chapter Names)
 - **Window ▸** (Workspace, show/hide panels)
 - **Help ▸** (Join the ArtCraft Discord… / ArtCraft Website / DiscCraft on GitHub / Report an Issue… / DiscCraft Help…
   (F1) / Reveal Log Files… / System Compatibility Report… / Check for Updates… / About DiscCraft). **DiscCraft Help…**
@@ -57,9 +57,9 @@ By default, panels are arranged as follows.
 
 | Location | Tabs |
 |---|---|
-| Left | Project / Menu / Timeline / Build |
+| Left | Project / Menus / Timelines / Build |
 | Center | Monitor / Menu Viewer / Flowchart |
-| Top Right | Properties / Disc / Text / Metadata / Progress |
+| Top Right | Properties / Disc / Character / Metadata / Progress |
 | Bottom Right | Library / Layers |
 | Bottom | Timeline Viewer / Slideshow Viewer |
 
@@ -67,10 +67,10 @@ By default, panels are arranged as follows.
   Columns can be sorted, shown/hidden, and resized. **Move to Folder** moves an item into a folder or to the **Project root** (no folder).
   Right-click options include Open / Rename… / Set as First Play /
   Replace Asset… / Show in Explorer / Delete, etc.
-- **Menu**: A list of menus and a list of buttons for the selected menu. Right-clicking a menu offers Set as First Play
+- **Menus**: A list of menus and a list of buttons for the selected menu. Right-clicking a menu offers Set as First Play
   / Copy / Clear / Rename… / Edit Menu in PhotoCraft / Open / Preview from Here. Right-clicking a button offers Clear /
   Open in Menu Viewer / Open Link / Preview from Here (from the menu containing that button).
-- **Timeline**: A list of timelines and, below it, the chapters of the selected timeline (number, name, timeline,
+- **Timelines**: A list of timelines and, below it, the chapters of the selected timeline (number, name, timeline,
   chapter in, poster). Click to select a chapter; double-click to open it in the Timeline Viewer. Right-clicking a
   timeline offers Set as First Play / Copy / Clear / Rename… / Open / Preview from Here. Right-clicking a chapter offers
   Clear / Open / Preview from Here (the title starting from that chapter). The first chapter cannot be deleted.
@@ -95,8 +95,8 @@ By default, panels are arranged as follows.
   > **Details**
   >
   > - The bottom bar has icon buttons (names appear on hover): **Magnification**, **Correct menu pixels to the TV screen**,
-  >   **Show / Hide Safe Areas**, **Set button routing**, **Show Guides**, **New Guide**, **Standard** / **Selected** /
-  >   **Activated** subpictures, Previous / Next page and markers for pages in between (page number in tooltip).
+  >   **Show / hide safe areas**, **Set button routing**, **Show guides**, **New guide**, **Show normal subpicture** /
+  >   **Show selected subpicture highlight** / **Show activated subpicture highlight**, Previous / Next page and markers for pages in between (page number in tooltip).
   > - Active buttons appear pressed-in (initially only the first one).
   > - Subpicture buttons are individual. Pressing one overlays that state's subpicture on all menu buttons; pressing
   >   again removes it.

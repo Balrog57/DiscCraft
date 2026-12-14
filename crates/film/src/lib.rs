@@ -207,6 +207,21 @@ mod tests {
         Ok(())
     }
 
+    /// M6.998: damaged projects are answered or refused, each in a short time.
+    #[test]
+    fn damaged_projects_are_answered() -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::hostile::{cuts_every, for_each_damage, for_each_variant_at};
+        let project = project_bytes()?;
+        let cuts = cuts_every(project.len(), project.len().div_ceil(12), 12);
+        for_each_damage(&project, &cuts, 50, |_, bytes| {
+            let _ = sequences_of(bytes);
+        });
+        for_each_variant_at(&project, 60, 50, |_, bytes| {
+            let _ = sequences_of(bytes);
+        });
+        Ok(())
+    }
+
     /// What is not a project is refused, not a crash.
     #[test]
     fn other_files_are_refused() {

@@ -8,11 +8,13 @@
 //! mask, an MP4 or Matroska track's codec configuration, the first frame of Dolby Digital and AAC in a stream.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use craft_audio::{ChannelLayout, CodecId, Container, Speaker, TrackDecoder};
 use craft_media::isobmff;
 use craft_media::matroska::{Demuxer, OpenOptions, TrackKind};
 use filmcraft_frame::AudioBuffer;
+use filmcraft_media::reader::SharedReader;
 
 /// A channel's part of the stereo's side for the centre and for a surround: -3 dB (ITU-R BS.775's Lo / Ro downmix).
 const SIDE_WEIGHT: f32 = 0.707;
@@ -353,10 +355,11 @@ fn said(path: &Path, stream: usize) -> Option<Speakers> {
             .enumerate()
             .filter(|(_, stream)| stream.kind() == craft_media::mpegts::Kind::Audio)
             .nth(stream)?;
-        let first = file.read_unit(&source, number, 0).ok()?;
+        let read = |unit: usize| crate::near_units::read_unit(&source, &file, number, unit).ok();
+        let first = read(0)?;
         in_packets(&audio.codec_params(), &[&first]).or_else(|| {
             let frames = (0..audio.units.len()).take(crate::aac::MOST_FRAMES);
-            let frames = frames.filter_map(|unit| file.read_unit(&source, number, unit).ok());
+            let frames = frames.filter_map(read);
             (audio.codec == craft_media::mpegts::Codec::AacAdts)
                 .then(|| crate::aac::in_frames(frames))
                 .flatten()
@@ -428,6 +431,10 @@ fn in_matroska(path: &Path, stream: usize) -> Option<Speakers> {
 
 /// The speakers of a sound file.
 fn in_a_sound_file(path: &Path) -> Option<Speakers> {
+    let reader = filmcraft_media::reader::FileReader::open(path).ok()?;
+    if let Some(speakers) = crate::sound_containers::speakers(&(Arc::new(reader) as SharedReader)) {
+        return Some(speakers);
+    }
     let extension = path.extension().and_then(|extension| extension.to_str());
     let decoder = crate::sound_file::open_decoder(path, extension).ok()?;
     let info = decoder.info();

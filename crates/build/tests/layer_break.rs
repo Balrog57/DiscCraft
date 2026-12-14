@@ -8,7 +8,7 @@
 
 use disccraft_build::{BuildOptions, BuildReport, OutputKind, build};
 use disccraft_project::{Capacity, LayerBreakPoint, Link, Project, Tick, TimelineId};
-use disccraft_test_support::{ffmpeg, fixtures};
+use disccraft_test_support::{ffmpeg, ffmpeg_dvd, ffprobe_dvd, fixtures};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -174,7 +174,7 @@ fn a_manual_layer_break_lands_on_its_frame() {
     for line in wanted {
         assert!(note.lines().any(|l| l == line), "{line} in {note}");
     }
-    oracle(&ffmpeg, &dir.join("disc.iso"));
+    oracle(&dir.join("disc.iso"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -207,9 +207,13 @@ fn title_sets_where_the_vmg_says(iso: &Path) {
 
 /// ffmpeg's DVD navigation plays the whole title from the image (all 59 frames, through the break's cell) without
 /// errors, and ffprobe sees the two chapters (the break's cell is none) at frames 0 and 37. (ffprobe ends the last
-/// chapter, and the title, at the end of the chapter's first cell when it has more; it still plays them all.)
-fn oracle(ffmpeg: &Path, iso: &Path) {
-    let out = Command::new(ffmpeg)
+/// chapter, and the title, at the end of the chapter's first cell when it has more; it still plays them all.) Not looked
+/// at with an ffmpeg that plays no DVDs.
+fn oracle(iso: &Path) {
+    let Some(ffmpeg) = ffmpeg_dvd() else {
+        return;
+    };
+    let out = Command::new(&ffmpeg)
         .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
         .arg(iso)
         .args(["-map", "0:v", "-f", "framemd5", "-"])
@@ -220,7 +224,7 @@ fn oracle(ffmpeg: &Path, iso: &Path) {
         .filter(|line| !line.starts_with('#'))
         .count();
     assert_eq!(frames, 59, "ffmpeg plays every frame of the title");
-    let out = Command::new(ffmpeg)
+    let out = Command::new(&ffmpeg)
         .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
         .arg(iso)
         .args(["-map", "0", "-f", "null", "-"])
@@ -237,7 +241,7 @@ fn oracle(ffmpeg: &Path, iso: &Path) {
         })
         .collect();
     assert!(out.status.success() && errors.is_empty(), "{errors:?}");
-    let Some(ffprobe) = std::env::var_os("DISCCRAFT_FFPROBE").map(PathBuf::from) else {
+    let Some(ffprobe) = ffprobe_dvd() else {
         return;
     };
     let out = Command::new(ffprobe)

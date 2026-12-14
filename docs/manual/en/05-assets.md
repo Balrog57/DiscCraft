@@ -11,7 +11,9 @@
 ## 5.1 How to Import
 
 - **File ▸ Import ▸ Asset…** (Ctrl+I)
-- Drag and drop files into the window (dropping a folder extracts the media files inside it; up to 500 items at once)
+- Drag and drop files into the window (dropping a folder extracts the media files inside it; up to 500 items at once).
+  The status bar says what could not be imported.
+  A DiscCraft project (`.dcproj`) dropped by itself is opened instead
 - **File ▸ Import ▸ Timeline…** (Shift+Ctrl+T): Creates an asset and a timeline for each selected video file
 - **File ▸ Import ▸ Slideshow…** (Shift+Ctrl+G): Creates one slideshow with the selected images as slides
 - **File ▸ Import ▸ Blu-ray…**: Creates timelines from Blu-ray playlists (for example, when converting a Blu-ray to DVD
@@ -21,12 +23,12 @@
   > **Details**
   >
   > - Clips are cut to the played range and arranged in order, with chapter points and audio tracks for each audio
-  >   format (LPCM, AC-3). Languages match those on the disc. DTS sound (of DTS-HD, its core) is taken out of the disc
-  >   with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is (DiscCraft does not play
-  >   it in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the Dolby Digital (AC-3) it
-  >   carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD stream without Dolby Digital
-  >   in it is not imported, and the status bar says so. DTS-HD LBR is not imported; its name appears in the status
-  >   bar.
+  >   format (LPCM, AC-3), in the disc's order. Languages match those on the disc. DTS sound (of DTS-HD, its core) is
+  >   taken out of the disc with the subtitles as a `.dts` and becomes an audio track that goes on the disc as it is
+  >   (DiscCraft does not play it in the monitor). Dolby TrueHD sound is taken out the same way as a `.ac3` of the
+  >   Dolby Digital (AC-3) it carries beside its own, and becomes an ordinary Dolby Digital audio track; a TrueHD
+  >   stream without Dolby Digital in it is not imported, and the status bar says so. DTS-HD LBR is not imported; its
+  >   name appears in the status bar.
   > - The audio and the subtitles are those of the playlist's longest clip. Audio that a short logo in front of it has
   >   not got starts after the logo (DTS cannot start partway: it is left out, and the status bar names it).
   > - Subtitles (PG) are imported as subtitle tracks. They are extracted in the background after the timeline is
@@ -36,11 +38,15 @@
   >   (its copy was not finished) is not imported, and the message names it.
   > - Encrypted discs cannot be read. Clips open in the background, so it may take about a minute for the picture to
   >   appear.
-  > - **Make the disc's menu a menu too** (on by default): Uses the first menu displayed by the disc as a draft for the
-  >   project's motion menu. Video and audio are limited to the first 30 seconds. Buttons that play something are placed
-  >   in the same position, highlighted with the disc's highlight shape, and linked to that chapter. Buttons that only
-  >   change settings (subtitles, commentary, pages) are not placed. The disc starts from that menu, and titles return
-  >   to the menu. Adjust buttons manually or with an AI agent (MCP).
+  > - **Make the disc's menu a menu too** (on by default): Uses the first menu displayed by the disc as a draft for a
+  >   menu of the project. A still menu becomes a menu with that picture, a moving one a motion menu of the first 30
+  >   seconds of its video and audio, with the disc's loops and end action. Lettering that the disc draws with the
+  >   buttons becomes a picture over the background. Buttons that play something are placed in the same position,
+  >   highlighted with the disc's highlight shape, and linked to that chapter, with the audio and the subtitles they
+  >   choose as they play it, and **Auto Activate** where the disc has it. Buttons that only change settings (subtitles,
+  >   commentary, pages) or open another menu are not placed. The disc starts from that menu, and titles go on to what
+  >   the disc plays after them (the film after a button's transition, the next episode), or return to the menu. Adjust
+  >   buttons manually or with an AI agent (MCP).
   > - The MPEG-2 of SD discs goes onto a DVD as it is, and its chapters start at its GOPs. Two chapters in one GOP
   >   appear in the project check.
 - **File ▸ Import ▸ Menu… / Pop-up Menu… / Menu Page…** (Shift+Ctrl+I / Shift+Ctrl+K / Shift+Ctrl+U): Converts layered
@@ -68,7 +74,8 @@ and size estimates are filled in.
 Interlaced video from camcorders, recorders or editing software (1080i, 576i / 480i; MPEG-2, H.264, ProRes and others)
 can also be read. If it matches the frame rate of the DVD, the two fields are kept separate when placed on the DVD,
 preserving the smooth motion of the original. Progressive 59.94p or 50p video also keeps the smooth motion of the
-original on a DVD or a 1080i Blu-ray.
+original on a DVD or a 1080i Blu-ray. Film (23.976 or 24) and video of another frame rate than the disc's move evenly
+too: no picture stays twice as long as the others.
 
 > **Details**
 >
@@ -85,11 +92,18 @@ original on a DVD or a 1080i Blu-ray.
 > - Progressive video of about twice the disc's frame rate (59.94p or 50p footage from a camera or a phone) gives each of
 >   the disc's two fields a frame of its own, so no frame is left out (on a DVD and on a 1080i or SD Blu-ray; not on a
 >   film DVD).
-> - Film (23.976) and video with other frame rates are scaled as frames.
-> - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD, another
->   frame rate) keeps the field of each moment; the other field's lines stay where the frames before and after show no
->   motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments appear
->   (720p 59.94 gets each field's motion).
+> - Film (23.976 or 24) and other progressive video whose frames do not fill a whole number of the disc's (25p on an NTSC
+>   disc, 29.97p on a PAL one) is also given to the disc's fields, each showing the frame of its own time. Film is shown
+>   for three fields and two in turn (3:2 pull-down) on a 1080i 59.94 or NTSC SD Blu-ray and as the background of a
+>   moving menu; on a PAL disc for two fields, and once every half second for three. (A film DVD holds the film's own
+>   frames, and the player shows them by 3:2 pull-down.) Progressive video of the disc's own frame rate stays whole
+>   frames.
+> - Interlaced video of another frame rate than the disc's (50i on an NTSC disc, 59.94i on a PAL one) keeps its motion too:
+>   each of the disc's fields shows the moment of the video's field at its own time.
+> - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD), or into
+>   another frame rate, keeps the field of each moment; the other field's lines stay where the frames before and after
+>   show no motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments
+>   appear (720p 59.94 gets each field's motion).
 
 ### Video That Cannot Decode Pictures
 
@@ -124,14 +138,19 @@ all the following conditions (preserving picture quality and speeding up builds)
 - The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
   for the entire file.
 - The video starts no more than a second after the sound.
-- The video is not marked to be shown turned (as that of a phone held upright is): it is converted, the right way up.
+- The video is not marked to be shown turned (as that of a phone held upright is) or mirrored (as that of a phone's
+  front camera may be): it is converted, the right way up and the right way round.
+- The pictures stay the same size, shape, frame rate, and scanning from start to end (a broadcast can change on the way
+  from 16:9 to 4:3). Otherwise the video is converted, each picture in its own shape. A clip trimmed to the part before
+  the change goes onto the disc directly.
 - For 1080i, the timeline contains only that single clip.
 
 Recordings that start in the middle of a GOP or end in the middle of a picture (a broadcast recording, a file split by
 its size) go onto the disc directly too. The first picture that can be shown stays on screen in place of those before it,
 and the last one, cut short, is left out. Such recordings joined into one transport stream also go onto the disc directly
-when they were all made the same way. The same goes for files whose video
-starts up to a second after the sound (an MP4 or MKV cut without conversion, for example).
+when each of them meets these conditions and their pictures have the same size, shape, frame rate, and scanning; their
+bitrates and other settings may differ. The same goes for files whose video starts up to a second after the sound (an MP4
+or MKV cut without conversion, for example).
 
 An MP4 or MOV cut without conversion in the middle of a GOP (with `ffmpeg -ss … -c copy`, for example) hides the pictures
 before the cut. Only the pictures from the cut to the start of the next GOP are converted, and the rest goes onto the disc
@@ -139,7 +158,9 @@ directly. With **Keep source video** on, the build refuses such a file.
 
 Such clips go onto the disc directly even if trimmed. In and out points snap to the nearest start of a GOP (out points
 to the end of the file too), and the file's own audio is cut to the same range. In front of a GOP that shows B-pictures
-before its I-picture (open GOP), the out point is on the first of those, a few frames before the GOP's in point.
+before its I-picture (open GOP), the out point is on the first of those, a few frames before the GOP's in point. Beside
+another clip of the same file, a point also snaps to where that clip is cut: the two go onto the disc in one piece, with
+every picture around the cut.
 
 ### HD MPEG-2 for Direct Inclusion in HD Blu-ray
 
@@ -151,14 +172,15 @@ disc without re-encoding if conditions are met.
 - Matches the disc's Blu-ray video settings for size, frame rate, and scanning.
 - Main profile at High or High-1440 level, 40 Mbps or less (whether frame pictures or broadcast recordings made of two
   field pictures per frame).
+- The pictures stay the same size, shape, frame rate, and scanning over the part that plays (as with H.264, above).
 
 > **Details**
 >
 > - Trimming works in GOP units (timeline trims snap to GOPs).
 > - Recordings that start in the middle of a GOP (a broadcast recording, a file split by its size) go onto the disc
 >   directly too. The first picture that can be shown stays on screen in place of those before it. The same goes for
->   recordings that end in the middle of a picture, which is left out, and for recordings made the same way and joined
->   into one file.
+>   recordings that end in the middle of a picture, which is left out, and for recordings joined into one file when each
+>   meets the conditions and their pictures have the same size, shape, frame rate, and scanning.
 > - On 1080i discs, 1920 x 1080 clips go onto the disc directly even when placed alongside other clips in the title.
 > - HDV 1440 x 1080 clips go onto the disc directly if they outnumber the 1920 x 1080 direct-inclusion clips in the
 >   title. That title is created at 1440 x 1080 (displayed as 16:9), and gaps with other clips are encoded at that size
@@ -175,12 +197,13 @@ size/frame rate/scanning, or average bitrate over 40 Mbps).
 An asset's type comes from the first bytes of its file: a file with a wrong extension or none (an MP4 named `.dat`, for
 example) is imported as what it is when its format is one DiscCraft reads (the video, audio and image formats below).
 When the contents do not tell (subtitles, Craft documents, raw AC-3 or DTS streams, a file that is not found), the
-extension decides.
+extension decides. An MP4, MOV, 3GP, MKV, WebM, AVI or transport stream (`.ts`) with sound and no picture ("audio only"
+downloads, voice recordings, radio recorded from television) is an audio file.
 
 | Type | Extensions |
 |---|---|
-| Video | mp4, mov, m4v, avi, mkv, webm, mxf, m2v, m1v, mpg, mpeg, vob, m2ts, mts, m2t, ts, dv, dif, ogv, 3gp, 3g2 |
-| Audio | wav, ac3, eac3, ec3, dts, mp3, aac, m4a, mka, mp2, ogg, oga, opus, flac, aif, aiff, caf |
+| Video | mp4, mov, qt, m4v, f4v, avi, mkv, webm, mxf, m2v, mpv, m1v, mpg, mpeg, mpe, m2p, vob, vro, mod, m2ts, mts, m2t, ts, tod, dv, dif, ogv, 3gp, 3g2 |
+| Audio | wav, ac3, eac3, ec3, dts, dtshd, dtsma, mp3, aac, m4a, m4b, mka, mp2, mpa, ogg, oga, opus, flac, aif, aiff, aifc, caf, w64, au, snd |
 | Image | png, jpg, jpeg, jpe, bmp, tif, tiff, heic, heif, hif, avif, webp, gif, tga, psd, psb, pcraft, svg |
 | Subtitle | srt, vtt, txt, ass, ssa, scc, mcc, stl, ttml, dfxp, smi, sami, idx (VobSub), sup (PGS) |
 | Menu Design | psd, pcraft |
@@ -203,7 +226,9 @@ stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next
 >
 > - DVD: 24-bit and 96 kHz WAV files also go in directly as LPCM (96 kHz / 24-bit is limited to stereo. This uses 4.6
 >   Mbps, reducing the video bitrate accordingly. If combined with direct-inclusion video exceeds the limit, the project
->   check notifies you). 20-bit WAV files are included as 24-bit.
+>   check notifies you). 20-bit WAV files are included as 24-bit. Some numbers of channels take more of the disc than
+>   their bit rate says: five as much as 5.1, seven or eight nearly all that a DVD carries (0.2 Mbps are left for the
+>   video). Use a 5.1 or a Dolby Digital file instead.
 > - Blu-ray: WAV files at 16, 20, or 24 bits and 48, 96, or 192 kHz go in directly as LPCM up to 8 channels / 27.648
 >   Mbps (24-bit / 192 kHz is limited to 5.1). Speaker placements include mono, stereo, front left/right plus center or
 >   surround (one rear center, or rear/side left/right), 5.1, 7.0, and 7.1. Placements a Blu-ray has no layout for, such
@@ -213,16 +238,18 @@ stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next
 > - On PAL DVDs, 48 kHz MPEG-1 Layer II (`.mp2`, `.mpa`) also goes in directly. On NTSC DVDs and Blu-rays, it is
 >   converted (NTSC players may not support MPEG audio).
 > - The sound of old digital cameras, voice recorders and telephone recordings (G.711 µ-law and A-law, IMA and Microsoft
->   ADPCM) is read too, in a WAV file or as the sound of an AVI, MOV or MKV video. So is a WAV file that holds MP3.
-> - A CAF file (sound from a Mac or an iPhone) can be PCM, Apple Lossless, G.711 or IMA ADPCM. Apple Lossless and FLAC
->   are read at 96 or 192 kHz too, in an MP4, M4A or MKV file.
+>   ADPCM) is read too, in a WAV file or as the sound of an AVI, MOV or MKV video. So is a WAV file that holds MP3 or
+>   Dolby Digital.
+> - A CAF file (sound from a Mac or an iPhone) can be PCM, AAC, MP3, Apple Lossless, G.711 or IMA ADPCM. Apple Lossless
+>   and FLAC are read at 96 or 192 kHz too, in an MP4, M4A or MKV file.
 > - A long sound file is not read into memory when it is opened: the part being played is decoded a little at a time.
 
 On Blu-ray, a whole standalone FLAC track with a compatible 48, 96 or 192 kHz layout is decoded to LPCM without
 resampling or downmixing. This covers 16- and 24-bit PCM output and layouts such as 5.1 and 7.1, within the
 Blu-ray bitrate and RIFF WAV size limits. Other FLAC tracks (including tracks inside a video or edited tracks) use
-the usual audio conversion. To stop automatic Dolby Digital conversion for standalone FLAC files, select
-**Require LPCM for FLAC** in the Disc panel.
+the usual audio conversion. To have the build stop instead of converting a FLAC file on a timeline's audio track to
+Dolby Digital, turn on **Require LPCM for FLAC** in the Disc panel ([16](16-bluray.md#require-lpcm-for-flac)). It does
+not cover the sound of slideshows and menus.
 
 When a video file contains multiple audio streams (such as a bilingual MKV), the timeline created from that file gets an
 audio track for each stream (up to 8). See [6.4](06-timelines.md#64-tracks) for how to choose which stream each track
@@ -258,9 +285,13 @@ in slideshows and in menus.
 >
 > - Color profiles (ICC) are read from JPEG, PNG, TIFF, WebP, HEIC and AVIF files and from RGB Photoshop documents
 >   (PSD). A camera's JPEG that has no profile and says Adobe RGB only in its Exif data is read as Adobe RGB too.
+>   A PNG that notes its gamma, its primaries or a video's color codes in numbers is shown as web browsers show it.
 > - CMYK pictures for print are converted by their profile; without one, they are taken as print on coated paper.
-> - Photos taken with the camera held upright are shown upright (the Exif orientation of a JPEG, the rotation of a
->   HEIC).
+> - Photos taken with the camera held upright are shown upright (the Exif orientation of a JPEG or a PNG, the rotation of
+>   a HEIC).
+> - Panoramas and large scans can be used as they are: JPEG, PNG and TIFF files of up to 65,535 pixels each way and 640
+>   megapixels, other pictures of up to 200 megapixels, and Photoshop and PhotoCraft documents of up to 8,192 pixels each
+>   way. A photo of 24 megapixels or more is made smaller while it is read, if that leaves more pixels than the disc shows.
 > - HEIC files (`.heic`, `.heif`, `.hif`) are read as smartphones write them. The 4:2:2 `.hif` files of some cameras and
 >   files that hold a burst of pictures cannot be read: export them as JPEG and import those.
 > - The first picture of a GIF is used as an image.
@@ -277,8 +308,18 @@ in slideshows and in menus.
 - If an EffectCraft project (`.ecproj`) has multiple compositions, choose the one to use in the asset's **Composition**
   property (if none is chosen, the composition open in EffectCraft is used). Importing the same file again allows using
   different compositions for each asset.
-- DTS files (`.dts`) go directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps). They
-  do not play in the monitor or preview.
+- DTS sound goes directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps; of DTS-HD,
+  its core): that of DTS files (`.dts`, `.dtshd`, `.dtsma`) and that in a video (MKV, MP4, MOV, MPEG program and
+  transport streams). It does not play in the monitor or preview.
+- A WAV can hold DTS or Dolby Digital in place of plain sound (a DTS music CD read into the computer, a recorded S/PDIF
+  output), which other players play as noise. It is recognized: the DTS goes onto the disc as it is, and the Dolby
+  Digital as it is or converted. A DTS music CD has 44.1 kHz, which neither a DVD nor a Blu-ray takes: the project check
+  says so.
+- DiscCraft cannot decode DTS, Dolby TrueHD and MLP. DTS can therefore not be the sound of a menu or a slideshow, nor be
+  converted to Dolby Digital, and `.thd` and `.mlp` files cannot be imported. A timeline made from a video gets a track
+  for each of its sound tracks but those in Dolby TrueHD and those in DTS that cannot go on a disc as it is, which the
+  status bar names. The Dolby TrueHD of an `.m2ts` or `.ts` copied out of a Blu-ray carries the same sound in Dolby
+  Digital: the timeline gets that one.
 - SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) is read as BT.601, as its file
   description says.
 - A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a
@@ -293,10 +334,10 @@ in slideshows and in menus.
 - The Project panel rows show dimensions, frame rate, length, and whether conversion is needed.
 - Assets that do not match standards are automatically converted during the build. Audio becomes Dolby Digital (AC-3) at
   192 kbps (448 kbps for 5.1); video bitrate is determined by capacity (default up to 9.8 Mbps). When the pictures around
-  a cut between the clips of a DVD timeline are too large to be read in time with the sound, the build converts the clips
-  of that timeline once more at a lower peak.
+  a cut between the clips of a DVD timeline are too large to be read in time with the sound, the build converts those
+  pictures (a second or so around the cut) once more, a little smaller.
 - MPEG-2 video already compatible with DVD is not transcoded. For HD Blu-ray, DVD-specific conversions do not run.
-- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
+- The asset sheet of the Properties panel shows **Location**, **Media category** (video, audio, image and so on), **Format**, **Last modified** (the file's date), **DVD Transcode** and **DVD Transcode Status** (whether it needs converting, and whether that is done; hover over it to see why an MPEG-2 made for a DVD does), and **Blu-ray Transcode** and **Blu-ray Transcode Status**. When its sound goes onto a DVD as something other than Dolby Digital, **DVD Transcode Audio** shows that too (changed in [Transcode Settings](#transcode-settings))
 
 > **Details**
 >
@@ -317,6 +358,12 @@ in slideshows and in menus.
   or renamed a whole folder, show it one file: it also finds the others that stood beside it in the same arrangement
   (other assets, subtitle pictures, located transcoded files, the ROM content folder, the disc label). Files still in
   their old place are left alone. **Show in Explorer** is also available.
+- Files that go while the project is open (a USB stick pulled out, a network drive gone, a folder moved) turn offline by
+  themselves, and back once they are there again. DiscCraft looks when its window comes to the front, and every five
+  seconds while one is missing or another program has it open.
+- A file saved again in another application while the project is open (a photo made brighter, a menu's PSD, a film exported
+  once more) is read again when DiscCraft's window comes to the front: the menus, slides and thumbnails show the new one,
+  and it goes onto the disc. Edit Original is not needed for that.
 - Assets in use cannot be deleted. Removing them from items resets links to those items to unset.
 
 ### Pre-converting
@@ -377,7 +424,7 @@ Properties panel.
 >   turn it off (unlike Encore, where it is off): HD video made into a DVD comes out much clearer, for a few percent more
 >   time.
 > - **Use Frame Blending**: When the disc frame rate differs from the video (e.g., 24 fps video on a 29.97 DVD), blends
->   pictures falling between two frames based on proximity to each.
+>   pictures falling between two frames (with interlaced video, between two fields) based on proximity to each.
 > - **Use Maximum Render Quality** starts checked and **Use Frame Blending** unchecked; changing them requires
 >   recreating the conversion. They appear grayed out in
 >   the Properties panel.
@@ -409,7 +456,7 @@ remainder.
 
 | Rate Control | Description |
 |---|---|
-| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). What it saw is kept in the transcode cache, so a conversion at only another bitrate (when an added title changes the **Automatic** rate, for example) does not look again (about 30 % faster for a DVD, about 25 % for an MPEG-2 Blu-ray). |
+| VBR, 1 Pass | Average bitrate equals the target, fluctuating up to the maximum. **Automatic** uses it too. For MPEG-2 it first looks quickly over the whole clip, writing nothing (the first 20 % of the progress bar), so it keeps bits for hard scenes still to come: about 1.5 times as long as without that look (HD video made into a DVD about twice as long, nearly as long as 2 Pass). What it saw is kept in the transcode cache, so a conversion at only another bitrate (when an added title changes the **Automatic** rate, for example) does not look again (about 30 % faster for a DVD, about 25 % for an MPEG-2 Blu-ray). H.264 made by the processor gets such a look too (about 15 % longer). |
 | VBR, 2 Pass | First analyzes the entire video, then converts allocating more bits to complex scenes. Takes twice as long. |
 | CBR, 1 Pass | Constant bitrate (maximum equals target). |
 
@@ -426,12 +473,14 @@ DVD audio is **Dolby Digital** (stereo at 192 kbit/s, 5.1 at 448 kbit/s) or **PC
 >   plays at 29.97, reducing picture count to 4/5ths and increasing bits per picture).
 > - **Automatic** does the same with a progressive video of 23.976 or 24 pictures a second, such as a movie. It moves as
 >   smoothly as a movie DVD from a shop, and a player and a TV that can show 24 frames show the movie's own. With
->   another preset or with **Use Frame Blending**, the video is made 29.97 pictures a second (one picture in four is
->   shown twice in a row). So is a file whose frame rate changes on the way.
+>   another preset or with **Use Frame Blending**, the video is made 29.97 frames a second with the 3:2 pull-down in the
+>   frames (each picture in three fields and two in turn), which takes more bits and cannot be shown as 24 frames. So is
+>   a file whose frame rate changes on the way.
 > - High / Low quality refers to the encoder's motion search effort (Encore quality levels 5 and 2). Low is faster; at
 >   the same bitrate, pictures are slightly coarser.
-> - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs. A new GOP (an I picture) starts
->   where the scene changes (the new scene's pictures are not made from the scene before).
+> - Converted MPEG-2 video (DVD and 1080i HD Blu-ray) is encoded with I B B P … GOPs, of up to 18 pictures on a DVD (15
+>   for PAL, 12 for film) and a little under a second on an HD Blu-ray. A new GOP (an I picture) starts where the scene
+>   changes (the new scene's pictures are not made from the scene before).
 > - Blu-ray presets (from Encore for the project format): **High Quality** (25 Mbit/s, max 30), **Long Form** (9 Mbit/s;
 >   progressive formats use 8, max 11), **Maximum Quality** (35 Mbit/s; max is 35 for H.264 and 40 for MPEG-2). Followed
 >   by **Automatic: <Format>**. MPEG-2 Long Form uses slightly less motion search effort (quality 3).
@@ -457,7 +506,21 @@ horizontally.
 >   timelines created from this video become 16:9 or 4:3 based on the selected shape.
 > - Videos going directly onto the disc (MPEG-2 for DVD) are not transcoded for the shape you choose but enter declaring
 >   it (using a copy in the build cache with only header bits changed). One of another shape than its timeline (a 4:3
->   video on a 16:9 timeline, for example) is transcoded like any other video, with black bars to keep its shape.
+>   video on a 16:9 timeline, for example) is transcoded like any other video, with black bars to keep its shape. So is
+>   one that changes its shape, size, or frame rate within the part that plays (a broadcast recording that goes from 4:3
+>   to 16:9, for example): each picture keeps its own shape. Trimmed to the part before the change, it goes onto the disc
+>   directly.
+> - MPEG-2 for DVD with longer GOPs than DVD-Video allows (more than 18 frames in NTSC, 15 in PAL, counted as they are
+>   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Only the part
+>   that plays counts: with the long ones trimmed off, the file goes onto the disc directly (such a trim snaps to a GOP).
+>   To keep all of a file as it is, make it with shorter GOPs: 15 frames or fewer fit both. The reason
+>   appears when hovering over the asset's **DVD Transcode Status** in the Properties panel, with the length and place of
+>   the longest GOP, and in the project check.
+> - H.264 and MPEG-2 that go onto a Blu-ray directly are not transcoded for their GOPs, but the project check tells of one
+>   longer than a Blu-ray's: a second, or two in video that is never faster than 15 Mbit/s. x264 writes GOPs of up to 250
+>   frames unless it is told otherwise (`--keyint 24` for 23.976 frames a second), and so do many programs that use it.
+>   Chapters and jumps go to the start of a GOP, so ten seconds may pass between the places a player can go to. Select a
+>   preset to transcode the file.
 > - For still images, **Ignore alpha channel** is also available (draws colors as-is without using transparency; useful
 >   for broken alpha channels). If nothing is selected, still images at DVD frame sizes (720×480, 720×486, 720×576) use
 >   SD pixels; other sizes use Square Pixels.

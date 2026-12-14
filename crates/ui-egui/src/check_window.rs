@@ -135,9 +135,11 @@ impl CheckCategory {
             "timelineBitrateTooHigh" => Self::TimelineBitrate,
             "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
+            "sourceTooLarge" => Self::Media,
             "playbackType" => Self::PlaybackType,
             "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
-            | "unreadableFile" | "romContent" => Self::Media,
+            | "unreadableFile" | "undecodedSound" | "partOfDts" | "soundLeftOut" | "romContent"
+            | "flacLpcm" | "longGop" | "bdLongGop" => Self::Media,
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
@@ -291,42 +293,47 @@ impl DiscCraftApp {
 
     /// Draw the results grid: the item's name and its problem; several problems fold under "n errors" (Encore).
     fn draw_results_grid(ui: &mut egui::Ui, rows: &[CheckRow]) {
-        let column_width = (ui.available_width() - 12.0) * 0.5;
+        // M6.1089 (GitHub PR #138): a name takes a third of the width at the most, and a long problem goes on in the lines
+        // below, as wide as the rest.
+        let width = ui.available_width();
         let _ = crate::theme::table("check_results")
-            .max_col_width(column_width)
             .num_columns(2)
             .show(ui, |ui| {
-                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 let _ = ui.strong(tl!("Name"));
                 let _ = ui.strong(tl!("Problem"));
                 ui.end_row();
 
                 for (index, row) in rows.iter().enumerate() {
-                    let _ = ui.label(row.name.as_str());
-                    match row.problems.as_slice() {
-                        [(severity, text)] => {
-                            let _ = problem_label(ui, severity, text.as_str())
-                                .tip(severity_label(severity));
-                        }
-                        problems => {
-                            let count = problems.len();
-                            let _ = crate::widgets::fold(
-                                ui,
-                                ("check_row", index),
-                                tlf!("{count} errors", count = count),
-                                (false, None),
-                                |ui| {
-                                    for (severity, text) in problems {
-                                        let _ = problem_label(ui, severity, text.as_str())
-                                            .tip(severity_label(severity));
-                                    }
-                                },
-                            );
-                        }
-                    }
+                    let _ = ui.vertical(|ui| {
+                        ui.set_max_width(width / 3.0);
+                        let _ = ui.label(row.name.as_str());
+                    });
+                    let _ = ui.vertical(|ui| {
+                        // (The table does not know its columns yet when it is first drawn.)
+                        ui.set_max_width(ui.available_width().max(width / 2.0));
+                        Self::draw_row_problems(ui, index, &row.problems);
+                    });
                     ui.end_row();
                 }
             });
+    }
+
+    /// Draw the problems of line `index` of the results.
+    fn draw_row_problems(ui: &mut egui::Ui, index: usize, problems: &[(String, String)]) {
+        let problem = |ui: &mut egui::Ui, (severity, text): &(String, String)| {
+            let _ = problem_label(ui, severity, text.as_str()).tip(severity_label(severity));
+        };
+        if let [only] = problems {
+            problem(ui, only);
+            return;
+        }
+        let _ = crate::widgets::fold(
+            ui,
+            ("check_row", index),
+            tlf!("{count} errors", count = problems.len()),
+            (false, None),
+            |ui| problems.iter().for_each(|found| problem(ui, found)),
+        );
     }
 }
 
@@ -438,6 +445,23 @@ fn problem_text(problem: &ProblemView) -> String {
             "Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.",
             n = number_after(&problem.message, "clip ")
         ),
+        // M6.1033.
+        "longGop" => tlf!(
+            "The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.",
+            n = number_after(&problem.message, " GOP of "),
+            most = number_after(&problem.message, "more than the ")
+        ),
+        // M6.1034.
+        "bdLongGop" => {
+            let place = problem.message.split_once(" frames at ");
+            let place = place.and_then(|(_, place)| place.split(' ').next());
+            tlf!(
+                "The video goes on the disc as it is, with a GOP of {n} frames at {time}: a Blu-ray's has {most} at the most. A quality preset converts it.",
+                n = number_after(&problem.message, " GOP of "),
+                time = place.unwrap_or_default(),
+                most = number_after(&problem.message, "more than the ")
+            )
+        }
         "layerBreakPastEnd" => tl!("The layer break is past the end of the video.").to_owned(),
         "unreadableFile" => {
             let reason = problem.message.split_once("cannot be read: ");
@@ -446,6 +470,46 @@ fn problem_text(problem: &ProblemView) -> String {
                 message = reason.map_or("", |(_, reason)| reason)
             )
         }
+        // M6.962: sound DiscCraft has no decoder for.
+        "undecodedSound" => tlf!(
+            "DiscCraft cannot decode its {kind} sound.",
+            kind = sound_kinds(&problem.message, " has ")
+        ),
+        // M6.763: with Keep Source Video.
+        "sourceTooLarge" => tlf!(
+            "The video is {size}: larger than a Blu-ray's 1920x1080, and Keep source video is on.",
+            size = words_between(&problem.message, " a ", " source")
+        ),
+        "partOfDts" if problem.message.contains("its videos") => tl!(
+            "Some videos of the title have DTS sound and others sound of another kind: DTS goes on the disc as it is, so it cannot play on with other sound. Give the timeline audio tracks."
+        )
+        .to_owned(),
+        "partOfDts" => tlf!(
+            "Audio track {n} has DTS sound beside sound of another kind: DTS goes on the disc as it is, so only clips of the same DTS can be on one track.",
+            n = number_after(&problem.message, "audio track ")
+        ),
+        // M6.1089: with Require LPCM for FLAC.
+        "flacLpcm" => {
+            let n = number_after(&problem.message, "audio track ");
+            let file = words_between(&problem.message, "\"", "\" would be converted");
+            if problem.message.ends_with("joined to another clip") {
+                tlf!(
+                    "Audio track {n}: “{file}” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes a FLAC file used whole: not cut, moved or joined to another clip.",
+                    n = n,
+                    file = file
+                )
+            } else {
+                tlf!(
+                    "Audio track {n}: “{file}” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes FLAC of 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout it has.",
+                    n = n,
+                    file = file
+                )
+            }
+        }
+        "soundLeftOut" => tlf!(
+            "The title plays without the {kinds} sound of its video, which DiscCraft cannot decode.",
+            kinds = sound_kinds(&problem.message, " without the ")
+        ),
         "romContent" => tlf!(
             "The ROM content cannot go on the disc: {message}",
             message = problem.message
@@ -585,19 +649,58 @@ fn number_after(message: &str, words: &str) -> u64 {
         .unwrap_or_default()
 }
 
-/// A bit rate chosen for a clip of a Blu-ray that is more than the sound leaves it (M6.909), with the most there is room
-/// for; or a DVD's streams over what its drive reads.
+/// What sound a message names: the words from `before` up to " sound".
+fn sound_kinds<'a>(message: &'a str, before: &str) -> &'a str {
+    words_between(message, before, " sound")
+}
+
+/// The words of `message` from `before` up to `after`.
+fn words_between<'a>(message: &'a str, before: &str, after: &str) -> &'a str {
+    message
+        .split_once(before)
+        .and_then(|(_, rest)| rest.split_once(after))
+        .map_or("", |(words, _)| words)
+}
+
+/// A clip of a Blu-ray whose video is more than the title's sound leaves it (`disccraft_dvd::ClipOverRoom`): one that stops
+/// the build, or one that may (M6.1031); or a DVD's streams over what its drive reads.
 fn bitrate_text(message: &str) -> String {
-    // (The last of them: the clip's name is in front, and may say anything.)
-    let room = message.rsplit_once(" room for ");
-    match room.map_or(0, |(_, room)| number_after(room, "")) {
-        0 => tl!("The timeline's bit rate is too high.").to_owned(),
-        // (Cut to a tenth, not rounded: a rate there is room for.)
-        room => tlf!(
-            "A clip's bit rate is too high for a Blu-ray beside the timeline's sound: {rate} Mbps at most.",
-            rate = format!("{}.{}", room / 1000, room % 1000 / 100)
-        ),
-    }
+    let over = || {
+        // (From the end: the clip's name is in front, and may say anything.)
+        let (clip, room) =
+            message.rsplit_once(" kbit/s of sound a Blu-ray's stream has room for ")?;
+        let rate = number_after(room, "");
+        // (Cut to a tenth, not rounded: a rate there is room for. What a clip takes is no less than is said.)
+        let tenths = |tenths: u64| format!("{}.{}", tenths / 10, tenths % 10);
+        let rate = (rate > 0).then(|| tenths(rate / 100))?;
+        let (_, clip) = clip.split_once(" send \"")?;
+        if message.ends_with("; the build stops if the video takes that much") {
+            let (clip, _) = clip.rsplit_once("\" in time: ")?;
+            return Some(tlf!(
+                "The bit rate chosen for “{clip}” is more than a Blu-ray has room for beside the timeline's sound ({rate} Mbps at most): the build stops if the video takes it.",
+                clip = clip,
+                rate = rate
+            ));
+        }
+        let (clip, taken) = clip.rsplit_once("\" in time at ")?;
+        let (time, taken) = taken.split_once(": ")?;
+        if message.ends_with("; the build stops if it does not") {
+            return Some(tlf!(
+                "“{clip}” goes on the disc as it is and takes about as much as a Blu-ray has room for beside the timeline's sound ({rate} Mbps) at {time}: the build stops there if it cannot be sent in time.",
+                clip = clip,
+                rate = rate,
+                time = time
+            ));
+        }
+        Some(tlf!(
+            "“{clip}” goes on the disc as it is and cannot be sent in time at {time} beside the timeline's sound, so the build stops: it takes {needed} Mbps, and a Blu-ray has room for {rate} Mbps. Convert the clip or lower its bit rate, use Dolby Digital in place of LPCM, or use fewer audio tracks.",
+            clip = clip,
+            time = time,
+            needed = tenths(number_after(taken, "it takes ").div_ceil(100)),
+            rate = rate
+        ))
+    };
+    over().unwrap_or_else(|| tl!("The timeline's bit rate is too high.").to_owned())
 }
 
 /// The whole numbers in an engine message, in order (the bytes and bit rates of the capacity problems).
@@ -730,18 +833,50 @@ mod tests {
         assert!(!overflow_text("something else").contains("something"));
     }
 
-    /// M6.909: a clip whose chosen bit rate leaves no room for the sound is shown with the most there is room for.
+    /// M6.909, M6.1031: a clip over the room its title's sound leaves is shown with its name, whatever that is, the most there
+    /// is room for, and, where it stops the build, with what it takes and when.
     #[test]
-    fn a_clips_rate_over_the_room_names_the_room() {
-        let text = super::bitrate_text(
-            "timeline 3 cannot send room for 2 at its bit rate of 40000 kbit/s beside 13824 kbit/s of sound: a Blu-ray's \
-             stream has room for 31686 kbit/s",
-        );
-        assert!(text.contains("31.6 Mbps"), "{text}");
+    fn a_clip_over_the_room_names_the_room() {
+        // (As `disccraft_dvd::ClipOverRoom` says it.)
+        let room = "beside 13824 kbit/s of sound a Blu-ray's stream has room for";
+        let stops = |clip: &str, rate: u32| {
+            super::bitrate_text(&format!(
+                "timeline 3 cannot send \"{clip}\" in time at 00;00;07;00: as it is, it takes 34210 kbit/s, and {room} {rate} \
+                 kbit/s; convert the clip, give it a lower bit rate, use Dolby Digital in place of LPCM, or fewer sounds"
+            ))
+        };
+        let near = |clip: &str, rate: u32| {
+            super::bitrate_text(&format!(
+                "timeline 3 may not send \"{clip}\" in time at 00;00;07;00: as it is, it takes 34210 kbit/s, and {room} {rate} \
+                 kbit/s; the build stops if it does not"
+            ))
+        };
+        let chosen = |clip: &str, rate: u32| {
+            super::bitrate_text(&format!(
+                "timeline 3 may not send \"{clip}\" in time: its bit rate of 34210 kbit/s was chosen, and {room} {rate} \
+                 kbit/s; the build stops if the video takes that much"
+            ))
+        };
+        let odd = "9\" in time at 1: it takes 5 kbit/s of sound a Blu-ray's stream has room for 6";
+        for clip in ["movie", odd] {
+            let texts = [
+                stops(clip, 31_626),
+                near(clip, 31_626),
+                chosen(clip, 31_626),
+            ];
+            let has = |words: &str| texts.each_ref().map(|text| text.contains(words));
+            assert_eq!(has(clip), [true; 3], "{texts:?}");
+            assert_eq!(has("31.6 Mbps"), [true; 3], "{texts:?}");
+            assert_eq!(has("34.3 Mbps"), [true, false, false], "{texts:?}");
+            assert_eq!(has("00;00;07;00"), [true, true, false], "{texts:?}");
+            assert!(texts[0] != texts[1] && texts[1] != texts[2]);
+        }
         let dvd = super::bitrate_text(
             "timeline 7 bit rate 10536000 exceeds 9800000 bits per second (video 9000000, audio 1536000)",
         );
         assert!(!dvd.is_empty() && !dvd.contains("Mbps"), "{dvd}");
+        // Sound that leaves the video nothing: there is no rate to name.
+        assert_eq!(stops("movie", 0), dvd);
     }
 
     /// Every problem the engine reports shows in the window's words, not its English message (M15.30); the
@@ -832,12 +967,48 @@ mod tests {
                 "timeline 2 clip 1 is trimmed to a frame that starts no GOP of its video, which goes on the disc as it is",
             ),
             (
+                "longGop",
+                "asset 3 has a GOP of 25 frames at frame 120, more than the 18 a DVD allows, and is converted for it",
+            ),
+            (
+                "bdLongGop",
+                "asset 3 has a GOP of 250 frames at 00;00;10;10 of the file, more than the 24 of a Blu-ray, and goes on the disc as it is",
+            ),
+            (
                 "layerBreakPastEnd",
                 "timeline 2 layer break (00;00;05;00) is past the end of the video (00;00;04;00)",
             ),
             (
                 "unreadableFile",
                 "asset 1 cannot be read: unsupported media: unrecognised format",
+            ),
+            (
+                "undecodedSound",
+                "asset 1 has Dolby TrueHD sound, which DiscCraft cannot decode",
+            ),
+            (
+                "sourceTooLarge",
+                "asset 1 is too large: a 3840x2160 source cannot be copied to an HD Blu-ray profile without a transcode preset to convert it",
+            ),
+            (
+                "partOfDts",
+                "timeline 2 audio track 1 has DTS sound beside sound of another kind; DTS goes on the disc as it is, and only clips of the same DTS can be on one track",
+            ),
+            (
+                "partOfDts",
+                "timeline 2: some of its videos have DTS sound and others sound of another kind; DTS goes on the disc as it is, so it cannot play on with other sound",
+            ),
+            (
+                "flacLpcm",
+                "timeline 2 audio track 1: \"a.flac\" would be converted to Dolby Digital, and Require LPCM for FLAC is on: Blu-ray LPCM takes a FLAC file used whole, not cut, moved or joined to another clip",
+            ),
+            (
+                "flacLpcm",
+                "timeline 2 audio track 1: \"a.flac\" would be converted to Dolby Digital, and Require LPCM for FLAC is on: Blu-ray LPCM takes FLAC of 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout it has",
+            ),
+            (
+                "soundLeftOut",
+                "timeline 2 plays without the DTS sound of its video, which DiscCraft cannot decode",
             ),
             ("idMismatch", "asset key 3 does not match id 4"),
             ("nextId", "menu id 9 is not below next_id 4"),
@@ -882,12 +1053,43 @@ mod tests {
                 "timeline 7 chapter 12 (00;00;05;00) is past the end of the video (00;00;04;00)",
                 ["12", ""],
             ),
+            (
+                "longGop",
+                "asset 7 has a GOP of 25 frames at frame 120, more than the 18 a DVD allows, and is converted for it",
+                ["25", "18"],
+            ),
+            (
+                "bdLongGop",
+                "asset 7 has a GOP of 250 frames at 00;00;10;10 of the file, more than the 24 of a Blu-ray, and goes on the disc as it is",
+                ["00;00;10;10 に 250 ", "24"],
+            ),
         ] {
             let text = super::problem_text(&view(code, message));
             assert!(
                 numbers.iter().all(|number| text.contains(number)) && !text.contains('7'),
                 "{text}"
             );
+        }
+        // M6.962: what the sound is, and how large the video.
+        for (code, message, kinds) in [
+            (
+                "undecodedSound",
+                "asset 1 has Dolby TrueHD sound, which DiscCraft cannot decode",
+                "Dolby TrueHD",
+            ),
+            (
+                "sourceTooLarge",
+                "asset 7 is too large: a 3840x2160 source cannot be copied to an HD Blu-ray profile without a transcode preset to convert it",
+                "3840x2160",
+            ),
+            (
+                "soundLeftOut",
+                "timeline 7 plays without the DTS / MLP sound of its video, which DiscCraft cannot decode",
+                "DTS / MLP",
+            ),
+        ] {
+            let text = super::problem_text(&view(code, message));
+            assert!(text.contains(kinds) && !text.contains('7'), "{text}");
         }
         let text = super::problem_text(&view(
             "lowBitrate",
@@ -1063,23 +1265,41 @@ mod tests {
         Ok(())
     }
 
+    /// M6.1089 (GitHub PR #138): a long problem goes on in the lines below, beside a long name too, and folded under "n
+    /// errors" too: it ran out of the window, where it cannot be read.
     #[test]
-    fn long_problem_fits_the_results_grid() {
-        let message = "Require LPCM for FLAC stopped Dolby Digital fallback. ".repeat(5);
-        let rows = [super::CheckRow {
-            name: "Timeline 1".to_owned(),
-            problems: vec![("error".to_owned(), message)],
-        }];
+    fn a_long_problem_stays_inside_the_window() {
+        const WIDTH: f32 = 680.0;
+        let problem = ("error".to_owned(), "The file cannot be read. ".repeat(12));
+        let row = |name: &str, count: usize| super::CheckRow {
+            name: name.to_owned(),
+            problems: vec![problem.clone(); count],
+        };
+        let rows = [
+            row("Timeline 1", 1),
+            row(&"A long name of a timeline ".repeat(6), 1),
+            row("Menu 1", 2),
+        ];
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
-        for _ in 0..3 {
+        let mut heights = Vec::new();
+        for _ in 0..4 {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                ui.set_width(680.0);
+                ui.set_width(WIDTH);
                 crate::DiscCraftApp::draw_results_grid(ui, &rows);
-                assert!(ui.min_rect().width() <= 681.0);
+                assert!(ui.min_rect().width() <= WIDTH + 1.0, "{:?}", ui.min_rect());
+                heights.push(ui.min_rect().height());
             });
             output.textures_delta.clear();
         }
+        // Two lines of text at least in each of the first two rows, and what is drawn settles.
+        let last = heights
+            .split_last()
+            .map(|(last, before)| (*last, before.last().copied()));
+        assert!(
+            last.is_some_and(|(last, before)| last > 100.0 && Some(last) == before),
+            "{heights:?}"
+        );
     }
 
     /// M6.601 (a tester's crash): clicking "n errors" in the results opens the item's problems under it. It panicked:

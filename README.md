@@ -66,7 +66,7 @@ What works today:
   (color sets and color groups), 16:9,
   region codes, playlists and chapter playlists
 - Blu-ray: BDMV folders and ISO images, PG subtitles, IG menus (HDMV; always-on and popup menus, motion menus), user
-  operations (UO masks). Video is SD (720×480 / 720×576) MPEG-2 or HD (1080p 23.976 / 24 and
+  operations (UO masks). Video is SD (720×480 / 720×576, as MPEG-2 or, by the disc's codec setting, H.264) or HD (1080p 23.976 / 24 and
   720p 59.94 / 50 / 23.976 / 24 as H.264, 1080i 59.94 / 50 as MPEG-2 or, by the disc's codec setting, interlaced H.264; titles, subtitles and menus and popups are at the HD size too.
   Sources at 29.97 / 25 fps become HD at their own speed as 1080i 59.94 / 50. H.264 in an `.m2ts` / `.mkv` / `.mp4` / `.mov` that fits a
   Blu-ray, interlaced 1080i included, goes on the disc as it is, without conversion, when its frame rate is exactly the disc's
@@ -77,8 +77,8 @@ What works today:
 - Menus: still menus, buttons and highlights, motion menus, timeouts (duration and end action), auto-activate, PSD import with
   button detection from layer names, layered PSD export with editable text, chapter index
 - Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF),
-  vector graphics (SVG, drawn at the displayed size so they never blur), subtitles (SRT / WebVTT / timecode text;
-  UTF-8 / UTF-16 / Shift_JIS)
+  vector graphics (SVG, drawn at the displayed size so they never blur), subtitles (SRT / WebVTT / ASS / SSA / SCC /
+  MCC / EBU STL / TTML / SAMI / timecode text, in UTF-8 / UTF-16 / Shift_JIS; the picture subtitles of VobSub and Blu-ray `.sup` files)
 - Navigation: first play, title button, remote menu, links, flowchart, playlists, slideshows
 - Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters,
   LPCM / AC-3 / DTS sound, the Dolby Digital inside Dolby TrueHD, and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
@@ -91,7 +91,7 @@ What works today:
   Original, 3:2 pulldown for 23.976 sources, and on Windows HD H.264 on the hardware encoder (Preferences). The MPEG-2
   encoder uses trellis quantization, picks the number of B pictures by the picture's motion, makes open GOPs on DVD and
   chooses frame or field coding for interlaced video; in one-pass VBR it first looks over the whole clip, so it shares the
-  bits as two-pass does. "Use Maximum Render Quality" (Lanczos scaling, and deinterlacing
+  bits as two-pass does (so does the Blu-ray H.264 encoder on the processor). "Use Maximum Render Quality" (Lanczos scaling, and deinterlacing
   that looks at the frames around) is on by default
 - Output: DVD-5 / DVD-9, BD-25 / BD-50, BDXL (100 GB triple layer, 128 GB quad layer), capacity meter, DVD-ROM / BD-ROM content (files for a computer beside the video)
 - Verification: project checks (results grouped per item, in Encore's wording), the VM simulator and preview, read-back
@@ -114,9 +114,11 @@ The releases carry packages built on GitHub's runners:
 **Only the Windows x64 build is verified.** The others are built and packaged automatically and nothing more; nobody has
 opened their window or checked a disc they made. Nothing is signed with a developer certificate: Windows SmartScreen asks
 before the installer first runs, and macOS Gatekeeper stops the app the first time (open it from the right-click menu, or
-remove the mark with `xattr -d com.apple.quarantine`). The Linux packages need ALSA (`libasound2`) and the X11 or Wayland
-libraries; the AppImage starts the command line with `disccraft-cli` as its first argument. Reports of what works and what
-does not are welcome.
+remove the mark with `xattr -d com.apple.quarantine`). The `.deb`, `.rpm` and Arch packages bring the libraries DiscCraft
+needs (ALSA, X11, Wayland, EGL) and recommend Vulkan and a Japanese font. The AppImage and the `.tar.gz` use the
+system's: when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing.
+The AppImage starts the command line with `disccraft-cli` as its first argument. Reports of what works and what does not
+are welcome.
 
 ## Building and usage
 
@@ -169,7 +171,8 @@ The [user manual](docs/manual/en/README.md) explains how to use it. What is not 
 without the folders its commands may read (`--automation-read-root`) and write (`--automation-write-root`), and refuses
 files outside them.
 
-In your MCP client, register `<repository path>/target/release/disccraft-cli` as the command with
+In your MCP client, register the path of `disccraft-cli` (with the Windows installer,
+`C:\Program Files\DiscCraft\disccraft-cli.exe`) as the command with
 `mcp --automation-read-root <FOLDER> --automation-write-root <FOLDER>` as its arguments (connected over stdio).
 
 ## Layout
@@ -189,12 +192,18 @@ DiscCraft/
 │  ├─ bdmv/
 │  ├─ pgs/
 │  ├─ udf/
+│  ├─ ddp/
+│  ├─ dv/
+│  ├─ ffv1/
+│  ├─ h263/
+│  ├─ lossless/
 │  ├─ project/
 │  ├─ vm/
 │  ├─ menu/
 │  ├─ motion/
 │  ├─ photo/        (PhotoCraft integration: PSD and more)
 │  ├─ sound/        (SoundCraft integration)
+│  ├─ film/         (FilmCraft integration)
 │  ├─ nav/
 │  ├─ transcode/
 │  ├─ check/
@@ -204,7 +213,8 @@ DiscCraft/
 │  ├─ engine/
 │  ├─ ui-egui/
 │  ├─ automation/
-│  └─ platform/
+│  ├─ platform/
+│  └─ test-support/ (for the tests only)
 ├─ assets/
 └─ xtask/
 ```

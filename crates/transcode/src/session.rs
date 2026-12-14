@@ -157,7 +157,7 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
         .then(|| named.or_else(|| chosen_composition(&absolute)))
         .flatten();
     composition.hash(&mut version);
-    let folder = std::env::temp_dir().join(CACHE_FOLDER);
+    let folder = disccraft_project::temporary_folder().join(CACHE_FOLDER);
     let prefix = name_prefix(&place);
     let kept = folder.join(format!(
         "{prefix}{:016x}.{}",
@@ -187,11 +187,11 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
     let made = match craft {
         Craft::Session => disccraft_sound::mixdown(path, &part)
             .map(|_| ())
-            .map_err(|error| TranscodeError::Decode(error.to_string())),
+            .map_err(|error| refused(path, &error)),
         Craft::Composition => {
             disccraft_motion::render(path, &part, composition.as_deref(), &mut |_| {})
                 .map(|_| ())
-                .map_err(|error| TranscodeError::Decode(error.to_string()))
+                .map_err(|error| refused(path, &error))
         }
     };
     if let Err(error) = made {
@@ -210,6 +210,11 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
     }
     prune(&folder, &prefix, &kept, SystemTime::now());
     Ok(Cow::Owned(kept))
+}
+
+/// Why the document `path` gave nothing, with its name (M6.999: what its engine says about it has none).
+fn refused(path: &Path, error: &dyn std::fmt::Display) -> TranscodeError {
+    crate::source::with_the_name(path, TranscodeError::Decode(error.to_string()))
 }
 
 fn nanos(time: Option<SystemTime>) -> u128 {

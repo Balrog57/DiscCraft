@@ -69,6 +69,9 @@ const MENU_WIDTH: f32 = 24.0;
 /// パネルのメニューの ドッキングを解除 で、浮かべる窓を元の場所からずらす量。
 const FLOAT_OFFSET: f32 = 24.0;
 
+/// The widest name a viewer's tab shows whole; a longer one is shortened in the middle.
+const TAB_NAME_WIDTH: f32 = 240.0;
+
 /// ドッキングの領域が読む各パネルの名前（タブの文字）。ビューアは開いている項目の名前、前面のビューアで切り替えの
 /// リストを出すものは、その場所を後ろに空ける。中身が変わったときだけ書き換える（領域はその版で読み直す）。
 #[derive(Clone, Debug, Default, PartialEq, craft_ui::contract::PlainData)]
@@ -140,7 +143,8 @@ impl DiscCraftApp {
                 let text = self
                     .build_status_text()
                     .unwrap_or_else(|| self.status.clone());
-                ui.horizontal(|ui| ui.label(text));
+                // M6.1004: a message longer than the bar ends in "…" and is whole under the pointer.
+                ui.horizontal(|ui| ui.add(egui::Label::new(text).truncate()));
             });
 
         // パネルの間の暗い溝の上にタブグループを並べる。
@@ -158,7 +162,7 @@ impl DiscCraftApp {
             .filter(|panel| layout.contains(panel) && !self.floating(*panel));
         let labels: Vec<String> = Panel::ALL
             .iter()
-            .map(|panel| self.tab_label(*panel))
+            .map(|panel| self.tab_label(ui, *panel))
             .collect();
         let front: Vec<bool> = Panel::ALL
             .iter()
@@ -293,8 +297,10 @@ impl DiscCraftApp {
 
     /// タブの文字: パネルの名前。前面のタブはつまみの場所を前に、前面のビューアで切り替えのリストを出すものは
     /// その場所を後ろに空けて。
-    fn tab_label(&self, panel: Panel) -> String {
-        let label = self.panel_label(panel);
+    fn tab_label(&self, ui: &Ui, panel: Panel) -> String {
+        let name = self.panel_label(panel);
+        // M6.1004: a name as long as the group left no room for the other tabs, and its end lay under the list's ▼.
+        let label = crate::theme::elided(ui, &name, TAB_NAME_WIDTH).unwrap_or(name);
         if !self.tab_has_chrome(panel) {
             return label;
         }

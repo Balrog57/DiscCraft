@@ -4,6 +4,8 @@
 use crate::{LAYER0_MAX_SECTORS, SINGLE_LAYER_SECTORS, choose_layer_break};
 use disccraft_dvd::DvdBuildReport;
 use disccraft_project::{Capacity, DiscKind, Project, VideoStandard};
+use disccraft_udf::image::{DvdLayout, ImageFile, dvd_iso_layout};
+use disccraft_udf::tree::TreeContent;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -18,42 +20,104 @@ pub fn frame_90k(standard: VideoStandard) -> u64 {
     }
 }
 
+/// The video files of a DVD image before it is written, and where each goes in it (M6.1010). The layer break is settled
+/// on these: written first and looked at then, an image whose break was not at the start of an ECC block (15 of 16) was
+/// written a second time, all of its 8 GB.
+pub(crate) struct Placed<'a> {
+    files: &'a [ImageFile],
+    layout: DvdLayout,
+}
+
+impl<'a> Placed<'a> {
+    /// `files` with `before[n]` unused sectors before file `n`, and the disc's other content `rom`, as
+    /// [`crate::write_dvd_files`] writes them.
+    pub(crate) fn new(
+        files: &'a [ImageFile],
+        before: &[u32],
+        rom: &TreeContent,
+    ) -> Result<Self, String> {
+        let layout = dvd_iso_layout(files, before, rom).map_err(|e| format!("ISO: {e}"))?;
+        Ok(Self { files, layout })
+    }
+
+    /// The image's sectors.
+    pub(crate) fn sectors(&self) -> u32 {
+        self.layout.sectors
+    }
+
+    /// The image sector of `VTS_xx_1.VOB`.
+    fn vob_sector(&self, vts: u8) -> Result<u32, String> {
+        let vob = format!("VTS_{vts:02}_1.VOB");
+        self.files
+            .iter()
+            .zip(&self.layout.starts)
+            .find(|(file, _)| file.name == vob)
+            .map(|(_, sector)| *sector)
+            .ok_or_else(|| format!("the image has no VIDEO_TS/{vob}"))
+    }
+
+    /// Image sector `sector`, read from the video file that goes there.
+    fn read_sector(&self, sector: u32) -> Result<[u8; 2048], String> {
+        // The file that starts last before it (an empty one starts where the next does).
+        let (file, start) = self
+            .files
+            .iter()
+            .zip(&self.layout.starts)
+            .filter(|(_, start)| **start <= sector)
+            .max_by_key(|(_, start)| **start)
+            .ok_or_else(|| format!("sector {sector} of the image is before its video files"))?;
+        let mut data = [0u8; 2048];
+        std::fs::File::open(&file.source)
+            .and_then(|mut opened| {
+                opened.seek(SeekFrom::Start(u64::from(sector - start) * 2048))?;
+                opened.read_exact(&mut data)
+            })
+            .map_err(|e| format!("{}: sector {sector}: {e}", file.source.display()))?;
+        Ok(data)
+    }
+}
+
 /// Where the image breaks: the project's manual break when it sets one for a dual-layer disc (checked: layer 0
 /// at least as large as layer 1 and no larger than a layer holds), else the build's choice when the image needs two
-/// layers, else none. Writes `note` (`<name>.layerbreak.txt` next to the image) for a break.
+/// layers, else none.
 pub(crate) fn layer_break(
     project: &Project,
     dvd: &DvdBuildReport,
-    iso: &Path,
-    note: &Path,
-    total_sectors: u32,
+    image: &Placed<'_>,
 ) -> Result<Option<LayerBreak>, String> {
     let video_ts = dvd.video_ts.as_path();
+    let total_sectors = image.sectors();
     let manual = manual_target(project, dvd)?;
     let sector = match manual {
         Some((vts, cell, requested)) => {
-            let sector = cell_sector(iso, video_ts, vts, cell)?;
+            let sector = cell_sector(image, video_ts, vts, cell)?;
             check_manual(project, sector, total_sectors, requested)?;
             sector
         }
         None if total_sectors > SINGLE_LAYER_SECTORS => {
-            let starts = iso_cell_starts(iso, video_ts)?;
+            let starts = image_cell_starts(image, video_ts)?;
             choose_layer_break(total_sectors, &starts).ok_or_else(|| {
                 "the image needs a dual-layer disc but no cell boundary fits the layer break (add chapters near the middle)".to_string()
             })?
         }
         None => return Ok(None),
     };
-    let found = LayerBreak {
+    Ok(Some(LayerBreak {
         sector,
         total_sectors,
         manual: manual.is_some(),
-        place: describe(iso, video_ts, sector, dvd)?,
+        place: describe(image, video_ts, sector, dvd)?,
         requested_90k: manual.map(|(_, _, requested)| requested),
-    };
-    std::fs::write(note, note_text(&found, project.settings.standard))
-        .map_err(|e| format!("{}: {e}", note.display()))?;
-    Ok(Some(found))
+    }))
+}
+
+/// Writes `note` (`<name>.layerbreak.txt` next to the image) for the break `found` of an image written.
+pub(crate) fn write_note(
+    note: &Path,
+    found: &LayerBreak,
+    standard: VideoStandard,
+) -> Result<(), String> {
+    std::fs::write(note, note_text(found, standard)).map_err(|e| format!("{}: {e}", note.display()))
 }
 
 /// Moves the title sets from `from_vts` on `sectors` later in `VIDEO_TS.IFO` and `VIDEO_TS.BUP`, for a gap left before
@@ -163,9 +227,8 @@ fn check_manual(
 }
 
 /// The image sector where cell `cell` (1-based) of title set `vts`'s title program chain starts.
-fn cell_sector(iso: &Path, video_ts: &Path, vts: u8, cell: u8) -> Result<u32, String> {
-    let listing = disccraft_udf::read::list_udf(iso).map_err(|e| format!("ISO: {e}"))?;
-    let vob = vob_sector(&listing, vts)?;
+fn cell_sector(image: &Placed<'_>, video_ts: &Path, vts: u8, cell: u8) -> Result<u32, String> {
+    let vob = image.vob_sector(vts)?;
     let vtsi = read_vtsi(video_ts, vts)?;
     let index = usize::from(cell).saturating_sub(1);
     let first = vtsi
@@ -179,14 +242,13 @@ fn cell_sector(iso: &Path, video_ts: &Path, vts: u8, cell: u8) -> Result<u32, St
 
 /// The title, cell and time of the video at image sector `sector`, when a title's cell starts there.
 fn describe(
-    iso: &Path,
+    image: &Placed<'_>,
     video_ts: &Path,
     sector: u32,
     dvd: &DvdBuildReport,
 ) -> Result<Option<LayerBreakPlace>, String> {
-    let listing = disccraft_udf::read::list_udf(iso).map_err(|e| format!("ISO: {e}"))?;
     for title in &dvd.titles {
-        let Ok(vob) = vob_sector(&listing, title.vts) else {
+        let Ok(vob) = image.vob_sector(title.vts) else {
             continue;
         };
         let vtsi = read_vtsi(video_ts, title.vts)?;
@@ -204,8 +266,8 @@ fn describe(
             .cells
             .first()
             .map_or(vob, |cell| vob.saturating_add(cell.first_sector));
-        let start = nav_start_ptm(iso, first)?;
-        let at = nav_start_ptm(iso, sector)?;
+        let start = nav_start_ptm(image, first)?;
+        let at = nav_start_ptm(image, sector)?;
         return Ok(Some(LayerBreakPlace {
             timeline: title.timeline,
             title: title.title,
@@ -217,16 +279,6 @@ fn describe(
     Ok(None)
 }
 
-/// The image sector of `VIDEO_TS/VTS_xx_1.VOB`.
-fn vob_sector(listing: &[disccraft_udf::read::ListedFile], vts: u8) -> Result<u32, String> {
-    let vob = format!("VIDEO_TS/VTS_{vts:02}_1.VOB");
-    listing
-        .iter()
-        .find(|file| file.path == vob)
-        .map(|file| file.sector)
-        .ok_or_else(|| format!("the image has no {vob}"))
-}
-
 fn read_vtsi(video_ts: &Path, vts: u8) -> Result<disccraft_ifo::Vtsi, String> {
     let ifo = video_ts.join(format!("VTS_{vts:02}_0.IFO"));
     let bytes = std::fs::read(&ifo).map_err(|e| format!("{}: {e}", ifo.display()))?;
@@ -235,17 +287,12 @@ fn read_vtsi(video_ts: &Path, vts: u8) -> Result<disccraft_ifo::Vtsi, String> {
 
 /// The start time (VOBU_S_PTM, 90 kHz) of the VOBU whose navigation pack is image sector `sector`: the pack's
 /// presentation control information (PCI) gives it. An error when the sector is no navigation pack.
-fn nav_start_ptm(iso: &Path, sector: u32) -> Result<u32, String> {
-    const SECTOR: u64 = 2048;
+fn nav_start_ptm(image: &Placed<'_>, sector: u32) -> Result<u32, String> {
     // A pack header (14 bytes) and a system header (24) come before the PCI packet (stream 0xBF, substream 0x00);
     // the PCI's general information starts after its 7 header bytes, and VOBU_S_PTM is 12 bytes into it.
     const PCI_PACKET: usize = 38;
     const S_PTM: usize = PCI_PACKET + 7 + 12;
-    let mut pack = [0u8; 2048];
-    let mut file = std::fs::File::open(iso).map_err(|e| format!("{}: {e}", iso.display()))?;
-    file.seek(SeekFrom::Start(u64::from(sector) * SECTOR))
-        .and_then(|_| file.read_exact(&mut pack))
-        .map_err(|e| format!("{}: sector {sector}: {e}", iso.display()))?;
+    let pack = image.read_sector(sector)?;
     let is_nav = pack.get(..4) == Some(&[0, 0, 1, 0xBA])
         && pack.get(PCI_PACKET..PCI_PACKET + 4) == Some(&[0, 0, 1, 0xBF])
         && pack.get(PCI_PACKET + 6) == Some(&0);
@@ -257,27 +304,26 @@ fn nav_start_ptm(iso: &Path, sector: u32) -> Result<u32, String> {
     Ok(u32::from_be_bytes(ptm))
 }
 
-/// Absolute cell start sectors of every title VOBS in a written ISO (from the VTS IFOs and the UDF file listing).
-fn iso_cell_starts(iso: &Path, video_ts: &Path) -> Result<Vec<u32>, String> {
-    Ok(iso_cell_starts_by_vts(iso, video_ts)?
+/// Absolute cell start sectors of every title VOBS of an image (from the VTS IFOs and where the files go).
+fn image_cell_starts(image: &Placed<'_>, video_ts: &Path) -> Result<Vec<u32>, String> {
+    Ok(cell_starts_by_vts(image, video_ts)?
         .into_iter()
         .map(|(_, sector)| sector)
         .collect())
 }
 
-/// [`iso_cell_starts`], each with its title set (M6.754: a disc folder's image moves the title set of its break).
-pub(crate) fn iso_cell_starts_by_vts(
-    iso: &Path,
+/// [`image_cell_starts`], each with its title set (M6.754: a disc folder's image moves the title set of its break).
+pub(crate) fn cell_starts_by_vts(
+    image: &Placed<'_>,
     video_ts: &Path,
 ) -> Result<Vec<(u8, u32)>, String> {
-    let listing = disccraft_udf::read::list_udf(iso).map_err(|e| format!("ISO: {e}"))?;
     let mut starts = Vec::new();
     for vts in 1..=99u8 {
         if !video_ts.join(format!("VTS_{vts:02}_0.IFO")).is_file() {
             break;
         }
         let vtsi = read_vtsi(video_ts, vts)?;
-        let Ok(first) = vob_sector(&listing, vts) else {
+        let Ok(first) = image.vob_sector(vts) else {
             continue;
         };
         starts.extend(
@@ -329,7 +375,7 @@ pub fn image_layer_break(image: &std::path::Path) -> Option<u32> {
 }
 
 /// `<name>.layerbreak.txt`: the break sector first (as before), then the layers and where the break is.
-pub(crate) fn note_text(found: &LayerBreak, standard: VideoStandard) -> String {
+fn note_text(found: &LayerBreak, standard: VideoStandard) -> String {
     let mut text = format!(
         "LayerBreak={}\nTotalSectors={}\nLayer0Sectors={}\nLayer1Sectors={}\nMode={}\n",
         found.sector,

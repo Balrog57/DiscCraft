@@ -75,6 +75,16 @@ fn keeping_source_video_refuses_uhd_before_trying_to_decode_its_audio()
         "{message}"
     );
     assert!(!output.join("BDMV").exists());
+    // M6.962: its sound cannot go on the disc either. Both are said at once, in Project Check too.
+    let sound = message.find("has Dolby TrueHD sound");
+    assert!(sound > message.find("3840x2160"), "{message}");
+    let codes = |project: &Project| -> Vec<&str> {
+        let stops = disccraft_dvd::build_stops(project);
+        stops.iter().map(|stop| stop.code).collect()
+    };
+    assert_eq!(codes(&project), ["sourceTooLarge", "undecodedSound"]);
+    project.settings.bd_source_video_only = false;
+    assert_eq!(codes(&project), ["undecodedSound"]);
     Ok(())
 }
 
@@ -292,6 +302,7 @@ fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
     let main_item = main.items.first().unwrap();
     // M6.627: the title's clip is presented from 600 s, as Encore's clips are.
     assert_eq!(main_item.in_time, 27_000_000);
+    entry_points_name_their_pictures(&out);
     // The title's UO mask: menu call (the disc's) and skip to the next point (the timeline's).
     assert_eq!(main.uo_mask, (1 << 63) | (1 << 59));
     // A chapter playlist keeps the disc's.
@@ -347,8 +358,52 @@ fn project_becomes_a_bdmv_folder_that_libbluray_plays() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&decode.stderr);
     assert!(decode.status.success(), "{stderr}");
-    assert!(stderr.trim().is_empty(), "decode errors: {stderr}");
+    let errors: Vec<&str> = stderr.lines().filter(|line| is_error(line)).collect();
+    assert!(errors.is_empty(), "decode errors: {errors:?}");
     chapter_playlist_decodes(&ffmpeg, &input);
+}
+
+/// Whether a line of ffmpeg's is an error. M6.940: libbluray notes "no timestamp for SPN 0" for a clip whose first entry
+/// point is behind its tables, as it does for Encore's discs.
+fn is_error(line: &str) -> bool {
+    !line.trim().is_empty() && !line.contains("no timestamp for SPN 0")
+}
+
+/// M6.940: each entry point of the title's clip names the first packet of a video PES packet, and the class of the size
+/// its picture has in the clip: from there to the last video packet before the next one.
+fn entry_points_name_their_pictures(out: &Path) {
+    let clip = disccraft_bdmv::clpi::read_clpi(
+        &std::fs::read(out.join("BDMV/CLIPINF/00001.clpi")).unwrap(),
+    )
+    .unwrap();
+    let stream = std::fs::read(out.join("BDMV/STREAM/00001.m2ts")).unwrap();
+    // Each source packet's PID, and whether a PES packet starts in it.
+    let packets: Vec<(u16, bool)> = stream
+        .chunks(192)
+        .map(|packet| {
+            let pid = u16::from_be_bytes([packet[5] & 0x1F, packet[6]]);
+            (pid, packet[5] & 0x40 != 0)
+        })
+        .collect();
+    assert!(!clip.ep_map.is_empty());
+    for entry in &clip.ep_map {
+        let first = usize::try_from(entry.spn).unwrap();
+        assert_eq!(packets[first], (0x1011, true), "entry point at {first}");
+        let next = packets[first + 1..]
+            .iter()
+            .position(|packet| *packet == (0x1011, true))
+            .map_or(packets.len(), |next| first + 1 + next);
+        let last = packets[first..next]
+            .iter()
+            .rposition(|(pid, _)| *pid == 0x1011)
+            .unwrap();
+        let size = u32::try_from(last + 1).unwrap();
+        assert_eq!(
+            entry.i_end,
+            disccraft_bdmv::clpi::i_end_position(size),
+            "{size} packets"
+        );
+    }
 }
 
 /// M10.38: each chapter playlist entry starts (and the first one ends) at the GOP its chapter mark is in: an EP map
@@ -398,7 +453,7 @@ fn chapter_playlist_decodes(ffmpeg: &Path, input: &str) {
     // the same items either way). It is the pictures and the sound that must be whole.
     let errors: Vec<&str> = stderr
         .lines()
-        .filter(|line| !line.contains("non monotonically increasing dts"))
+        .filter(|line| is_error(line) && !line.contains("non monotonically increasing dts"))
         .collect();
     assert!(
         errors.is_empty(),
@@ -1600,7 +1655,7 @@ fn strict_flac_refuses_conversion_before_replacing_a_blu_ray() {
     for detail in [
         "five_one",
         "audio track 1",
-        "44.1 kHz",
+        "48, 96 or 192 kHz",
         "Require LPCM for FLAC",
     ] {
         assert!(message.contains(detail), "{message}");

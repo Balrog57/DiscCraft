@@ -9,7 +9,7 @@
 use disccraft_build::{BuildOptions, OutputKind, build};
 use disccraft_ddp::{Layout, control_data, ddp_id};
 use disccraft_project::{DiscKind, Link, Project};
-use disccraft_test_support::{ffmpeg, fixtures};
+use disccraft_test_support::{ffmpeg, ffmpeg_dvd, fixtures};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,6 +58,25 @@ fn options(dir: &Path) -> BuildOptions {
     }
 }
 
+/// The image `iso` plays in ffmpeg's DVD navigation from the first frame to the last (not looked at with an ffmpeg
+/// that plays no DVDs).
+fn plays_every_frame(iso: &Path) {
+    let Some(ffmpeg) = ffmpeg_dvd() else {
+        return;
+    };
+    let out = Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
+        .arg(iso)
+        .args(["-map", "0:v", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    let frames = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .count();
+    assert_eq!(frames, 59, "ffmpeg plays every frame of the title");
+}
+
 #[test]
 fn a_dvd_ddp_image_is_its_image_with_the_control_data_and_the_id() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -97,17 +116,7 @@ fn a_dvd_ddp_image_is_its_image_with_the_control_data_and_the_id() {
     // The image itself plays from the first frame to the last.
     let iso = dir.join("main.iso");
     std::fs::write(&iso, &main[..image]).unwrap();
-    let out = Command::new(&ffmpeg)
-        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
-        .arg(&iso)
-        .args(["-map", "0:v", "-f", "framemd5", "-"])
-        .output()
-        .unwrap();
-    let frames = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .count();
-    assert_eq!(frames, 59, "ffmpeg plays every frame of the title");
+    plays_every_frame(&iso);
 
     // A rebuild into the same folder replaces the files.
     std::fs::write(ddp.join("DDPID"), b"old").unwrap();
@@ -174,17 +183,7 @@ fn a_dual_layer_ddp_image_has_a_folder_for_each_layer() {
     let mut joined = layer0;
     joined.extend_from_slice(&layer1[..rest]);
     std::fs::write(&iso, &joined).unwrap();
-    let out = Command::new(&ffmpeg)
-        .args(["-v", "error", "-f", "dvdvideo", "-title", "1", "-i"])
-        .arg(&iso)
-        .args(["-map", "0:v", "-f", "framemd5", "-"])
-        .output()
-        .unwrap();
-    let frames = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .count();
-    assert_eq!(frames, 59, "ffmpeg plays every frame of the title");
+    plays_every_frame(&iso);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

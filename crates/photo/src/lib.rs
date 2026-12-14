@@ -29,12 +29,15 @@ pub struct Image8 {
 }
 
 mod doc_cache;
+mod jpeg;
+mod reduced;
 mod still;
 mod svg;
 pub mod taps;
 mod write;
 
-pub use still::{OwnStill, own_still};
+pub use reduced::{LARGE_PICTURE, ReducedPicture, reduced_picture, small_picture};
+pub use still::{OwnStill, Turn, is_flat_picture, is_turned_png, own_still};
 pub use svg::{is_svg, render_svg_fill, render_svg_fit};
 pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
@@ -390,9 +393,13 @@ pub fn psd_page_count(path: &Path) -> Result<usize, PhotoError> {
 ///
 /// When the file cannot be read.
 pub fn picture_size(path: &Path) -> Result<(u32, u32), PhotoError> {
-    let canvas = load_shared(path)?.canvas;
-    rect_width_u32(canvas)
-        .zip(rect_height_u32(canvas))
+    let loaded = load_shared(path)?;
+    // (A large picture's own size, not the one it was made when it was read.)
+    if let Some(size) = loaded.size {
+        return Ok(size);
+    }
+    rect_width_u32(loaded.canvas)
+        .zip(rect_height_u32(loaded.canvas))
         .ok_or_else(|| PhotoError::Invalid("invalid canvas size".to_string()))
 }
 
@@ -722,6 +729,26 @@ fn hide_thumbnail_layer(layer: &mut Layer) -> bool {
     false
 }
 
+/// `message` about the picture file at `path`.
+fn of_file(path: &Path, message: impl Into<String>) -> PhotoError {
+    PhotoError::Io {
+        path: path.display().to_string(),
+        message: message.into(),
+    }
+}
+
+/// The picture file at `path` led its reader to a panic.
+fn damaged(path: &Path) -> PhotoError {
+    of_file(path, "the picture is damaged and cannot be read")
+}
+
+/// What `read` made of the picture file at `path`. M6.998: a reader that a damaged file leads to a panic is an error that
+/// names the file, not the end of the program.
+fn guarded<T>(path: &Path, read: impl FnOnce() -> Result<T, PhotoError>) -> Result<T, PhotoError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| Err(damaged(path)))
+}
+
 /// The document at `path`, read once while the file stays as it is (M6.693, [`doc_cache`]), shared.
 ///
 /// M6.694: on a thread that does not wait for reads ([`NoWait`]: the window's pass), a document not read yet is
@@ -729,6 +756,9 @@ fn hide_thumbnail_layer(layer: &mut Layer) -> bool {
 /// read (the pass is drawn again when it is). M6.775: one that is let go each time it is read (the pass needs more
 /// documents than are kept) is read here after all.
 fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoError> {
+    if svg::is_svg(path) {
+        return Err(of_file(path, "a drawing (SVG) has no layers"));
+    }
     if NO_WAIT.with(std::cell::Cell::get)
         && !doc_cache::is_ready(path)
         && !doc_cache::keeps_going(path)
@@ -740,17 +770,29 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
             path.display()
         )));
     }
-    doc_cache::load(path, || {
+    let read = || {
+        // M6.998: a picture larger than is taken is found out by its header. It was read whole first: 3.5 GB of memory
+        // and 18 seconds for a PNG of 2.6 MB that says it has 30,000 x 30,000 pixels.
+        if let Some((width, height)) = still::size_in_header(path)
+            && width.max(height) > MAX_DIMENSION
+        {
+            return read_large(path, (width, height));
+        }
+        // M6.1045: and a photo of many pixels is made smaller, to no less than half as much again as a menu shows: one of 48
+        // megapixels took 1.3 GB of memory, as a document of four numbers a pixel.
+        if let Some(picture) =
+            reduced::reduced_picture(path, LARGE_PICTURE, |_| Some(reduced::MENU_DETAIL))
+        {
+            let mut loaded = one_picture(path, picture.image)?;
+            loaded.size = Some(picture.size);
+            return Ok(loaded);
+        }
         // M6.797: a photo whose colours are not sRGB's, and a HEIC or AVIF picture.
         if let Some(still) = own_still(path)
             && still != OwnStill::Layered
         {
             match still.read(path) {
-                Ok(image) => {
-                    let doc = write::one_layer(file_name(path), image)?;
-                    let canvas = canvas_rect(&doc)?;
-                    return Ok(doc_cache::Loaded { doc, canvas });
-                }
+                Ok(image) => return one_picture(path, image),
                 Err(error) if matches!(still, OwnStill::Heic | OwnStill::Avif) => {
                     return Err(error);
                 }
@@ -758,7 +800,14 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
                 Err(_) => {}
             }
         }
+        // M6.1049: a PNG stored turned or mirrored is upright.
+        if still::is_turned_png(path)
+            && let Ok(picture) = reduced::read(path, 1)
+        {
+            return one_picture(path, picture.image);
+        }
         let bytes = read_bytes(path)?;
+        refuse_a_lying_jpeg(path, &bytes)?;
         let name = file_name(path);
         let started = std::time::Instant::now();
         if let Some(delay) = test_read_delay(path) {
@@ -774,7 +823,43 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
         Ok(doc_cache::Loaded {
             doc: imported.document,
             canvas,
+            size: None,
         })
+    };
+    doc_cache::load(path, || guarded(path, read))
+}
+
+/// The picture file at `path`, whose sides are `size` (as they are stored) and the longer one longer than
+/// [`MAX_DIMENSION`], made smaller while it is read (M6.1045: a panorama or a large scan was refused). A layered document
+/// of that size is still refused.
+fn read_large(path: &Path, size: (u32, u32)) -> Result<doc_cache::Loaded, PhotoError> {
+    let (width, height) = size;
+    let header = still::Header::of(path);
+    if header.kind == still::Kind::Document {
+        return Err(of_file(
+            path,
+            format!(
+                "a document of {width} x {height} pixels is too large (at most {MAX_DIMENSION} each way)"
+            ),
+        ));
+    }
+    let picture = reduced::read(path, reduced::step_for_menus(header.upright(size)))?;
+    let mut loaded = one_picture(path, picture.image)?;
+    loaded.size = Some(picture.size);
+    Ok(loaded)
+}
+
+/// The picture `image` of the file at `path` as a document of one layer, made smaller when it is larger than one may be.
+fn one_picture(path: &Path, image: Image8) -> Result<doc_cache::Loaded, PhotoError> {
+    let size = (image.width, image.height);
+    let image = reduced::for_menus(image)
+        .ok_or_else(|| PhotoError::Invalid("invalid image size".to_owned()))?;
+    let doc = write::one_layer(file_name(path), image)?;
+    let canvas = canvas_rect(&doc)?;
+    Ok(doc_cache::Loaded {
+        doc,
+        canvas,
+        size: Some(size),
     })
 }
 
@@ -811,9 +896,29 @@ fn test_read_delay(path: &Path) -> Option<std::time::Duration> {
         .map(|(_, delay)| *delay)
 }
 
+/// The files waiting to be read ahead, and the threads reading them ([`prefetch`]).
+#[derive(Default)]
+struct Ahead {
+    waiting: std::collections::VecDeque<std::path::PathBuf>,
+    readers: usize,
+}
+
+/// The most files read ahead at once. M6.1046: there was no limit, and a menu or an import of a hundred photos had a hundred
+/// of them in memory.
+const MOST_READERS: usize = 3;
+
+fn ahead() -> std::sync::MutexGuard<'static, Ahead> {
+    static AHEAD: std::sync::OnceLock<std::sync::Mutex<Ahead>> = std::sync::OnceLock::new();
+    AHEAD
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// M6.694: starts reading the document at `path` on a thread of its own, unless it is read (and the file is as it
 /// was) or being read: PhotoCraft's reader takes seconds on a busy machine (photocraft#19880), and the window should
-/// not wait for it. What is read is kept as [`load_image`] and the others keep it (M6.693).
+/// not wait for it. What is read is kept as [`load_image`] and the others keep it (M6.693). [`MOST_READERS`] are read at
+/// once, the others in the order they were asked for.
 pub fn prefetch(path: &Path) {
     if doc_cache::is_ready(path) {
         return;
@@ -827,20 +932,46 @@ pub fn prefetch(path: &Path) {
             return;
         }
     }
+    {
+        let mut ahead = ahead();
+        ahead.waiting.push_back(path);
+        if ahead.readers >= MOST_READERS {
+            return;
+        }
+        ahead.readers = ahead.readers.saturating_add(1);
+    }
     let spawned = std::thread::Builder::new()
         .name("disccraft-photo-read".to_owned())
-        .spawn({
-            let path = path.clone();
-            move || {
-                // This thread waits for the read: it is the one that reads.
-                let _ = std::panic::catch_unwind(|| load_shared(&path));
-                reading()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&path);
-            }
-        });
+        .spawn(read_ahead);
     if spawned.is_err() {
+        // Without a thread it is read when it is asked for again.
+        let mut ahead = ahead();
+        ahead.readers = ahead.readers.saturating_sub(1);
+        if ahead.readers == 0 {
+            let mut reading = reading()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in ahead.waiting.drain(..) {
+                reading.remove(&path);
+            }
+        }
+    }
+}
+
+/// Reads the files that wait, one after another, until none does.
+fn read_ahead() {
+    loop {
+        let path = {
+            let mut ahead = ahead();
+            let Some(path) = ahead.waiting.pop_front() else {
+                ahead.readers = ahead.readers.saturating_sub(1);
+                return;
+            };
+            path
+        };
+        let _turn = Turn::to_read(&path);
+        // This thread waits for the read: it is the one that reads.
+        let _ = std::panic::catch_unwind(|| load_shared(&path));
         reading()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -874,6 +1005,11 @@ pub fn any_reading() -> bool {
 /// before and after what it asked for to tell a picture that is not there yet from one that failed.
 pub fn misses() -> u64 {
     MISSES.with(std::cell::Cell::get)
+}
+
+/// Whether the readers on this thread wait for what they read (no [`NoWait`] says otherwise).
+pub fn waits() -> bool {
+    !NO_WAIT.with(std::cell::Cell::get)
 }
 
 /// M6.694: while it lives, the readers on this thread do not wait for a document that is not read yet (`on`): they
@@ -963,6 +1099,29 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, PhotoError> {
         path: display,
         message: error.to_string(),
     })
+}
+
+/// Refuses the JPEG `bytes` when a frame header in it, wherever it is, says more pixels than are read whole (M6.1078).
+/// [`still::size_in_header`] knows the one before the data. In a damaged file there may be none, or a second one:
+/// PhotoCraft's reader went by that, and a file of some kilobytes took 13 gigabytes.
+///
+/// (ITU-T T.81 B.2.2: the marker, the length of 8 bytes and 3 for each component, the precision, the height, the width,
+/// the number of components. In the picture's data no such marker can be, B.1.1.5.)
+fn refuse_a_lying_jpeg(path: &Path, bytes: &[u8]) -> Result<(), PhotoError> {
+    let says_too_much = |header: &[u8]| {
+        let &[0xff, marker, 0, length, _, h0, h1, w0, w1, count] = header else {
+            return false;
+        };
+        let (height, width) = (u16::from_be_bytes([h0, h1]), u16::from_be_bytes([w0, w1]));
+        matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+            && matches!(count, 1..=4)
+            && length == 8 + 3 * count
+            && u64::from(width) * u64::from(height) > reduced::MOST_WHOLE
+    };
+    if bytes.starts_with(&[0xff, 0xd8]) && bytes.windows(10).any(says_too_much) {
+        return Err(damaged(path));
+    }
+    Ok(())
 }
 
 fn file_name(path: &Path) -> &str {
@@ -1938,6 +2097,43 @@ mod tests {
             super::NO_WAIT.with(std::cell::Cell::get),
             "the pass goes on not waiting"
         );
+    }
+
+    /// M6.1046: the files read ahead are read a few at a time, in the order they were asked for (each had a thread of its
+    /// own, and a hundred photos were in memory at once).
+    #[test]
+    fn a_few_files_are_read_ahead_at_once() {
+        #![allow(clippy::unwrap_used)]
+        const MARK: &str = "photo-read-ahead";
+        const EACH: std::time::Duration = std::time::Duration::from_millis(150);
+        let dir = disccraft_test_support::TempDir::new(MARK).unwrap();
+        let paths: Vec<_> = (0..8)
+            .map(|index| {
+                let path = dir.join(format!("{index}.psd"));
+                let layer = super::PsdLayer::Raster {
+                    name: "Back".to_owned(),
+                    rgba: vec![200; 8 * 8 * 4],
+                    visible: true,
+                };
+                super::write_layered_psd(&path, 8, 8, &[layer]).unwrap();
+                path
+            })
+            .collect();
+        super::slow_reads_for_tests(MARK, EACH);
+        let asked = std::time::Instant::now();
+        for path in &paths {
+            super::prefetch(path);
+            super::prefetch(path);
+        }
+        while paths.iter().any(|path| super::is_reading(path)) {
+            assert!(asked.elapsed().as_secs() < 60, "the reads end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let took = asked.elapsed();
+        super::slow_reads_for_tests(MARK, std::time::Duration::ZERO);
+        assert!(paths.iter().all(|path| super::is_read(path)));
+        // Eight, three at once: three rounds.
+        assert!(took >= EACH * 3, "{took:?}");
     }
 
     #[test]

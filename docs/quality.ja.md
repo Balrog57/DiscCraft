@@ -281,12 +281,12 @@ DiscCraft がディスクに合わない音（FLAC、AAC、MP3、Ogg など）�
 | DVD | LPCM | トランスコード設定で PCM を選んだ音（48 kHz、16 ビット、ステレオか 5.1）。動かした・トリムした・つないだ WAV、メニューの音 | 48 kHz か 96 kHz、16・20・24 ビットの WAV | — |
 | DVD | Dolby Digital（AC-3） | 変換する音のふつうの形（ステレオは 192 kbit/s、5.1 は 448 kbit/s） | AC-3 のファイル、MPEG のプログラムストリームとトランスポートストリームの AC-3 | — |
 | DVD | MPEG-1 Layer II（PAL の DVD だけ） | — | PAL の DVD で、48 kHz の `.mp2`・`.mpa` | 作れない（NTSC の DVD では Dolby Digital に変換する） |
-| DVD | DTS | — | `.dts`（48 kHz、1509.75 kbit/s まで） | 作れない |
+| DVD | DTS | — | `.dts` とビデオに入った DTS（48 kHz、1509.75 kbit/s まで。DTS-HD はそのコア） | 作れない |
 | Blu-ray | LPCM | 動かした・トリムした・つないだ WAV、メニューの音（48 kHz、16 ビット） | 48・96・192 kHz、16・20・24 ビットの WAV（8 チャンネル、27.648 Mbit/s まで） | ほかの変換する音は PCM にできない（Dolby Digital になる） |
 | Blu-ray | Dolby Digital（AC-3） | 変換する音のふつうの形（DVD と同じ） | DVD と同じ。Blu-ray から読み込んだ Dolby TrueHD に入っている Dolby Digital も | — |
-| Blu-ray | DTS | — | `.dts`（48 kHz、1509.75 kbit/s まで）。Blu-ray から読み込んだ DTS と DTS-HD のコア | 作れない |
-| Blu-ray | Dolby TrueHD | — | — | 作れず、そのままも入れられない（Blu-ray から読み込むと、中の Dolby Digital を入れる） |
-| Blu-ray | DTS-HD Master Audio | — | — | 作れず、そのままも入れられない（Blu-ray から読み込むと、その DTS のコアを入れる） |
+| Blu-ray | DTS | — | DVD と同じ。Blu-ray から読み込んだ DTS と DTS-HD のコアも | 作れない |
+| Blu-ray | Dolby TrueHD | — | — | 作れず、そのままも入れられない（Blu-ray から読み込んだものと `.m2ts`・`.ts` は、中の Dolby Digital を入れる） |
+| Blu-ray | DTS-HD Master Audio | — | — | 作れず、そのままも入れられない（その DTS のコアを入れる） |
 | Blu-ray | Dolby Digital Plus（E-AC-3） | — | — | 作れず、そのままも入れられない（Dolby Digital に変換する） |
 
 そのまま入れる音は変わらないので、ここで比べているのは DiscCraft が変換して作る音だけです。

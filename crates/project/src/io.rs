@@ -1,5 +1,6 @@
 use crate::model::Project;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -104,10 +105,18 @@ fn from_value(mut value: Value) -> Result<Project, ProjectError> {
 
 /// Atomically save a project to a path. Each asset's path is also written relative to the project file's folder
 /// ("relativePath"), so a project moved or copied together with its media (a zip of a sample folder, another
-/// computer) still finds them; the absolute "path" stays first, as before.
+/// computer) still finds them; the absolute "path" stays first, as before. A file that is still gone keeps the place it
+/// had when the project was opened ([`Project::lost_places`]).
 pub fn save(p: &Project, path: &Path) -> Result<(), ProjectError> {
     let mut value = envelope(p)?;
+    if let Some(project) = value.get_mut("project").and_then(Value::as_object_mut) {
+        let _ = project.remove(LOST_PLACES);
+    }
     if let Some(folder) = folder_of(path) {
+        let folder = SavedIn {
+            folder: &folder,
+            lost: &p.lost_places,
+        };
         add_relative_paths(&mut value, &folder);
     }
     let json = pretty(&value)?;
@@ -137,11 +146,13 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     let text = String::from_utf8(bytes).map_err(|e| ProjectError::Json(e.to_string()))?;
     let mut value: Value =
         serde_json::from_str(&text).map_err(|e| ProjectError::Json(e.to_string()))?;
+    let mut lost = BTreeMap::new();
     if let Some(folder) = folder_of(path) {
-        find_moved_assets(&mut value, &folder);
+        find_moved_assets(&mut value, &folder, &mut lost);
     }
     let menu_files_known = value.get(MENU_FILES_KNOWN).is_some();
     let mut project = from_value(value)?;
+    project.lost_places = lost;
     // A menu's PSD a project from before M6.399 lists among its assets is the menu's own file (M6.400). In one saved
     // since M6.865 it is one that was imported as an asset and given to a menu, and stays in the Project panel.
     if !menu_files_known {
@@ -150,25 +161,64 @@ pub fn load(path: &Path) -> Result<Project, ProjectError> {
     Ok(project)
 }
 
+/// [`Project::lost_places`] in the envelope's project.
+const LOST_PLACES: &str = "lostPlaces";
+
+/// The folder a project is saved in, and where the files that are gone stood from the one it was opened in.
+struct SavedIn<'a> {
+    folder: &'a Path,
+    lost: &'a BTreeMap<String, String>,
+}
+
+impl SavedIn<'_> {
+    /// `path` from the folder. M6.967: that of a file that is still gone is the place it had, not the one its last
+    /// path has from here: a project moved without its files and saved before they came lost where they belong.
+    fn relative(&self, path: &str) -> Option<String> {
+        let file = Path::new(path);
+        match self.lost.get(path) {
+            Some(place) if !file.exists() => Some(place.clone()),
+            _ => relative_path(self.folder, file),
+        }
+    }
+}
+
 /// Longest relative path accepted from a project file.
 const MAX_RELATIVE_PATH: usize = 4096;
 
-/// The longest file name the file systems DiscCraft writes to keep: 255 UTF-16 units on NTFS (255 bytes on most
-/// others, which this does not count).
+/// The longest file name the file systems DiscCraft writes to keep, as [`name_units`] counts it.
 pub const MOST_NAME_UNITS: usize = 255;
+
+/// How much of [`MOST_NAME_UNITS`] the file name `name` takes on this system: UTF-16 units on Windows and macOS, bytes
+/// elsewhere, where a Japanese letter takes three (M6.970: it was UTF-16 units everywhere).
+pub fn name_units(name: &str) -> usize {
+    name.chars().map(char_units).sum()
+}
+
+fn char_units(ch: char) -> usize {
+    if cfg!(any(windows, target_os = "macos")) {
+        ch.len_utf16()
+    } else {
+        ch.len_utf8()
+    }
+}
 
 /// `base` followed by `suffix` as one file name, `base` shortened (at a character) so that the whole fits in
 /// [`MOST_NAME_UNITS`] (M6.681): what DiscCraft names after a file the user named (`<name>.files` beside an image,
 /// `<name>.layerbreak.txt`, a project's `<name>.tmp<pid>`) is still a name a folder can hold when theirs is near
 /// the limit. Unchanged when it fits.
 pub fn fitted_name(base: &str, suffix: &str) -> String {
-    let room = MOST_NAME_UNITS.saturating_sub(suffix.encode_utf16().count());
-    let mut units = 0_usize;
+    fitted(base, suffix, char_units)
+}
+
+/// [`fitted_name`] where a character takes `units` of the longest name.
+fn fitted(base: &str, suffix: &str, units: fn(char) -> usize) -> String {
+    let room = MOST_NAME_UNITS.saturating_sub(suffix.chars().map(units).sum());
+    let mut taken = 0_usize;
     let kept: String = base
         .chars()
         .take_while(|ch| {
-            units = units.saturating_add(ch.len_utf16());
-            units <= room
+            taken = taken.saturating_add(units(*ch));
+            taken <= room
         })
         .collect();
     format!("{kept}{suffix}")
@@ -208,7 +258,7 @@ fn settings_mut(value: &mut Value) -> Option<&mut Map<String, Value>> {
 /// Writes each asset's path relative to `folder` ("relativePath"; left out when there is none, such as a file on
 /// another drive), and the disc label's ("relativeDiscLabel", M6.509) and the ROM content folder's
 /// ("relativeRomContent", M6.864).
-fn add_relative_paths(value: &mut Value, folder: &Path) {
+fn add_relative_paths(value: &mut Value, folder: &SavedIn<'_>) {
     if let Some(settings) = settings_mut(value) {
         set_relative(settings, "discLabel", "relativeDiscLabel", folder);
         set_relative(settings, "romContent", "relativeRomContent", folder);
@@ -236,11 +286,16 @@ fn add_relative_paths(value: &mut Value, folder: &Path) {
 const LOCATED_KEYS: [&str; 2] = ["locatedDvd", "locatedBluray"];
 
 /// Writes the path in `object[key]` relative to `folder` as `object[relative_key]` (left out when there is none).
-fn set_relative(object: &mut Map<String, Value>, key: &str, relative_key: &str, folder: &Path) {
+fn set_relative(
+    object: &mut Map<String, Value>,
+    key: &str,
+    relative_key: &str,
+    folder: &SavedIn<'_>,
+) {
     let relative = object
         .get(key)
         .and_then(Value::as_str)
-        .and_then(|path| relative_path(folder, Path::new(path)));
+        .and_then(|path| folder.relative(path));
     match relative {
         Some(relative) => {
             object.insert(relative_key.to_string(), Value::String(relative));
@@ -251,9 +306,31 @@ fn set_relative(object: &mut Map<String, Value>, key: &str, relative_key: &str, 
     }
 }
 
+/// Notes in `lost` ([`Project::lost_places`]) that the file at `path` is gone and is not at its place `relative` from
+/// `folder` either. Not when the one says no more than the other (the project is where it was).
+fn note_lost(
+    path: Option<&str>,
+    relative: Option<&str>,
+    folder: &Path,
+    lost: &mut BTreeMap<String, String>,
+) {
+    if let (Some(path), Some(relative)) = (path, relative)
+        && resolve_relative(folder, relative).is_some()
+        && relative_path(folder, Path::new(path)).as_deref() != Some(relative)
+    {
+        let _ = lost.insert(path.to_owned(), relative.to_owned());
+    }
+}
+
 /// Points `object[key]` at the file (or folder) its relative path from `folder` names, when the recorded one is gone
-/// and that one is there.
-fn find_moved(object: &mut Map<String, Value>, key: &str, relative_key: &str, folder: &Path) {
+/// and that one is there; when it is not, it goes into `lost`.
+fn find_moved(
+    object: &mut Map<String, Value>,
+    key: &str,
+    relative_key: &str,
+    folder: &Path,
+    lost: &mut BTreeMap<String, String>,
+) {
     let gone = object
         .get(key)
         .and_then(Value::as_str)
@@ -274,31 +351,35 @@ fn find_moved(object: &mut Map<String, Value>, key: &str, relative_key: &str, fo
             key.to_string(),
             Value::String(found.to_string_lossy().into_owned()),
         );
+    } else {
+        let text = |key: &str| object.get(key).and_then(Value::as_str);
+        note_lost(text(key), text(relative_key), folder, lost);
     }
 }
 
 /// An asset whose recorded path is gone but whose relative path from `folder` names a file takes that file (and is
 /// no longer offline): the project was moved together with its media. The pictures of its picture subtitles (an
 /// image script's) that are gone too are looked for in the same place relative to the moved file. An asset is offline
-/// when its file is gone now, whatever it was when the project was saved (M6.885).
-fn find_moved_assets(value: &mut Value, folder: &Path) {
+/// when its file is gone now, whatever it was when the project was saved (M6.885). What is found nowhere goes into
+/// `lost` (M6.967).
+fn find_moved_assets(value: &mut Value, folder: &Path, lost: &mut BTreeMap<String, String>) {
     // The disc label (M6.509), likewise.
     if let Some(settings) = settings_mut(value) {
-        find_moved(settings, "discLabel", "relativeDiscLabel", folder);
-        find_moved(settings, "romContent", "relativeRomContent", folder);
+        find_moved(settings, "discLabel", "relativeDiscLabel", folder, lost);
+        find_moved(settings, "romContent", "relativeRomContent", folder, lost);
         if let Some(image) = settings
             .get_mut("imageLayerBreak")
             .and_then(Value::as_object_mut)
         {
-            find_moved(image, "image", "relativeImage", folder);
+            find_moved(image, "image", "relativeImage", folder, lost);
         }
     }
     for asset in assets_mut(value) {
         // Located transcoded files are looked for whether or not the source is (it is often gone on purpose).
         for key in LOCATED_KEYS {
             if let Some(located) = asset.get_mut(key).and_then(Value::as_object_mut) {
-                find_moved(located, "video", "relativeVideo", folder);
-                find_moved(located, "audio", "relativeAudio", folder);
+                find_moved(located, "video", "relativeVideo", folder, lost);
+                find_moved(located, "audio", "relativeAudio", folder, lost);
             }
         }
         let old = asset.get("path").and_then(Value::as_str).map(PathBuf::from);
@@ -313,6 +394,8 @@ fn find_moved_assets(value: &mut Value, folder: &Path) {
             .and_then(|relative| resolve_relative(folder, relative))
             .filter(|candidate| candidate.is_file())
         else {
+            let text = |key: &str| asset.get(key).and_then(Value::as_str);
+            note_lost(text("path"), text("relativePath"), folder, lost);
             continue;
         };
         if let (Some(old), Some(cues)) = (old, asset.get_mut("cues").and_then(Value::as_array_mut))
@@ -578,6 +661,84 @@ mod tests {
         Ok(())
     }
 
+    /// M6.967: a project moved without its files, opened and saved there, still finds them once they are brought along:
+    /// the save wrote where the old folder was from the new one in place of where they stood beside the project.
+    #[test]
+    fn a_project_saved_while_its_files_are_missing_finds_them_later() -> Result<(), Box<dyn Error>>
+    {
+        let root = temp_folder("moved-without")?;
+        let first = root.join("first");
+        fs::create_dir_all(first.join("media"))?;
+        let (clip, video) = (first.join("media/clip.png"), first.join("media/movie.m2v"));
+        for file in [&clip, &video] {
+            fs::write(file, b"not really media")?;
+        }
+        let mut project = Project::default();
+        let asset = project.add_asset(&clip)?;
+        project.assets.get_mut(&asset).ok_or("asset")?.located_dvd =
+            Some(crate::LocatedTranscode {
+                video: video.to_string_lossy().into_owned(),
+                audio: None,
+            });
+        project.settings.disc_label = Some(clip.to_string_lossy().into_owned());
+        project.settings.rom_content = Some(first.join("media").to_string_lossy().into_owned());
+        save(&project, &first.join("sample.dcproj"))?;
+
+        // The project alone goes to another folder; its files are nowhere for now.
+        let second = root.join("deeper").join("second");
+        fs::create_dir_all(&second)?;
+        let moved = second.join("sample.dcproj");
+        fs::rename(first.join("sample.dcproj"), &moved)?;
+        fs::rename(first.join("media"), root.join("away"))?;
+        for _ in 0..2 {
+            let opened = load(&moved)?;
+            assert!(opened.assets.get(&asset).ok_or("asset")?.offline);
+            assert!(
+                to_json(&opened)?.contains("lostPlaces"),
+                "for the autosaved copy"
+            );
+            save(&opened, &moved)?;
+            let text = fs::read_to_string(&moved)?;
+            for place in [
+                "\"relativePath\": \"media/clip.png\"",
+                "\"relativeVideo\": \"media/movie.m2v\"",
+                "\"relativeDiscLabel\": \"media/clip.png\"",
+                "\"relativeRomContent\": \"media\"",
+            ] {
+                assert!(text.contains(place), "{place}: {text}");
+            }
+            assert!(!text.contains("lostPlaces"), "{text}");
+        }
+        // They are brought along.
+        let media = second.join("media");
+        fs::rename(root.join("away"), &media)?;
+        let found = load(&moved)?;
+        let at = |path: Option<&str>| path.map(std::path::PathBuf::from);
+        let clip_now = found.assets.get(&asset).ok_or("asset")?;
+        assert!(!clip_now.offline);
+        assert_eq!(at(Some(&clip_now.path)), Some(media.join("clip.png")));
+        let located = clip_now.located_dvd.as_ref().ok_or("located")?;
+        assert_eq!(at(Some(&located.video)), Some(media.join("movie.m2v")));
+        assert_eq!(
+            at(found.settings.disc_label.as_deref()),
+            Some(media.join("clip.png"))
+        );
+        assert_eq!(at(found.settings.rom_content.as_deref()), Some(media));
+        assert!(found.lost_places.is_empty());
+
+        // A file shown elsewhere meanwhile is where it is, and a file back at its old place too.
+        fs::rename(second.join("media"), root.join("away"))?;
+        let third = root.join("third.dcproj");
+        fs::rename(&moved, &third)?;
+        let mut opened = load(&third)?;
+        opened.assets.get_mut(&asset).ok_or("asset")?.path =
+            root.join("away/clip.png").to_string_lossy().into_owned();
+        save(&opened, &third)?;
+        assert!(fs::read_to_string(&third)?.contains("\"relativePath\": \"away/clip.png\""));
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
     /// M6.509: the disc label is saved with its path relative to the project, and found again when the project is
     /// moved together with it; a label on another drive (no relative path) or gone keeps the recorded path.
     #[test]
@@ -818,18 +979,19 @@ mod tests {
         Ok(())
     }
 
-    /// M6.681: a name is shortened at a character so that it and its suffix fit in 255 UTF-16 units; a short name
-    /// is left as it is, and a character outside the BMP (two units) is never cut in half.
+    /// M6.681: a name is shortened at a character so that it and its suffix fit in what a folder keeps (255 UTF-16
+    /// units on Windows); a short name is left as it is, and a character outside the BMP (two units) is never cut in
+    /// half.
     #[test]
     fn a_name_is_fitted_with_its_suffix() {
         assert_eq!(super::fitted_name("disc", ".files"), "disc.files");
         let long = "a".repeat(251);
         let fitted = super::fitted_name(&long, ".files");
-        assert_eq!(fitted.encode_utf16().count(), 255);
+        assert_eq!(super::name_units(&fitted), 255);
         assert!(fitted.ends_with(".files"));
         let emoji = "😀".repeat(130);
         let fitted = super::fitted_name(&emoji, ".tmp12345");
-        assert!(fitted.encode_utf16().count() <= 255);
+        assert!(super::name_units(&fitted) <= 255);
         assert!(fitted.starts_with("😀"));
         assert!(fitted.ends_with(".tmp12345"));
         assert_eq!(super::fitted_name("", ".files"), ".files");
@@ -839,12 +1001,30 @@ mod tests {
         );
     }
 
-    /// M6.681: a project whose file name is near the 255 the folder keeps is saved (its temporary file used to be
+    /// M6.970: where a folder keeps 255 bytes (Linux), a Japanese name is fitted by its bytes: 82 letters and
+    /// `.dcproj` are 253 of them, so the temporary file's suffix takes a letter's place. Counted as UTF-16 units (89
+    /// of 255) it kept them all, and the project could not be saved.
+    #[test]
+    fn a_japanese_name_is_fitted_by_its_bytes_where_a_folder_counts_them() {
+        let name = format!("{}.dcproj", "長".repeat(82));
+        let fitted = super::fitted(&name, ".tmp1234567", char::len_utf8);
+        assert_eq!(fitted, format!("{}.tmp1234567", "長".repeat(81)));
+        assert_eq!(fitted.len(), 254);
+        assert_eq!(
+            super::fitted(&name, ".tmp1234567", char::len_utf16),
+            format!("{name}.tmp1234567")
+        );
+        assert_eq!(super::name_units("disc"), 4);
+    }
+
+    /// M6.681: a project whose file name is as long as the folder keeps is saved (its temporary file used to be
     /// `<name>.tmp<pid>`, too long for the folder) and leaves no temporary file.
     #[test]
     fn a_project_with_a_long_name_is_saved() -> Result<(), Box<dyn Error>> {
         let dir = disccraft_test_support::TempDir::new("project-long-name")?;
-        let name = format!("{}.dcproj", "長".repeat(240));
+        // 248 letters on Windows; 82 (253 bytes with the extension) on Linux.
+        let letters = (super::MOST_NAME_UNITS - ".dcproj".len()) / super::name_units("長");
+        let name = format!("{}.dcproj", "長".repeat(letters));
         let path = dir.path().join(&name);
         let p = Project::default();
         save(&p, &path)?;

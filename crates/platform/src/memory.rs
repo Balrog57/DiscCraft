@@ -10,6 +10,14 @@ pub fn installed_memory_bytes() -> Option<u64> {
     imp::total().filter(|bytes| *bytes > 0)
 }
 
+/// M6.1050: tells the encoding of a Blu-ray's H.264 how much memory there is: what is encoded of it at a time is to leave
+/// enough of it. So are the pictures decoded ahead for every conversion (M6.1053).
+pub fn bound_transcodes_by_memory() {
+    if let Some(bytes) = installed_memory_bytes() {
+        disccraft_transcode::hd::set_installed_memory(bytes);
+    }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {

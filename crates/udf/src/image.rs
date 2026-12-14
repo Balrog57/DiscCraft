@@ -28,6 +28,8 @@ const VDS_EXTENT_BYTES: u32 = 16 * 2048;
 const LVID_EXTENT_BYTES: u32 = 2 * 2048;
 
 static ZERO_CHUNK: [u8; 65536] = [0u8; 65536];
+/// How much of a file is copied into the image at a time, at the most (M6.1010: it was 64 KiB).
+const COPIED_AT_ONCE: u64 = 1 << 20;
 
 /// One file to place in `VIDEO_TS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +221,7 @@ pub fn write_dvd_iso_with_gaps(
     unix_time: i64,
 ) -> Result<IsoReport, UdfError> {
     let before = unused_before(video_ts, gaps);
-    write_dvd_iso_spaced(video_ts, &before, rom, label, out, unix_time)
+    write_dvd_iso_spaced(video_ts, &before, rom, label, out, unix_time, &|_| {})
 }
 
 /// The unused sectors before each file of `video_ts` as DiscCraft lays a disc out: [`BUP_GAP_SECTORS`] before each BUP,
@@ -241,9 +243,75 @@ pub fn unused_before(video_ts: &[ImageFile], gaps: &[(String, u32)]) -> Vec<u32>
         .collect()
 }
 
+/// Where a DVD-Video image has its video files ([`dvd_iso_layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DvdLayout {
+    /// The image's sectors.
+    pub sectors: u32,
+    /// The first sector of each video file, in the order they were given in.
+    pub starts: Vec<u32>,
+}
+
+/// Where [`write_dvd_iso_spaced`] puts `video_ts`, without writing the image (M6.1010: a dual-layer disc's layer break
+/// is settled before its 8 GB are written).
+///
+/// # Errors
+///
+/// As [`write_dvd_iso_spaced`] for files an image cannot hold.
+pub fn dvd_iso_layout(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+) -> Result<DvdLayout, UdfError> {
+    let PlannedIso { metas, plan, .. } = plan_iso(video_ts, before, rom, 0)?;
+    let starts = metas
+        .iter()
+        .map(|meta| checked_add_u32(plan.partition_start, meta.data_lbn, "file sector"))
+        .collect::<Result<Vec<u32>, UdfError>>()?;
+    Ok(DvdLayout {
+        sectors: plan.total_sectors,
+        starts,
+    })
+}
+
+/// An image planned: its files, their places, and the directories' sizes.
+struct PlannedIso {
+    metas: Vec<FileMeta>,
+    rom: RomTree,
+    sizes: IsoSizes,
+    plan: Plan,
+    date: [u8; 7],
+}
+
+/// Plans the image of `video_ts` with `before[n]` unused sectors before file `n` and the content `rom`.
+fn plan_iso(
+    video_ts: &[ImageFile],
+    before: &[u32],
+    rom: &TreeContent,
+    unix_time: i64,
+) -> Result<PlannedIso, UdfError> {
+    let mut metas = prepare_files(video_ts)?;
+    for (meta, sectors) in metas.iter_mut().zip(before) {
+        meta.gap_before = *sectors;
+    }
+    let mut rom = RomTree::build(rom, &DVD_ROOT_NAMES)?;
+    let date = iso9660::ecma_date(unix_time);
+    let sizes = compute_iso_sizes(&metas, &rom, date)?;
+    let fid_sizes = compute_fid_sizes(&metas, &rom)?;
+    let plan = allocate_plan(&sizes, &mut metas, &fid_sizes, &mut rom)?;
+    Ok(PlannedIso {
+        metas,
+        rom,
+        sizes,
+        plan,
+        date,
+    })
+}
+
 /// [`write_dvd_iso_with_rom`] with exactly `before[n]` unused sectors left before file `n` of `video_ts`, the BUPs'
 /// gap of [`BUP_GAP_SECTORS`] included (M6.900: an image of another tool's `VIDEO_TS` folder, whose IFOs say where the
-/// files are).
+/// files are). `copied` is told of each of the files once it is in the image (M6.1052: it may go then, so that a disc that
+/// was made for the image is not on the drive twice).
 ///
 /// # Errors
 ///
@@ -255,18 +323,16 @@ pub fn write_dvd_iso_spaced(
     label: &str,
     out: &Path,
     unix_time: i64,
+    copied: &dyn Fn(&Path),
 ) -> Result<IsoReport, UdfError> {
     let out_path = out.to_string_lossy().into_owned();
-    let mut metas = prepare_files(video_ts)?;
-    for (meta, sectors) in metas.iter_mut().zip(before) {
-        meta.gap_before = *sectors;
-    }
-    let mut rom = RomTree::build(rom, &DVD_ROOT_NAMES)?;
-    let date = iso9660::ecma_date(unix_time);
-
-    let iso_sizes = compute_iso_sizes(&metas, &rom, date)?;
-    let fid_sizes = compute_fid_sizes(&metas, &rom)?;
-    let plan = allocate_plan(&iso_sizes, &mut metas, &fid_sizes, &mut rom)?;
+    let PlannedIso {
+        metas,
+        rom,
+        sizes: iso_sizes,
+        plan,
+        date,
+    } = plan_iso(video_ts, before, rom, unix_time)?;
     let iso_bytes = build_iso_bytes(
         &iso_volume_label(label, out, unix_time),
         &plan,
@@ -298,7 +364,7 @@ pub fn write_dvd_iso_spaced(
         (&metas, &rom),
         &out_path,
     )?;
-    write_file_data(&mut writer, &mut cursor, &plan, &metas, &out_path)?;
+    write_file_data(&mut writer, &mut cursor, &plan, (&metas, copied), &out_path)?;
     let refs = RootRefs {
         partition_start: plan.partition_start,
         root_fe_lbn: plan.lbns.root_fe,
@@ -907,7 +973,7 @@ fn write_file_data<W: Write>(
     w: &mut W,
     cursor: &mut u64,
     plan: &Plan,
-    metas: &[FileMeta],
+    (metas, copied): (&[FileMeta], &dyn Fn(&Path)),
     path: &str,
 ) -> Result<(), UdfError> {
     for meta in metas {
@@ -923,6 +989,7 @@ fn write_file_data<W: Write>(
             .ok_or_else(|| invalid("file padding underflow"))?;
         write_zero_bytes(w, pad, path)?;
         *cursor = cursor.saturating_add(alloc_bytes);
+        copied(&meta.source);
     }
 
     Ok(())
@@ -1069,7 +1136,7 @@ fn copy_file<W: Write>(
     let source_path = source.to_string_lossy().into_owned();
     let mut file = File::open(source).map_err(|e| io_error(&source_path, e))?;
     let mut remaining = size;
-    let mut buf = vec![0u8; 65536];
+    let mut buf = vec![0u8; size.min(COPIED_AT_ONCE) as usize];
 
     while remaining > 0 {
         if crate::cancelled() {

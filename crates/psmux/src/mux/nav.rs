@@ -1,7 +1,9 @@
 //! NAV pack construction and backfill.
 
 use super::pack::{self, put_slice, put_u8, put_u16_be, put_u32_be};
-use super::{CellInfo, MuxError, MuxInput, VobuRecord, invalid};
+use super::schedule::SubpictureState;
+use super::{CellInfo, MuxError, MuxInput, SUBPICTURE_COUNT, VobuRecord, invalid, spu_time};
+use crate::es::to_90k;
 use crate::mux::hli::{Hli, write_hli};
 use crate::sink::{SECTOR, SectorSink};
 
@@ -18,8 +20,22 @@ const PCI_HEADER: &[u8] = &[0x00, 0x00, 0x01, 0xBF, 0x03, 0xD4, 0x00];
 const DSI_HEADER: &[u8] = &[0x00, 0x00, 0x01, 0xBF, 0x03, 0xFA, 0x01];
 const PCI_DATA: usize = 38 + PCI_HEADER.len();
 const DSI_DATA: usize = 1024 + DSI_HEADER.len();
-const SRI_NONE: u32 = 0x3FFF_FFFF;
+/// VOBU_SRI: no VOBU there in the cell.
+pub(super) const SRI_NONE: u32 = 0x3FFF_FFFF;
+/// VOBU_SRI, the next and the previous VOBU with video (its first and last entries): none (M6.913).
+pub(super) const SRI_NO_VIDEO: u32 = 0xBFFF_FFFF;
+/// VOBU_SRI: the VOBU pointed at has video.
 const SRI_FLAG: u32 = 0x8000_0000;
+/// VOBU_SRI: there are VOBUs with video between the one pointed at and the one the next nearer pointer gives (M6.913).
+const SRI_BETWEEN: u32 = 0x4000_0000;
+/// A_SYNCA: no more sound of the stream.
+const A_SYNCA_NONE: u16 = 0x3FFF;
+/// SP_SYNCA: no unit of the stream is on the screen at the VOBU's start, or comes in it.
+const SP_SYNCA_NONE: u32 = 0x3FFF_FFFF;
+/// SP_SYNCA: the unit is in this VOBU.
+pub(super) const SP_SYNCA_HERE: u32 = 0x7FFF_FFFF;
+/// SP_SYNCA: the VOBU with the unit is before this one.
+const SP_SYNCA_BEFORE: u32 = 0x8000_0000;
 const HALF_SEC_90K: u64 = 45_000;
 
 const FORWARD_STEPS: [u32; 19] = [
@@ -29,12 +45,47 @@ const BACKWARD_STEPS: [u32; 19] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 20, 60, 120, 240,
 ];
 
+/// Where a subpicture unit is and when it is on the screen.
+pub(crate) struct PlacedUnit {
+    /// The NAV pack's sector of the VOBU with its first pack.
+    nav: u32,
+    /// From when it is shown (90 kHz).
+    from: i64,
+    /// Until when, if it says.
+    until: Option<i64>,
+}
+
+/// The units of each subpicture stream, as they were sent.
+pub(crate) fn placed_units(
+    input: &MuxInput<'_>,
+    states: &[SubpictureState<'_>],
+) -> Vec<Vec<PlacedUnit>> {
+    let streams = input.subpictures.iter().zip(states);
+    streams
+        .map(|(units, state)| {
+            let units = units.iter().zip(&state.starts);
+            units
+                .map(|(unit, nav)| {
+                    let from = to_90k(unit.pts);
+                    PlacedUnit {
+                        nav: *nav,
+                        from,
+                        until: spu_time::hidden_after(&unit.data)
+                            .and_then(|after| from.checked_add(after)),
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Backfill all NAV packs after the VOBS has been written.
 pub(crate) fn backfill(
     input: &MuxInput<'_>,
     records: &[VobuRecord],
     cells: &[CellInfo],
     highlight: Option<&Hli>,
+    units: &[Vec<PlacedUnit>],
     sink: &mut dyn SectorSink,
 ) -> Result<(), MuxError> {
     if records.is_empty() {
@@ -58,6 +109,7 @@ pub(crate) fn backfill(
             input,
             records,
             cells,
+            units,
             video_start,
             video_end,
         };
@@ -87,6 +139,7 @@ struct NavCtx<'a> {
     input: &'a MuxInput<'a>,
     records: &'a [VobuRecord],
     cells: &'a [CellInfo],
+    units: &'a [Vec<PlacedUnit>],
     video_start: u32,
     video_end: u32,
 }
@@ -125,7 +178,7 @@ fn write_pci(
     put_u32_be(sector, PCI_DATA + 0x0C, record.info.s_ptm)?;
     put_u32_be(sector, PCI_DATA + 0x10, record.info.e_ptm)?;
     let se_e_ptm = if idx + 1 == records.len() {
-        record.info.e_ptm
+        record.picture_end
     } else {
         0
     };
@@ -144,6 +197,7 @@ fn write_dsi(
         input,
         records,
         cells,
+        units,
         video_start,
         video_end,
     } = *ctx;
@@ -192,32 +246,46 @@ fn write_dsi(
                 return Err(invalid("A_SYNCA offset too large"));
             }
             offset as u16
+        } else if i < input.audio.len() {
+            A_SYNCA_NONE
         } else {
-            0x3FFF
+            // No such stream.
+            0
         };
         put_u16_be(sector, DSI_DATA + 0x192 + 2 * i, value)?;
     }
 
-    write_sp_synca(record, sector)
-}
-
-/// Write DSI SP_SYNCA entries.
-fn write_sp_synca(record: &VobuRecord, sector: &mut [u8; SECTOR]) -> Result<(), MuxError> {
-    for (i, slot) in record.first_subpicture.iter().enumerate() {
-        let value = sp_synca_value(*slot, record.info.start_sector)?;
+    for (i, units) in units.iter().enumerate().take(SUBPICTURE_COUNT) {
+        let value = sp_synca_value(units, record)?;
         put_u32_be(sector, DSI_DATA + 0x1A2 + 4 * i, value)?;
     }
     Ok(())
 }
 
-/// Compute one SP_SYNCA entry value.
-fn sp_synca_value(first: Option<u32>, nav_sector: u32) -> Result<u32, MuxError> {
-    let Some(first) = first else {
-        return Ok(0);
-    };
-    first
-        .checked_sub(nav_sector)
-        .ok_or_else(|| invalid("bad subpicture offset"))
+/// SP_SYNCA of one subpicture stream in the VOBU `record` (M6.913): where a player that starts here finds the unit on
+/// the screen at its start, as the distance to the NAV pack of the VOBU before that has it. A unit in this VOBU has a
+/// value of its own. (0 stands for a stream that does not exist.)
+fn sp_synca_value(units: &[PlacedUnit], record: &VobuRecord) -> Result<u32, MuxError> {
+    let here = record.info.start_sector;
+    let start = i64::from(record.info.s_ptm);
+    // Both in order: the last unit shown by the VOBU's start, and the first one that is not in a VOBU before.
+    let shown = units
+        .partition_point(|unit| unit.from <= start)
+        .checked_sub(1)
+        .and_then(|last| units.get(last))
+        .filter(|unit| unit.nav < here && unit.until.is_none_or(|until| until > start));
+    if let Some(unit) = shown {
+        return here
+            .checked_sub(unit.nav)
+            .filter(|distance| *distance < SRI_NONE)
+            .map(|distance| SP_SYNCA_BEFORE | distance)
+            .ok_or_else(|| invalid("bad subpicture offset"));
+    }
+    let next = units.get(units.partition_point(|unit| unit.nav < here));
+    Ok(match next {
+        Some(unit) if unit.nav == here => SP_SYNCA_HERE,
+        _ => SP_SYNCA_NONE,
+    })
 }
 
 fn sri_entries(
@@ -226,6 +294,11 @@ fn sri_entries(
     idx: usize,
 ) -> Result<[u32; 42], MuxError> {
     let mut out = [SRI_NONE; 42];
+    for end in [0, 41] {
+        if let Some(slot) = out.get_mut(end) {
+            *slot = SRI_NO_VIDEO;
+        }
+    }
     let record = records.get(idx).ok_or_else(|| invalid("missing VOBU"))?;
     let cell = cells
         .get(record.info.cell)
@@ -262,21 +335,32 @@ fn sri_entries(
         }
     }
 
-    for (pos, step) in FORWARD_STEPS.iter().enumerate() {
+    // From the nearest step on: whether a pointer skips VOBUs is told from the one before.
+    let mut nearer = idx;
+    for (pos, step) in FORWARD_STEPS.iter().enumerate().rev() {
         if let Some(target) = find_forward(records, start, end, record.info.s_ptm, *step)
             && let Some(trec) = records.get(target)
             && let Some(slot) = out.get_mut(1 + pos)
         {
             *slot = sri_entry(cur_nav, trec.info.start_sector)?;
+            if target > nearer.saturating_add(1) {
+                *slot |= SRI_BETWEEN;
+            }
+            nearer = target;
         }
     }
 
+    let mut nearer = idx;
     for (pos, step) in BACKWARD_STEPS.iter().enumerate() {
         if let Some(target) = find_backward(records, start, end, record.info.s_ptm, *step)
             && let Some(trec) = records.get(target)
             && let Some(slot) = out.get_mut(22 + pos)
         {
             *slot = sri_entry(cur_nav, trec.info.start_sector)?;
+            if target.saturating_add(1) < nearer {
+                *slot |= SRI_BETWEEN;
+            }
+            nearer = target;
         }
     }
 
@@ -296,7 +380,7 @@ fn sri_entry(cur_nav: u32, target_nav: u32) -> Result<u32, MuxError> {
         return Ok(SRI_NONE);
     };
 
-    if offset >= SRI_FLAG {
+    if offset >= SRI_NONE {
         return Err(invalid("SRI offset too large"));
     }
     Ok(SRI_FLAG | offset)

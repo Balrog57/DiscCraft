@@ -292,12 +292,15 @@ pub(crate) fn status_label(
     status: Status,
     text: impl Into<egui::RichText>,
 ) -> egui::Response {
+    // 長い文字は、ここに置いたふつうのラベルと同じところで折り返す（M6.1089）。印と並べる行は折り返さないので、ダイアログの端で切れていた。
+    let wrap = ui.wrap_mode();
     ui.horizontal(|ui| {
         item_gap_x(ui, TIGHT_GAP);
         let side = ui.text_style_height(&TextStyle::Body).clamp(10.0, 16.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
         paint_status_mark(ui.painter(), rect, status);
-        ui.colored_label(status.color(), text)
+        let text: egui::RichText = text.into();
+        ui.add(egui::Label::new(text.color(status.color())).wrap_mode(wrap))
     })
     .inner
 }
@@ -890,6 +893,9 @@ const ELIDE_MARGIN: f32 = 3.0;
 /// "...": its first [`ELIDE_HEAD`] characters, "..." and as many of its last characters as fit; when those leave no
 /// room for any of the end, "..." and the end alone ("...いません"). `None` when the text fits whole; `(head, tail)`
 /// character counts otherwise ((0, 0): only "...").
+///
+/// M6.1001: a character without a width of its own (an accent, a Thai or Hebrew vowel sign, the second letter of an
+/// Arabic ligature) belongs to the one before it: the text is not cut between them.
 pub(crate) fn elide_parts(widths: &[f32], dots: f32, room: f32) -> Option<(usize, usize)> {
     if room.is_nan() {
         return Some((0, 0));
@@ -899,7 +905,12 @@ pub(crate) fn elide_parts(widths: &[f32], dots: f32, room: f32) -> Option<(usize
         return None;
     }
     let count = widths.len();
-    for head in [ELIDE_HEAD.min(count), 0] {
+    // Past the characters that belong to the last one of a head of `head`.
+    let whole = |head: usize| {
+        let joined = widths.iter().skip(head).take_while(|width| **width <= 0.0);
+        if head == 0 { 0 } else { head + joined.count() }
+    };
+    for head in [whole(ELIDE_HEAD.min(count)), 0] {
         let head_width: f32 = widths.iter().take(head).sum();
         let left = room - head_width - dots;
         if left < 0.0 {
@@ -914,6 +925,12 @@ pub(crate) fn elide_parts(widths: &[f32], dots: f32, room: f32) -> Option<(usize
             tail_width += width;
             tail += 1;
         }
+        // What belongs to the character cut off before the end goes with it.
+        tail -= widths
+            .iter()
+            .skip(count - tail)
+            .take_while(|width| **width <= 0.0)
+            .count();
         if head == 0 || tail > 0 {
             return Some((head, tail));
         }
@@ -921,17 +938,54 @@ pub(crate) fn elide_parts(widths: &[f32], dots: f32, room: f32) -> Option<(usize
     Some((0, 0))
 }
 
+/// What a button takes beside its text: its padding, its edge and the gap before it.
+const BUTTON_FRAME: f32 = 40.0;
+
 /// A label in the room left in its cell, shortened as Encore shortens a list's text when it does not fit (see
 /// [`elide_parts`]); the whole text shows under the pointer then.
 pub(crate) fn elided_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
     // Encore keeps a few pixels clear at a cell's right end.
     let room = ui.available_width() - ELIDE_MARGIN;
-    let font = egui::TextStyle::Body.resolve(ui.style());
+    match elided(ui, text, room) {
+        Some(shown) => ui.label(shown).tip(text),
+        None => ui.label(text),
+    }
+}
+
+/// [`elided_label`] in at most `room` points: a name in a table (a grid's cell takes all it asks for), so that a long
+/// one does not push the columns after it out of sight (M6.1004).
+pub(crate) fn label_within(ui: &mut egui::Ui, text: &str, room: f32) -> egui::Response {
+    let size = egui::vec2(room, ui.spacing().interact_size.y);
+    ui.allocate_ui(size, |ui| elided_label(ui, text)).inner
+}
+
+/// What a button saying `text` takes in a row, with the gap before it. A field beside it leaves this much: a button with
+/// less room shows only the start of its text (M6.1004: "Brow…").
+pub(crate) fn button_room(ui: &egui::Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, TEXT.get());
+    galley.size().x + BUTTON_FRAME
+}
+
+/// `text` shortened to `room` points as [`elide_parts`] does; `None` when it fits whole.
+pub(crate) fn elided(ui: &egui::Ui, text: &str, room: f32) -> Option<String> {
+    elided_in(ui, text, &egui::TextStyle::Body.resolve(ui.style()), room)
+}
+
+/// [`elided`] for a text painted in `font`.
+pub(crate) fn elided_in(
+    ui: &egui::Ui,
+    text: &str,
+    font: &egui::FontId,
+    room: f32,
+) -> Option<String> {
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font.clone(), TEXT.get());
     if galley.size().x <= room {
-        return ui.label(text);
+        return None;
     }
     let glyphs: Vec<(char, f32)> = galley
         .rows
@@ -944,18 +998,16 @@ pub(crate) fn elided_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
         .collect();
     let dots = ui
         .painter()
-        .layout_no_wrap("...".to_owned(), font, TEXT.get())
+        .layout_no_wrap("...".to_owned(), font.clone(), TEXT.get())
         .size()
         .x;
     let widths: Vec<f32> = glyphs.iter().map(|(_, width)| *width).collect();
-    let Some((head, tail)) = elide_parts(&widths, dots, room) else {
-        return ui.label(text);
-    };
+    let (head, tail) = elide_parts(&widths, dots, room)?;
     let mut shown: String = glyphs.iter().take(head).map(|(c, _)| *c).collect();
     shown.push_str("...");
     let skip = glyphs.len().saturating_sub(tail);
     shown.extend(glyphs.iter().skip(skip).map(|(c, _)| *c));
-    ui.label(shown).tip(text)
+    Some(shown)
 }
 
 /// `rows` を `sort` の列と向きで並べ替える（同じ鍵の行は元の順のまま）。
@@ -1283,6 +1335,29 @@ mod tests {
         ]
     }
 
+    /// M6.1089 (GitHub PR #138): a long text beside its mark goes on in the lines below, as a plain label there does: it ran
+    /// out of the dialog (Build Failed, the results of a check). Where the row of text is not to be folded, it is not.
+    #[test]
+    fn a_long_text_beside_its_mark_is_folded_as_a_plain_label_is() {
+        const WIDTH: f32 = 300.0;
+        let long = "The file cannot be read. ".repeat(12);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = ui.text_style_height(&egui::TextStyle::Body);
+            ui.vertical(|ui| {
+                ui.set_max_width(WIDTH);
+                let text = super::status_label(ui, Status::Error, long.as_str());
+                assert!(text.rect.height() > row * 3.0, "{:?}", text.rect);
+                assert!(ui.min_rect().width() <= WIDTH + 1.0, "{:?}", ui.min_rect());
+            });
+            ui.horizontal(|ui| {
+                let text = super::status_label(ui, Status::Error, long.as_str());
+                assert!(text.rect.height() < row * 2.0, "{:?}", text.rect);
+            });
+        });
+        output.textures_delta.clear();
+    }
+
     /// The error, warning and good colours stay far apart (ΔE 30 or more) for each kind of colour vision, in both
     /// looks (M6.481).
     #[test]
@@ -1358,5 +1433,9 @@ mod tests {
         assert_eq!(elide_parts(&[10.0; 3], 9.0, f32::NAN), Some((0, 0)));
         // Shorter than 7: the head is what there is.
         assert_eq!(elide_parts(&[10.0; 5], 9.0, 49.0), Some((0, 4)));
+        // M6.1001: letters with a vowel sign after each: no sign at the start of the end, none cut from the head.
+        let signs: Vec<f32> = [10.0, 0.0].repeat(12);
+        assert_eq!(elide_parts(&signs, 9.0, 85.0), Some((8, 6)));
+        assert_eq!(elide_parts(&signs, 9.0, 45.0), Some((0, 6)));
     }
 }

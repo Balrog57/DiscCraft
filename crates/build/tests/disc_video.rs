@@ -139,11 +139,38 @@ fn a_clips_disc_video_is_the_encode_once_it_is_made() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Of `around` and the six frames before and after it, the one whose picture (`of`) is most like `ours`, and how like.
+fn looks_like(ours: &[u8], around: i32, of: impl Fn(i32) -> Vec<u8>) -> (i32, f64) {
+    (around - 6..=around + 6)
+        .map(|number| (number, psnr(ours, &of(number))))
+        .fold(
+            (0, f64::MIN),
+            |most, next| if next.1 > most.1 { next } else { most },
+        )
+}
+
+/// The brightness of every second line of a 720 x 480 RGB24 picture, from its first (`top`) or its second one.
+fn field_lines(rgb: &[u8], top: bool) -> Vec<u8> {
+    let lines = rgb.as_chunks::<{ 720 * 3 }>().0.iter();
+    lines
+        .skip(usize::from(!top))
+        .step_by(2)
+        .flat_map(|line| line.as_chunks::<3>().0)
+        .map(|pixel| {
+            let [r, g, b] = pixel.map(u32::from);
+            ((r * 299 + g * 587 + b * 114) / 1000) as u8
+        })
+        .collect()
+}
+
 /// Footage at another rate than the disc's: 23.976 goes on an NTSC DVD as 3:2 pulldown (flags in the stream) and
 /// 25 is converted to 29.97. The encode, read at a time of the clip's file, shows that moment of it (the preview
 /// plays the encode from the file's times): of the footage's frames around it, the one that looks most like the
-/// encode's is the frame at that time or the one before (a repeated field or frame holds the earlier one a little
-/// longer).
+/// encode's is the frame at that time or the one before (a repeated field holds the earlier one a little longer).
+///
+/// M6.955: the 25 pictures a second are given to the disc's fields (2 3 2 2 3 of them), so some of its frames are of two
+/// pictures: each field is the footage's frame at that field's own time, as the Project Preview shows it (a field at a
+/// time, `FrameReader::disc_field`) and in the encode's lines, for a whole round of the pattern at each place.
 #[test]
 fn the_encode_shows_the_same_moment_at_the_same_time() {
     let Some(ffmpeg) = ffmpeg() else {
@@ -170,28 +197,82 @@ fn the_encode_shows_the_same_moment_at_the_same_time() {
         let (encoded, start) =
             disc_video(&project, &cache, timeline, 0).expect("the clip's encode");
         assert_eq!(start, DiscVideoStart::File);
-        let footage_frame = |number: i32| {
-            disccraft_transcode::frame_at(&source, (f64::from(number) + 0.5) / fps)
-                .unwrap()
-                .2
+        // Each of the footage's frames is asked for again and again.
+        let made = std::cell::RefCell::new(std::collections::HashMap::new());
+        let footage_frame = |number: i32| -> Vec<u8> {
+            let make = || {
+                let seconds = (f64::from(number) + 0.5) / fps;
+                disccraft_transcode::frame_at(&source, seconds).unwrap().2
+            };
+            made.borrow_mut().entry(number).or_insert_with(make).clone()
         };
+        let ntsc = (30_000, 1001);
+        assert_eq!(
+            disccraft_transcode::kept_fields(&source, ntsc),
+            Some(true),
+            "{rate}: given to the fields"
+        );
+        let film = rate == "24000/1001";
         for seconds in [0.5_f64, 1.4, 2.6] {
-            let (_, _, ours) = disccraft_transcode::frame_at(&encoded, seconds).unwrap();
-            let expected = (seconds * fps).floor() as i32;
-            let (best, score) = (expected - 6..=expected + 6)
-                .map(|number| (number, psnr(&ours, &footage_frame(number))))
-                .fold(
-                    (0, f64::MIN),
-                    |most, next| if next.1 > most.1 { next } else { most },
+            if film {
+                let (_, _, ours) = disccraft_transcode::frame_at(&encoded, seconds).unwrap();
+                let expected = (seconds * fps).floor() as i32;
+                let (best, score) = looks_like(&ours, expected, footage_frame);
+                eprintln!(
+                    "{rate} at {seconds} s: frame {expected}, looks like {best} ({score:.1} dB)"
                 );
-            eprintln!("{rate} at {seconds} s: frame {expected}, looks like {best} ({score:.1} dB)");
-            assert!(
-                (expected - 1..=expected).contains(&best) && score >= 25.0,
-                "{rate} at {seconds} s: frame {expected}, looks like {best} ({score:.1} dB)"
-            );
+                assert!(
+                    (expected - 1..=expected).contains(&best) && score >= 25.0,
+                    "{rate} at {seconds} s: frame {expected}, looks like {best} ({score:.1} dB)"
+                );
+                continue;
+            }
+            each_field_shows_its_moment(&encoded, seconds, fps, &footage_frame);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The 12 fields of six frames (10 pictures of 25 a second) of the 29.97 encode `encoded` from `seconds` each show the
+/// frame of the `fps` footage (`footage_frame`) at the field's own time: as the Project Preview shows them, and in the
+/// encode's lines. Those by their brightness: read whole, a frame of two pictures has the colours of either in both (a
+/// line of colour lies beside lines of the two), so its RGB is some 8 dB less like the footage's.
+fn each_field_shows_its_moment(
+    encoded: &Path,
+    seconds: f64,
+    fps: f64,
+    footage_frame: &dyn Fn(i32) -> Vec<u8>,
+) {
+    let disc = 30_000.0 / 1001.0;
+    let reader = disccraft_transcode::FrameReader::open(encoded).unwrap();
+    let first = (seconds * disc).floor() as i64;
+    let mut of_two = 0;
+    for frame in first..first + 6 {
+        let (_, _, whole) = reader.frame((frame as f64 + 0.5) / disc).unwrap();
+        // The top field is the first; a picture that starts within a millisecond of a field is the field's.
+        let [top, bottom] = [true, false].map(|top| {
+            let field = 2 * frame + i64::from(!top);
+            let expected = ((field as f64 / (2.0 * disc) + 0.001) * fps).floor() as i32;
+            let (_, _, shown) = reader.disc_field(field, (disc, true), (720, 480)).unwrap();
+            let (seen, seen_score) = looks_like(&shown, expected, footage_frame);
+            let (best, score) = looks_like(&field_lines(&whole, top), expected, |number| {
+                field_lines(&footage_frame(number), top)
+            });
+            let what = format!(
+                "field {field}: frame {expected}, the preview's looks like {seen} ({seen_score:.1} dB), the \
+                 encode's lines like {best} ({score:.1} dB)"
+            );
+            eprintln!("{what}");
+            assert!(seen == expected && seen_score >= 25.0, "{what}");
+            assert!(best == expected && score >= 35.0, "{what}");
+            expected
+        });
+        of_two += u32::from(top != bottom);
+    }
+    assert!(
+        of_two >= 2,
+        "from {seconds} s: {of_two} frames of two pictures"
+    );
 }
 
 /// ffmpeg's decode of frame `number` of the bare stream `file` (`h264` or `mpegvideo`), as RGB24 at its own size

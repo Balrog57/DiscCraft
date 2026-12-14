@@ -28,6 +28,8 @@ use disccraft_project::{DiscKind, Project};
 
 /// Checks the whole project before building.
 pub fn check_project(project: &Project) -> Vec<Problem> {
+    // Its questions are all of the files as they are now.
+    let _look = disccraft_dvd::OneLook::new();
     // Transcoded files located for the disc's kind are what the build takes (a source that is gone with them is
     // fine, as in Encore after Locate Transcoded File).
     let located;
@@ -73,11 +75,29 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         capacity::check(project, &mut problems);
         streams::check(project, &mut problems);
         // The estimate failed at what is said above.
-        let of_the_same =
-            |code: &str| ["assetOffline", "unreadableFile", "emptySlideshow"].contains(&code);
+        let of_the_same = |code: &str| {
+            [
+                "assetOffline",
+                "unreadableFile",
+                "undecodedSound",
+                "emptySlideshow",
+            ]
+            .contains(&code)
+        };
         if stops.iter().any(|stop| of_the_same(stop.code)) {
             problems.retain(|problem| problem.code != "unsupportedMedia");
         }
+    }
+    // M6.962: a title that plays without sound its video has.
+    for (timeline, kinds) in disccraft_dvd::sound_left_out(project) {
+        problems.push(warning(
+            "soundLeftOut",
+            format!(
+                "timeline {} plays without the {} sound of its video, which DiscCraft cannot decode",
+                timeline.0,
+                kinds.join(" / ")
+            ),
+        ));
     }
     for stop in &stops {
         let message = stop.message();

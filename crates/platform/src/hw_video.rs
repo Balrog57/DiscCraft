@@ -193,8 +193,7 @@ pub fn gpu_transcode_factory(
             fps_den: config.fps_den,
             bitrate: config.bitrate,
             max_bitrate: config.max_bitrate,
-            // One second at the peak rate.
-            buffer_bits: config.max_bitrate,
+            buffer_bits: buffer_bits(config),
             gop: config.gop,
             b_frames: 0,
             slices: config.slices,
@@ -263,6 +262,17 @@ impl disccraft_transcode::hd::GpuVideo for GpuForTranscodes {
     }
 }
 
+/// The decoder buffer (bits) an HD transcode's stream is kept to: one second at the peak rate, and for H.264 (M6.933) no
+/// more than a Blu-ray player has.
+fn buffer_bits(config: &disccraft_transcode::hd::HardwareConfig) -> u32 {
+    match config.codec {
+        disccraft_transcode::hd::HardwareCodec::H264 => config
+            .max_bitrate
+            .min(disccraft_transcode::h264_hrd::CPB_SIZE),
+        disccraft_transcode::hd::HardwareCodec::HevcMain10 => config.max_bitrate,
+    }
+}
+
 /// The system's first hardware encoder for the codec asked, set up for an HD transcode's stream.
 ///
 /// # Errors
@@ -283,8 +293,7 @@ pub fn transcode_factory(
         fps_den: config.fps_den,
         bitrate: config.bitrate,
         max_bitrate: config.max_bitrate,
-        // One second at the peak rate.
-        buffer_bits: config.max_bitrate,
+        buffer_bits: buffer_bits(config),
         gop: config.gop,
         b_frames: 0,
         slices: config.slices,
@@ -1030,6 +1039,37 @@ mod imp {
         pub(super) fn finish(&mut self) -> Result<Vec<HwPacket>, String> {
             Ok(Vec::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use disccraft_transcode::hd::{HardwareCodec, HardwareConfig};
+
+    /// M6.933: an H.264 stream with the peak of a Blu-ray's video is made for the 30 Mbit its player has, not for a second
+    /// of it (with a constant 40 Mbps, an I picture after still ones took 33 Mbit).
+    #[test]
+    fn an_h264_transcode_keeps_to_a_players_buffer() {
+        let mut config = HardwareConfig {
+            codec: HardwareCodec::H264,
+            width: 1920,
+            height: 1080,
+            fps_num: 24_000,
+            fps_den: 1001,
+            bitrate: 40_000_000,
+            max_bitrate: 40_000_000,
+            cbr: true,
+            gop: 24,
+            slices: 4,
+            sar: (1, 1),
+            fields: None,
+        };
+        assert_eq!(super::buffer_bits(&config), 30_000_000);
+        config.codec = HardwareCodec::HevcMain10;
+        assert_eq!(super::buffer_bits(&config), 40_000_000);
+        config.codec = HardwareCodec::H264;
+        config.max_bitrate = 18_000_000;
+        assert_eq!(super::buffer_bits(&config), 18_000_000);
     }
 }
 

@@ -9,6 +9,7 @@ use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
 use crate::icons::Icon;
 use crate::menu_tools::ButtonPart;
+use crate::widgets::CraftTips as _;
 use crate::workspace::Panel;
 use disccraft_menu::PsdTreeNode;
 use disccraft_project::{GraphicKind, Menu, MenuId, ShapeKind};
@@ -27,6 +28,8 @@ const ICON_COLUMN: f32 = 18.0;
 const ICON_SIZE: egui::Vec2 = egui::vec2(13.0, 13.0);
 /// The size of a row's name.
 const NAME_TEXT: f32 = 12.0;
+/// The gap before a layer's name, and the least one after it.
+const NAME_GAP: f32 = 4.0;
 /// The size of the faint mark drawn where a hidden layer's eye is.
 const EYE_MARK: egui::Vec2 = egui::vec2(11.0, 8.0);
 /// The rounding of that mark.
@@ -289,13 +292,8 @@ impl DiscCraftApp {
             Icon::Folder,
             color,
         );
-        painter.text(
-            pos2(icon_rect.max.x + 4.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            format!("(#) {}", tlf!("Page {n}", n = number)),
-            egui::FontId::proportional(NAME_TEXT),
-            color,
-        );
+        let name = format!("(#) {}", tlf!("Page {n}", n = number));
+        let response = paint_name(ui, response, icon_rect.max.x, &name, color);
         if !response.clicked() {
             return None;
         }
@@ -384,13 +382,8 @@ impl DiscCraftApp {
         let icon_rect =
             Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, layer_icon(menu, row), color);
-        painter.text(
-            pos2(icon_rect.max.x + 4.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            self.layer_name(menu, row),
-            egui::FontId::proportional(NAME_TEXT),
-            color,
-        );
+        let name = self.layer_name(menu, row);
+        let response = paint_name(ui, response, icon_rect.max.x, &name, color);
 
         if !response.clicked() {
             return None;
@@ -824,13 +817,8 @@ impl DiscCraftApp {
         let icon_rect =
             Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, icon, if node.visible { color } else { faint });
-        painter.text(
-            pos2(icon_rect.max.x + 4.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            node.name.clone(),
-            egui::FontId::proportional(NAME_TEXT),
-            if node.visible { color } else { faint },
-        );
+        let tint = if node.visible { color } else { faint };
+        let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint);
         if !response.clicked() {
             return None;
         }
@@ -849,6 +837,30 @@ impl DiscCraftApp {
             return Some(PsdClick::ShowPage(page));
         }
         Some(PsdClick::Menu)
+    }
+}
+
+/// A layer's name in what its row (`response`) has left after `icon_end`: one too long for the panel is shortened as the
+/// lists' names are, and whole under the pointer (M6.1060: it ran out of the panel, its end nowhere to be read).
+fn paint_name(
+    ui: &Ui,
+    response: egui::Response,
+    icon_end: f32,
+    name: &str,
+    color: Color32,
+) -> egui::Response {
+    let rect = response.rect;
+    let left = icon_end + NAME_GAP;
+    let font = egui::FontId::proportional(NAME_TEXT);
+    let right = rect.right().min(ui.clip_rect().right());
+    let short = crate::theme::elided_in(ui, name, &font, right - left - NAME_GAP);
+    let at = pos2(left, rect.center().y);
+    let shown = short.as_deref().unwrap_or(name).to_owned();
+    ui.painter()
+        .text(at, egui::Align2::LEFT_CENTER, shown, font, color);
+    match short {
+        Some(_) => response.tip(name),
+        None => response,
     }
 }
 

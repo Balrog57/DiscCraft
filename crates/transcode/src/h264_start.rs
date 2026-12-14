@@ -131,10 +131,10 @@ impl Shift {
     /// The access unit `unit` (Annex B) counted from the new start. `None` when it cannot be read.
     #[must_use]
     pub fn apply(&self, unit: &[u8]) -> Option<Shifted> {
-        let coded = Coded::parse(unit, &mut self.sets.clone(), true)?;
-        if coded.is_idr() {
+        if self.sets.end_at(unit)? {
             return Some(Shifted::Ended);
         }
+        let coded = Coded::parse(unit, &mut self.sets.clone(), true)?;
         let mut changed = Vec::new();
         for (nal, slice) in coded.pictures.iter().flatten() {
             let header = self.header(&slice.header);
@@ -191,6 +191,17 @@ impl Sets {
             pps: Vec::new(),
             bytes: [&[0, 0, 1], bytes].concat(),
         })
+    }
+
+    /// Whether the access unit `unit` is an IDR picture, from which on all is its own: also another sequence parameter set
+    /// (M6.993: where a recording made in another way is joined). `None` when that one's pictures are of another kind.
+    pub(crate) fn end_at(&self, unit: &[u8]) -> Option<bool> {
+        if !is_idr(unit) {
+            return Some(false);
+        }
+        h264_sps::first_in_annex_b(unit)
+            .is_none_or(|next| self.sps.goes_on_with(&next))
+            .then_some(true)
     }
 
     /// The picture parameter set the slice of `header` names.

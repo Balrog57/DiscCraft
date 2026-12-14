@@ -54,8 +54,13 @@ pub(crate) fn seconds(path: &Path) -> Option<f64> {
 /// and interleave dependent substreams, a recording's may change their channels and their rate, M6.853) the headers of
 /// all are walked.
 pub(crate) fn told(path: &Path) -> Option<Told> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let bytes = file.metadata().ok()?.len();
+    told_in(file, bytes)
+}
+
+/// [`told`] of `bytes` bytes of such frames that `file` reads (M6.991: within another file).
+pub(crate) fn told_in(mut file: impl Read + Seek, bytes: u64) -> Option<Told> {
     let first = header_at(&mut file, 0)?;
     if !first.is_eac3() {
         let size = first.frame_bytes as u64;
@@ -82,7 +87,7 @@ pub(crate) fn told(path: &Path) -> Option<Told> {
 }
 
 /// The header of the frame at `at`.
-fn header_at(file: &mut File, at: u64) -> Option<Header> {
+fn header_at(file: &mut (impl Read + Seek), at: u64) -> Option<Header> {
     let mut head = [0u8; HEAD];
     file.seek(SeekFrom::Start(at)).ok()?;
     file.read_exact(&mut head).ok()?;
@@ -92,7 +97,7 @@ fn header_at(file: &mut File, at: u64) -> Option<Header> {
 }
 
 /// [`told`] from the headers of all frames of the file `reader` reads.
-fn walked(mut reader: BufReader<File>, rate: u32) -> Option<Told> {
+fn walked(mut reader: BufReader<impl Read + Seek>, rate: u32) -> Option<Told> {
     let mut told = Told {
         samples: 0,
         rate,
@@ -136,7 +141,7 @@ fn walked(mut reader: BufReader<File>, rate: u32) -> Option<Told> {
 
 /// The speakers of a frame's channels as they are decoded, in WAV's order (A/52 Table 5.8: front channels / surrounds;
 /// 1+1 is two programmes, one a side).
-fn speakers(header: &Header) -> Speakers {
+pub(crate) fn speakers(header: &Header) -> Speakers {
     use Speaker::{BackCenter, FrontCenter, FrontLeft, FrontRight, Lfe, SideLeft, SideRight};
     let (front, surround): (&[Speaker], &[Speaker]) = match header.acmod {
         1 => (&[FrontCenter], &[]),

@@ -25,6 +25,8 @@ disccraft-transcode.workspace = true
 # M6.710: the structural check of the discs the tests build, and the slides it builds them from.
 disccraft-vm.workspace = true
 png.workspace = true
+# The video of a title whose image is counted (M6.1010).
+disccraft-mpeg2venc.workspace = true
 
 [lints]
 workspace = true

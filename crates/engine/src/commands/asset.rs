@@ -341,6 +341,17 @@ fn run_frame(session: &mut Session, params: &Value) -> CommandResult {
 const THUMBNAIL_EDGE: u32 = 128;
 /// The name video thumbnails are remembered under (`disccraft_transcode::cached_blob`).
 const THUMBNAIL_BLOB: &str = "thumb";
+/// The same of a video whose pictures are shown mirrored (M6.959: they were remembered as they are coded).
+const MIRRORED_THUMBNAIL_BLOB: &str = "thumbm";
+
+/// The name the thumbnail of the video at `path` is remembered under.
+fn thumbnail_kind(path: &Path) -> &'static str {
+    if disccraft_transcode::is_mirrored(path) {
+        MIRRORED_THUMBNAIL_BLOB
+    } else {
+        THUMBNAIL_BLOB
+    }
+}
 
 /// What is remembered in place of a thumbnail for a video this build could not take a picture from.
 fn no_thumbnail_mark() -> Vec<u8> {
@@ -368,7 +379,15 @@ fn thumbnail_from_blob(id: u64, blob: &[u8]) -> Option<Value> {
             .checked_mul(3)?,
     )
     .ok()?;
-    if width == 0 || height == 0 || rgb.len() != expected {
+    if rgb.len() != expected {
+        return None;
+    }
+    picture_of(id, (width, height), rgb)
+}
+
+/// The answer with a picture of RGB24 pixels; `None` for an empty one.
+fn picture_of(id: u64, (width, height): (u32, u32), rgb: &[u8]) -> Option<Value> {
+    if width == 0 || height == 0 {
         return None;
     }
     Some(object(&[
@@ -390,6 +409,10 @@ fn run_pending(session: &mut Session, _params: &Value) -> CommandResult {
     let mut ids = Vec::new();
     let mut opening = Vec::new();
     for asset in session.project.assets.values() {
+        // M6.1046: a still whose small picture is being made.
+        if asset.kind == AssetKind::Image && crate::small_pictures::making(&asset.media_file()) {
+            opening.push(Value::from(asset.id.0));
+        }
         if !matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
             continue;
         }
@@ -430,6 +453,21 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         .and_then(Value::as_u64)
         .and_then(|edge| u32::try_from(edge).ok())
         .map_or(THUMBNAIL_EDGE, |edge| edge.clamp(16, 1920));
+    if asset.kind == AssetKind::Image {
+        // M6.1046: made of a photo read at a small size, on a thread of its own when the window asks.
+        let thumbnail = edge == THUMBNAIL_EDGE;
+        // A slide shown in the preview is as the disc shows it: over black (its alpha ignored: as it is).
+        let looks = (edge, !thumbnail && !asset.ignore_alpha, thumbnail);
+        let wait = wait(params) || disccraft_photo::waits();
+        let Some(made) = crate::small_pictures::get(path, looks, wait) else {
+            return Ok(pending(id));
+        };
+        return match made.as_ref() {
+            Ok(small) => picture_of(id, (small.width, small.height), &small.rgb)
+                .ok_or_else(|| "asset.thumbnail: an empty picture".to_string()),
+            Err(error) => Err(error.clone()),
+        };
+    }
     let video = asset.kind == AssetKind::Video && edge == THUMBNAIL_EDGE;
     if asset.kind == AssetKind::Video
         && !video
@@ -442,7 +480,7 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
     if video {
         // Made once and remembered between runs (a long file takes seconds to open). A failure is remembered
         // too, but only as this build's: a newer build's decoder may read the file, so it tries again.
-        if let Some(blob) = disccraft_transcode::cached_blob(THUMBNAIL_BLOB, path) {
+        if let Some(blob) = disccraft_transcode::cached_blob(thumbnail_kind(path), path) {
             if let Some(thumbnail) = thumbnail_from_blob(id, &blob) {
                 return Ok(thumbnail);
             }
@@ -459,27 +497,15 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         AssetKind::Video => {
             let (width, height, rgb) = disccraft_transcode::first_frame(path).map_err(|error| {
                 if video {
-                    disccraft_transcode::store_blob(THUMBNAIL_BLOB, path, &no_thumbnail_mark());
+                    disccraft_transcode::store_blob(
+                        thumbnail_kind(path),
+                        path,
+                        &no_thumbnail_mark(),
+                    );
                 }
                 error.to_string()
             })?;
             (width, height, rgb, 3_usize)
-        }
-        AssetKind::Image => {
-            // A vector drawing is rendered at thumbnail size instead of being scaled from its own size.
-            let image = if disccraft_photo::is_svg(path) {
-                let edge = edge.saturating_mul(2);
-                disccraft_photo::render_svg_fit(path, edge, edge)
-            } else {
-                disccraft_photo::load_image(path)
-            }
-            .map_err(|error| error.to_string())?;
-            let mut rgba = image.rgba;
-            // A slide shown in the preview is as the disc shows it: over black (its alpha ignored: as it is).
-            if edge != THUMBNAIL_EDGE && !asset.ignore_alpha {
-                over_black(&mut rgba);
-            }
-            (image.width, image.height, rgba, 4_usize)
         }
         _ => return Err("asset.thumbnail: not a video or image asset".to_string()),
     };
@@ -491,7 +517,7 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         blob.extend_from_slice(&width.to_le_bytes());
         blob.extend_from_slice(&height.to_le_bytes());
         blob.extend_from_slice(&rgb);
-        disccraft_transcode::store_blob(THUMBNAIL_BLOB, path, &blob);
+        disccraft_transcode::store_blob(thumbnail_kind(path), path, &blob);
     }
 
     let bytes: Vec<Value> = rgb.into_iter().map(Value::from).collect();
@@ -501,17 +527,6 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
         ("height", Value::from(height)),
         ("rgb", Value::Array(bytes)),
     ]))
-}
-
-/// RGBA `rgba` laid over black: each colour scaled by its alpha, every pixel opaque.
-fn over_black(rgba: &mut [u8]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        for channel in pixel.iter_mut().take(3) {
-            *channel = u8::try_from((u16::from(*channel) * alpha + 127) / 255).unwrap_or(u8::MAX);
-        }
-        pixel[3] = 255;
-    }
 }
 
 /// 最近傍で `max_edge` に収まるよう縮小した RGB24（拡大はしない）。`stride` は 3 (RGB) か 4 (RGBA)。
@@ -653,13 +668,27 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
     if !file_path.is_file() {
         return Err(format!("asset.import: file does not exist: {path}"));
     }
+    // M6.962: a Dolby TrueHD or MLP file is of no use: said here, not when nothing takes it.
+    crate::undecoded::refuse_file(file_path)?;
 
-    let id = session
-        .project
-        .add_asset(file_path)
-        .map_err(|error| error.to_string())?;
-
+    let id = add_file(session, file_path)?;
     Ok(object(&[("asset", Value::from(id.0))]))
+}
+
+/// Whether the file at `path` is in a container made for video and holds sound alone (M6.1044).
+fn is_sound_alone(path: &Path) -> bool {
+    AssetKind::of_file(path) == AssetKind::Video && disccraft_transcode::holds_sound_alone(path)
+}
+
+/// Adds the file at `path` to the project. Sound alone in a container made for video is a sound file (M6.1044): as a
+/// video, no title could be made of it, and nothing took its sound.
+pub(super) fn add_file(session: &mut Session, path: &Path) -> Result<AssetId, String> {
+    let project = &mut session.project;
+    let id = project.add_asset(path).map_err(|error| error.to_string())?;
+    if let Some(asset) = project.assets.get_mut(&id).filter(|_| is_sound_alone(path)) {
+        asset.kind = AssetKind::Audio;
+    }
+    Ok(id)
 }
 
 /// Points an asset at another file of the same kind (Encore's アセットを置き換え / アセットを検索). With `others`, the
@@ -671,6 +700,18 @@ fn run_set_path(session: &mut Session, params: &Value) -> CommandResult {
     let others = opt_bool(params, "others")?.unwrap_or(false);
     let project = &mut session.project;
     let old = project.assets.get(&id).map(|asset| asset.path.clone());
+    // (The project knows a file by its first bytes only, which do not tell sound alone from a video: M6.1044.)
+    let is_sound = project
+        .assets
+        .get(&id)
+        .is_some_and(|asset| asset.kind == AssetKind::Audio);
+    let new = Path::new(&path);
+    if is_sound && AssetKind::of_file(new) == AssetKind::Video && !is_sound_alone(new) {
+        return Err(disccraft_project::ProjectError::Invalid(
+            "the new file must be the same kind of media".to_string(),
+        )
+        .to_string());
+    }
     project
         .relink_asset(id, Path::new(&path))
         .map_err(|error| error.to_string())?;
@@ -1075,7 +1116,9 @@ fn run_locate_transcoded(session: &mut Session, params: &Value) -> CommandResult
                 if !found.is_file() {
                     return Err(format!("{what} file does not exist: {path}"));
                 }
-                if AssetKind::of_file(found) != wanted {
+                let is_wanted = AssetKind::of_file(found) == wanted
+                    || (wanted == AssetKind::Audio && is_sound_alone(found));
+                if !is_wanted {
                     return Err(format!("not a {what} file: {path}"));
                 }
                 Ok(std::path::absolute(found)
@@ -1116,23 +1159,6 @@ fn run_locate_transcoded(session: &mut Session, params: &Value) -> CommandResult
 }
 
 /// Probes the duration of a video or audio asset.
-/// The length of a DTS file (`.dts`), which is not decoded but put on a DVD as it is: from its first frame and
-/// its size.
-fn dts_seconds(path: &Path) -> Option<f64> {
-    use std::io::Read as _;
-    if !path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("dts"))
-    {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let total = file.metadata().ok()?.len();
-    let mut head = [0u8; 64];
-    let read = file.read(&mut head).ok()?;
-    disccraft_psmux::es::dts::seconds_of(head.get(..read)?, total)
-}
-
 fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
     let id = req_u64(params, "asset")?;
     let asset = session
@@ -1221,8 +1247,10 @@ fn run_probe(session: &mut Session, params: &Value) -> CommandResult {
             }
         }
         AssetKind::Audio => {
-            seconds = dts_seconds(Path::new(&asset.path))
-                .or_else(|| disccraft_transcode::probe_audio_seconds(&asset.media_file()).ok());
+            // (DTS is not decoded but put on the disc as it is.)
+            let media = asset.media_file();
+            seconds = disccraft_transcode::dts_seconds(&media)
+                .or_else(|| disccraft_transcode::probe_audio_seconds(&media).ok());
         }
         _ => {}
     }
@@ -2262,6 +2290,62 @@ mod tests {
                 .any(|problem| problem.get("code") == Some(&json!("undecodableVideo"))),
             "{check}"
         );
+        Ok(())
+    }
+
+    /// M6.1046: in the window's pass, which waits for no file, a photo's thumbnail is being made, not missing (the panel
+    /// kept "no picture" for good), and `asset.pending` names the photo until it is made; a slide's picture is over
+    /// black there as anywhere.
+    #[test]
+    fn a_photos_thumbnail_is_made_beside_the_window() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("photo-thumbnail")?;
+        let path = dir.path().join("photo.png");
+        let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 600, 300);
+        encoder.set_color(png::ColorType::Rgba);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&[200, 100, 50, 128].repeat(600 * 300))?;
+        writer.finish()?;
+        let mut session = Session::new();
+        let imported = session.execute("asset.import", &json!({"path": path.to_string_lossy()}))?;
+        let id = imported
+            .get("asset")
+            .and_then(Value::as_u64)
+            .ok_or("no asset")?;
+        for (edge, size, colour) in [
+            (None, (128, 64), [200, 100, 50]),
+            (Some(300), (300, 150), [100, 50, 25]),
+        ] {
+            let mut asked = json!({"asset": id, "wait": false});
+            if let (Some(edge), Some(asked)) = (edge, asked.as_object_mut()) {
+                asked.insert("edge".to_owned(), json!(edge));
+            }
+            let start = std::time::Instant::now();
+            let mut waited = false;
+            let made = loop {
+                let _pass = disccraft_photo::NoWait::begin(true);
+                let answer = session.execute("asset.thumbnail", &asked)?;
+                if answer.get("pending").is_none() {
+                    break answer;
+                }
+                waited = true;
+                assert!(start.elapsed() < std::time::Duration::from_secs(60));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            assert!(waited, "made beside the window");
+            let lists = session.execute("asset.pending", &json!({}))?;
+            assert_eq!(lists, json!({"pending": [], "opening": []}));
+            let number = |key: &str| made.get(key).and_then(Value::as_u64);
+            assert_eq!(
+                (number("width"), number("height")),
+                (Some(size.0), Some(size.1))
+            );
+            let rgb = made
+                .get("rgb")
+                .and_then(Value::as_array)
+                .ok_or("no pixels")?;
+            let first: Vec<u64> = rgb.iter().take(3).filter_map(Value::as_u64).collect();
+            assert_eq!(first, colour);
+        }
         Ok(())
     }
 

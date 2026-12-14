@@ -1,6 +1,7 @@
 //! Drawing helpers for menu frames.
 
-use crate::MenuError;
+use crate::made_pictures::{Made, Part, picture};
+use crate::{MenuError, families};
 use disccraft_photo::{
     PsdAntialias, PsdCaps, PsdCharStyle, PsdScript, PsdShadow, PsdText, PsdTextAlign,
 };
@@ -10,7 +11,7 @@ use disccraft_project::{
     TextFormat, TextScript,
 };
 use filmcraft_text::{
-    Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, families, layout, layout_rich, render,
+    Caps, Layout, Mask, ParagraphStyle, StyleRun, TextStyle, layout, layout_rich,
 };
 use png::{BitDepth, ColorType, Decoder, Transformations};
 use std::fs::File;
@@ -18,16 +19,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 const MAX_IMAGE_DIMENSION: usize = 8192;
-
-const FONT_FAMILIES: [&str; 7] = [
-    "Yu Gothic UI",
-    "Yu Gothic",
-    "Meiryo",
-    "Noto Sans CJK JP",
-    "Noto Sans JP",
-    "Hiragino Sans",
-    "Inter",
-];
 
 pub(crate) struct SourceImage {
     pub(crate) data: Vec<u8>,
@@ -62,12 +53,40 @@ pub(crate) fn draw_background(
         MenuBackground::Image { asset } => {
             // A PSD whose buttons are drawn one by one (M10.27 by page, M6.517 every one): the layers that are no
             // button sets, under them.
-            let pages = document_pages(project, menu)?;
-            let source = match pages.filter(|pages| button_page(menu, pages).is_some()) {
-                Some(pages) => rgba_source(pages.shared.clone())?,
-                None => load_image(project, *asset, width, height)?,
+            let pages =
+                document_pages(project, menu)?.filter(|pages| button_page(menu, pages).is_some());
+            let found = project
+                .assets
+                .get(asset)
+                .ok_or_else(|| MenuError::Invalid("background asset does not exist".to_string()))?;
+            let made = match &pages {
+                Some(_) => Made::Part {
+                    over_video: false,
+                    part: Part::Shared,
+                },
+                None => Made::Background {
+                    opaque: found.ignore_alpha,
+                },
             };
-            scale_bilinear(&source, width, height, rgb);
+            // M6.1012: the photo behind a menu was read, decoded and made the frame's size each time the menu was drawn.
+            let size = (usize::from(width), usize::from(height));
+            let frame = picture(Path::new(&found.path), made, size, || {
+                let source = match &pages {
+                    Some(pages) => rgba_source(pages.shared.clone())?,
+                    None => load_image(project, *asset, width, height)?,
+                };
+                let mut data = new_frame(width, height)?;
+                scale_bilinear(&source, width, height, &mut data);
+                Ok(SourceImage {
+                    data,
+                    width: size.0,
+                    height: size.1,
+                    channels: 3,
+                })
+            })?;
+            if rgb.len() == frame.data.len() {
+                rgb.copy_from_slice(&frame.data);
+            }
             Ok(())
         }
         // Motion menus get their frames from the caller (render_menu_over); a still render shows black.
@@ -94,11 +113,15 @@ pub(crate) fn draw_psd_page(
     let Some(pages) = document_pages(project, menu)? else {
         return Ok(());
     };
-    let Some(sets) = button_page(menu, &pages).and_then(|page| pages.buttons.get(page)) else {
+    let Some(page) = button_page(menu, &pages) else {
+        return Ok(());
+    };
+    let (Some(sets), Some(document)) = (pages.buttons.get(page), Document::of(project, menu))
+    else {
         return Ok(());
     };
     let canvas = (pages.shared.width, pages.shared.height);
-    for set in sets {
+    for (number, set) in sets.iter().enumerate() {
         // M6.579: a copy of a PSD button refers to the same set and draws it at its own place.
         let buttons = set_buttons(menu, set);
         let drawn: Vec<Option<&Button>> = if buttons.is_empty() {
@@ -107,16 +130,72 @@ pub(crate) fn draw_psd_page(
             buttons.into_iter().map(Some).collect()
         };
         for button in drawn {
-            draw_set(set, button, canvas, (width, height), rgb)?;
+            let set = (set, page, number);
+            draw_set(&document, set, button, canvas, (width, height), rgb)?;
         }
     }
     Ok(())
 }
 
-/// Draws one PSD button set for `button` (at its content box, turned as it is), or where the PSD has it for a set
-/// that no button is.
+/// The layered document a menu is drawn from, for its parts ([`Document::draw`]).
+struct Document<'a> {
+    file: &'a Path,
+    over_video: bool,
+}
+
+impl<'a> Document<'a> {
+    fn of(project: &'a Project, menu: &Menu) -> Option<Self> {
+        let asset = project.assets.get(&menu.background.document()?)?;
+        Some(Self {
+            file: Path::new(&asset.path),
+            over_video: matches!(menu.background, MenuBackground::Video { .. }),
+        })
+    }
+
+    /// Draws `part` of it, whose picture is `image`, stretched over `place` of a `frame` ([`blend_scaled_into`]). Its
+    /// picture of that size is kept ([`crate::made_pictures`]).
+    fn draw(
+        &self,
+        part: Part,
+        image: &disccraft_photo::Image8,
+        place: Rect,
+        frame: (u16, u16),
+        rgb: &mut [u8],
+    ) -> Result<(), MenuError> {
+        let size = (usize::from(place.w), usize::from(place.h));
+        let made = Made::Part {
+            over_video: self.over_video,
+            part,
+        };
+        let scaled = picture(self.file, made, size, || {
+            let source = rgba_source(image.clone())?;
+            Ok(if (source.width, source.height) == size {
+                source
+            } else {
+                crate::graphic::scaled_rgba(&source, size.0, size.1).unwrap_or(source)
+            })
+        })?;
+        blend_scaled_into(&scaled, place, frame.0, frame.1, rgb);
+        Ok(())
+    }
+
+    /// [`Document::draw`] over the whole frame.
+    fn draw_whole(
+        &self,
+        part: Part,
+        image: &disccraft_photo::Image8,
+        (w, h): (u16, u16),
+        rgb: &mut [u8],
+    ) -> Result<(), MenuError> {
+        self.draw(part, image, Rect { x: 0, y: 0, w, h }, (w, h), rgb)
+    }
+}
+
+/// Draws one PSD button set (the second of `set`'s numbers on the page of the first) for `button` (at its content box,
+/// turned as it is), or where the PSD has it for a set that no button is.
 fn draw_set(
-    set: &disccraft_photo::PsdButtonPicture,
+    document: &Document<'_>,
+    (set, page, number): (&disccraft_photo::PsdButtonPicture, usize, usize),
     button: Option<&Button>,
     canvas: (u32, u32),
     (width, height): (u16, u16),
@@ -137,9 +216,9 @@ fn draw_set(
     // The video frame under the set's other layers, where the button's video goes: turned as the video is, by
     // the free angle about the content's centre.
     if let (Some((_, frame)), Some(frame_place)) = (&set.frame, frame_place) {
-        let frame = rgba_source(frame.clone())?;
         match turned {
             Some(button) => {
+                let frame = rgba_source(frame.clone())?;
                 let angle = button.orientation.angle;
                 let only_angle = Orientation::default().with_angle(i32::from(angle));
                 let moved = turned_place(frame_place, button.content_centre(), angle);
@@ -151,19 +230,30 @@ fn draw_set(
                     rgb,
                 );
             }
-            None => blend_scaled_into(&frame, frame_place, width, height, rgb),
+            None => document.draw(
+                Part::Frame(page, number),
+                frame,
+                frame_place,
+                (width, height),
+                rgb,
+            )?,
         }
     }
-    let picture = rgba_source(set.picture.clone())?;
     match turned {
         Some(button) => crate::graphic::blend_oriented_into(
-            &picture,
+            &rgba_source(set.picture.clone())?,
             place,
             button.orientation,
             (width, height),
             rgb,
         ),
-        None => blend_scaled_into(&picture, place, width, height, rgb),
+        None => document.draw(
+            Part::Set(page, number),
+            &set.picture,
+            place,
+            (width, height),
+            rgb,
+        )?,
     }
     Ok(())
 }
@@ -206,8 +296,8 @@ pub(crate) fn draw_psd_over(
     {
         return Ok(());
     }
-    if let Some(over) = &pages.over {
-        blend_scaled(&rgba_source(over.clone())?, width, height, rgb);
+    if let (Some(over), Some(document)) = (&pages.over, Document::of(project, menu)) {
+        document.draw_whole(Part::Over, over, (width, height), rgb)?;
     }
     Ok(())
 }
@@ -287,8 +377,8 @@ pub(crate) fn draw_popup_buttons(
     if button_page(menu, &pages).is_some() {
         return Ok(());
     }
-    if let Some(buttons) = pages.pages.first() {
-        blend_scaled(&rgba_source(buttons.clone())?, width, height, rgb);
+    if let (Some(buttons), Some(document)) = (pages.pages.first(), Document::of(project, menu)) {
+        document.draw_whole(Part::Page(0), buttons, (width, height), rgb)?;
     }
     Ok(())
 }
@@ -372,15 +462,17 @@ pub(crate) fn draw_motion_layers(
     ) {
         return Ok(());
     }
-    let Some(pages) = document_pages(project, menu)? else {
+    let (Some(pages), Some(document)) =
+        (document_pages(project, menu)?, Document::of(project, menu))
+    else {
         return Ok(());
     };
-    blend_scaled(&rgba_source(pages.shared.clone())?, width, height, rgb);
+    document.draw_whole(Part::Shared, &pages.shared, (width, height), rgb)?;
     // Shown whole: its buttons too (one by one in draw_psd_page, M6.517, but for a PSD with pages that names none).
     if button_page(menu, &pages).is_none()
         && let Some(first) = pages.pages.first()
     {
-        blend_scaled(&rgba_source(first.clone())?, width, height, rgb);
+        document.draw_whole(Part::Page(0), first, (width, height), rgb)?;
     }
     Ok(())
 }
@@ -448,20 +540,9 @@ pub(crate) fn document_pages(
     Ok(Some(pages))
 }
 
-/// Draws the RGBA picture `src` stretched over the frame onto `rgb` by its opacity ([`crate::graphic::scaled_rgba`], on
-/// premultiplied colours so transparent pixels do not darken the edges).
-fn blend_scaled(src: &SourceImage, dst_w: u16, dst_h: u16, rgb: &mut [u8]) {
-    let whole = Rect {
-        x: 0,
-        y: 0,
-        w: dst_w,
-        h: dst_h,
-    };
-    blend_scaled_into(src, whole, dst_w, dst_h, rgb);
-}
-
-/// Draws the RGBA picture `src` stretched over `place` of a `frame_w` x `frame_h` frame onto `rgb` by its opacity,
-/// as [`blend_scaled`] does over the whole frame; what falls outside the frame is left out.
+/// Draws the RGBA picture `src` stretched over `place` of a `frame_w` x `frame_h` frame onto `rgb` by its opacity
+/// ([`crate::graphic::scaled_rgba`], on premultiplied colours so transparent pixels do not darken the edges); what falls
+/// outside the frame is left out.
 fn blend_scaled_into(src: &SourceImage, place: Rect, frame_w: u16, frame_h: u16, rgb: &mut [u8]) {
     if src.channels != 4 || src.width == 0 || src.height == 0 {
         return;
@@ -668,12 +749,17 @@ fn oriented_size_of(
     }
 }
 
+/// The most texts, pictures and buttons of a menu that are drawn, each: several times what a menu can be given (64, 64
+/// and 36). M6.995: the thousands a damaged project can list took minutes.
+pub(crate) const MOST_ITEMS: usize = 256;
+
 pub(crate) fn draw_texts(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) {
     if menu.texts.is_empty() {
         return;
     }
     let sx = squeeze(menu);
-    for text in menu.texts.iter().filter(|text| !text.hidden) {
+    let shown = menu.texts.iter().filter(|text| !text.hidden);
+    for text in shown.take(MOST_ITEMS) {
         let family = family_for(text.font.as_deref());
         let Some((pieces, _, _, paints)) = text_layout(text, &family, sx) else {
             continue;
@@ -883,7 +969,7 @@ impl Paints {
                 if part.glyphs.is_empty() && part.underlines.is_empty() {
                     return None;
                 }
-                let (fill, fx, fy) = render::rasterize(&part, xf);
+                let (fill, fx, fy) = crate::text_block::rasterize(&part, xf);
                 let fill = antialiased(fill, antialias);
                 (fill.w > 0 && fill.h > 0).then_some((fill, fx, fy, wanted.unwrap_or(color)))
             })
@@ -924,6 +1010,8 @@ fn byte_spans(text: &MenuText) -> Vec<(std::ops::Range<usize>, SpanStyle)> {
     let last = offsets.len().saturating_sub(1);
     text.spans
         .iter()
+        // (No more than a text holds: a project file can have any number.)
+        .take(disccraft_project::MAX_TEXT_SPANS)
         .filter_map(|span| {
             let start = *offsets.get((span.start as usize).min(last))?;
             let end = *offsets.get((span.end as usize).min(last))?;
@@ -1073,6 +1161,28 @@ struct Framing {
     block: [f32; 4],
 }
 
+/// The most of a menu's text that is laid out, characters and lines: twice what `menu.addText` takes (1,000 characters,
+/// but a PSD's text can be longer), and as many lines as a text is wrapped into.
+const MOST_DRAWN: (usize, usize) = (2_000, 500);
+
+/// The start of a menu's or a button's text that is laid out (M6.995: a damaged project's text of megabytes took
+/// minutes and gigabytes of memory to draw).
+fn drawn_part(text: &str) -> &str {
+    crate::wrap::drawn_part(text, MOST_DRAWN.0, MOST_DRAWN.1)
+}
+
+/// `text` with the start of its text that is laid out ([`drawn_part`]).
+fn drawn_text(text: &MenuText) -> std::borrow::Cow<'_, MenuText> {
+    let part = drawn_part(&text.text);
+    if part.len() == text.text.len() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(MenuText {
+        text: part.to_owned(),
+        ..text.clone()
+    })
+}
+
 /// [`text_layout`] with its [`Framing`].
 #[allow(clippy::type_complexity)]
 fn framed_text_layout(
@@ -1083,6 +1193,7 @@ fn framed_text_layout(
     (Vec<crate::text_block::Piece>, (f32, f32), bool, Paints),
     Framing,
 )> {
+    let text = &*drawn_text(text);
     if text.text.trim().is_empty() {
         return None;
     }
@@ -1323,6 +1434,7 @@ pub(crate) fn text_overset(menu: &Menu, text: &MenuText) -> bool {
 /// of its text: the start of the first line that does not fit, wrapped as [`text_layout`] wraps and fits it.
 /// `None` when every line fits, or for a text without a box's width and height or a vertical one.
 pub(crate) fn text_flow_break(menu: &Menu, text: &MenuText) -> Option<usize> {
+    let text = &*drawn_text(text);
     if text.vertical || text.text.trim().is_empty() {
         return None;
     }
@@ -1891,7 +2003,8 @@ pub(crate) fn draw_labels(menu: &Menu, width: u16, height: u16, rgb: &mut [u8]) 
     let color = menu.text_color;
     let sx = squeeze(menu);
 
-    for button in menu.buttons.iter().filter(|button| !button.hidden) {
+    let shown = menu.buttons.iter().filter(|button| !button.hidden);
+    for button in shown.take(MOST_ITEMS) {
         draw_label(button, &family, sx, color, width, height, rgb);
     }
 }
@@ -1911,6 +2024,8 @@ pub(crate) fn load_image(
         .ok_or_else(|| MenuError::Invalid("background asset does not exist".to_string()))?;
 
     let path = Path::new(&asset.path);
+    #[cfg(test)]
+    crate::made_pictures::tests::count_a_file_read();
     let mut image = if let Some(image) = plain_png(path) {
         image
     } else {
@@ -1956,9 +2071,13 @@ fn rgba_source(image: disccraft_photo::Image8) -> Result<SourceImage, MenuError>
 }
 
 /// The picture of a PNG file of 8-bit RGB or RGBA in sRGB; `None` for another file (M6.797: a PNG with a colour profile
-/// of its own, and a grey or 16-bit one, which had been refused, so that a menu with one could not be drawn).
+/// of its own, and a grey or 16-bit one, which had been refused, so that a menu with one could not be drawn; M6.1049: one
+/// stored turned or mirrored, which was drawn as it is stored).
 fn plain_png(path: &Path) -> Option<SourceImage> {
-    if !is_png(path) || disccraft_photo::own_still(path).is_some() {
+    if !is_png(path)
+        || disccraft_photo::own_still(path).is_some()
+        || disccraft_photo::is_turned_png(path)
+    {
         return None;
     }
     decode_png(path).ok()
@@ -2092,45 +2211,76 @@ fn scale_bilinear(src: &SourceImage, dst_w: u16, dst_h: u16, rgb: &mut [u8]) {
 }
 
 /// [`scale_bilinear`]'s filtered scaling, in two passes (across, then down); `None` when the sizes do not fit.
-fn scale_filtered(src: &SourceImage, (dst_w, dst_h): (usize, usize), rgb: &mut [u8]) -> Option<()> {
+fn scale_filtered(src: &SourceImage, size: (usize, usize), rgb: &mut [u8]) -> Option<()> {
+    scale_pixels(&src.data, (src.width, src.height, src.channels), size, rgb)
+}
+
+/// The source rows [`scale_pixels`] makes the output's width side by side.
+const ROWS: usize = 8;
+
+/// [`scale_filtered`] of the pixels `data` of a picture of `width` x `height`. A few rows at a time (M6.1012): each pixel was
+/// looked up, laid over black and rounded again for every output pixel that takes a part of it.
+fn scale_pixels(
+    data: &[u8],
+    (width, height, channels): (usize, usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    rgb: &mut [u8],
+) -> Option<()> {
     use disccraft_photo::taps::{Enlarge, ONE, axis_taps};
-    if src.width == 0 || src.height == 0 || dst_w == 0 || dst_h == 0 {
+    if width == 0 || height == 0 || channels == 0 || dst_w == 0 || dst_h == 0 {
         return None;
     }
     if rgb.len() < dst_w.checked_mul(dst_h)?.checked_mul(3)? {
         return None;
     }
-    let columns = axis_taps(src.width, dst_w, Enlarge::Lanczos);
-    let rows = axis_taps(src.height, dst_h, Enlarge::Lanczos);
+    let columns = axis_taps(width, dst_w, Enlarge::Lanczos);
+    let rows = axis_taps(height, dst_h, Enlarge::Lanczos);
     // Across: each source row to the output's width, in floating point (a menu is one picture).
-    let mut across = vec![0f32; src.height.checked_mul(dst_w)?.checked_mul(3)?];
-    let one = ONE as f32;
-    for y in 0..src.height {
-        for (x, taps) in columns.iter().enumerate() {
-            let mut sum = [0f32; 3];
-            for (offset, weight) in taps.weights.iter().enumerate() {
-                let pixel = sample_pixel(src, taps.first + offset, y);
-                for (total, channel) in sum.iter_mut().zip(pixel) {
-                    *total += f32::from(channel) * *weight as f32 / one;
+    let mut across = vec![0f32; height.checked_mul(dst_w)?.checked_mul(3)?];
+    let part = |weight: &i32| *weight as f32 / ONE as f32;
+    let mut lines = vec![[[0f32; ROWS]; 3]; width];
+    let mut sources = data.chunks(width.checked_mul(channels)?);
+    for out in across.chunks_mut(dst_w * 3 * ROWS) {
+        lines.fill([[0.0; ROWS]; 3]);
+        for (row, source) in sources.by_ref().take(ROWS).enumerate() {
+            for (pixel, source) in lines.iter_mut().zip(source.chunks_exact(channels)) {
+                for (channel, value) in pixel.iter_mut().zip(over_black(source)) {
+                    if let Some(place) = channel.get_mut(row) {
+                        *place = f32::from(value);
+                    }
                 }
             }
-            let at = (y * dst_w + x) * 3;
-            across.get_mut(at..at + 3)?.copy_from_slice(&sum);
+        }
+        for (x, taps) in columns.iter().enumerate() {
+            let mut sum = [[0f32; ROWS]; 3];
+            let pixels = lines.get(taps.first..).unwrap_or_default();
+            for (pixel, weight) in pixels.iter().zip(&taps.weights) {
+                let weight = part(weight);
+                for (total, channel) in sum.as_flattened_mut().iter_mut().zip(pixel.as_flattened())
+                {
+                    *total += channel * weight;
+                }
+            }
+            for (row, out) in out.chunks_exact_mut(dst_w * 3).enumerate() {
+                let out = out.get_mut(x * 3..x * 3 + 3).unwrap_or_default();
+                for (out, channel) in out.iter_mut().zip(&sum) {
+                    *out = channel.get(row).copied().unwrap_or_default();
+                }
+            }
         }
     }
-    for (y, taps) in rows.iter().enumerate() {
-        for x in 0..dst_w {
-            let mut sum = [0f32; 3];
-            for (offset, weight) in taps.weights.iter().enumerate() {
-                let at = ((taps.first + offset) * dst_w + x) * 3;
-                let Some(value) = across.get(at..at + 3) else {
-                    continue;
-                };
-                for (total, channel) in sum.iter_mut().zip(value) {
-                    *total += channel * *weight as f32 / one;
-                }
+    let mut sums = vec![0f32; dst_w * 3];
+    for (out, taps) in rgb.chunks_exact_mut(dst_w * 3).zip(&rows) {
+        sums.fill(0.0);
+        let lines = across.chunks_exact(dst_w * 3).skip(taps.first);
+        for (line, weight) in lines.zip(&taps.weights) {
+            let weight = part(weight);
+            for (total, value) in sums.iter_mut().zip(line) {
+                *total += value * weight;
             }
-            set_pixel(rgb, dst_w, x, y, sum.map(to_u8));
+        }
+        for (out, sum) in out.iter_mut().zip(&sums) {
+            *out = to_u8(*sum);
         }
     }
     Some(())
@@ -2194,18 +2344,20 @@ fn sample_pixel(src: &SourceImage, x: usize, y: usize) -> [u8; 3] {
         return [0, 0, 0];
     };
 
-    let r = data.first().copied().unwrap_or(0);
-    let g = data.get(1).copied().unwrap_or(0);
-    let b = data.get(2).copied().unwrap_or(0);
-    let a = data.get(3).copied().unwrap_or(255);
+    over_black(data)
+}
 
-    let alpha = f32::from(a) / 255.0;
-
-    [
-        to_u8(f32::from(r) * alpha),
-        to_u8(f32::from(g) * alpha),
-        to_u8(f32::from(b) * alpha),
-    ]
+/// A pixel of a picture (its channels, the fourth its opacity) over black.
+fn over_black(pixel: &[u8]) -> [u8; 3] {
+    let channel = |index: usize| pixel.get(index).copied();
+    let colour = [0, 1, 2].map(|index| channel(index).unwrap_or(0));
+    match channel(3) {
+        None | Some(255) => colour,
+        Some(opacity) => {
+            let alpha = f32::from(opacity) / 255.0;
+            colour.map(|value| to_u8(f32::from(value) * alpha))
+        }
+    }
 }
 
 fn mix_pixel(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
@@ -2269,15 +2421,10 @@ pub(crate) fn scale_rgb_into(
     if !fits {
         return false;
     }
-    let source = SourceImage {
-        data: rgb.to_vec(),
-        width: picture_width,
-        height: picture_height,
-        channels: 3,
-    };
     // The picture is a whole menu screen already (a video frame letterboxed to 4:3 with its own pixel shape, as
     // `asset.frame` and the build give it), so it fills the frame.
-    scale_bilinear(&source, width, height, out);
+    let size = (usize::from(width), usize::from(height));
+    let _ = scale_pixels(rgb, (picture_width, picture_height, 3), size, out);
     true
 }
 
@@ -2301,7 +2448,7 @@ fn draw_label(
     let Some((laid, pen)) = label_layout(button, family, sx) else {
         return;
     };
-    let (mask, mask_x, mask_y) = render::rasterize(&laid, &pen);
+    let (mask, mask_x, mask_y) = crate::text_block::rasterize(&laid, &pen);
     let mask = antialiased(mask, button.label_format.antialias);
     if mask.w == 0 || mask.h == 0 {
         return;
@@ -2343,7 +2490,7 @@ fn label_layout(
     // The button's text with its own Character formatting (sized by the button standing upright, then turned
     // with it).
     let laid = formatted_layout(
-        &button.label,
+        drawn_part(&button.label),
         family,
         label_size(button),
         button.label_font_style.as_deref(),
@@ -2518,7 +2665,7 @@ fn psd_char_style(
 /// The typographic ascent (the OS/2 table's) of the face of `family` DiscCraft draws in `face` at `size` pixels.
 fn font_ascent(family: &str, face: Option<&str>, size: f32) -> Option<f32> {
     use skrifa::raw::TableProvider;
-    ensure_system_fonts();
+    let _ = families::all();
     let resolved = filmcraft_text::resolve(family, face.unwrap_or("Regular"));
     if resolved.missing {
         return None;
@@ -2534,7 +2681,7 @@ fn font_ascent(family: &str, face: Option<&str>, size: f32) -> Option<f32> {
 /// name table gives it; `None` when the family is not on this computer.
 fn postscript_name(family: &str, face: Option<&str>) -> Option<String> {
     use skrifa::MetadataProvider;
-    ensure_system_fonts();
+    let _ = families::all();
     let resolved = filmcraft_text::resolve(family, face.unwrap_or("Regular"));
     if resolved.missing {
         return None;
@@ -2616,7 +2763,7 @@ fn label_extent(menu: &Menu, button: &Button) -> Option<((f32, f32), (f32, f32))
         rect
     };
     let laid = formatted_layout(
-        &button.label,
+        drawn_part(&button.label),
         &family,
         font_size(upright),
         button.label_font_style.as_deref(),
@@ -2734,7 +2881,10 @@ pub(crate) fn own_subpicture(menu: &Menu, button: &Button) -> Option<(Rect, Vec<
         x1 = x1.max(i64::from(area.x) + i64::from(area.w));
         y1 = y1.max(i64::from(area.y) + i64::from(area.h));
     }
-    let (x0, y0) = (x0.max(0), y0.max(0));
+    // No frame reaches past the last (M6.995).
+    let last = i64::from(disccraft_project::MAX_RECT_SIDE);
+    let (x0, y0) = (x0.clamp(0, last - 1), y0.clamp(0, last - 1));
+    let (x1, y1) = (x1.clamp(x0 + 1, last), y1.clamp(y0 + 1, last));
     let rect = Rect {
         x: u16::try_from(x0).ok()?,
         y: u16::try_from(y0).ok()?,
@@ -2787,7 +2937,7 @@ pub(crate) fn label_mask(menu: &Menu, button: &Button) -> Option<(Mask, i32, i32
     let family = family_for(menu.label_font.as_deref());
     let sx = squeeze(menu);
     let (laid, pen) = label_layout(button, &family, sx)?;
-    let (mask, x, y) = render::rasterize(&laid, &pen);
+    let (mask, x, y) = crate::text_block::rasterize(&laid, &pen);
     let mask = antialiased(mask, button.label_format.antialias);
     (mask.w > 0 && mask.h > 0).then_some((mask, x, y))
 }
@@ -2847,6 +2997,7 @@ pub(crate) fn characters_without_a_font(menu: &Menu) -> Vec<char> {
     };
     let plain = text_style(&family_for(None), MIN_TEXT_SIZE.into());
     let texts = menu.texts.iter().filter(|text| !text.hidden).map(|text| {
+        let text = &*drawn_text(text);
         let mut style = plain.clone();
         set(&mut style, text.font.as_deref(), text.font_style.as_deref());
         let runs: Vec<StyleRun> = byte_spans(text)
@@ -2867,7 +3018,7 @@ pub(crate) fn characters_without_a_font(menu: &Menu) -> Vec<char> {
             let mut style = plain.clone();
             let face = button.label_font_style.as_deref();
             set(&mut style, menu.label_font.as_deref(), face);
-            crate::borrowed::missing(&button.label, &style, &[])
+            crate::borrowed::missing(drawn_part(&button.label), &style, &[])
         });
     let mut found = Vec::new();
     for character in texts.chain(labels).flatten() {
@@ -2884,7 +3035,7 @@ pub(crate) fn label_rgba(menu: &Menu, button: &Button, width: u16, height: u16) 
     let family = family_for(menu.label_font.as_deref());
     let sx = squeeze(menu);
     if let Some((laid, pen)) = label_layout(button, &family, sx) {
-        let (mask, mask_x, mask_y) = render::rasterize(&laid, &pen);
+        let (mask, mask_x, mask_y) = crate::text_block::rasterize(&laid, &pen);
         let mask = antialiased(mask, button.label_format.antialias);
         mask_into_rgba(
             &mask,
@@ -2996,7 +3147,8 @@ fn mask_into_rgba(
 }
 
 fn font_size(rect: Rect) -> f32 {
-    let size = f32::from(rect.h) * 0.5;
+    // (A button is no higher than the largest frame, whatever a damaged project says.)
+    let size = f32::from(rect.h.min(1080)) * 0.5;
     if size.is_finite() && size >= 12.0 {
         size
     } else {
@@ -3021,15 +3173,6 @@ fn text_style(family: &str, size: f32) -> TextStyle {
     }
 }
 
-/// Registers the platform's font folders with filmcraft-text once per process
-/// (Windows Fonts, macOS Library/Fonts, Linux fontconfig folders).
-fn ensure_system_fonts() {
-    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    ONCE.get_or_init(|| {
-        filmcraft_text::fonts::add_source(&filmcraft_text::fonts::DirectorySource::system());
-    });
-}
-
 /// The family to draw with: `requested` when this computer has it, otherwise the default Japanese font.
 /// The font family a text without one of its own is set in (M6.507: a disc label's, in DesignCraft too).
 pub(crate) fn default_family() -> String {
@@ -3037,42 +3180,26 @@ pub(crate) fn default_family() -> String {
 }
 
 fn family_for(requested: Option<&str>) -> String {
-    if let Some(requested) = requested.map(str::trim).filter(|name| !name.is_empty()) {
-        ensure_system_fonts();
-        if families().iter().any(|(family, _)| family == requested) {
-            return requested.to_owned();
-        }
-    }
-    choose_family()
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+    requested
+        .filter(|family| families::has(family))
+        .unwrap_or_else(|| families::own())
+        .to_owned()
 }
 
 /// The font families on this computer, by name (for a font list in an editor).
 pub(crate) fn font_families() -> Vec<String> {
-    ensure_system_fonts();
-    families().into_iter().map(|(family, _)| family).collect()
+    families::all()
+        .iter()
+        .map(|(family, _)| family.clone())
+        .collect()
 }
 
 /// The styles of a family (the default font's when `requested` is `None` or not on this computer), lightest first.
 pub(crate) fn font_styles(requested: Option<&str>) -> Vec<String> {
     let family = family_for(requested);
-    families()
-        .into_iter()
-        .find(|(name, _)| *name == family)
-        .map(|(_, styles)| styles)
-        .unwrap_or_default()
-}
-
-fn choose_family() -> String {
-    ensure_system_fonts();
-    let available = families();
-
-    for candidate in FONT_FAMILIES.iter() {
-        if available.iter().any(|(family, _)| family == candidate) {
-            return candidate.to_string();
-        }
-    }
-
-    "Inter".to_string()
+    let found = families::all().iter().find(|(name, _)| *name == family);
+    found.map(|(_, styles)| styles.clone()).unwrap_or_default()
 }
 
 fn blend_mask(
@@ -3179,7 +3306,7 @@ fn blend_channel(old: u8, color: u8, alpha: f32) -> u8 {
 
 #[cfg(test)]
 mod scale_tests {
-    use super::{SourceImage, blend_scaled, scale_bilinear};
+    use super::{Rect, SourceImage, blend_scaled_into, scale_bilinear};
 
     /// M6.819: a layer of a PSD of 1920 x 1080 with fine detail in its transparency (lines a pixel thick, a pixel apart)
     /// on a DVD's menu: the lines become an even half of their colour (sampled two by two, some kept their colour and
@@ -3202,7 +3329,13 @@ mod scale_tests {
             channels: 4,
         };
         let mut rgb = vec![0u8; 720 * 480 * 3];
-        blend_scaled(&layer, 720, 480, &mut rgb);
+        let whole = Rect {
+            x: 0,
+            y: 0,
+            w: 720,
+            h: 480,
+        };
+        blend_scaled_into(&layer, whole, 720, 480, &mut rgb);
         for (index, pixel) in rgb.chunks(3).enumerate() {
             let x = index % 720;
             // Away from the edge between the two halves.
@@ -3210,6 +3343,84 @@ mod scale_tests {
                 assert!(pixel[0] >= 100 && pixel[0] <= 155, "{x}: {pixel:?}");
             } else if x >= 370 {
                 assert_eq!(pixel, [0, 0, 0], "{x}");
+            }
+        }
+    }
+
+    /// M6.1012: a picture scaled a row at a time is the one each output pixel's own sums give, larger and smaller, with
+    /// and without an alpha channel.
+    #[test]
+    fn a_picture_scaled_by_rows_is_the_one_scaled_by_pixels() {
+        use disccraft_photo::taps::{Enlarge, ONE, Taps, axis_taps};
+        // What each pixel of the source counts for in the output pixel `(x, y)`, across and then down.
+        fn sums<const N: usize>(
+            (columns, rows): (&[Taps], &[Taps]),
+            (x, y): (usize, usize),
+            pixel: &dyn Fn(usize, usize) -> [f32; N],
+        ) -> [f32; N] {
+            let mut sum = [0f32; N];
+            for (down, weight) in rows[y].weights.iter().enumerate() {
+                let mut across = [0f32; N];
+                for (along, weight) in columns[x].weights.iter().enumerate() {
+                    let pixel = pixel(columns[x].first + along, rows[y].first + down);
+                    for (total, channel) in across.iter_mut().zip(pixel) {
+                        *total += channel * *weight as f32 / ONE as f32;
+                    }
+                }
+                for (total, channel) in sum.iter_mut().zip(across) {
+                    *total += channel * *weight as f32 / ONE as f32;
+                }
+            }
+            sum
+        }
+        let byte = |value: f32| value.round().clamp(0.0, 255.0) as u8;
+        for (width, height, channels, dst_w, dst_h) in [
+            (97, 61, 3, 40, 30),
+            (97, 61, 4, 40, 30),
+            (31, 20, 4, 88, 50),
+            (64, 48, 3, 64, 20),
+            (50, 40, 4, 50, 40),
+            (1, 7, 4, 3, 3),
+        ] {
+            let mut state = 7_u32;
+            let data: Vec<u8> = (0..width * height * channels)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let source = SourceImage {
+                data,
+                width,
+                height,
+                channels,
+            };
+            let columns = axis_taps(width, dst_w, Enlarge::Lanczos);
+            let rows = axis_taps(height, dst_h, Enlarge::Lanczos);
+            let at = |x: usize, y: usize| &source.data[(y * width + x) * channels..][..channels];
+            let opacity = |x: usize, y: usize| {
+                let alpha = at(x, y).get(3).copied().unwrap_or(255);
+                f32::from(alpha) / 255.0
+            };
+            let mut rgb = vec![0u8; dst_w * dst_h * 3];
+            scale_bilinear(&source, dst_w as u16, dst_h as u16, &mut rgb);
+            let layer = crate::graphic::scaled_rgba(&source, dst_w, dst_h).unwrap();
+            for y in 0..dst_h {
+                for x in 0..dst_w {
+                    let over_black = sums((&columns, &rows), (x, y), &|x, y| {
+                        [0, 1, 2].map(|c| f32::from(byte(f32::from(at(x, y)[c]) * opacity(x, y))))
+                    });
+                    let place = y * dst_w + x;
+                    assert_eq!(rgb[place * 3..][..3], over_black.map(byte), "{x},{y}");
+                    let [r, g, b, a] = sums((&columns, &rows), (x, y), &|x, y| {
+                        let [r, g, b] = [0, 1, 2].map(|c| f32::from(at(x, y)[c]) * opacity(x, y));
+                        [r, g, b, opacity(x, y)]
+                    });
+                    let alpha = a.clamp(0.0, 1.0);
+                    let colour = |value: f32| if alpha > 0.0 { byte(value / alpha) } else { 0 };
+                    let wanted = [colour(r), colour(g), colour(b), byte(alpha * 255.0)];
+                    assert_eq!(layer.data[place * 4..][..4], wanted, "{x},{y}");
+                }
             }
         }
     }
@@ -3546,6 +3757,66 @@ mod alpha_tests {
         }
         // Black is no part of a picture without an alpha channel; the rest by how light it is.
         assert_eq!(super::subpicture_from_png(&grey)?, (4, 1, vec![0, 1, 2, 3]));
+        Ok(())
+    }
+
+    /// M6.1049: a PNG whose Exif data say how it is turned or mirrored is upright on a menu, as in a title (it was drawn as
+    /// it is stored).
+    #[test]
+    fn a_png_stored_turned_is_upright() -> Result<(), Box<dyn std::error::Error>> {
+        use png::{BitDepth, ColorType};
+        let dir = disccraft_test_support::TempDir::new("menu-turned-png")?;
+        // Three letters wide and two high, as stored: ABC, DEF. Exif says which side of the picture its first row and its
+        // first column are.
+        let shown = [
+            (1u8, 3, "ABCDEF"),
+            (2, 3, "CBAFED"),
+            (3, 3, "FEDCBA"),
+            (4, 3, "DEFABC"),
+            (5, 2, "ADBECF"),
+            (6, 2, "DAEBFC"),
+            (7, 2, "FCEBDA"),
+            (8, 2, "CFBEAD"),
+        ];
+        let colour = |letter: u8| [letter, 255 - letter, 40];
+        for (orientation, width, letters) in shown {
+            for (color, depth) in [
+                (ColorType::Rgb, BitDepth::Eight),
+                (ColorType::Rgba, BitDepth::Eight),
+                (ColorType::Rgb, BitDepth::Sixteen),
+            ] {
+                let path = dir
+                    .path()
+                    .join(format!("{orientation}{color:?}{depth:?}.png"));
+                let mut encoder = png::Encoder::new(std::fs::File::create(&path)?, 3, 2);
+                encoder.set_color(color);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header()?;
+                let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+                exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+                writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif)?;
+                let alpha = (color == ColorType::Rgba).then_some(255);
+                let samples = b"ABCDEF"
+                    .iter()
+                    .flat_map(|letter| colour(*letter).into_iter().chain(alpha));
+                let data: Vec<u8> = if depth == BitDepth::Sixteen {
+                    samples.flat_map(|sample| [sample, sample]).collect()
+                } else {
+                    samples.collect()
+                };
+                writer.write_image_data(&data)?;
+                writer.finish()?;
+                let mut project = Project::default();
+                let id = project.add_asset(&path)?;
+                let image = load_image(&project, id, 720, 480)?;
+                let found: Vec<u8> = image.data.chunks(image.channels).map(|p| p[0]).collect();
+                assert_eq!(
+                    (image.width, String::from_utf8_lossy(&found).as_ref()),
+                    (width, letters),
+                    "{orientation} {color:?} {depth:?}"
+                );
+            }
+        }
         Ok(())
     }
 

@@ -6,7 +6,13 @@
 use crate::ids::MenuId;
 use crate::io::ProjectError;
 use crate::menu::Menu;
-use crate::model::Project;
+use crate::model::{DiscKind, Project};
+
+/// The most pages a menu's composition has on a Blu-ray: an IG has up to 255 pages, page 0 turns to the others, and each
+/// page names a palette of its own (ids up to 254, M10.28). Encore's 9-page menu has 9 palettes (GitHub issue #13).
+pub const MAX_COMPOSED_PAGES: usize = 254;
+/// The most buttons a page of a composition has (its button's index + 1 is kept in a byte).
+pub const MAX_COMPOSED_BUTTONS: usize = 254;
 
 impl Project {
     /// The first page of `menu`: itself, unless it is a later page.
@@ -32,6 +38,20 @@ impl Project {
             (crate::Link::NotSet, crate::Link::Menu { id, .. }) => *id,
             _ => return None,
         };
+        self.pops_up(id)
+    }
+
+    /// The pop-up menu the remote's Pop-up Menu key opens over `slideshow` on a Blu-ray disc: its remote menu, when
+    /// that is a menu set as a Blu-ray pop-up menu that has buttons, as a timeline's without a pop-up menu of its own.
+    pub fn slideshow_popup(&self, slideshow: &crate::Slideshow) -> Option<MenuId> {
+        match slideshow.menu_remote {
+            crate::Link::Menu { id, .. } => self.pops_up(id),
+            _ => None,
+        }
+    }
+
+    /// The menu `id`, when it is set as a Blu-ray pop-up menu and has buttons.
+    fn pops_up(&self, id: MenuId) -> Option<MenuId> {
         let has_buttons = self.menu_pages(id).iter().any(|page| {
             self.menu(*page)
                 .is_some_and(|menu| !menu.buttons.is_empty())
@@ -53,6 +73,38 @@ impl Project {
                     .map(|(id, _)| *id),
             )
             .collect()
+    }
+
+    /// Which of the project's menus (by their index in the project's order) a Blu-ray holds as the pages of one menu, with
+    /// one clip that they all play over (M10.26): each group's menus, its first page first. Empty for a DVD.
+    #[must_use]
+    pub fn composed_pages(&self) -> Vec<Vec<usize>> {
+        if self.settings.kind != DiscKind::BluRay {
+            return Vec::new();
+        }
+        let ids: Vec<MenuId> = self.menus.keys().copied().collect();
+        let index_of = |id: MenuId| ids.iter().position(|known| *known == id);
+        let mut groups = Vec::new();
+        for (index, menu) in self.menus.values().enumerate() {
+            if self.is_menu_page(menu.id) {
+                continue;
+            }
+            let pages = self.menu_pages(menu.id);
+            if pages.len() < 2 {
+                continue;
+            }
+            let menus: Vec<&Menu> = pages.iter().filter_map(|id| self.menu(*id)).collect();
+            let indices: Vec<usize> = pages.iter().filter_map(|id| index_of(*id)).collect();
+            if menus.len() != pages.len()
+                || indices.len() != pages.len()
+                || indices.first() != Some(&index)
+                || !shares_background(&menus)
+            {
+                continue;
+            }
+            groups.push(indices);
+        }
+        groups
     }
 
     /// Sets a setting of the menu `menu` (`of` is where it is) to `value`, and that of its other pages that had the
@@ -109,6 +161,36 @@ impl Project {
         };
         Ok(id)
     }
+}
+
+/// Whether `pages` (the first page first) can be one composition: always-on menus with buttons that share the
+/// first page's background, sound and play, and few enough.
+fn shares_background(pages: &[&Menu]) -> bool {
+    let Some(first) = pages.first() else {
+        return false;
+    };
+    if pages.len() > MAX_COMPOSED_PAGES {
+        return false;
+    }
+    let same = |page: &&Menu| {
+        !page.popup
+            && !page.animate_buttons
+            && !page.buttons.is_empty()
+            && page.buttons.len() <= MAX_COMPOSED_BUTTONS
+            && page.background == first.background
+            && page.audio == first.audio
+            && page.duration_seconds == first.duration_seconds
+            && page.loops == first.loops
+            && page.loop_point == first.loop_point
+            && page.widescreen == first.widescreen
+            && page.is_motion() == first.is_motion()
+            // The composition ends as its first page: a page with an end action of its own is a menu of its own
+            // (M6.898: that action was left out).
+            && (page.end_action == crate::Link::NotSet
+                || (&page.end_action, &page.override_link)
+                    == (&first.end_action, &first.override_link))
+    };
+    pages.iter().all(same)
 }
 
 #[cfg(test)]
@@ -169,6 +251,29 @@ mod tests {
         // Removing the menu removes its pages.
         project.remove_menu(main)?;
         assert!(project.menus.is_empty());
+        Ok(())
+    }
+
+    /// M6.898: pages are one composition when only the first has an end action, and menus of their own when a later one
+    /// ends otherwise.
+    #[test]
+    fn a_page_that_ends_otherwise_is_a_menu_of_its_own() -> Result<(), Box<dyn std::error::Error>> {
+        let mut project = Project::default();
+        project.settings.kind = crate::DiscKind::BluRay;
+        let first = project.add_menu(None)?;
+        let second = project.add_menu_page(first)?;
+        for page in [first, second] {
+            let _ = project.add_button(page, "Play".to_owned(), None, Link::Stop)?;
+        }
+        let mut groups_with = |first_end: Link, second_end: Link| -> Option<usize> {
+            project.menu_mut(first)?.end_action = first_end;
+            project.menu_mut(second)?.end_action = second_end;
+            Some(project.composed_pages().len())
+        };
+        assert_eq!(groups_with(Link::NotSet, Link::NotSet), Some(1));
+        assert_eq!(groups_with(Link::Stop, Link::NotSet), Some(1));
+        assert_eq!(groups_with(Link::Stop, Link::Stop), Some(1));
+        assert_eq!(groups_with(Link::NotSet, Link::Stop), Some(0));
         Ok(())
     }
 }
