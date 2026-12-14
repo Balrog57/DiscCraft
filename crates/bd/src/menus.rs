@@ -652,6 +652,7 @@ fn menu_playlist(
     play: &MenuPlay,
 ) -> Result<mpls::PlayList, BdError> {
     let play_item = mpls::PlayItem {
+        connection: Default::default(),
         clip: clip::clip_name(number)?,
         in_time: play.in_time,
         out_time: play.out_time,

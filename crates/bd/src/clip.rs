@@ -1211,6 +1211,7 @@ fn build_play_item(
     };
 
     Ok(PlayItem {
+        connection: Default::default(),
         clip,
         in_time: presentation_start,
         out_time: presentation_end,

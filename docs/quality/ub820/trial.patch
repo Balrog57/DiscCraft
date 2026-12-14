@@ -1,0 +1,69 @@
+diff --git a/crates/bd/src/menus.rs b/crates/bd/src/menus.rs
+index 98079dd..5530e72 100644
+--- a/crates/bd/src/menus.rs
++++ b/crates/bd/src/menus.rs
+@@ -273,7 +273,16 @@ fn write_hd_motion_menu_clip(
+         .map(|unit| unit.pts)
+         .max()
+         .ok_or_else(|| invalid("motion menu has no pictures"))?;
+-    let end_90k = at(last.saturating_add(frame))?;
++    // Keep an exact 45 kHz boundary for the local cyclic test clip.
++    let end_90k = if project.settings.name == "DC_CONTINU" && menu.id.0 == 19 {
++        if motion.units.len() != 960 || motion.audio.as_ref().map(|a| a.data.len()) != Some(1_921_920 * 4) {
++            return Err(invalid("unexpected menu sample or picture count"));
++        }
++        at(3_603_600)?
++    } else {
++        at(last.saturating_add(frame))?
++    };
++
+     // The IDR picture at or before the loop point: where a player can start decoding the later plays. `None` when that
+     // is the first one.
+     let loop_90k = motion
+diff --git a/crates/dvd/src/menus.rs b/crates/dvd/src/menus.rs
+index ab749d3..11c87f3 100644
+--- a/crates/dvd/src/menus.rs
++++ b/crates/dvd/src/menus.rs
+@@ -408,6 +408,13 @@ pub fn encode_hd_motion_menu(
+     let seconds = match source {
+         MotionSource::Video { seconds, .. } | MotionSource::Still { seconds } => seconds,
+     };
++    // Local UB820 fixture: five 192-frame cycles at 24000/1001. The input
++    // and the music have this exact duration. Do not quantize to integer seconds.
++    let seconds = if project.settings.name == "DC_CONTINU" && menu.id.0 == 19 {
++        40.04
++    } else {
++        seconds
++    };
+     let rate = (options.fps_num, options.fps_den);
+     let frames = hd_frame_count(seconds, rate).map_err(|err| invalid_menu(menu, err))?;
+     let play = Play::open(project, menu, source, PlayFormat::Hd(options));
+diff --git a/crates/m2tsmux/src/mux.rs b/crates/m2tsmux/src/mux.rs
+index 955fc7f..6f551c1 100644
+--- a/crates/m2tsmux/src/mux.rs
++++ b/crates/m2tsmux/src/mux.rs
+@@ -498,6 +498,23 @@ fn build_queues(
+         }
+     }
+-
++
++    // Local menu-only experiment: cap preroll to fit the complete ATC
++    // sequence inside one 40.04 s period. Keep PAT/PMT/PCR and the first
++    // video packet ahead of LPCM, and graphics ahead of their deadlines.
++    if streams.iter().any(|s| s.kind == StreamKind::Igs)
++        && streams.iter().any(|s| s.kind.is_video() && s.units.len() == 960)
++        && streams.iter().any(|s| s.kind == StreamKind::Lpcm && s.units.len() == 8008)
++    {
++        let start = streams.iter().find(|s| s.kind == StreamKind::Lpcm)
++            .and_then(|s| s.units.first()).ok_or_else(|| M2tsError("missing PCM".into()))?
++            .pts * TICKS_PER_90KHZ;
++        for queue in &mut queues {
++            for item in queue {
++                item.earliest = item.earliest.max(start - AUDIO_WINDOW - 27_000);
++            }
++        }
++    }
++
+     let start = queues
+         .iter()
+         .filter_map(|queue| queue.iter().map(|item| item.earliest).min())
